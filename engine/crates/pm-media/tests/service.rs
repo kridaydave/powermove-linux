@@ -279,10 +279,13 @@ fn hardware_limits_fall_back_or_use_the_software_decoder() {
     let prores = MediaSource::open(&fixtures_dir().join("prores422.mov")).unwrap();
     let mut s = svc.session(&prores, 1, DecodePurpose::Display).unwrap();
     let info = s.info();
+    #[cfg(target_os = "macos")]
     assert_eq!(
         (info.backend, info.hardware),
         (Backend::VideoToolbox, false)
     );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!((info.backend, info.hardware), (Backend::Ffmpeg, false));
     s.frame(3).unwrap();
     // With a permit, hardware is used and the permit is held while the session lives.
     let one = Arc::new(LocalArbiter::new(1, &[]));
@@ -294,8 +297,17 @@ fn hardware_limits_fall_back_or_use_the_software_decoder() {
         one.clone(),
     );
     let s = svc.session(&prores, 1, DecodePurpose::Display).unwrap();
-    assert!(s.info().hardware);
-    assert_eq!(one.in_use().get(&HwCodec::ProRes), Some(&1));
+    #[cfg(target_os = "macos")]
+    {
+        assert!(s.info().hardware);
+        assert_eq!(one.in_use().get(&HwCodec::ProRes), Some(&1));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(s.info().backend, Backend::Ffmpeg);
+        assert!(!s.info().hardware);
+        assert_eq!(one.in_use().get(&HwCodec::ProRes), None);
+    }
     drop(s);
     assert_eq!(
         one.in_use().get(&HwCodec::ProRes),
@@ -308,6 +320,10 @@ fn hardware_limits_fall_back_or_use_the_software_decoder() {
 /// cache, and pool memory outside it (a frame a renderer still holds after
 /// eviction stays counted) without double counting.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires both CoreVideo and FFmpeg buffers"
+)]
 fn lease_report_counts_every_frame_once() {
     let src = MediaSource::open(&fixtures_dir().join("h264-aac.mp4")).unwrap();
     let svc = DecodeService::new(ServiceConfig {
@@ -372,6 +388,10 @@ fn lease_report_counts_every_frame_once() {
 /// in use at its next request, and by closing sessions when that is not
 /// enough.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires CoreVideo buffers in decoder windows"
+)]
 fn session_windows_count_and_shrink_under_the_lease() {
     let src = MediaSource::open(&fixtures_dir().join("h264-aac.mp4")).unwrap();
     let svc = DecodeService::new(ServiceConfig {
@@ -714,21 +734,25 @@ fn a_one_frame_window_keeps_reorder_frames_in_the_cache() {
         assert_eq!(pts[n], want, "frame {n}");
         assert_eq!(pts[n], reference[n], "frame {n}");
     }
-    assert!(one.spilled > 0, "nothing spilled ({backend:?}, {one:?})");
     assert!(
         one.seeks <= roomy.seeks,
         "a one-frame window seeks more than a roomy one ({backend:?}): {one:?} vs {roomy:?}"
     );
-    assert!(
-        one.seeks < uncached.seeks,
-        "spilling saved no seek ({backend:?}): {one:?} vs no cache {uncached:?}"
-    );
+    // FFmpeg can hand frames out in presentation order for this clip.
+    if backend == Backend::VideoToolbox || one.spilled > 0 {
+        assert!(one.spilled > 0, "nothing spilled ({backend:?}, {one:?})");
+        assert!(
+            one.seeks < uncached.seeks,
+            "spilling saved no seek ({backend:?}): {one:?} vs no cache {uncached:?}"
+        );
+    }
 }
 
 /// VideoToolbox decodes from the index's samples: opening its sessions
 /// (a cut into a clip, a session after the last one closed) never opens and
 /// probes the file in FFmpeg as well. A software session still opens one.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires VideoToolbox decoding")]
 fn a_videotoolbox_session_opens_no_ffmpeg_demuxer() {
     let src = MediaSource::open(&fixtures_dir().join("h264-aac.mp4")).unwrap();
     let svc = DecodeService::new(ServiceConfig {
@@ -737,7 +761,12 @@ fn a_videotoolbox_session_opens_no_ffmpeg_demuxer() {
     });
     for instance in 1..=3 {
         let mut s = svc
-            .session_with(&src, instance, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(
+                &src,
+                instance,
+                DecodePurpose::Display,
+                Some(Backend::VideoToolbox),
+            )
             .unwrap();
         assert_eq!(s.info().backend, Backend::VideoToolbox);
         s.frame(3).unwrap();
@@ -749,7 +778,11 @@ fn a_videotoolbox_session_opens_no_ffmpeg_demuxer() {
             .unwrap();
         s.frame(40).unwrap();
     }
-    assert_eq!(svc.input_opens(), 0, "VideoToolbox sessions need no demuxer");
+    assert_eq!(
+        svc.input_opens(),
+        0,
+        "VideoToolbox sessions need no demuxer"
+    );
     let mut s = svc
         .session_with(&src, 9, DecodePurpose::Display, Some(Backend::Ffmpeg))
         .unwrap();

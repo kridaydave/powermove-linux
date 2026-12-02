@@ -1,3 +1,11 @@
+> [!NOTE]
+> **This is a Linux port of [Powermove](https://github.com/iterative-computer/powermove).**
+> It is based on upstream commit [`7862201`](https://github.com/iterative-computer/powermove/commit/786220178785de6a4e0dcc4408d050b76f5b5c25)
+> and keeps the full upstream history and the AGPL-3.0-or-later license. The engine and desktop app
+> build and run on Linux (Vulkan via wgpu, Wayland/X11 via GPUI, FFmpeg, fontconfig, PipeWire/ALSA).
+> Linux build and run instructions: [docs/native/linux.md](docs/native/linux.md).
+> The rest of this README is upstream's and describes the original macOS app.
+
 <div align="center">
 
 <picture>

@@ -319,6 +319,12 @@ pub fn interpret(
                 }
             };
             fill(&mut tagged.primaries, 0, tag(p, &[2, 0]));
+            // Some HLG QuickTime clips signal BT.2020 10-bit SDR in the
+            // bitstream for older players. Honor the HLG sample description
+            // when FFmpeg gives us the compatible SDR value from the SPS.
+            if (p, t, m) == (9, 18, 9) && tagged.transfer == Some(14) {
+                tagged.transfer = None;
+            }
             fill(&mut tagged.transfer, 1, tag(t, &[2, 0]));
             fill(
                 &mut tagged.matrix,

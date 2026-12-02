@@ -73,6 +73,15 @@ fn transform_matches(still: &StillImage, header: &Header) -> bool {
     }
 }
 
+/// Netpbm is a recognized still family outside the importer's formats.
+pub(crate) fn is_netpbm(path: &Path) -> bool {
+    let mut magic = [0; 3];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && matches!(magic, [b'P', b'1'..=b'7', separator] if separator.is_ascii_whitespace())
+}
+
 /// Whether a decoded still is in a drawn class.
 pub fn check(path: &Path, still: &StillImage) -> Result<(), Feature> {
     match still.format {

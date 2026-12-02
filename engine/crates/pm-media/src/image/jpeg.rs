@@ -22,11 +22,19 @@ struct Handle(tj::tjhandle);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        unsafe { tj::tj3Destroy(self.0) };
+        #[cfg(target_os = "macos")]
+        unsafe {
+            tj::tj3Destroy(self.0)
+        };
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            tj::tjDestroy(self.0)
+        };
     }
 }
 
 impl Handle {
+    #[cfg(target_os = "macos")]
     fn new() -> Result<Handle> {
         // tj3Init(TJINIT_DECOMPRESS) is a macro over tj3InitVersion.
         // The API version is TURBOJPEG_VERSION_NUMBER of the pinned 3.2.0.
@@ -37,13 +45,25 @@ impl Handle {
         Ok(Handle(h))
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn new() -> Result<Handle> {
+        let h = unsafe { tj::tjInitDecompress() };
+        if h.is_null() {
+            return Err(MediaError::Image("libjpeg-turbo could not start".into()));
+        }
+        Ok(Handle(h))
+    }
+
     fn error(&self, what: &str) -> MediaError {
-        let msg = unsafe { CStr::from_ptr(tj::tj3GetErrorStr(self.0)) }
-            .to_string_lossy()
-            .into_owned();
+        #[cfg(target_os = "macos")]
+        let ptr = unsafe { tj::tj3GetErrorStr(self.0) };
+        #[cfg(not(target_os = "macos"))]
+        let ptr = unsafe { tj::tjGetErrorStr2(self.0) };
+        let msg = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
         MediaError::Image(format!("JPEG {what}: {msg}"))
     }
 
+    #[cfg(target_os = "macos")]
     fn set(&self, param: tj::TJPARAM, value: i32) -> Result<()> {
         if unsafe { tj::tj3Set(self.0, param as i32, value) } != 0 {
             return Err(self.error("parameter"));
@@ -51,8 +71,59 @@ impl Handle {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn get(&self, param: tj::TJPARAM) -> i32 {
         unsafe { tj::tj3Get(self.0, param as i32) }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn error_code(&self) -> i32 {
+        unsafe { tj::tjGetErrorCode(self.0) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn error_code(&self) -> i32 {
+        unsafe { tj::tj3GetErrorCode(self.0) }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decompress8(
+        &self,
+        jpeg: &[u8],
+        dst: *mut u8,
+        width: usize,
+        pitch: i32,
+        height: usize,
+        format: i32,
+    ) -> i32 {
+        unsafe { tj::tj3Decompress8(self.0, jpeg.as_ptr(), jpeg.len(), dst, pitch, format) }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decompress8(
+        &self,
+        jpeg: &[u8],
+        dst: *mut u8,
+        width: usize,
+        pitch: i32,
+        height: usize,
+        format: i32,
+    ) -> i32 {
+        unsafe {
+            tj::tjDecompress2(
+                self.0,
+                jpeg.as_ptr(),
+                jpeg.len() as u64,
+                dst,
+                width as i32,
+                pitch,
+                height as i32,
+                format,
+                tj::TJFLAG_ACCURATEDCT as i32,
+            )
+        }
     }
 }
 
@@ -67,7 +138,7 @@ pub struct JpegInfo {
     /// Arithmetic entropy coding (Chromium uses a float ImageBitmap).
     pub arithmetic: bool,
     /// TurboJPEG colorspace (`TJCS_*`).
-    pub colorspace: i32,
+    pub colorspace: u32,
     /// TurboJPEG subsampling (`TJSAMP_*`), -1 when unknown.
     pub subsampling: i32,
 }
@@ -141,6 +212,7 @@ pub fn info(bytes: &[u8]) -> Result<JpegInfo> {
     header(&h, bytes)
 }
 
+#[cfg(target_os = "macos")]
 fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
     // Keep ICC profiles (APP2) for tj3GetICCProfile.
     h.set(tj::TJPARAM_SAVEMARKERS, 2)?;
@@ -153,8 +225,38 @@ fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
         precision: h.get(tj::TJPARAM_PRECISION).clamp(0, 16) as u8,
         lossless: h.get(tj::TJPARAM_LOSSLESS) == 1,
         arithmetic: h.get(tj::TJPARAM_ARITHMETIC) == 1,
-        colorspace: h.get(tj::TJPARAM_COLORSPACE),
+        colorspace: h.get(tj::TJPARAM_COLORSPACE).max(0) as u32,
         subsampling: h.get(tj::TJPARAM_SUBSAMP),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
+    let (mut width, mut height, mut subsampling, mut colorspace) = (0, 0, 0, 0);
+    if unsafe {
+        tj::tjDecompressHeader3(
+            h.0,
+            bytes.as_ptr(),
+            bytes.len() as u64,
+            &mut width,
+            &mut height,
+            &mut subsampling,
+            &mut colorspace,
+        )
+    } != 0
+    {
+        return Err(h.error("header"));
+    }
+    Ok(JpegInfo {
+        width: width.max(0) as usize,
+        height: height.max(0) as usize,
+        // The 2.x TurboJPEG API has no precision/lossless/arithmetic query;
+        // its decoder is the 8-bit Huffman implementation.
+        precision: 8,
+        lossless: false,
+        arithmetic: false,
+        colorspace: colorspace.max(0) as u32,
+        subsampling,
     })
 }
 
@@ -178,20 +280,23 @@ fn device_cmyk(h: &Handle, bytes: &[u8], info: &JpegInfo, pool: &FramePool) -> R
         .and_then(|n| n.checked_mul(4))
         .filter(|n| *n <= 1 << 30)
         .ok_or_else(|| MediaError::invalid("CMYK JPEG size"))?;
-    h.set(tj::TJPARAM_FASTDCT, 0)?;
-    h.set(tj::TJPARAM_FASTUPSAMPLE, 0)?;
+    #[cfg(target_os = "macos")]
+    {
+        h.set(tj::TJPARAM_FASTDCT, 0)?;
+        h.set(tj::TJPARAM_FASTUPSAMPLE, 0)?;
+    }
     let mut cmyk = vec![0u8; len];
     let rc = unsafe {
-        tj::tj3Decompress8(
-            h.0,
-            bytes.as_ptr(),
-            bytes.len(),
+        h.decompress8(
+            bytes,
             cmyk.as_mut_ptr(),
+            w,
             (w * 4) as i32,
+            height,
             tj::TJPF_CMYK,
         )
     };
-    if rc != 0 && unsafe { tj::tj3GetErrorCode(h.0) } == tj::TJERR_FATAL as i32 {
+    if rc != 0 && h.error_code() == tj::TJERR_FATAL as i32 {
         return Err(h.error("CMYK decode"));
     }
     let rgba: Vec<u16> = cmyk
@@ -226,7 +331,8 @@ fn device_cmyk(h: &Handle, bytes: &[u8], info: &JpegInfo, pool: &FramePool) -> R
 }
 
 /// The embedded ICC profile, if any.
-fn profile(h: &Handle) -> Option<Vec<u8>> {
+#[cfg(target_os = "macos")]
+fn profile(h: &Handle, _bytes: &[u8]) -> Option<Vec<u8>> {
     unsafe {
         let mut buf: *mut u8 = std::ptr::null_mut();
         let mut size = 0usize;
@@ -240,14 +346,148 @@ fn profile(h: &Handle) -> Option<Vec<u8>> {
     }
 }
 
+
+/// Reassembles ICC_PROFILE APP2 segments (libjpeg-turbo 2.x has no ICC API).
+#[cfg(not(target_os = "macos"))]
+fn profile(_h: &Handle, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut parts: Vec<(u8, u8, &[u8])> = Vec::new();
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            break;
+        }
+        let marker = bytes[i + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        let seg = bytes.get(i + 4..i + 2 + len)?;
+        if marker == 0xE2 && seg.len() > 14 && seg.starts_with(b"ICC_PROFILE\0") {
+            parts.push((seg[12], seg[13], &seg[14..]));
+        }
+        i += 2 + len;
+    }
+    let count = parts.first()?.1;
+    if count == 0 || parts.len() != count as usize {
+        return None;
+    }
+    parts.sort_by_key(|p| p.0);
+    if parts.iter().enumerate().any(|(i, p)| p.0 as usize != i + 1) {
+        return None;
+    }
+    let len = parts.iter().map(|p| p.2.len()).sum();
+    let mut out = Vec::with_capacity(len);
+    for part in parts {
+        out.extend_from_slice(part.2);
+    }
+    Some(out)
+}
+
+/// SOF3 lossless precision from the pre-scan JPEG marker segments.
+#[cfg(target_os = "linux")]
+fn lossless_precision(mut bytes: &[u8]) -> Option<u8> {
+    bytes = bytes.strip_prefix(&[0xff, 0xd8])?;
+    while bytes.first() == Some(&0xff) {
+        let marker = bytes.iter().position(|&byte| byte != 0xff)?;
+        let kind = bytes[marker];
+        bytes = &bytes[marker + 1..];
+        if matches!(kind, 0xda | 0xd9) {
+            return None;
+        }
+        let size = usize::from(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?));
+        if size < 2 {
+            return None;
+        }
+        let segment = bytes.get(2..size)?;
+        if kind == 0xc3 {
+            return segment
+                .first()
+                .copied()
+                .filter(|bits| (2..=16).contains(bits));
+        }
+        bytes = &bytes[size..];
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_lossless(
+    path: &Path,
+    pool: &FramePool,
+    bytes: &[u8],
+    h: &Handle,
+    bits: u8,
+) -> Result<StillImage> {
+    // The Linux TurboJPEG 2.x API cannot open SOF3. FFmpeg decodes its
+    // full precision as LSB-aligned RGB in plane order G, B, R.
+    let source = super::ffmpeg_still(path, pool)?.frame;
+    if source.format.layout != crate::frame::Layout::PlanarRgb {
+        return Err(MediaError::unsupported(
+            "lossless JPEG did not decode to RGB",
+        ));
+    }
+    let (w, height) = (source.format.width, source.format.height);
+    let storage = if source.format.bits > 8 { 2 } else { 1 };
+    let max = u16::MAX >> (16 - bits);
+    let rgba = source.with_planes(|planes| {
+        let mut rgba = Vec::with_capacity(w * height * 4);
+        for y in 0..height {
+            for x in 0..w {
+                for c in [2, 0, 1] {
+                    let p = &planes[c];
+                    // Each RGB plane is full resolution with tightly
+                    // packed samples within its padded row.
+                    let sample = unsafe { p.ptr.add(y * p.stride + x * storage) };
+                    rgba.push(unsafe {
+                        if storage == 1 {
+                            u16::from(*sample)
+                        } else {
+                            u16::from_ne_bytes([*sample, *sample.add(1)])
+                        }
+                    });
+                }
+                rgba.push(max);
+            }
+        }
+        rgba
+    })?;
+    let orientation = exif_orientation(bytes);
+    let (rgba, w, height) = orient(&rgba, w, height, 4, orientation);
+    let label = format!("FFmpeg lossless JPEG {bits}-bit");
+    let frame = if bits <= 8 {
+        let rgba: Vec<u8> = rgba.into_iter().map(|sample| sample as u8).collect();
+        pool_rgba(pool, w, height, Rgba::U8(&rgba), false, bits, label)?
+    } else {
+        pool_rgba(pool, w, height, Rgba::U16(&rgba), false, bits, label)?
+    };
+    Ok(StillImage {
+        frame,
+        format: ImageFormat::Jpeg,
+        backend: ImageBackend::Ffmpeg,
+        bit_depth: bits,
+        float: false,
+        color: ImageColor::plain(Transfer::DisplayE, AlphaMode::Opaque).with_icc(profile(h, bytes)),
+        orientation,
+        oriented: true,
+    })
+}
+
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     let bytes = std::fs::read(path)?;
     let h = Handle::new()?;
+    #[cfg(target_os = "linux")]
+    if let Some(bits) = lossless_precision(&bytes) {
+        return read_lossless(path, pool, &bytes, &h, bits);
+    }
     let info = header(&h, &bytes)?;
     if !handles(&info) {
         // CMYK and YCCK: colorimetric through a CMYK profile (ICC.1, by
         // ColorSync), otherwise device CMYK.
-        let cmyk_profile = profile(&h).is_some_and(|p| p.get(16..20) == Some(b"CMYK"));
+        let cmyk_profile = profile(&h, &bytes).is_some_and(|p| p.get(16..20) == Some(b"CMYK"));
         return if cmyk_profile {
             super::imageio::read_frame(path, 0, pool, ImageFormat::Jpeg)
         } else {
@@ -260,9 +500,12 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     }
     // Accurate IDCT and smooth upsampling (TurboJPEG's defaults, set
     // explicitly: they are what the viewer shows).
-    h.set(tj::TJPARAM_FASTDCT, 0)?;
-    h.set(tj::TJPARAM_FASTUPSAMPLE, 0)?;
-    let icc = profile(&h);
+    #[cfg(target_os = "macos")]
+    {
+        h.set(tj::TJPARAM_FASTDCT, 0)?;
+        h.set(tj::TJPARAM_FASTUPSAMPLE, 0)?;
+    }
+    let icc = profile(&h, &bytes);
     let orientation = exif_orientation(&bytes);
     let pitch = (w * 4) as i32;
     let label = format!("libjpeg-turbo {}-bit", info.precision);
@@ -270,22 +513,28 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
         p if p <= 8 => {
             let mut px = vec![0u8; w * ht * 4];
             let r = unsafe {
-                tj::tj3Decompress8(
-                    h.0,
-                    bytes.as_ptr(),
-                    bytes.len(),
+                h.decompress8(
+                    &bytes,
                     px.as_mut_ptr(),
+                    w,
                     pitch,
+                    ht,
                     tj::TJPF_RGBA,
                 )
             };
-            if r != 0 && unsafe { tj::tj3GetErrorCode(h.0) } == tj::TJERR_FATAL as i32 {
+            if r != 0 && h.error_code() == tj::TJERR_FATAL as i32 {
                 return Err(h.error("decode"));
             }
             let (px, ow, oh) = orient(&px, w, ht, 4, orientation);
             (pool_rgba(pool, ow, oh, Rgba::U8(&px), false, p, label)?, p)
         }
         p => {
+            #[cfg(not(target_os = "macos"))]
+            return Err(MediaError::unsupported(
+                "libjpeg-turbo 2.x on Linux decodes 8-bit JPEG only",
+            ));
+            #[cfg(target_os = "macos")]
+            {
             // 12-bit lossy, or lossless at any precision: samples 0 to 2^p − 1.
             let mut px = vec![0u16; w * ht * 4];
             let r = unsafe {
@@ -309,12 +558,13 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
                     )
                 }
             };
-            if r != 0 && unsafe { tj::tj3GetErrorCode(h.0) } == tj::TJERR_FATAL as i32 {
+            if r != 0 && h.error_code() == tj::TJERR_FATAL as i32 {
                 return Err(h.error("decode"));
             }
             // TurboJPEG fills alpha with the maximum of the precision.
             let (px, ow, oh) = orient(&px, w, ht, 4, orientation);
             (pool_rgba(pool, ow, oh, Rgba::U16(&px), false, p, label)?, p)
+            }
         }
     };
     Ok(StillImage {

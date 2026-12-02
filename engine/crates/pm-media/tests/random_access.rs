@@ -50,44 +50,55 @@ fn seek_fixtures() {
 /// Cancellation can stop a seek after reset, before any picture is fed.
 /// EOS must also finish when the next operation is another reset or teardown.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires VideoToolbox hardware decoding"
+)]
 fn videotoolbox_reset_without_a_following_picture() {
-    use pm_media::decode::service::MediaSource;
-    use pm_media::ff::PacketReader;
-    use pm_media::vt::{VtConfig, VtDecoder};
+    #[cfg(target_os = "macos")]
+    {
+        use pm_media::decode::service::MediaSource;
+        use pm_media::ff::PacketReader;
+        use pm_media::vt::{VtConfig, VtDecoder};
 
-    for file in ["h264-aac.mp4", "hevc.mp4"] {
-        let src = MediaSource::open(&fixtures_dir().join(file)).unwrap();
-        let cfg =
-            VtConfig::new(&src.info, &src.index, &src.extradata, DecodePurpose::Export).unwrap();
-        for warm in [false, true] {
-            for next in ["reset", "sync", "drop"] {
-                watchdog::watch(
-                    || format!("{file}: reset -> {next}, warm={warm}"),
-                    || {
-                        let mut decoder = VtDecoder::new(&cfg, src.index.timebase, true).unwrap();
-                        assert!(
-                            decoder.hardware(),
-                            "{file}: this regression requires hardware decode"
-                        );
-                        let mut output = Vec::new();
-                        if warm {
-                            let mut reader = PacketReader::new(src.path(), src.stream).unwrap();
-                            let packets = reader.read(&src.index, &[0]).unwrap();
-                            decoder.send(&packets[0], &mut output).unwrap();
-                            decoder.sync(&mut output).unwrap();
-                            assert!(!output.is_empty(), "{file}: warm decoder produced no frame");
-                            output.clear();
-                        }
-                        decoder.start_sequence().unwrap();
-                        match next {
-                            "reset" => decoder.start_sequence().unwrap(),
-                            "sync" => decoder.sync(&mut output).unwrap(),
-                            _ => {}
-                        }
-                        assert!(output.is_empty(), "EOS produced a picture");
-                        drop(decoder);
-                    },
-                );
+        for file in ["h264-aac.mp4", "hevc.mp4"] {
+            let src = MediaSource::open(&fixtures_dir().join(file)).unwrap();
+            let cfg = VtConfig::new(&src.info, &src.index, &src.extradata, DecodePurpose::Export)
+                .unwrap();
+            for warm in [false, true] {
+                for next in ["reset", "sync", "drop"] {
+                    watchdog::watch(
+                        || format!("{file}: reset -> {next}, warm={warm}"),
+                        || {
+                            let mut decoder =
+                                VtDecoder::new(&cfg, src.index.timebase, true).unwrap();
+                            assert!(
+                                decoder.hardware(),
+                                "{file}: this regression requires hardware decode"
+                            );
+                            let mut output = Vec::new();
+                            if warm {
+                                let mut reader = PacketReader::new(src.path(), src.stream).unwrap();
+                                let packets = reader.read(&src.index, &[0]).unwrap();
+                                decoder.send(&packets[0], &mut output).unwrap();
+                                decoder.sync(&mut output).unwrap();
+                                assert!(
+                                    !output.is_empty(),
+                                    "{file}: warm decoder produced no frame"
+                                );
+                                output.clear();
+                            }
+                            decoder.start_sequence().unwrap();
+                            match next {
+                                "reset" => decoder.start_sequence().unwrap(),
+                                "sync" => decoder.sync(&mut output).unwrap(),
+                                _ => {}
+                            }
+                            assert!(output.is_empty(), "EOS produced a picture");
+                            drop(decoder);
+                        },
+                    );
+                }
             }
         }
     }

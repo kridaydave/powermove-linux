@@ -88,6 +88,7 @@ impl Drop for Client {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn app_headless_imports_and_updates_svg_layers() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("mark.svg");
@@ -151,6 +152,7 @@ fn app_headless_imports_and_updates_svg_layers() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -184,6 +186,7 @@ fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn app_headless_geometry_and_highlights_work_without_an_editor_view() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("triangle.glb");
@@ -210,6 +213,7 @@ fn app_headless_geometry_and_highlights_work_without_an_editor_view() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn app_mcp_interrupted_work_can_be_recovered_or_declined() {
     for decision in ["recover", "discard"] {
         let root = tempfile::tempdir().unwrap();
@@ -236,6 +240,7 @@ fn app_mcp_interrupted_work_can_be_recovered_or_declined() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn app_launch_file_recovery_is_listed_and_accepts_a_command_choice() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -262,6 +267,7 @@ fn app_launch_file_recovery_is_listed_and_accepts_a_command_choice() {
     assert_eq!(std::fs::read(path).unwrap(), original, "EOF must not overwrite unsaved working files");
 }
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn app_recovery_from_another_file_requires_a_choice_and_keeps_declined_work() {
     fn tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
         fn read(root: &std::path::Path, at: &std::path::Path, files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) {
@@ -327,6 +333,7 @@ fn app_recovery_from_another_file_requires_a_choice_and_keeps_declined_work() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn app_stdio_conformance_on_a_corpus_copy_commit_and_rollback() {
     let root = tempfile::tempdir().unwrap();
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
@@ -444,6 +451,7 @@ fn build_glsl_compiler() -> std::path::PathBuf {
 }
 /// The real executable over real pipes, with a real engine child for each job.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn export_video_and_render_frames_reach_the_production_engine_job() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -525,6 +533,7 @@ fn centre_of_png(bytes: &[u8]) -> [u8; 3] {
 /// no window, as it does when a window owns the project: the agent's host
 /// answers the engine's override asks, a delivery from a realm of its own.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -596,6 +605,7 @@ fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() 
 /// A project opened at launch starts its extensions, but the tool server
 /// answers at once: it neither waits for them nor quits when they are slow.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn a_project_opened_at_launch_is_served_while_its_extensions_still_load() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -642,6 +652,7 @@ fn a_project_opened_at_launch_is_served_while_its_extensions_still_load() {
 /// A raster wrapper is more than an effect definition: it can measure hidden
 /// DOM and rasterize detached text through the app's actual font registry.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn headless_raster_wrappers_have_base_text_and_real_dom_layout() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -750,6 +761,7 @@ fn tone_wav() -> Vec<u8> {
 }
 /// Real files over real pipes into the kernel's durable media.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn import_media_retains_bytes_places_layers_and_replaces_in_place() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -833,6 +845,7 @@ fn numbered_png(path: &std::path::Path, w: u32, h: u32, v: u8) {
 /// at their rate, a missing number named), placed like any clip; another
 /// size in the run is refused as the sheet refuses it.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn import_media_takes_an_image_sequence_with_its_frame_rate() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -907,6 +920,7 @@ fn import_media_takes_an_image_sequence_with_its_frame_rate() {
 /// film scan, a TGA with alpha and a 16-bit Photoshop document, each drawn
 /// in the agent's own still.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn import_media_takes_dpx_tga_and_photoshop_documents() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -1007,6 +1021,7 @@ fn import_media_takes_dpx_tga_and_photoshop_documents() {
     }
 }
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn media_tools_measure_a_linked_original() {
     let root = tempfile::tempdir().unwrap();
     let audio = root.path().join("tone.wav");
@@ -1046,6 +1061,7 @@ fn media_tools_measure_a_linked_original() {
 /// Each tool either reaches a body or refuses with the documented reason. The
 /// table in docs/native/mcp.md is the list of refusals, in both directions.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn every_catalog_tool_has_a_body_or_a_documented_refusal() {
     let docs = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../docs/native/mcp.md"),
@@ -1122,6 +1138,7 @@ impl pm_mcp::transport::ToolConnection for MockGuiTool {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn idle_mcp_does_not_lock_library_and_proxies_when_app_starts() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -1184,6 +1201,7 @@ fn idle_mcp_does_not_lock_library_and_proxies_when_app_starts() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
 fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");

@@ -457,6 +457,7 @@ fn effect_viewport_request(
 /// The renderer.
 pub struct Renderer {
     device: wgpu::Device,
+    device_health: Option<pm_gpu::device::DeviceHealth>,
     queue: wgpu::Queue,
     /// SVG layers (composition, layer) the last frame of each rendered
     /// composition warned about: views of other compositions sharing the
@@ -561,6 +562,7 @@ impl Renderer {
             playback_targets: None,
             evaluator: Evaluator::new().with_expressions(Arc::new(PmExprEngine)),
             device,
+            device_health: None,
             queue,
             bracket: None,
             effects,
@@ -1101,6 +1103,7 @@ impl Renderer {
         full: (u32, u32),
         precision: Precision,
     ) -> Result<Target, RenderError> {
+        self.check_device()?;
         let (w, h) = (input.width(), input.height());
         let region = region.map(|(x, y)| Region {
             x,
@@ -1443,7 +1446,17 @@ impl Renderer {
     /// A renderer on its own device (`pm_gpu::Gpu::new`).
     pub fn headless() -> Result<Renderer, RenderError> {
         let gpu = pm_gpu::Gpu::new("pm-render")?;
-        Ok(Renderer::new(gpu.device, gpu.queue))
+        let health = gpu.health();
+        let mut renderer = Renderer::new(gpu.device, gpu.queue);
+        renderer.device_health = Some(health);
+        Ok(renderer)
+    }
+
+    fn check_device(&self) -> Result<(), RenderError> {
+        if let Some(health) = &self.device_health {
+            health.check()?;
+        }
+        Ok(())
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -2068,6 +2081,7 @@ impl Renderer {
         request: &RenderRequest,
         assets: &dyn AssetResolver,
     ) -> Result<Frame, RenderError> {
+        self.check_device()?;
         let size = request.target_size();
         let format = self.device_target_format(document, request);
         // A target a finished frame gave back (`recycle`), when it fits.
@@ -2277,6 +2291,7 @@ impl Renderer {
         rows: SnapshotRows,
         copy: Option<&pm_gpu::readback::ReadbackCopy>,
     ) -> Result<Rendered, RenderError> {
+        self.check_device()?;
         if let Some(studio) = self.scene3d.provider.as_mut() {
             studio.begin_frame();
         }
@@ -2905,6 +2920,7 @@ impl Renderer {
     }
 
     pub fn read_rgba(&self, frame: &Frame) -> Result<Vec<f32>, RenderError> {
+        self.check_device()?;
         Ok(pm_gpu::readback::read_f32(
             &self.device,
             &self.queue,
@@ -2916,6 +2932,7 @@ impl Renderer {
     /// the next read (an export reads every frame): the same values, without
     /// a new GPU buffer and a packed byte copy per frame.
     pub fn read_rgba_reusing(&mut self, frame: &Frame) -> Result<Vec<f32>, RenderError> {
+        self.check_device()?;
         let out = self.frame_reuse.rgba.take().unwrap_or_default();
         Ok(self.frame_reuse.readback.read_f32_into(
             &self.device,

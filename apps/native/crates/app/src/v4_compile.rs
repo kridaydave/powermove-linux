@@ -216,7 +216,7 @@ pub struct NodeView {
     pub text: Option<SharedString>,
     pub symbol: Option<SharedString>,
     pub symbol_size: f32,
-    pub vector_thumbnail: Option<std::sync::Arc<crate::vector_panels::Thumbnail>>,
+    pub vector_thumbnail: Option<std::sync::Arc<crate::vector_thumbnail::Thumbnail>>,
     /// An `img`'s resource: an opaque key the host resolves (a Project
     /// panel thumbnail, `media_thumbs`), never a path.
     pub resource: Option<SharedString>,
@@ -998,7 +998,7 @@ fn compile(
         && meta.and_then(|m| m.get("fixedItems")) == Some(&Value::Bool(true));
     NodeView {
         vector_thumbnail: meta.and_then(|m| m.get("vectorThumbnail"))
-            .and_then(crate::vector_panels::Thumbnail::read)
+            .and_then(crate::vector_thumbnail::Thumbnail::read)
             .map(std::sync::Arc::new),
         drag_item,
         fixed_items,

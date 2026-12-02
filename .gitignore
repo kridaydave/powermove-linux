@@ -59,3 +59,6 @@ engine/target/pm-wasm/
 # Local test runners and measurements
 test-results/
 MCPSPEED/
+
+# Rust build output (shared Cargo target dir)
+/target/

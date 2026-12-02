@@ -18,6 +18,11 @@ mod coretext;
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub use coretext::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
 
+#[cfg(all(target_os = "linux", feature = "system"))]
+mod fontconfig;
+#[cfg(all(target_os = "linux", feature = "system"))]
+pub use fontconfig::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
+
 use crate::font::{FontDesc, WebDescriptors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

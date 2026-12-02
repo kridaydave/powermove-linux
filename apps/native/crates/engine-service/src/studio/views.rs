@@ -189,6 +189,7 @@ impl Views {
         Ok(changed)
     }
     /// Bind existing engine viewers to the data; the designer owns their surfaces.
+    #[cfg(target_os = "macos")]
     pub fn apply_to(&self, viewers: &[crate::Viewer]) -> anyhow::Result<()> {
         self.validate().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(

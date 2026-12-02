@@ -496,6 +496,13 @@ fn video_options(cmd: &mut Command, s: &ExportSpec) {
             ]);
         }
         Codec::Hevc { ten_bit, .. } => {
+            // Some FFmpeg builds do not forward chroma_sample_location to
+            // libx265. Set the HEVC VUI directly for non-default siting.
+            let x265_params = if s.tags.chroma_location() == ChromaLocation::TopLeft {
+                "pools=none:frame-threads=1:log-level=error:chromaloc=2"
+            } else {
+                "pools=none:frame-threads=1:log-level=error"
+            };
             cmd.args([
                 "-c:v",
                 "libx265",
@@ -504,7 +511,7 @@ fn video_options(cmd: &mut Command, s: &ExportSpec) {
                 "-pix_fmt",
                 if ten_bit { "yuv420p10le" } else { "yuv420p" },
                 "-x265-params",
-                "pools=none:frame-threads=1:log-level=error",
+                x265_params,
                 "-tag:v",
                 "hvc1",
             ]);

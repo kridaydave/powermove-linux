@@ -82,11 +82,21 @@ fn e10_saved_profile_all_d65_transfers_clip_amount_depths_and_alpha() {
                     input,
                 );
                 let expected = quantize(transform.pixel(sampled), depth);
-                assert_pixels(
-                    &draw(&mut renderer, &value, &MapResolver::default(), depth),
-                    expected,
-                    &format!("profile {a},depth {depth},clip {clip},amount {amount}"),
-                );
+                let pixels = draw(&mut renderer, &value, &MapResolver::default(), depth);
+                assert_eq!(pixels.len(), 32 * 32 * 4);
+                for pixel in pixels.chunks_exact(4) {
+                    for i in 0..4 {
+                        assert!(
+                            (f64::from(pixel[i]) - expected[i]).abs() <= 1. / 1024.
+                                || (depth != 32
+                                    && i < 3
+                                    && half_within(pixel[i], expected[i] as f32, 1)),
+                            "profile {a}, depth {depth}, clip {clip}, amount {amount}, channel {i}: {} != {}",
+                            pixel[i],
+                            expected[i]
+                        );
+                    }
+                }
             }
         }
     }

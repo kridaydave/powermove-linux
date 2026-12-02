@@ -200,6 +200,14 @@ fn default_budget() -> u64 {
             0,
         );
     }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+        if pages > 0 && page_size > 0 {
+            ram = pages as u64 * page_size as u64;
+        }
+    }
     // Leave the rest of a bounded footprint for the document, UI, live JS,
     // driver and in-flight work. Scale smoothly (~1.4% of RAM, 224–384 MiB) so
     // heavy 1080p timelines with overlapping 4K video and 150+ text layers
@@ -224,6 +232,10 @@ pub fn pressure_relief() {
             fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
         }
         malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

@@ -47,8 +47,10 @@ vello_cpu = { version = "0.3", default-features = false, features = ["std", "u8_
 libm = { version = "0.2", optional = true }
 pm-color = { path = "../pm-color", optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 memmap2 = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSString", "NSValue", "NSDictionary", "NSObjCRuntime"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSFont", "NSFontDescriptor", "NSFontManager", "objc2-core-foundation"] }

@@ -41,13 +41,14 @@ pub fn temp_dir(tag: &str) -> TestDir {
 
 /// Our FFmpeg build's command-line tool (`PM_FFMPEG_DIR`, see engine/env.sh).
 pub fn ffmpeg() -> PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
+    if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR") {
+        return PathBuf::from(dir).join("bin/ffmpeg");
+    }
+    #[cfg(target_os = "macos")]
+    return PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+    #[cfg(not(target_os = "macos"))]
+    PathBuf::from("ffmpeg")
 }
 
 /// Encodes a `lavfi` source (`aevalsrc=…`) into `path` with `args`, unless

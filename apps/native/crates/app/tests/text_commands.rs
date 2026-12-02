@@ -12,6 +12,11 @@ use pm_render::text::host::RenderFonts;
 use pm_text::host::{FontBroker, FontService, serve};
 use std::{sync::mpsc, time::Duration};
 
+#[cfg(target_os = "macos")]
+const TEST_FONT: &str = "Helvetica";
+#[cfg(target_os = "linux")]
+const TEST_FONT: &str = "DejaVu Sans";
+
 fn project(text: &str) -> Value {
     pm_model::json::parse(&format!(
         r##"{{"id":"synthetic","name":"Text","compId":"root","w":640,"h":360,"fps":30,"dur":3,
@@ -22,7 +27,7 @@ fn project(text: &str) -> Value {
         "anchor.x":{{"v":0,"kf":[]}},"anchor.y":{{"v":0,"kf":[]}},
         "scale.x":{{"v":100,"kf":[]}},"scale.y":{{"v":100,"kf":[]}},
         "rotation":{{"v":0,"kf":[]}},"opacity":{{"v":100,"kf":[]}}}},
-        "d":{{"text":"{text}","font":"Helvetica","weight":400,"size":48,"tracking":0,
+        "d":{{"text":"{text}","font":"{TEST_FONT}","weight":400,"size":48,"tracking":0,
         "leading":1.2,"align":"left","color":"#FFFFFF"}}}}]}}"##
     ))
     .unwrap()
@@ -181,15 +186,18 @@ fn run(fonts: RenderFonts) {
     // The compat page measures with the engine's own faces for the families
     // it has; a family this Mac lacks is left to the page's standard font, as
     // today's DOM resolved it.
-    let faces = text_host::page_faces(&[
-        ("Helvetica".into(), 400, false),
-        ("No Such Family Q".into(), 400, false),
-        ("system-ui".into(), 400, false),
-    ]);
-    let families: Vec<&str> = faces.iter().map(|f| f.family.as_str()).collect();
-    assert_eq!(families, ["Helvetica", "system-ui"]);
-    assert!(faces.iter().all(|f| f.bytes.len() > 1000));
-    assert_ne!(faces[0].bytes, faces[1].bytes);
+    #[cfg(target_os = "macos")]
+    {
+        let faces = text_host::page_faces(&[
+            (TEST_FONT.into(), 400, false),
+            ("No Such Family Q".into(), 400, false),
+            ("system-ui".into(), 400, false),
+        ]);
+        let families: Vec<&str> = faces.iter().map(|f| f.family.as_str()).collect();
+        assert_eq!(families, [TEST_FONT, "system-ui"]);
+        assert!(faces.iter().all(|f| f.bytes.len() > 1000));
+        assert_ne!(faces[0].bytes, faces[1].bytes);
+    }
 }
 
 fn main() {

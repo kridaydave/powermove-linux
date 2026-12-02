@@ -1,6 +1,104 @@
 //! One menu model for AppKit and table verification.
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+/// A context-menu row. An empty label is a separator.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuEntry {
+    pub label: String,
+    pub command: String,
+    /// Shows a checkmark (current state, e.g. the panel's dock).
+    pub checked: bool,
+    pub enabled: bool,
+    pub children: Vec<MenuEntry>,
+    /// A section's title (the keyframe menu's "Keyframe"): no action.
+    pub header: bool,
+    /// The key the menu bar shows for the row's command (`menu::chord_for`).
+    pub shortcut: Option<String>,
+}
+impl MenuEntry {
+    pub fn item(label: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            command: command.into(),
+            checked: false,
+            enabled: true,
+            children: vec![],
+            header: false,
+            shortcut: None,
+        }
+    }
+    /// A section's title row.
+    pub fn header(label: impl Into<String>) -> Self {
+        Self {
+            header: true,
+            enabled: false,
+            ..Self::item(label, "")
+        }
+    }
+    pub fn submenu(label: impl Into<String>, children: Vec<MenuEntry>) -> Self {
+        Self {
+            enabled: !children.is_empty(),
+            children,
+            ..Self::item(label, "")
+        }
+    }
+    pub fn separator() -> Self {
+        Self::default()
+    }
+    pub fn checked(mut self, on: bool) -> Self {
+        self.checked = on;
+        self
+    }
+}
+
+/// A command the shell carries out inside the key press that asked for it
+/// (see `Host::effects`): the command palette, so typing straight after its
+/// shortcut is never lost.
+pub fn opens_in_place(command: &str) -> bool {
+    command == "palette"
+}
+
+/// The project name's menu in the bar (one project per window): Home, Open,
+/// New Project, a new window, Recent (names only, the one shown left out),
+/// Rename, Show in Finder and Close Project, which closes to Home.
+pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
+    let mut items = vec![
+        MenuEntry::item("Home", "projects"),
+        MenuEntry::item("Open…", "open"),
+        MenuEntry::item("New Project", "newProject"),
+        MenuEntry::item("New Window", "newWindow"),
+    ];
+    let others: Vec<&(String, String)> = recent
+        .iter()
+        .filter(|(_, name)| name != current)
+        .take(PROJECT_MENU_RECENT)
+        .collect();
+    if !others.is_empty() {
+        items.push(MenuEntry::separator());
+        items.push(MenuEntry {
+            enabled: false,
+            ..MenuEntry::item("Recent", "")
+        });
+        for (id, name) in others {
+            items.push(MenuEntry::item(
+                name.clone(),
+                format!("openRecentProject:{id}"),
+            ));
+        }
+    }
+    items.extend([
+        MenuEntry::separator(),
+        MenuEntry::item("Rename Project…", "renameProject"),
+        MenuEntry::item("Show in Finder", "revealProject"),
+        MenuEntry::separator(),
+        MenuEntry::item("Close Project", "closeProject"),
+    ]);
+    items
+}
+/// How many recent projects the name's menu lists.
+pub const PROJECT_MENU_RECENT: usize = 5;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Equivalent {
     pub id: String,

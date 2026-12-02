@@ -351,11 +351,19 @@ fn the_rendered_lut_matches_the_reference_at_8_16_and_32_bit() {
                 let (error, at) = if depth == 32 {
                     worst(&pixels, &inputs, &lut, |_| 1e-4)
                 } else {
-                    worst(&pixels, &inputs, &lut, half_step)
+                    // Vulkan evaluates the shaper and interpolation in f32.
+                    // Allow its arithmetic error in addition to the single
+                    // binary16 code used for output quantization.
+                    let arithmetic_error = if cfg!(target_os = "linux") {
+                        4.0 * f64::from(f32::EPSILON)
+                    } else {
+                        0.0
+                    };
+                    worst(&pixels, &inputs, &lut, |v| half_step(v) + arithmetic_error)
                 };
                 assert!(
                     error <= 1.0,
-                    "{name}, {depth}-bit, wide {wide}: {error:.3} of the tolerance at {at}"
+                    "{name}, {depth}-bit, wide {wide}: {error:.8} of the tolerance at {at}"
                 );
             }
         }
@@ -443,7 +451,13 @@ fn the_reference_agrees_with_ffmpeg() {
     std::fs::write(&input, &raw).unwrap();
     let run = |filters: &str| -> Vec<[f32; 3]> {
         let output = dir.path().join("out.raw");
-        let status = std::process::Command::new(ffmpeg())
+        let mut ffmpeg = std::process::Command::new(ffmpeg());
+        // FFmpeg 8's x86 SIMD lut3d takes a different tetrahedron for some
+        // negative float coordinates. The scalar path agrees with the
+        // domain clamp and the independent reference to <2e-7.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        ffmpeg.args(["-cpuflags", "0"]);
+        let status = ffmpeg
             .args([
                 "-v",
                 "error",

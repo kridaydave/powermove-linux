@@ -497,7 +497,8 @@ fn a_short_soundtrack_in_matroska_reports_its_own_length() {
 /// both ways. An older project hears program sample t at source time t
 /// (codec priming and a head-trimming audio edit removed, a stream's start
 /// not applied); a new one hears the sound placed against the start of the
-/// presentation (FFmpeg's command-line `ffprobe` gives the stream starts).
+/// presentation. FFmpeg's command-line `ffprobe` gives the coded stream
+/// starts, so advance the Opus timestamp past its pre-skip.
 #[test]
 fn the_remaining_sound_classes_are_heard_as_measured() {
     let dir = temp_dir("clip-origin-classes");
@@ -571,6 +572,9 @@ fn the_remaining_sound_classes_are_heard_as_measured() {
         .unwrap();
     assert!(status.success());
     let cut = (0.1 * SR as f64) as i64;
+    // The libopus fixture uses 312 samples of pre-skip, rounded to WebM's
+    // millisecond timestamp unit when placing its first program sample.
+    let opus_pre_skip = (312.0 / f64::from(SR) * 1000.0).round() / 1000.0;
     // (file, legacy click, picture start - sound start for the versioned
     // reading when the picture opens the clip, else 0, tolerance)
     for (path, legacy, lead, tolerance) in [
@@ -579,7 +583,7 @@ fn the_remaining_sound_classes_are_heard_as_measured() {
         (
             &webm,
             CLICK as i64,
-            start(&webm, "v:0") - start(&webm, "a:0"),
+            start(&webm, "v:0") - (start(&webm, "a:0") + opus_pre_skip),
             2,
         ),
     ] {

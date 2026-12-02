@@ -30,6 +30,10 @@ resvg = { version = "0.48", default-features = false, features = ["text", "syste
 # UTF-8 only).
 encoding_rs = "0.8"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+moxcms = { version = "0.8", default-features = false, features = ["extended_range"] }
+tiff = "0.11"
+
 [dev-dependencies]
 tempfile = "3.27"
 

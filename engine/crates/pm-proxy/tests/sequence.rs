@@ -51,6 +51,67 @@ fn aggregate_identity_uses_rate_and_ordered_bytes_not_paths() {
     assert!(relocated.content_hash().is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn software_prores_keeps_sequence_alpha_and_rate() {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+
+    use pm_protocol::priority::{ProxyFormat, ProxySize};
+    use pm_proxy::{GenerationControl, GenerationRequest, ProxyStore, generate_with_disk_probe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let frames = [64, 128].map(|alpha| {
+        let path = dir.path().join(format!("frame-{alpha}.png"));
+        let mut encoder = png::Encoder::new(fs::File::create(&path).unwrap(), 32, 32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255, 0, 0, alpha].repeat(32 * 32))
+            .unwrap();
+        let hash = blake3::hash(&fs::read(&path).unwrap()).to_hex().to_string();
+        SequenceFrame { path, hash }
+    });
+    let manifest = SequenceManifest {
+        powermove_sequence: 1,
+        rate: SequenceRate {
+            num: 24000,
+            den: 1001,
+        },
+        frames: frames.into(),
+    };
+    let source = dir.path().join("sequence.json");
+    fs::write(&source, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let store = ProxyStore::open(dir.path().join("store")).unwrap();
+    let tool = |name: &str| {
+        std::env::var_os("PM_FFMPEG_DIR")
+            .map(PathBuf::from)
+            .map_or_else(|| PathBuf::from(name), |root| root.join("bin").join(name))
+    };
+    let proxy = generate_with_disk_probe(
+        GenerationRequest {
+            source: &source,
+            source_hash: &manifest.content_hash().unwrap(),
+            format: ProxyFormat::ProResProxy,
+            size: ProxySize::Full,
+            ffmpeg: &tool("ffmpeg"),
+            ffprobe: &tool("ffprobe"),
+            store: &store,
+            control: GenerationControl {
+                cancel: &AtomicBool::new(false),
+                pause: &|| false,
+                on_pause: &|_| {},
+                on_progress: &|_| {},
+            },
+        },
+        &|_| Ok((40 << 30, 100 << 30)),
+    )
+    .unwrap();
+    assert_eq!(proxy.stored.recipe.codec(), "prores_4444");
+    assert!(proxy.stored.recipe.source_has_alpha);
+}
+
 #[cfg(target_os = "macos")]
 mod real {
     use super::*;

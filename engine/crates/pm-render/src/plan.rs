@@ -2307,7 +2307,9 @@ fn place_layer_quad<'d>(
             // directly. Building a new mip pyramid per visible quad would
             // spend most of the preview on GPU setup.
             let local_preview = camera_preview
-                && plane.is_some()
+                // A plane crossing the eye needs the resampler's clipped
+                // polygon coverage, including during camera playback.
+                && plane.is_some_and(|p| p[8] + p[2].min(0.0) + p[5].min(0.0) > 1e-7)
                 && matches!(
                     &source,
                     Source::Text(_)

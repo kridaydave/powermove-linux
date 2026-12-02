@@ -5,6 +5,8 @@ members = [
   "./crates/gpui_render/",
   "./crates/gpui_ce_parley/",
   "./crates/gpui_macos/",
+  "./crates/gpui_linux/",
+  "./crates/gpui_wgpu/",
   "./crates/gpui_apple/",
   "./crates/gpui_macros/",
   "./crates/gpui_shared_string/",
@@ -168,7 +170,7 @@ ashpd = { version = "0.13", default-features = false, features = [
 ] }
 libc = "0.2"
 smol = "2.0"
-wgpu = "29.0.3"
+wgpu = "30.0.1"
 wgsl-rs = { git = "https://github.com/schell/wgsl-rs", rev = "b2de16a1b81e67d76bc265c296184f882864badb", default-features = false, features = [
   "validation",
 ] }
@@ -230,6 +232,7 @@ gpui_util = { path = "crates/gpui_ce_util", version = "0.2.6", package = "gpui_c
 
 gpui = { path = "./crates/gpui/", version = "0.2.2", package = "gpui-ce", default-features = false }
 gpui_render = { path = "./crates/gpui_render/", version = "0.1.0", package = "gpui_ce_render" }
+gpui_wgpu = { path = "./crates/gpui_wgpu/", version = "0.1.0", package = "gpui_ce_wgpu" }
 gpui_macos = { path = "./crates/gpui_macos/", version = "0.1.0", package = "gpui_ce_macos" }
 gpui_apple = { path = "./crates/gpui_apple/", version = "0.1.0", package = "gpui_ce_apple" }
 gpui_parley = { path = "./crates/gpui_ce_parley/", version = "0.1.0", package = "gpui_ce_parley", default-features = false }

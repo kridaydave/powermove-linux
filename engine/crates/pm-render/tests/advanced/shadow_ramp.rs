@@ -294,9 +294,24 @@ fn e07_saved_current_ramp_source_dimensions_linear_radial_blend_and_reset_points
                         assert_eq!(p[3], 0.5);
                     }
                     if depth == 32 {
-                        check_float_viewport(&mut renderer, &value, &actual);
+                        value["colorDepth"] = json!(32);
+                        // Viewport coordinates shift when drawing a crop.
+                        // Vulkan's f32 interpolant can land a code apart.
+                        check_viewport_precision(
+                            &mut renderer,
+                            &value,
+                            &actual,
+                            Precision::Float32,
+                            2,
+                        );
                     } else {
-                        check_viewport(&mut renderer, &value, &actual);
+                        check_viewport_precision(
+                            &mut renderer,
+                            &value,
+                            &actual,
+                            Precision::Float16,
+                            1,
+                        );
                     }
                 }
             }

@@ -93,11 +93,62 @@ fn fonts() -> std::sync::Arc<usvg::fontdb::Database> {
         .get_or_init(|| {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
-            db.set_serif_family("Times");
-            db.set_sans_serif_family("Helvetica");
-            db.set_monospace_family("Courier");
-            db.set_cursive_family("Apple Chancery");
-            db.set_fantasy_family("Papyrus");
+            #[cfg(target_os = "macos")]
+            {
+                db.set_serif_family("Times");
+                db.set_sans_serif_family("Helvetica");
+                db.set_monospace_family("Courier");
+                db.set_cursive_family("Apple Chancery");
+                db.set_fantasy_family("Papyrus");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use usvg::fontdb::{Database, Family, Query};
+                let fallback = |db: &Database, generic, candidates: &[&str]| {
+                    // Fontconfig may list an alias whose preferred face
+                    // isn't installed. Keep a configured face when it exists.
+                    if db
+                        .query(&Query {
+                            families: &[generic],
+                            ..Default::default()
+                        })
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    candidates
+                        .iter()
+                        .find(|name| {
+                            db.query(&Query {
+                                families: &[Family::Name(name)],
+                                ..Default::default()
+                            })
+                            .is_some()
+                        })
+                        .map(|name| (*name).to_owned())
+                };
+                if let Some(name) = fallback(
+                    &db,
+                    Family::Serif,
+                    &["Liberation Serif", "Noto Serif", "DejaVu Serif"],
+                ) {
+                    db.set_serif_family(name);
+                }
+                if let Some(name) = fallback(
+                    &db,
+                    Family::SansSerif,
+                    &["Liberation Sans", "Noto Sans", "DejaVu Sans"],
+                ) {
+                    db.set_sans_serif_family(name);
+                }
+                if let Some(name) = fallback(
+                    &db,
+                    Family::Monospace,
+                    &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"],
+                ) {
+                    db.set_monospace_family(name);
+                }
+            }
             std::sync::Arc::new(db)
         })
         .clone()
@@ -113,7 +164,12 @@ fn options(text: bool) -> usvg::Options<'static> {
     };
     // The initial CSS font size affects `em`/`ex` lengths even in a document
     // without a text element. Loading font faces remains lazy.
-    options.font_family = "Times".into();
+    options.font_family = if cfg!(target_os = "macos") {
+        "Times"
+    } else {
+        "serif"
+    }
+    .into();
     options.font_size = 16.0;
     if text {
         options.fontdb = fonts();

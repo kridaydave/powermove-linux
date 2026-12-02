@@ -106,6 +106,21 @@ fn ffmpeg(out: &Path, args: &[&str]) {
     assert!(ok, "ffmpeg {args:?}");
 }
 
+fn encode_avif(out: &Path, vf: &str, preset: &str, crf: &str) {
+    let encoder = if cfg!(target_os = "macos") {
+        ["libsvtav1", "-preset", preset]
+    } else {
+        // Older SVT-AV1 encoders cannot encode the 54-pixel fixture height.
+        ["libaom-av1", "-cpu-used", "8"]
+    };
+    ffmpeg(
+        out,
+        &[
+            "-vf", vf, "-c:v", encoder[0], encoder[1], encoder[2], "-crf", crf,
+        ],
+    );
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
@@ -228,6 +243,10 @@ fn psd(path: &Path, bits: u16) {
 /// ImageIO gives them its sRGB profile, so display sRGB is the stored code,
 /// premultiplied: exact, finer than an 8-bit step for the 16-bit document.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires ImageIO TGA and PSD decoding"
+)]
 fn tga_and_psd_are_drawn() {
     use pm_media::image::icc::IccClass;
     let d = dir().join("tga-psd");
@@ -293,6 +312,10 @@ fn tga_header(kind: u8, map: Option<(u16, u8)>, depth: u8, attribute: u8) -> Vec
 /// its colour codes in display sRGB. A 16-bit file's attribute bit is not
 /// read as alpha: ImageIO draws such files opaque, and so does the app.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires ImageIO TGA and PSD decoding"
+)]
 fn paletted_grey_and_16_bit_tga_are_drawn() {
     let d = dir().join("tga-kinds");
     std::fs::create_dir_all(&d).unwrap();
@@ -570,6 +593,10 @@ fn tiff_set_short(b: &mut [u8], tag: u16, value: u16) {
 /// HEIF; compared in `e2e/native-still-orientation-parity.spec.ts`). WebP
 /// EXIF and post-IDAT PNG eXIf are ignored, as Blink ignores them.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Swift and ImageIO fixture generation"
+)]
 fn decoded_orientation_and_ignored_late_exif_match_blink() {
     let d = dir().join("oriented");
     std::fs::create_dir_all(&d).unwrap();
@@ -735,6 +762,10 @@ fn orient_rgba8<T: Copy>(px: &[T], w: usize, h: usize, o: u8) -> Vec<T> {
 /// whole image; items without `pixi` decode (app comparison:
 /// `e2e/native-still-orientation-parity.spec.ts`).
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Swift and ImageIO fixture generation"
+)]
 fn avif_container_transforms_follow_blink() {
     let d = dir().join("avif");
     std::fs::create_dir_all(&d).unwrap();
@@ -833,19 +864,7 @@ fn avif_color_descriptions_blink_reads_as_srgb_are_drawn() {
         let vf = format!(
             "setparams=color_primaries={p}:color_trc={t}:colorspace={m}:range=pc,format=yuv420p"
         );
-        ffmpeg(
-            &out,
-            &[
-                "-vf",
-                &vf,
-                "-c:v",
-                "libsvtav1",
-                "-preset",
-                "8",
-                "-crf",
-                "30",
-            ],
-        );
+        encode_avif(&out, &vf, "8", "30");
         out
     };
     let mut renderer = Renderer::headless().unwrap();
@@ -916,6 +935,10 @@ fn decoded_unit(path: &Path) -> Vec<f32> {
 /// uncompressed file: LZW with and without predictor 2, both Deflate tags,
 /// PackBits, and tiles (which today's importer turned black).
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Swift and ImageIO fixture generation"
+)]
 fn tiff_compressions_decode_alike() {
     let d = dir().join("tiff");
     std::fs::create_dir_all(&d).unwrap();
@@ -993,6 +1016,10 @@ fn tiff_compressions_decode_alike() {
 /// Tagged RGB TIFF is drawn through its profile: the native reader keeps
 /// the ICC profile ImageIO wrote, as today's PNG conversion forwarded it.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Swift and ImageIO fixture generation"
+)]
 fn tagged_tiff_retains_its_profile() {
     let d = dir().join("tagged-tiff");
     std::fs::create_dir_all(&d).unwrap();
@@ -1032,6 +1059,10 @@ fn tagged_tiff_retains_its_profile() {
 /// `render/still-photo-gray-jpg`; progressive gray now
 /// also has a rotated/filtered comparison through the app.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Swift and ImageIO fixture generation"
+)]
 fn progressive_gray_jpeg_is_supported() {
     let d = dir().join("gray-jpeg");
     std::fs::create_dir_all(&d).unwrap();
@@ -1088,18 +1119,11 @@ fn additional_integer_decoder_classes_are_drawn() {
         assert_eq!(probe_image(&path), Ok(()));
     }
     let avif = d.join("ten-bit.avif");
-    ffmpeg(
+    encode_avif(
         &avif,
-        &[
-            "-vf",
-            "setparams=color_primaries=1:color_trc=13:colorspace=1,format=yuv420p10le",
-            "-c:v",
-            "libsvtav1",
-            "-preset",
-            "10",
-            "-crf",
-            "25",
-        ],
+        "setparams=color_primaries=1:color_trc=13:colorspace=1,format=yuv420p10le",
+        "10",
+        "25",
     );
     assert_eq!(probe_image(&avif), Ok(()));
     let original = pm_media::image::read(&avif, &pm_media::pool::FramePool::new(0)).unwrap();
@@ -1160,6 +1184,10 @@ fn integer_and_alpha_tiff_samples_match_the_shipped_png_conversion() {
 
 /// Wide-gamut PNG and TIFF, opaque and translucent, are drawn.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Swift and ImageIO fixture generation"
+)]
 fn wide_gamut_alpha_and_opaque_rgba_are_supported() {
     let d = dir().join("icc-alpha");
     std::fs::create_dir_all(&d).unwrap();
@@ -1304,31 +1332,34 @@ fn pq_and_hlg_stills_keep_their_light_in_an_hdr_project() {
                 "{name} {code}: {got} vs {want}"
             );
         }
-        // The same samples as a HEIC ImageIO writes in BT.2100 are drawn
-        // as HDR with the same light, within what lossy HEVC keeps of three
-        // neighbouring pixels (it blends them a few percent into each
-        // other); hdr_stills.rs holds HEIC PQ and HLG light to one code on
-        // flat 64×36 fixtures.
-        let heic = d.join(format!("{name}.heic"));
-        imageio_write(
-            &path,
-            &heic,
-            "public.heic",
-            &ImageIo {
-                color_space: Some(name),
-                ..Default::default()
-            },
-        );
-        assert!(probe_image(&heic).is_ok(), "{name}.heic is drawn");
-        let (px, ..) = render_in(&mut renderer, &heic, Some(hdr));
-        for (i, (code, nits)) in levels.iter().enumerate() {
-            let got = f64::from(pm_color::transfer::display_decode_f32(px[i * 4 + 1]));
-            let want = nits / 203.0;
-            eprintln!("{name}.heic {code:.4}: {got:.4} (want {want:.4})");
-            assert!(
-                (got - want).abs() <= 0.05 * want.max(1.0),
-                "{name}.heic {code}: {got} vs {want}"
+        #[cfg(target_os = "macos")]
+        {
+            // The same samples as a HEIC ImageIO writes in BT.2100 are drawn
+            // as HDR with the same light, within what lossy HEVC keeps of three
+            // neighbouring pixels (it blends them a few percent into each
+            // other); hdr_stills.rs holds HEIC PQ and HLG light to one code on
+            // flat 64×36 fixtures.
+            let heic = d.join(format!("{name}.heic"));
+            imageio_write(
+                &path,
+                &heic,
+                "public.heic",
+                &ImageIo {
+                    color_space: Some(name),
+                    ..Default::default()
+                },
             );
+            assert!(probe_image(&heic).is_ok(), "{name}.heic is drawn");
+            let (px, ..) = render_in(&mut renderer, &heic, Some(hdr));
+            for (i, (code, nits)) in levels.iter().enumerate() {
+                let got = f64::from(pm_color::transfer::display_decode_f32(px[i * 4 + 1]));
+                let want = nits / 203.0;
+                eprintln!("{name}.heic {code:.4}: {got:.4} (want {want:.4})");
+                assert!(
+                    (got - want).abs() <= 0.05 * want.max(1.0),
+                    "{name}.heic {code}: {got} vs {want}"
+                );
+            }
         }
     }
     std::fs::remove_dir_all(&d).ok();

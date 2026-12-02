@@ -429,30 +429,30 @@ pub fn scene() -> Check {
         let mut expected = fixture["result"].clone();
         expected["revision"] = json!(f.revision());
         let actual = f.call("get_3d_scene", fixture["arguments"].clone())?;
-        assert_close(&actual, &expected);
+        assert_close(&actual, &expected, "");
         assert_eq!(f.document()?, before);
     }
     Ok(())
 }
-fn assert_close(actual: &Value, expected: &Value) {
+fn assert_close(actual: &Value, expected: &Value, path: &str) {
     match (actual, expected) {
         (Value::Number(a), Value::Number(b)) => assert!(
             (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-9,
-            "{actual} != {expected}"
+            "{path}: {actual} != {expected}"
         ),
         (Value::Array(a), Value::Array(b)) => {
-            assert_eq!(a.len(), b.len());
-            for (a, b) in a.iter().zip(b) {
-                assert_close(a, b);
+            assert_eq!(a.len(), b.len(), "{path}");
+            for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                assert_close(a, b, &format!("{path}/{index}"));
             }
         }
         (Value::Object(a), Value::Object(b)) => {
-            assert_eq!(a.len(), b.len());
+            assert_eq!(a.len(), b.len(), "{path}");
             for (k, b) in b {
-                assert_close(a.get(k).expect("missing field"), b);
+                assert_close(&a[k], b, &format!("{path}/{k}"));
             }
         }
-        _ => assert_eq!(actual, expected),
+        _ => assert_eq!(actual, expected, "{path}"),
     }
 }
 

@@ -10,6 +10,9 @@ mod spotlight;
 #[path = "tab_scroll.rs"]
 mod tab_scroll;
 use coedit_presence::CoeditPresence;
+pub use crate::host_contract::{Command, MenuState};
+pub(crate) use crate::host_contract::NativePanelGeometry;
+pub use crate::menu::{MenuEntry, opens_in_place, project_menu_entries};
 pub use flowchart::FlowchartRow;
 use tab_scroll::{TabLayout, TabScroll};
 
@@ -41,12 +44,6 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
-#[derive(Clone, Debug)]
-pub struct Command {
-    pub name: String,
-    pub args: Vec<serde_json::Value>,
-    pub token: Option<u64>,
-}
 thread_local! {
     static ROUTES:RefCell<HashMap<isize,async_channel::Sender<Command>>>=RefCell::new(HashMap::new());
     static MENU_TARGET:RefCell<Option<Retained<Target>>>=const{RefCell::new(None)};
@@ -88,83 +85,6 @@ pub fn check_view3d(on: &dyn Fn(&str, &str) -> bool) {
             }
         }
     });
-}
-/// A context-menu row. An empty label is a separator.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MenuEntry {
-    pub label: String,
-    pub command: String,
-    /// Shows a checkmark (current state, e.g. the panel's dock).
-    pub checked: bool,
-    pub enabled: bool,
-    pub children: Vec<MenuEntry>,
-    /// A section's title (the keyframe menu's "Keyframe"): no action.
-    pub header: bool,
-    /// The key the menu bar shows for the row's command (`menu::chord_for`).
-    pub shortcut: Option<String>,
-}
-impl MenuEntry {
-    pub fn item(label: impl Into<String>, command: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            command: command.into(),
-            checked: false,
-            enabled: true,
-            children: vec![],
-            header: false,
-            shortcut: None,
-        }
-    }
-    /// A section's title row.
-    pub fn header(label: impl Into<String>) -> Self {
-        Self {
-            header: true,
-            enabled: false,
-            ..Self::item(label, "")
-        }
-    }
-    pub fn submenu(label: impl Into<String>, children: Vec<MenuEntry>) -> Self {
-        Self {
-            enabled: !children.is_empty(),
-            children,
-            ..Self::item(label, "")
-        }
-    }
-    pub fn separator() -> Self {
-        Self::default()
-    }
-    pub fn checked(mut self, on: bool) -> Self {
-        self.checked = on;
-        self
-    }
-}
-/// Snapshot of an editor window's shell state for menus, toolbar and palette.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MenuState {
-    /// Window ▸ Panels: id and title.
-    pub panels: Vec<(String, String)>,
-    /// Active composition layers offered by the command palette (shared:
-    /// equal lists compare by pointer, every frame).
-    pub palette_layers: crate::integration::Names,
-    pub palette_effects: crate::integration::Names,
-    pub open: Vec<String>,
-    /// Window ▸ Workspace: id, name, built-in (built-ins first).
-    pub workspaces: Vec<(String, String, bool)>,
-    pub workspace: String,
-    pub sidebar: bool,
-    pub inspector: bool,
-    pub tool: String,
-    /// Commands that cannot run now: menu rows dim, the palette omits them.
-    pub disabled: std::collections::BTreeSet<String>,
-    /// Local workspace history (undo, redo) while the shell owns focus.
-    pub workspace_history: [bool; 2],
-    /// Why Add Default Transition is disabled at the current cut.
-    pub transition_refusal: Option<String>,
-    /// Toggles that are on: their menu rows carry a checkmark.
-    pub checked: std::collections::BTreeSet<String>,
-    /// Recent projects (library id, name), newest first: the project
-    /// name's menu lists them.
-    pub recent: Vec<(String, String)>,
 }
 /// The editor window commands should go to: the key window, else the main window
 /// (a key palette/field-menu child panel is not an editor window), else the
@@ -4886,13 +4806,6 @@ fn cached_raster_covers(cached: SlotGeometry, cached_frame: NSRect, target: Slot
     let tt = tb + target.layer.size.height;
     cl <= tl + EPS && cb <= tb + EPS && cr >= tr - EPS && ct >= tt - EPS
 }
-#[derive(Clone, Default)]
-pub(crate) struct NativePanelGeometry {
-    pub bodies: Vec<(String, crate::layout::Rect)>,
-    pub clips: Vec<(String, crate::layout::Rect)>,
-    pub fades: Vec<(String, [f64; 2])>,
-}
-
 pub struct Host {
     pub window: Retained<NSWindow>,
     pub gpui: Retained<NSView>,
@@ -12590,12 +12503,6 @@ impl Popup {
         }
     }
 }
-/// A command the shell carries out inside the key press that asked for it
-/// (see `Host::effects`): the command palette, so typing straight after its
-/// shortcut is never lost.
-pub fn opens_in_place(command: &str) -> bool {
-    command == "palette"
-}
 fn animate(
     w: &NSWindow,
     enter: bool,
@@ -13157,45 +13064,6 @@ fn entry_at(items: &[MenuEntry], index: usize) -> Option<&MenuEntry> {
     }
     find(items, index, &mut 0)
 }
-/// The project name's menu in the bar (one project per window): Home, Open,
-/// New Project, a new window, Recent (names only, the one shown left out),
-/// Rename, Show in Finder and Close Project, which closes to Home.
-pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
-    let mut items = vec![
-        MenuEntry::item("Home", "projects"),
-        MenuEntry::item("Open…", "open"),
-        MenuEntry::item("New Project", "newProject"),
-        MenuEntry::item("New Window", "newWindow"),
-    ];
-    let others: Vec<&(String, String)> = recent
-        .iter()
-        .filter(|(_, name)| name != current)
-        .take(PROJECT_MENU_RECENT)
-        .collect();
-    if !others.is_empty() {
-        items.push(MenuEntry::separator());
-        items.push(MenuEntry {
-            enabled: false,
-            ..MenuEntry::item("Recent", "")
-        });
-        for (id, name) in others {
-            items.push(MenuEntry::item(
-                name.clone(),
-                format!("openRecentProject:{id}"),
-            ));
-        }
-    }
-    items.extend([
-        MenuEntry::separator(),
-        MenuEntry::item("Rename Project…", "renameProject"),
-        MenuEntry::item("Show in Finder", "revealProject"),
-        MenuEntry::separator(),
-        MenuEntry::item("Close Project", "closeProject"),
-    ]);
-    items
-}
-/// How many recent projects the name's menu lists.
-pub const PROJECT_MENU_RECENT: usize = 5;
 /// The shortcut a project-menu row shows (the main menu's own).
 fn project_menu_chord(command: &str) -> Option<&'static str> {
     Some(match command {

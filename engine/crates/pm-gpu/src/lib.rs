@@ -34,5 +34,4 @@ pub mod target;
 pub use device::{DeviceError, Gpu};
 pub use target::{Target, TargetPool, working_format};
 
-#[cfg(target_os = "macos")]
 pub mod bridge_out;

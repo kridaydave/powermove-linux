@@ -1210,7 +1210,20 @@ pub(crate) fn thread_cpu_ns() -> u64 {
     {
         mac::thread_cpu_ns()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is writable and the clock measures the calling thread.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } == 0 {
+            time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         0
     }

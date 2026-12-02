@@ -58,6 +58,10 @@ fn priming_from_fixtures() {
 /// Apple's encoder: 2112 in an edit list (AudioToolbox through FFmpeg) or
 /// in iTunSMPB (`afconvert`, which writes no edit list).
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Apple's afconvert AAC encoder"
+)]
 fn apple_aac_priming() {
     let dir = tmp_dir();
     let wav = dir.path().join("sine.wav");
@@ -175,7 +179,7 @@ fn apple_log_and_apple_log_2_read_from_the_logs_atom() {
     }
 }
 
-/// A 10-bit HEVC MOV written by VideoToolbox with these H.273 tags (None:
+/// A 10-bit HEVC MOV with these H.273 tags (None:
 /// untagged), then `bsf` (an `hevc_metadata` rewrite of the bitstream's VUI)
 /// over a stream copy that keeps the tags in the `colr` atom.
 fn hevc10(
@@ -188,22 +192,39 @@ fn hevc10(
     let mut cmd = Command::new(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
         .args(["-i", "testsrc2=size=160x90:rate=30:duration=0.5"]);
+    #[cfg(target_os = "macos")]
+    let (encoder, format) = ("hevc_videotoolbox", "p010le");
+    #[cfg(not(target_os = "macos"))]
+    let (encoder, format) = ("libx265", "yuv420p10le");
     let filter = match tags {
         Some((primaries, transfer)) => format!(
-            "setparams=color_primaries={primaries}:color_trc={transfer}:colorspace=bt2020nc:range=tv,format=p010le"
+            "setparams=color_primaries={primaries}:color_trc={transfer}:colorspace=bt2020nc:range=tv,format={format}"
         ),
-        None => "format=p010le".into(),
+        None => format!("format={format}"),
     };
+    cmd.args(["-vf", &filter]);
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Keep the test's transfer signals in the SPS and colr atom.
+        let mut params = "pools=none:frame-threads=1:log-level=error:atc-sei=-1".to_string();
+        if let Some((primaries, transfer)) = tags {
+            params.push_str(&format!(
+                ":colorprim={primaries}:transfer={transfer}:colormatrix=bt2020nc"
+            ));
+            cmd.args(["-color_primaries", primaries, "-color_trc", transfer])
+                .args([
+                    "-colorspace",
+                    "bt2020nc",
+                    "-color_range",
+                    "tv",
+                    "-movflags",
+                    "+write_colr",
+                ]);
+        }
+        cmd.args(["-x265-params", &params]);
+    }
     let out = cmd
-        .args(["-vf", &filter])
-        .args([
-            "-c:v",
-            "hevc_videotoolbox",
-            "-profile:v",
-            "main10",
-            "-tag:v",
-            "hvc1",
-        ])
+        .args(["-c:v", encoder, "-profile:v", "main10", "-tag:v", "hvc1"])
         .arg(&encoded)
         .output()
         .unwrap();
@@ -222,7 +243,14 @@ fn hevc10(
         .arg(&encoded)
         .args(["-c", "copy", "-tag:v", "hvc1", "-bsf:v", bsf])
         .args(["-color_primaries", primaries, "-color_trc", transfer])
-        .args(["-colorspace", "bt2020nc", "-color_range", "tv"])
+        .args([
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            "-movflags",
+            "+write_colr",
+        ])
         .arg(&path)
         .output()
         .unwrap();

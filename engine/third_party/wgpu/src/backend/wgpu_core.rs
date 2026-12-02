@@ -1921,6 +1921,15 @@ impl dispatch::DeviceInterface for CoreDevice {
                     return Err(poll_error);
                 }
 
+                // Core has already reported HAL device loss through the
+                // device-lost callback. There is no live work left to wait
+                // for; let owners handling that callback unwind normally.
+                if matches!(
+                    err,
+                    wgc::device::WaitIdleError::Device(wgc::device::DeviceError::Lost)
+                ) {
+                    return Ok(crate::PollStatus::QueueEmpty);
+                }
                 self.context.handle_error_fatal(err, "Device::poll")
             }
         }

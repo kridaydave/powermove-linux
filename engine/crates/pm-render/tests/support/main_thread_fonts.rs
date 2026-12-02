@@ -3,7 +3,7 @@
 /// and never move it to another thread (AppKit's font manager is
 /// main-thread only). Hosts give the renderer a `Send` resolver (recorded
 /// registry answers over full fonts).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct MainThreadFonts(
     pub pm_eval::text_measure::CompatMeasure<pm_text::registry::CoreTextRegistry>,
     pub Option<pm_render::text::Level2Fonts>,
@@ -13,7 +13,7 @@ pub struct MainThreadFonts(
 #[cfg(target_os = "macos")]
 unsafe impl Send for MainThreadFonts {}
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl pm_render::text::TextFonts for MainThreadFonts {
     fn measure(&mut self) -> &mut dyn pm_eval::text_geom::TextMeasure {
         &mut self.0

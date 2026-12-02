@@ -20,13 +20,17 @@ struct Gpu {
 
 fn gpu() -> Gpu {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
+    desc.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
     let instance = wgpu::Instance::new(desc);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
     }))
-    .expect("a Metal adapter");
+    .expect("a GPU adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("pm-gpu decode import test"),
         required_features: required_features(),
@@ -110,7 +114,7 @@ fn check_frame(g: &Gpu, f: &DecodedFrame, what: &str, require_zero_copy: bool) -
         .importer
         .import(f)
         .unwrap_or_else(|e| panic!("{what}: import: {e}"));
-    if require_zero_copy {
+    if cfg!(target_os = "macos") && require_zero_copy {
         assert!(
             imp.aliased,
             "{what}: textures do not alias the decoder's memory"
@@ -206,7 +210,7 @@ fn run(g: &Gpu, path: &Path, purpose: DecodePurpose) -> Vec<String> {
             path.display()
         );
         lines.push(format!(
-            "{} [{b:?} {label}]: aliased, max {worst} ULP",
+            "{} [{b:?} {label}]: max {worst} ULP",
             path.file_name().unwrap().to_string_lossy()
         ));
     }
@@ -243,6 +247,7 @@ fn still_images() {
         "still-alpha.png",
         "still.tiff",
         "still.webp",
+        #[cfg(target_os = "macos")]
         "still.heic",
         "still.avif",
     ] {
@@ -263,12 +268,14 @@ fn planar_rgb_dpx() {
     std::fs::create_dir_all(&dir).unwrap();
     let dpx = dir.join("frame.dpx");
     let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
+        .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+            #[cfg(target_os = "macos")]
+            return PathBuf::from(std::env::var_os("HOME").unwrap())
+                .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+            #[cfg(not(target_os = "macos"))]
+            PathBuf::from("ffmpeg")
+        });
     let ok = std::process::Command::new(ffmpeg)
         .args([
             "-v",

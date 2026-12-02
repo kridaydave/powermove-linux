@@ -53,18 +53,19 @@ fn draw(renderer: &mut Renderer, value: &Value, resolver: &MapResolver, depth: u
     renderer.read_rgba(&frame).unwrap()
 }
 fn check_viewport(renderer: &mut Renderer, value: &Value, full: &[f32]) {
-    check_viewport_precision(renderer, value, full, Precision::Float16);
+    check_viewport_precision(renderer, value, full, Precision::Float16, 0);
 }
 fn check_float_viewport(renderer: &mut Renderer, value: &Value, full: &[f32]) {
     let mut value = value.clone();
     value["colorDepth"] = json!(32);
-    check_viewport_precision(renderer, &value, full, Precision::Float32);
+    check_viewport_precision(renderer, &value, full, Precision::Float32, 0);
 }
 fn check_viewport_precision(
     renderer: &mut Renderer,
     value: &Value,
     full: &[f32],
     precision: Precision,
+    linux_rgb_steps: u16,
 ) {
     let mut document = load(value);
     document.set_saving_app_version(Some("1.3.0".into()));
@@ -84,10 +85,28 @@ fn check_viewport_precision(
     let actual = renderer.read_rgba(&frame).unwrap();
     for y in 0..12 {
         for x in 0..16 {
-            assert_eq!(
-                &actual[(y * 16 + x) * 4..][..4],
-                &full[((y + 8) * 32 + x + 8) * 4..][..4],
-                "viewport at {x},{y}"
+            let got = &actual[(y * 16 + x) * 4..][..4];
+            let expected = &full[((y + 8) * 32 + x + 8) * 4..][..4];
+            assert!(
+                got.iter()
+                    .zip(expected)
+                    .enumerate()
+                    .all(|(channel, (&a, &b))| {
+                        a == b
+                            || (cfg!(target_os = "linux")
+                                && channel < 3
+                                && linux_rgb_steps > 0
+                                && match precision {
+                                    Precision::Float32 => {
+                                        a.is_finite()
+                                            && b.is_finite()
+                                            && a.to_bits().abs_diff(b.to_bits())
+                                                <= u32::from(linux_rgb_steps)
+                                    }
+                                    _ => half_within(a, b, linux_rgb_steps),
+                                })
+                    }),
+                "viewport at {x},{y}: {got:?} != {expected:?}"
             );
         }
     }
@@ -95,6 +114,16 @@ fn check_viewport_precision(
 fn half(v: f32) -> f32 {
     pm_gpu::readback::half_to_f32(pm_gpu::readback::f32_to_half(v))
 }
+/// GLSL blending/filtering and built-ins can land on either side of a
+/// binary16 rounding boundary on Vulkan. Compare stored codes for these
+/// individual tests. Metal retains its bit-for-bit comparisons.
+fn half_within(a: f32, b: f32, steps: u16) -> bool {
+    cfg!(target_os = "linux")
+        && a.is_finite()
+        && b.is_finite()
+        && pm_gpu::readback::f32_to_half(a).abs_diff(pm_gpu::readback::f32_to_half(b)) <= steps
+}
+
 #[test]
 fn a_lut_reads_and_uploads_once_until_its_file_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -503,7 +532,13 @@ fn metal_echo_exact_prefix_subframes_seven_operators_and_reverse_seek() {
                 expected[3],
             ];
             assert!(
-                actual.chunks_exact(4).all(|p| p == expected),
+                actual.chunks_exact(4).all(|p| {
+                    (p[3] == expected[3] || (operator == 6 && half_within(p[3], expected[3], 1)))
+                        && p[..3]
+                            .iter()
+                            .zip(expected[..3].iter())
+                            .all(|(&a, &b)| a == b || half_within(a, b, 2))
+                }),
                 "operator {operator},time {time}: {:?} != {:?}",
                 &actual[..4],
                 expected
@@ -601,7 +636,15 @@ fn metal_typed_image_samples_the_reference_texturize_slope() {
         half(half(192. / 255.) * gain),
         1.,
     ];
-    assert_eq!(&pixels[(16 * 32 + 16) * 4..][..4], &expected);
+    let actual = &pixels[(16 * 32 + 16) * 4..][..4];
+    assert_eq!(actual[3], expected[3]);
+    assert!(
+        actual[..3]
+            .iter()
+            .zip(expected[..3].iter())
+            .all(|(&a, &b)| a == b || half_within(a, b, 1)),
+        "{actual:?} != {expected:?}"
+    );
 }
 
 #[test]

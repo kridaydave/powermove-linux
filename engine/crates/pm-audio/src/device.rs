@@ -1,5 +1,4 @@
-//! The output device: `cpal` on CoreAudio, and the presentation latency the
-//! master clock folds in (contract 6 invariant 3).
+//! The CPAL output device and its presentation clock (contract 6 invariant 3).
 //!
 //! CoreAudio's render callback carries the host time of the buffer's first
 //! frame at the device's output (the HAL's output time stamp). The listener
@@ -9,13 +8,23 @@
 //! the HAL's scheduling margin before the output time and is not added.
 //! (cpal's own `playback` estimate adds the I/O buffer as well, which would
 //! put the clock a buffer late, about 10 ms at 512 frames.)
+//!
+//! On Linux, CPAL supplies the playback estimate. Calibrate its clock
+//! against the mixer's monotonic clock once per stream.
 
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::error::{AudioError, Result};
+
+#[cfg(target_os = "linux")]
+fn monotonic_playback_us(playback: cpal::StreamInstant, offset_us: i64) -> u64 {
+    ((playback.as_nanos() / 1_000) as u64).saturating_add_signed(offset_us)
+}
 
 /// What the default output device reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,11 +250,21 @@ impl OutputStream {
         let count = callbacks.clone();
         let overloads = Arc::new(AtomicU64::new(0));
         let overload = overloads.clone();
+        #[cfg(target_os = "linux")]
+        let offset_us = Arc::new(AtomicI64::new(0));
+        #[cfg(target_os = "linux")]
+        let playback_offset_us = offset_us.clone();
         let stream = device
             .build_output_stream::<f32, _, _>(
                 config,
                 move |data: &mut [f32], cb: &cpal::OutputCallbackInfo| {
                     let ts = cb.timestamp();
+                    #[cfg(target_os = "linux")]
+                    let host_us = monotonic_playback_us(
+                        ts.playback,
+                        playback_offset_us.load(Ordering::Acquire),
+                    );
+                    #[cfg(not(target_os = "linux"))]
                     let host_us = (ts.callback.as_nanos() / 1_000) as u64;
                     delay.store(
                         (ts.playback
@@ -277,6 +296,20 @@ impl OutputStream {
             info.safety_offset_frames = opened.safety_offset_frames;
             info.buffer_frames = opened.buffer_frames;
         }
+        #[cfg(target_os = "linux")]
+        {
+            use crate::clock::host_now_us;
+
+            // ALSA counts from stream creation. CPAL's PipeWire backend uses
+            // CLOCK_MONOTONIC, so the same calibration gives a near-zero offset.
+            let before = host_now_us();
+            let stream_now_us = (stream.now().as_nanos() / 1_000) as i64;
+            let after = host_now_us();
+            offset_us.store(
+                before.midpoint(after) as i64 - stream_now_us,
+                Ordering::Release,
+            );
+        }
         stream
             .play()
             .map_err(|e| AudioError::Device(e.to_string()))?;
@@ -291,8 +324,8 @@ impl OutputStream {
     }
 
     /// cpal's own presentation estimate for the last buffer, minus the
-    /// callback's host time (diagnostics: it adds the I/O buffer to the
-    /// latency this crate uses).
+    /// callback time. On macOS this estimate includes the I/O buffer,
+    /// which this crate excludes from the presentation clock.
     pub fn cpal_playback_delay_us(&self) -> u64 {
         self.cpal_delay_us.load(Ordering::Relaxed)
     }
@@ -310,6 +343,12 @@ impl OutputStream {
     /// The stream reported an error (device removed, ...).
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Reports stream failure from another thread without sharing the stream.
+    pub fn failure_probe(&self) -> impl Fn() -> bool + Send + Sync + use<> {
+        let failed = self.failed.clone();
+        move || failed.load(Ordering::Relaxed)
     }
 
     pub fn pause(&self) -> Result<()> {
@@ -379,6 +418,18 @@ impl crate::device_policy::DeviceProbe for SystemDeviceProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_playback_timestamp_uses_the_monotonic_anchor() {
+        let stream_now = cpal::StreamInstant::from_nanos(12_000_000);
+        let playback = cpal::StreamInstant::from_nanos(17_333_999);
+        let host_now = 30_000_000;
+        let offset_us = host_now as i64 - (stream_now.as_nanos() / 1_000) as i64;
+        assert_eq!(monotonic_playback_us(playback, offset_us), host_now + 5_333);
+        assert_eq!(monotonic_playback_us(playback, 0), 17_333);
+        assert_eq!(monotonic_playback_us(playback, -5), 17_328);
+    }
 
     #[test]
     fn interactive_buffer_bounds_callback_phase_within_device_limits() {

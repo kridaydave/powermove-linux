@@ -16,6 +16,10 @@ pub mod animation;
 pub mod avif;
 pub mod exr;
 pub mod icc;
+#[cfg(target_os = "macos")]
+pub mod imageio;
+#[cfg(not(target_os = "macos"))]
+#[path = "imageio_linux.rs"]
 pub mod imageio;
 pub mod jpeg;
 pub mod png_color;

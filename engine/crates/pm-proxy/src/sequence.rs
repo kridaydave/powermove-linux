@@ -16,7 +16,9 @@ use pm_protocol::color::{AlphaMode, Primaries, Transfer, may_unpremultiply};
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::generate::{GeneratedProxy, GenerationControl, GenerationRequest, PauseReason};
+use crate::generate::{
+    GeneratedProxy, GenerationControl, GenerationRequest, PauseReason, configure_video_encoder,
+};
 use crate::{ProxyError, ProxyRecipe, Result, disk_guard_for_job, estimated_output_bytes};
 
 const MAX_MANIFEST_BYTES: u64 = 32 << 20;
@@ -763,8 +765,13 @@ fn transcode(
     let pattern = staged.path().join(format!("frame-%09d.{ext}"));
     let rate = format!("{}/{}", manifest.rate.num, manifest.rate.den);
     let (primaries, transfer, matrix) = color.tags();
+    let scale_matrix = if matrix == "bt2020nc" {
+        "bt2020"
+    } else {
+        matrix
+    };
     let scale = format!(
-        "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={matrix},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
+        "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={scale_matrix},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
         recipe.width, recipe.height,
     );
     let mut command = Command::new(request.ffmpeg);
@@ -788,72 +795,8 @@ fn transcode(
         "passthrough",
         "-enc_time_base",
         "demux",
-        "-pix_fmt",
     ]);
-    match recipe.codec() {
-        "prores_4444" => {
-            command.args([
-                "ayuv64le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "4444",
-            ]);
-        }
-        "prores_proxy" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "proxy",
-            ]);
-        }
-        "prores_lt" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "lt",
-            ]);
-        }
-        "prores_hq" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "hq",
-            ]);
-        }
-        "hevc_10" => {
-            command.args([
-                "p010le",
-                "-c:v",
-                "hevc_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "main10",
-                "-tag:v",
-                "hvc1",
-            ]);
-        }
-        _ => {
-            return Err(ProxyError::InvalidMedia(
-                "unknown sequence proxy codec".into(),
-            ));
-        }
-    }
+    configure_video_encoder(&mut command, recipe, true)?;
     command.args([
         "-color_primaries",
         primaries,
@@ -978,7 +921,7 @@ fn validate(
         || stream["width"] != recipe.width
         || stream["height"] != recipe.height
         || stream["color_space"] != matrix
-        || stream["color_range"] != "tv"
+        || (cfg!(target_os = "macos") && stream["color_range"] != "tv")
         || stream["color_primaries"] != primaries
         || stream["color_transfer"] != transfer
     {
@@ -993,8 +936,13 @@ fn validate(
         .video
         .as_ref()
         .ok_or_else(|| ProxyError::Validation("sequence proxy video probe missing".into()))?;
+    if video.color.interpreted.range != pm_protocol::color::Range::Limited {
+        return Err(ProxyError::Validation(
+            "sequence proxy is not limited range".into(),
+        ));
+    }
     if video.codec.bit_depth < recipe.source_depth.min(10)
-        || (recipe.source_depth > 10 && video.codec.bit_depth < 12)
+        || (cfg!(target_os = "macos") && recipe.source_depth > 10 && video.codec.bit_depth < 12)
         || (recipe.source_has_alpha && video.alpha.is_none())
     {
         return Err(ProxyError::Validation(

@@ -150,6 +150,10 @@ fn run(gpu: &pm_gpu::Gpu, mode: MathMode) -> (f32, String) {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires Metal passthrough shaders and MSL math modes"
+)]
 fn safe_math_keeps_nan() {
     let gpu = pm_gpu::Gpu::new("pm-gpu msl test").expect("a Metal device");
     assert!(

@@ -329,6 +329,7 @@ struct Scan {
     ctx: *mut ff::AVCodecContext,
     parser: *mut ff::AVCodecParserContext,
     pkt: *mut ff::AVPacket,
+    vorbis_first: bool,
 }
 
 // Used from one thread at a time, like the decoder that owns it.
@@ -377,8 +378,9 @@ impl Scan {
                 stream,
                 par: ff::avcodec_parameters_alloc(),
                 ctx: ff::avcodec_alloc_context3(ptr::null()),
-                parser: ff::av_parser_init((*probed).codec_id),
+                parser: ff::av_parser_init((*probed).codec_id as i32),
                 pkt: ff::av_packet_alloc(),
+                vorbis_first: (*probed).codec_id == ff::AV_CODEC_ID_VORBIS,
                 input,
             };
             if out.par.is_null() || out.ctx.is_null() || out.pkt.is_null() {
@@ -439,7 +441,11 @@ impl Scan {
                 // frame size; PCM counts by bytes.
                 let fixed =
                     ff::av_get_audio_frame_duration2(self.par, (*self.pkt).size).max(0) as i64;
-                let duration = if parsed > 0 {
+                let duration = if std::mem::take(&mut self.vorbis_first) {
+                    // The first block primes Vorbis's overlap; the native
+                    // decoder emits zero samples until the second block.
+                    Some(0)
+                } else if parsed > 0 {
                     Some(parsed)
                 } else if fixed > 0 {
                     Some(fixed)
@@ -584,6 +590,12 @@ impl PacketIndex {
 /// the first frame then starts `skip` samples into the anchor's, and its
 /// timestamp, moved by the delay, says so.
 fn anchored_start(a: &Anchor, pts: i64, n: i64, skip: i64, skip_ts: i64) -> Option<i64> {
+    // A complete frame at the anchor's own PTS proves the decoder did
+    // not apply pre-skip. Matroska can advertise AAC initial_padding even
+    // for packets read after a seek, where the AAC decoder emits all samples.
+    if pts == a.pts && n == a.duration {
+        return Some(a.start);
+    }
     if skip >= a.duration {
         // Packet timestamps are rounded to the timebase; a frame from a
         // packet before or after is a whole packet away.
@@ -905,7 +917,12 @@ impl AudioDecoder {
             } else {
                 0
             };
-            let ffmpeg_skip = out.first_packet_skip()?;
+            let mut ffmpeg_skip = out.first_packet_skip()?;
+            if (*par).codec_id == ff::AV_CODEC_ID_OPUS {
+                // The Opus decoder also applies pre-skip from OpusHead.
+                // Matroska demuxers need not duplicate it as packet side data.
+                ffmpeg_skip = ffmpeg_skip.max(i64::from((*ctx).initial_padding));
+            }
             let probe_priming = timing::priming(
                 path,
                 &out.info.container,
@@ -914,7 +931,8 @@ impl AudioDecoder {
                 rate as i64,
                 (*par).initial_padding as i64,
             )
-            .map_or(0, |p| p.samples);
+            .map_or(0, |p| p.samples)
+            .max(out.input.matroska_aac_priming(s).unwrap_or(0));
             let extra = (probe_priming - ffmpeg_skip).max(0);
             let duration = (*st).duration;
             let stated = duration != ff::AV_NOPTS_VALUE && duration > 0;
@@ -924,7 +942,17 @@ impl AudioDecoder {
                 && let Ok([Some(end)]) = out.input.stream_ends(&[s]).as_deref()
                 && *end > start_pts
             {
-                out.end = Some(ts_to_samples(end - start_pts, tb, rate) - extra);
+                let ticks = end - start_pts;
+                let ticks = out.input.matroska_aac_length(s, ticks).unwrap_or(ticks);
+                let mut length = ts_to_samples(ticks, tb, rate);
+                if (*par).codec_id == ff::AV_CODEC_ID_OPUS
+                    && out.info.container.starts_with("matroska")
+                {
+                    // Packet PTS includes CodecDelay, which the Opus decoder
+                    // already discards from its first frame.
+                    length -= ffmpeg_skip;
+                }
+                out.end = Some((length - extra).max(0));
             }
             let mut length = stated
                 .then(|| ts_to_samples(duration, tb, rate))
@@ -949,9 +977,30 @@ impl AudioDecoder {
                 length = length.map(|n| n - ffmpeg_skip);
             }
             let length = length.map(|n| (n - extra).max(0) as u64);
+            if stated && (*par).codec_id == ff::AV_CODEC_ID_AAC
+                && out.info.container.split(',').any(|name| name == "mov")
+            {
+                // MP4 edit lists declare the program length, even when the
+                // decoder returns the remainder of a padded AAC frame.
+                out.end = length.and_then(|n| i64::try_from(n).ok());
+            }
             out.tb = tb;
             out.start_pts = start_pts;
-            out.info.start_pts = start_pts;
+            out.info.start_pts = if (*par).codec_id == ff::AV_CODEC_ID_OPUS
+                && out.info.container.starts_with("matroska")
+            {
+                let delay = ff::av_rescale_q(
+                    ffmpeg_skip,
+                    ff::AVRational {
+                        num: 1,
+                        den: rate as i32,
+                    },
+                    (*st).time_base,
+                );
+                start_pts.saturating_add(delay)
+            } else {
+                start_pts
+            };
             out.info.timebase = tb;
             let sounds = (0..(*out.input.fmt).nb_streams as usize)
                 .filter(|&i| out.input.media_type(i) == ff::AVMEDIA_TYPE_AUDIO)
@@ -1716,12 +1765,14 @@ mod tests {
     fn webm_opus(dir: &tempfile::TempDir, name: &str, seconds: u32) -> PathBuf {
         let out = dir.path().join(name);
         let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-            .map(PathBuf::from)
+            .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
             .unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap())
-                    .join("Library/Caches/powermove-engine/ffmpeg/out")
-            })
-            .join("bin/ffmpeg");
+                #[cfg(target_os = "macos")]
+                return PathBuf::from(std::env::var_os("HOME").unwrap())
+                    .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+                #[cfg(not(target_os = "macos"))]
+                PathBuf::from("ffmpeg")
+            });
         let source = format!(
             "aevalsrc=exprs='0.3*sin(2*PI*440*t)+0.2*sin(2*PI*3001*t)':s=48000:d={seconds}"
         );

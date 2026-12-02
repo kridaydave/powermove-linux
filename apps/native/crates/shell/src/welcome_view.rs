@@ -1,10 +1,11 @@
 //! The Welcome window: a standard titled window, title hidden, close button only.
 //! Closing it quits the app; quitting at any point is safe and the next launch resumes.
-use crate::welcome::{self, Frame, Progress, Severity, SignIn, SignInStage};
+use crate::welcome::{self, Frame, Progress, Severity, SignInStage};
+#[cfg(target_os = "macos")]
+use crate::{native_control::{ControlSpec, Kind, NativeControl}, welcome::SignIn};
 use crate::{
     kit::{Button, Kit, Recipes, ink as tint},
     motion::Motion,
-    native_control::{ControlSpec, Kind, NativeControl},
     symbol::Weight,
 };
 use gpui::{prelude::*, *};
@@ -45,28 +46,40 @@ pub struct WelcomeView {
     /// small sheet in the app's appearance, the same sign-in as the stage's.
     pub sheet: bool,
     /// The sheet's Powermove tile, drawn once per appearance.
+    #[cfg(target_os = "macos")]
     sheet_tile: Option<(bool, std::sync::Arc<gpui::Image>)>,
     /// The sheet's content height as last laid out, and the window height
     /// last asked of AppKit for it (0 before the first).
+    #[cfg(target_os = "macos")]
     sheet_content: std::rc::Rc<std::cell::Cell<f32>>,
+    #[cfg(target_os = "macos")]
     sheet_height: f32,
     /// The stage card's AppKit buttons, by id and label.
+    #[cfg(target_os = "macos")]
     natives: std::collections::HashMap<(String, String), Entity<NativeControl>>,
     /// While a wave carries the card: the snapshot its buttons paint.
+    #[cfg(target_os = "macos")]
     snapshot: Option<u64>,
+    #[cfg(target_os = "macos")]
     snapshots: u64,
     /// The account step's email and code fields (`Frame::sign_in`).
+    #[cfg(target_os = "macos")]
     email_field: Option<Entity<NativeControl>>,
+    #[cfg(target_os = "macos")]
     code_field: Option<Entity<NativeControl>>,
+    #[cfg(target_os = "macos")]
     handle_field: Option<Entity<NativeControl>>,
     /// The sign-in's stage as last drawn: a new one gives its field the keyboard.
+    #[cfg(target_os = "macos")]
     sign_in_stage: Option<SignInStage>,
     /// Until when (the view's clock) the step's field asks for the keyboard
     /// again on each frame it does not have it: a control leaving with the
     /// step before (Use Email Instead) hands the keys back to the view after
     /// the field took them.
+    #[cfg(target_os = "macos")]
     field_focus_until: f64,
     /// The last wrong code's shake, and when it started.
+    #[cfg(target_os = "macos")]
     shake: (u64, f64),
     /// A long list of choices (the speech models) scrolls in its card.
     list_scroll: ScrollHandle,
@@ -100,17 +113,29 @@ impl WelcomeView {
             stage: false,
             ground: false,
             sheet: false,
+            #[cfg(target_os = "macos")]
             sheet_tile: None,
+            #[cfg(target_os = "macos")]
             sheet_content: Default::default(),
+            #[cfg(target_os = "macos")]
             sheet_height: 0.,
+            #[cfg(target_os = "macos")]
             natives: Default::default(),
+            #[cfg(target_os = "macos")]
             snapshot: None,
+            #[cfg(target_os = "macos")]
             snapshots: 0,
+            #[cfg(target_os = "macos")]
             email_field: None,
+            #[cfg(target_os = "macos")]
             code_field: None,
+            #[cfg(target_os = "macos")]
             handle_field: None,
+            #[cfg(target_os = "macos")]
             sign_in_stage: None,
+            #[cfg(target_os = "macos")]
             field_focus_until: 0.,
+            #[cfg(target_os = "macos")]
             shake: (0, 0.),
             list_scroll: ScrollHandle::new(),
             tile_focus: vec![],
@@ -119,6 +144,7 @@ impl WelcomeView {
     /// A wave is carrying the card (`true`): its AppKit buttons paint their
     /// own pictures in GPUI, so the wave distorts them with the card, and
     /// come back live when it ends.
+    #[cfg(target_os = "macos")]
     pub fn set_snapshot(&mut self, on: bool, cx: &mut Context<Self>) {
         if on == self.snapshot.is_some() {
             return;
@@ -138,6 +164,7 @@ impl WelcomeView {
         cx.notify();
     }
     /// The stage card's AppKit button for `button`, made once per label.
+    #[cfg(target_os = "macos")]
     fn native_control(
         &mut self,
         button: &welcome::Button,
@@ -303,6 +330,7 @@ impl WelcomeView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let primary = self.frame.default.as_deref() == Some(&button.id);
+        #[cfg(target_os = "macos")]
         if (self.stage || self.sheet) && crate::text::available(window) {
             return self
                 .native_control(
@@ -957,8 +985,9 @@ impl WelcomeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let button = welcome::Button::new(id, label);
+        #[cfg(target_os = "macos")]
         if crate::text::available(window) {
+            let button = welcome::Button::new(id, label);
             return self
                 .native_control(&button, Size::Pill, window, cx)
                 .into_any_element();
@@ -1019,7 +1048,10 @@ impl WelcomeView {
             }
             None => 1.,
         };
+        #[cfg(target_os = "macos")]
         let sign_in = sign_in.map(|s| self.sign_in_block(&s, window, cx));
+        #[cfg(target_os = "linux")]
+        let sign_in: Option<AnyElement> = None;
         let kit = Kit::new(&self.tokens, &self.motion, Self::motion, window, cx);
         let t = self.tokens.clone();
         let c = &t.colors;
@@ -1181,12 +1213,15 @@ impl WelcomeView {
         // The account step's other way in, the sign-in sheet's Continue with
         // Google, under the email and its note: nothing above it moves.
         if let Some(button) = frame.buttons.iter().find(|b| b.id == "google") {
+            #[cfg(target_os = "macos")]
             let control = if crate::text::available(window) {
                 self.native_control(button, Size::Wide, window, cx)
                     .into_any_element()
             } else {
                 self.button(button, window, cx)
             };
+            #[cfg(target_os = "linux")]
+            let control = self.button(button, window, cx);
             controls = controls.child(
                 div()
                     .id("welcome-google")
@@ -1411,6 +1446,7 @@ impl WelcomeView {
     /// the email (or the code, the handle, the check) and Continue, each the
     /// column's width; Cancel, quiet, at the foot. The sign-in block is the
     /// stage's (fields, cells, shake, resend), in the app's appearance.
+    #[cfg(target_os = "macos")]
     fn sheet_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         self.motion.frame(window);
         let t = self.tokens.clone();
@@ -1654,6 +1690,7 @@ impl WelcomeView {
     /// Asks AppKit for the height the step's content needs, about the
     /// sheet's centre: at once the first time, animated after (AppKit's own
     /// sheets grow and shrink this way).
+    #[cfg(target_os = "macos")]
     fn fit_sheet(&mut self, window: &mut Window, cx: &mut App) {
         let content = self.sheet_content.get();
         if content <= 0. {
@@ -1708,6 +1745,7 @@ impl WelcomeView {
     }
     /// The sign-in's field for `which` (`email` or `code`), made once: a
     /// real AppKit text field, its typing and keys sent to the flow.
+    #[cfg(target_os = "macos")]
     fn text_field(
         &mut self,
         which: &'static str,
@@ -1796,6 +1834,7 @@ impl WelcomeView {
     /// The account's sign-in under the title: the email field; then the
     /// email as a line with Change over the code's six cells and Resend; then
     /// a check. Its error, if any, under it.
+    #[cfg(target_os = "macos")]
     fn sign_in_block(
         &mut self,
         s: &SignIn,
@@ -2417,6 +2456,7 @@ impl Render for WelcomeView {
         if self.stage {
             return self.stage_window(window, cx);
         }
+        #[cfg(target_os = "macos")]
         if self.sheet {
             return self.sheet_window(window, cx);
         }
@@ -2719,6 +2759,7 @@ impl Render for WelcomeView {
 }
 /// A native button's size on the stage.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(target_os = "macos")]
 enum Size {
     /// The step's one primary action: the column's width, the accent.
     Primary,
@@ -2786,36 +2827,7 @@ fn check(size: f32, p: f32) -> impl IntoElement + use<> {
     )
     .size(px(size))
 }
-pub fn spinner(time: f64, tokens: &Tokens) -> impl IntoElement + use<> {
-    let colour = tokens.colors.secondary;
-    let size = tokens.typography.reading;
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let radius = f64::from(size) / 2. - 1.;
-            let centre = bounds.center();
-            let at = |turn: f64| {
-                let angle = turn * std::f64::consts::TAU;
-                centre
-                    + point(
-                        px((angle.cos() * radius) as f32),
-                        px((angle.sin() * radius) as f32),
-                    )
-            };
-            let mut builder = PathBuilder::stroke(px(1.5));
-            const SEGMENTS: usize = 24;
-            builder.move_to(at(time));
-            for segment in 1..=SEGMENTS {
-                builder.line_to(at(time + 0.75 * segment as f64 / SEGMENTS as f64));
-            }
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, rgb(colour));
-            }
-        },
-    )
-    .flex_none()
-    .size(px(size))
-}
+pub use crate::spinner::spinner;
 /// The first-run mark, drawn on the window's own ground. Its bloom is stacked
 /// translucent strokes; the mark itself stays hollow, as in the original scene.
 /// The stage's Welcome window's ground (`stage` paints it, so a step's
@@ -2982,6 +2994,7 @@ fn preview(id: &str, window: &Window) -> Option<AnyElement> {
 /// The Powermove mark, `size` points high, filled with `color`.
 /// Google's multicolour G, as its sign-in branding has it on a sign-in
 /// button (16 pt, drawn once).
+#[cfg(target_os = "macos")]
 fn google_mark() -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
     thread_local! {
         static MARK: Option<objc2::rc::Retained<objc2_app_kit::NSImage>> = crate::settings_window::svg_image(
@@ -3090,6 +3103,7 @@ pub fn open_welcome_window(
             });
             view.update(cx, |view, cx| {
                 view.hold_focus(window, cx);
+                #[cfg(target_os = "macos")]
                 cx.observe_window_appearance(window, move |v, _, cx| {
                     v.tokens = dark(crate::macos::tokens().accessibility);
                     cx.notify();
@@ -3101,6 +3115,7 @@ pub fn open_welcome_window(
     )
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_utility_welcome() {

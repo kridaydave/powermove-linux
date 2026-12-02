@@ -333,35 +333,82 @@ fn rendition_or_reencode(dir: &std::path::Path, name: &str) -> std::path::PathBu
     } else {
         let path = dir.join(format!("{name}.webm"));
         let input = support::repo_root().join("engine/fixtures").join(name);
-        let out = Command::new(&bin)
-            .args(["-v", "error", "-y", "-i"])
-            .arg(input)
-            .args([
-                "-an",
-                "-c:v",
-                "libvpx-vp9",
-                "-pix_fmt",
-                "yuva420p",
-                "-b:v",
-                "0",
-                "-crf",
-                "18",
-                "-g",
-                "1",
-                "-deadline",
-                "realtime",
-                "-cpu-used",
-                "6",
-                "-row-mt",
-                "1",
-                "-threads",
-                "4",
-                "-f",
-                "webm",
-            ])
-            .arg(&path)
-            .output()
-            .unwrap();
+        let encode = |command: &mut Command| {
+            command
+                .args([
+                    "-an",
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-pix_fmt",
+                    "yuva420p",
+                    "-b:v",
+                    "0",
+                    "-crf",
+                    "18",
+                    "-g",
+                    "1",
+                    "-deadline",
+                    "realtime",
+                    "-cpu-used",
+                    "6",
+                    "-row-mt",
+                    "1",
+                    "-threads",
+                    "4",
+                    "-f",
+                    "webm",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap()
+        };
+        let out = encode(
+            Command::new(&bin)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&input),
+        );
+        #[cfg(target_os = "linux")]
+        let mut out = out;
+        #[cfg(target_os = "linux")]
+        if !out.status.success() && name == "animated.webp" {
+            // FFmpeg 8 cannot demux animated WebP. Supply the same composited
+            // frames as PNGs so this gate can still compare native video
+            // sampling to FFmpeg/zimg on a generated VP9 alpha rendition.
+            let pool = pm_media::pool::FramePool::new(0);
+            let facts = pm_media::image::animation(&input).unwrap().unwrap();
+            for i in 0..facts.frames {
+                let frame = pm_media::image::read_animation_frame(&input, i, &pool)
+                    .unwrap()
+                    .frame;
+                let rgba = frame
+                    .with_planes(|planes| {
+                        let plane = &planes[0];
+                        let mut rgba = Vec::new();
+                        for y in 0..frame.format.height {
+                            let row = unsafe {
+                                std::slice::from_raw_parts(
+                                    plane.ptr.add(y * plane.stride),
+                                    frame.format.width * 4,
+                                )
+                            };
+                            rgba.extend(row);
+                        }
+                        rgba
+                    })
+                    .unwrap();
+                support::write_png(
+                    &dir.join(format!("webp-{i}.png")),
+                    frame.format.width as u32,
+                    frame.format.height as u32,
+                    &rgba,
+                );
+            }
+            out = encode(
+                Command::new(&bin)
+                    .args(["-v", "error", "-y", "-framerate", "10", "-i"])
+                    .arg(dir.join("webp-%d.png")),
+            );
+        }
         assert!(
             out.status.success(),
             "{}",
@@ -553,6 +600,15 @@ fn coded_sequence_at(rate: [u32; 2]) -> CodedSequence {
 }
 /// A movie of the coded frames at 10 fps, as a proxy (ProRes 4444 in
 /// QuickTime) or an earlier build's transcoded rendition (VP9 WebM).
+fn sequence_proxy_codec() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    return &[
+        "-c:v", "prores_videotoolbox", "-profile:v", "4444", "-pix_fmt", "p416le",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    &["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuv444p10le"]
+}
+
 fn sequence_movie(sequence: &CodedSequence, name: &str, codec: &[&str]) -> std::path::PathBuf {
     sequence_movie_at(sequence, name, "10", codec)
 }
@@ -649,14 +705,7 @@ fn an_in_place_sequence_is_trimmed_retimed_reversed_and_remapped_to_the_exact_fi
     let proxy = sequence_movie(
         &sequence,
         "proxy.mov",
-        &[
-            "-c:v",
-            "prores_videotoolbox",
-            "-profile:v",
-            "4444",
-            "-pix_fmt",
-            "p416le",
-        ],
+        sequence_proxy_codec(),
     );
     let base = json!({"asset":"clip","w":16,"h":16,"fit":"stretch"});
     let with = |pairs: &[(&str, serde_json::Value)]| {
@@ -752,14 +801,7 @@ fn a_conformed_sequence_and_its_proxy_show_the_same_file() {
         &sequence,
         "proxy.mov",
         "24",
-        &[
-            "-c:v",
-            "prores_videotoolbox",
-            "-profile:v",
-            "4444",
-            "-pix_fmt",
-            "p416le",
-        ],
+        sequence_proxy_codec(),
     );
     // A 24 fps sequence conformed to 24/1 at speed 0.9: composition frame 1
     // (1/24 s) is source 0.0375 s, 0.9 of a frame: frame 2 has not started,
@@ -1101,6 +1143,7 @@ fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
 /// half and the 3 × SDR white half alike). An EXR sequence's carrier is
 /// not marked and stays untone mapped, as its frames are.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HDR HEIC decoding")]
 fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
     use pm_protocol::color::Transfer;
     use pm_protocol::priority::{ProxyFormat, ProxySize};

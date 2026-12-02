@@ -11,6 +11,10 @@ use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::vt::DecodePurpose;
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires invalidating a VideoToolbox session"
+)]
 fn an_invalidated_hardware_session_is_replaced() {
     for file in ["h264-aac.mp4", "hevc.mp4", "prores422.mov"] {
         let source = MediaSource::open(&fixtures_dir().join(file)).unwrap();
@@ -57,6 +61,10 @@ fn an_invalidated_hardware_session_is_replaced() {
 /// for it: with one H.264 session allowed, the replacement is hardware
 /// again, not a software decoder the failed session forced.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires a VideoToolbox hardware permit"
+)]
 fn a_replacement_takes_the_failed_sessions_hardware() {
     let source = MediaSource::open(&fixtures_dir().join("h264-aac.mp4")).unwrap();
     let frames = source.index.frames.len();
@@ -79,6 +87,10 @@ fn a_replacement_takes_the_failed_sessions_hardware() {
 /// A recovery that cannot open any decoder is not tried again on every
 /// later request: the failed session stays, marked, and its errors stand.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires invalidating a VideoToolbox session"
+)]
 fn a_failed_recovery_is_not_repeated() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("clip.mp4");

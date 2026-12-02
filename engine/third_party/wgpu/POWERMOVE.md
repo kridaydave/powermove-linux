@@ -41,3 +41,6 @@ and `device.rs` do). To move to a new wgpu: copy the new release's crate here, r
 the marked lines (`grep -rn "Powermove: pm-perf" src`), keep `pm_counters.rs`, and
 refresh both lock files (`cargo update -p wgpu` in `engine` and in `apps/native`):
 the two patch entries point at this one folder, so the update is made once.
+
+The native device poll also lets a HAL-reported device loss return through
+the device-lost callback, so Powermove can surface the loss to the caller.

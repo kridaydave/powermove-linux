@@ -1,0 +1,360 @@
+//! GPUI window host for the shared dock editor.
+use crate::{
+    integration::Integration,
+    keyboard::{self, Class, Effect, Key, Resolver},
+    layout::Rect,
+    view::Editor,
+};
+pub use crate::host_contract::{Command, MenuState};
+pub(crate) use crate::host_contract::NativePanelGeometry;
+pub use crate::menu::MenuEntry;
+use gpui::{prelude::*, *};
+use pm_design::{Accessibility, Scheme, Tokens};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    path::Path,
+    rc::Rc,
+};
+
+pub struct Host {
+    menu: Entity<crate::linux::MenuBar>,
+    menu_state: Rc<RefCell<MenuState>>,
+    popup: RefCell<Option<Popup>>,
+    commands: async_channel::Sender<Command>,
+    title: RefCell<Option<String>>,
+    frame: [f64; 4],
+    fullscreen: bool,
+    active: bool,
+    tokens: Tokens,
+    resolver: Resolver,
+    next_key: u64,
+    resolved: Option<bool>,
+    pub viewer_rect: Rc<Cell<Option<Rect>>>,
+    pub viewer_tiles: Rc<RefCell<Vec<Rect>>>,
+    pub viewer_split: Cell<u8>,
+    pub viewer_corners: Cell<[bool; 2]>,
+    pub canvas_focus: Cell<bool>,
+    pub keyboard_control_focus: Cell<bool>,
+    pub splitter_focus: bool,
+}
+
+struct Popup {
+    entries: Vec<MenuEntry>,
+    at: Point<Pixels>,
+}
+
+impl Host {
+    fn new(tokens: Tokens, commands: async_channel::Sender<Command>, cx: &mut App) -> Self {
+        let menu_state = Rc::new(RefCell::new(MenuState::default()));
+        let menu = cx.new({
+            let state = menu_state.clone();
+            let sender = commands.clone();
+            move |_| crate::linux::MenuBar::new(
+                move |item, _| !state.borrow().disabled.contains(&item.command)
+                    && item.command != "checkForUpdates",
+                move |item, _, _| {
+                    let _ = sender.try_send(Command {
+                        name: item.command.clone(),
+                        args: item.args.clone(),
+                        token: None,
+                    });
+                },
+            )
+        });
+        let mut bindings = keyboard::shipped();
+        for binding in &mut bindings {
+            binding.chord = canonical_chord(&binding.chord);
+        }
+        Self {
+            menu,
+            menu_state,
+            commands,
+            popup: RefCell::new(None),
+            title: RefCell::new(None),
+            frame: [0.; 4],
+            fullscreen: false,
+            active: false,
+            tokens,
+            resolver: Resolver::with(bindings),
+            next_key: 0,
+            resolved: None,
+            viewer_rect: Rc::default(),
+            viewer_tiles: Rc::default(),
+            viewer_split: Cell::new(1),
+            viewer_corners: Cell::new([true, true]),
+            canvas_focus: Cell::new(false),
+            keyboard_control_focus: Cell::new(false),
+            splitter_focus: false,
+        }
+    }
+
+    pub(crate) fn sync_window(&mut self, window: &mut Window) {
+        let b = window.bounds();
+        self.frame = [b.origin.x.into(), b.origin.y.into(), b.size.width.into(), b.size.height.into()];
+        self.fullscreen = window.is_fullscreen();
+        self.active = window.is_window_active();
+        if let Some(title) = self.title.borrow().as_deref()
+            && title != window.window_title()
+        {
+            window.set_window_title(title);
+        }
+    }
+
+    pub fn frame(&self) -> [f64; 4] { self.frame }
+    pub fn is_fullscreen(&self) -> bool { self.fullscreen }
+    pub fn is_key(&self) -> bool { self.active }
+    pub fn page_ids(&self) -> Vec<String> { Vec::new() }
+    pub fn tab_index(&self) -> usize { 0 }
+    pub fn tab_leader(&self) -> Option<u64> { None }
+    pub fn shown_project_name(&self) -> Option<String> { self.title.borrow().clone() }
+    pub fn toolbar_inset(&self) -> f32 { self.tokens.metrics.menu_row }
+    pub fn tokens(&self) -> &Tokens { &self.tokens }
+    pub fn update_tokens(&mut self, tokens: Tokens) { self.tokens = tokens; }
+
+    pub fn set_document_metadata(&self, title: &str, _subtitle: &str, _edited: bool, _path: Option<&Path>) {
+        self.title.replace(Some(title.to_owned()));
+    }
+
+    pub fn publish_menu_state(&self, state: &MenuState) {
+        if *self.menu_state.borrow() != *state {
+            self.menu_state.replace(state.clone());
+        }
+    }
+
+    pub fn focus_canvas(&mut self) {
+        self.splitter_focus = false;
+        self.keyboard_control_focus.set(false);
+        self.canvas_focus.set(true);
+    }
+
+    pub(crate) fn shell_owns_history(&self) -> bool { !self.keyboard_control_focus.get() }
+
+    pub fn context_menu(&self, entries: &[MenuEntry], x: f32, y: f32) {
+        self.popup.replace(Some(Popup {
+            entries: entries.to_owned(),
+            at: point(px(x), px(y)),
+        }));
+    }
+
+    pub fn dismiss_transients(&self) {
+        self.popup.take();
+    }
+
+    pub fn open_palette(&mut self, _state: &MenuState) {
+        let mut entries: Vec<_> = crate::menu::menus().into_iter()
+            .flat_map(|(_, items)| items)
+            .filter(|item| !item.command.is_empty() && item.args.is_empty() && item.command != "palette")
+            .filter(|item| !self.menu_state.borrow().disabled.contains(&item.command))
+            .map(|item| MenuEntry::item(item.label, item.command))
+            .collect();
+        entries.sort_by(|a, b| a.label.cmp(&b.label));
+        entries.dedup_by(|a, b| a.command == b.command);
+        self.context_menu(&entries, (self.frame[2] / 3.) as f32, self.toolbar_inset());
+    }
+
+    pub fn send_command(&self, name: &str, args: Vec<serde_json::Value>) {
+        let _ = self.commands.try_send(Command { name: name.into(), args, token: None });
+    }
+
+    pub(crate) fn menu_key(&self, event: &KeyDownEvent, cx: &mut Context<Editor>) -> bool {
+        if event.keystroke.key != "escape" {
+            return false;
+        }
+        let open = self.popup.take().is_some();
+        if open {
+            cx.notify();
+        }
+        self.menu.update(cx, |menu, cx| menu.dismiss(cx)) || open
+    }
+
+    pub(crate) fn submit_key(&mut self, event: &KeyDownEvent, field: bool) -> Option<(u64, VecDeque<Effect>)> {
+        let stroke = &event.keystroke;
+        if stroke.modifiers.platform || event.prefer_character_input {
+            return None;
+        }
+        let mut chord = String::new();
+        for (on, modifier) in [
+            (stroke.modifiers.secondary(), "cmd+"),
+            (stroke.modifiers.alt, "alt+"),
+            (stroke.modifiers.shift, "shift+"),
+        ] {
+            if on {
+                chord.push_str(modifier);
+            }
+        }
+        chord.push_str(&stroke.key);
+        self.next_key = self.next_key.wrapping_add(1);
+        let token = self.next_key;
+        let effects = self.resolver.submit(Key {
+            token, chord, field, repeat: event.is_held, up: false, compat: false,
+        });
+        Some((token, effects.into()))
+    }
+
+    pub(crate) fn resolve(&mut self, _token: u64, handled: bool) {
+        self.resolved = Some(handled);
+    }
+
+    pub(crate) fn advance_key(&mut self, token: u64, class: Class) -> Vec<Effect> {
+        let handled = self.resolved.take().unwrap_or(false);
+        if class == Class::MayDecline {
+            self.resolver.resolve(token, handled)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn finish_replay(&mut self, token: u64) -> Vec<Effect> { self.resolver.replayed(token) }
+
+    pub(crate) fn chrome(&self, window: &Window, cx: &mut Context<Editor>) -> Div {
+        let t = &self.tokens;
+        let viewport = window.viewport_size();
+        let controls = window.window_controls();
+        let client = matches!(window.window_decorations(), Decorations::Client { .. });
+        let chrome = div().absolute().top_0().left_0().right_0()
+            .h(px(self.toolbar_inset())).flex().items_center()
+            .text_color(rgb(t.colors.text)).bg(rgb(t.colors.window))
+            .child(self.menu.clone())
+            .child(div().h_full().flex_1().on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    window.zoom_window();
+                } else if !event.modifiers.modified() {
+                    window.start_window_move();
+                }
+            }))
+            .when(client && !window.is_fullscreen(), |bar| {
+                bar.children([
+                    (controls.minimize, "Minimize", "−", Window::minimize_window as fn(&Window)),
+                    (controls.maximize, "Maximize", "□", Window::zoom_window),
+                ].into_iter().filter(|(shown, ..)| *shown).map(|(_, name, glyph, action)| {
+                    control(t, name, glyph).on_click(move |_, window, _| action(window))
+                })).child(control(t, "Close", "×").on_click(|_, window, _| window.remove_window()))
+            });
+        let overlay = self.popup.borrow();
+        let Some(popup) = overlay.as_ref() else { return chrome };
+        let radius = t.radius.lg;
+        let inset = t.space.xs;
+        let menu = div().id("shell-context-menu").role(Role::Menu).overflow_y_scroll()
+            .max_h((viewport.height - px(self.toolbar_inset())).max(px(t.metrics.menu_row)))
+            .p(px(inset)).rounded(px(radius)).bg(rgb(t.colors.floating))
+            .shadow(crate::kit::shadows(t, pm_design::Elevation::Menu))
+            .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
+                if let Some(host) = &editor.host {
+                    host.borrow().dismiss_transients();
+                }
+                cx.notify();
+            }))
+            .children(popup.entries.iter().enumerate().map(|(index, entry)| {
+                if entry.label.is_empty() {
+                    return div().h(px(1.)).my(px(inset)).bg(rgb(t.colors.separator)).into_any_element();
+                }
+                let command = entry.command.clone();
+                let submenu = entry.children.clone();
+                let active = entry.enabled && (!command.is_empty() || !submenu.is_empty());
+                div().id(index).role(Role::MenuItem).flex().items_center()
+                    .h(px(t.metrics.menu_row)).px(px(t.space.sm))
+                    .rounded(px(t.radius.nested(radius, inset)))
+                    .text_color(rgb(if active { t.colors.text } else { t.colors.muted }))
+                    .child(format!("{}{}", if entry.checked { "✓  " } else { "" }, entry.label))
+                    .when(!submenu.is_empty(), |row| row.child("  ›"))
+                    .when(active, |row| row.cursor_pointer().hover_style(|s| s.bg(rgb(t.colors.hover)))
+                        .on_click(cx.listener(move |editor, event: &ClickEvent, window, cx| {
+                            if let Some(host) = &editor.host {
+                                if submenu.is_empty() {
+                                    host.borrow().dismiss_transients();
+                                } else {
+                                    let at = event.position();
+                                    host.borrow().context_menu(&submenu, at.x.into(), at.y.into());
+                                }
+                            }
+                            if submenu.is_empty() {
+                                editor.command(Command { name: command.clone(), args: vec![], token: None }, window, cx);
+                            }
+                            cx.notify();
+                        })))
+                    .into_any_element()
+            }));
+        chrome.child(div().absolute().left(popup.at.x).top(popup.at.y)
+            .child(deferred(anchored().snap_to_window().child(menu)).priority(2)))
+    }
+}
+
+fn control(t: &Tokens, label: &'static str, glyph: &'static str) -> Stateful<Div> {
+    div().id(label).role(Role::Button).aria_label(label)
+        .flex().items_center().justify_center()
+        .w(px(t.metrics.menu_row)).h_full()
+        .hover_style(|d| d.bg(rgb(t.colors.hover)))
+        .child(glyph)
+}
+
+fn canonical_chord(chord: &str) -> String {
+    if let Some(rest) = chord.strip_prefix("cmd+") {
+        return format!("cmd+{}", rest.strip_prefix("ctrl+").unwrap_or(rest));
+    }
+    if let Some(rest) = chord.strip_prefix("ctrl+") {
+        return format!("cmd+{rest}");
+    }
+    chord.to_owned()
+}
+
+pub(crate) fn settings() -> Accessibility { Accessibility::default() }
+
+pub(crate) fn system(name: &str, window: &mut Window, cx: &mut App) -> bool {
+    match name {
+        "quit" => cx.quit(),
+        "closeWindow" | "closeTab" => window.remove_window(),
+        "performMiniaturize:" => window.minimize_window(),
+        "performZoom:" => window.zoom_window(),
+        "toggleFullScreen:" => window.toggle_fullscreen(),
+        _ => return false,
+    }
+    true
+}
+
+/// Opens an editor with the shared workspace view and the app's panel factory.
+pub fn open_integrated(
+    mut options: WindowOptions,
+    factory: impl FnOnce(Rc<RefCell<Host>>, &mut Window, &mut App) -> Rc<dyn Integration>,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<Editor>> {
+    options.window_decorations = Some(WindowDecorations::Client);
+    options.app_id.get_or_insert_with(|| crate::linux::APP_ID.into());
+    cx.open_window(options, move |window, cx| {
+        window.set_window_title("Powermove");
+        let scheme = match std::env::var("PM_NATIVE_APPEARANCE").as_deref() {
+            Ok("dark") => Scheme::Dark,
+            Ok("light") => Scheme::Light,
+            _ => match window.appearance() {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => Scheme::Dark,
+                _ => Scheme::Light,
+            },
+        };
+        let tokens = crate::theme::tokens(scheme, settings());
+        let (tx, rx) = async_channel::unbounded();
+        let host = Rc::new(RefCell::new(Host::new(tokens.clone(), tx, cx)));
+        let integration = factory(host.clone(), window, cx);
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(tokens, Some(host), cx);
+            integration.observe(cx);
+            editor.integration = Some(integration);
+            editor
+        });
+        editor.update(cx, |editor, cx| {
+            editor.focus_canvas(window, cx);
+            cx.observe_window_appearance(window, |editor, window, cx| editor.follow_appearance(window, cx)).detach();
+        });
+        let handle = window.window_handle();
+        let weak = editor.downgrade();
+        cx.spawn(async move |cx| {
+            while let Ok(command) = rx.recv().await {
+                if handle.update(cx, |_, window, cx| {
+                    weak.update(cx, |editor, cx| editor.command(command, window, cx))
+                }).is_err() {
+                    break;
+                }
+            }
+        }).detach();
+        editor
+    })
+}

@@ -856,6 +856,10 @@ fn programs_and_uniforms_equal_three_js() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the disk cache for passthrough Metal shader programs"
+)]
 fn programs_come_from_the_disk_cache_and_keys_follow_content() {
     // A scene with shadows of every kind and maps (no capture needed).
     let Some(c) = fixture()

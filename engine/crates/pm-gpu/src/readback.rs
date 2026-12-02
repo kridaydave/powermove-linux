@@ -593,13 +593,24 @@ impl Readback {
         // Wait for this copy's own submission (and what the queue ran before
         // it), not for work other threads submitted after it: a reader off the
         // presentation thread does not wait for the frames it renders meanwhile.
-        let _ = device.poll(wgpu::PollType::Wait {
+        let polled = device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: None,
         });
-        rx.recv()
-            .map_err(|e| ReadbackError::Map(e.to_string()))?
-            .map_err(|e| ReadbackError::Map(e.to_string()))?;
+        // Poll runs the callbacks for completed submissions. If the submission
+        // failed or a lost device never completed the mapping, discard this
+        // staging buffer so a retry can allocate a fresh one.
+        let mapped = polled
+            .map_err(|e| ReadbackError::Map(e.to_string()))
+            .and_then(|_| {
+                rx.recv_timeout(std::time::Duration::from_secs(1))
+                    .map_err(|e| ReadbackError::Map(e.to_string()))
+            })
+            .and_then(|result| result.map_err(|e| ReadbackError::Map(e.to_string())));
+        if let Err(error) = mapped {
+            self.buffer = None;
+            return Err(error);
+        }
         let data = slice
             .get_mapped_range()
             .map_err(|e| ReadbackError::Map(format!("{e:?}")))?;
@@ -776,7 +787,12 @@ mod tests {
         });
         assert!(ring.reserve(&gpu.device, &texture, 1024).unwrap().is_none());
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        let mut notified = [ready_rx.try_recv().unwrap(), ready_rx.try_recv().unwrap()];
+        let mut notified = [
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap(),
+            ready_rx.try_recv().unwrap(),
+        ];
         notified.sort();
         assert_eq!(notified, [0, 1]);
         let unpack = |data: &[u8], row: usize, stride: usize, height: usize| {

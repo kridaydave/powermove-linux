@@ -31,7 +31,9 @@
 //! Opening metadata is lazy; the spool disappears with the last reader.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -121,6 +123,8 @@ fn locate() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("POWERMOVE_CHROMIUM_FFMPEG") {
         return Some(PathBuf::from(p));
     }
+    #[cfg(target_os = "macos")]
+    {
     unsafe extern "C" {
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_name(index: u32) -> *const c_char;
@@ -137,6 +141,7 @@ fn locate() -> Option<PathBuf> {
                 return Some(PathBuf::from(path.into_owned()));
             }
         }
+    }
     }
     None
 }

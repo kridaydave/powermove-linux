@@ -191,6 +191,10 @@ fn cv(a: &[f64], b: &[f64]) -> f64 {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires a canvas witness from the legacy app"
+)]
 fn shapes_and_paths_meet_the_reference() {
     let capture = support::newest_capture("canvas-").expect("today's canvas-* witness is required");
     let r = Renderer::headless().unwrap();

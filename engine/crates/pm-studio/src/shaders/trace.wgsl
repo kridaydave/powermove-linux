@@ -518,15 +518,16 @@ fn medium_direct(p:vec3f,rd:vec3f,g:f32)->vec3f {
   }
   return e;
 }
-fn medium_direct_live(p:vec3f,rd:vec3f,g:f32)->vec3f {
-  // Legacy hemisphere ambient approximates the local diffuse radiation
-  // field, including unresolved multiple scattering. Attenuating that field
-  // a second time turns a conservative white volume black in Live. Actual
-  // HDRI/sky illumination and practical lights retain their external paths.
+fn medium_direct_live(p:vec3f,rd:vec3f,g:f32,albedo:vec3f)->vec3f {
+  // Both the hemisphere and mapped environment describe illumination at
+  // the atmosphere's boundary. For a uniform legacy hemisphere, preserve
+  // the conservative scattering limit with absorption-only attenuation as
+  // a diffusion approximation. The mapped dome keeps directional extinction.
   let up=vec3f(0.,1.,0.);
-  var e=(environment(rd)+environment(up))*0.5;
-  if(map_count()>0u){e=(environment(rd)*medium_transmittance(p,rd,BIG)
-    +environment(up)*medium_transmittance(p,up,BIG))*0.5;}
+  let absorption=select(1.-albedo,vec3f(1.),map_count()>0u);
+  let tr_forward=exp(-live_optical_depth(p,rd,BIG)*absorption);
+  let tr_up=exp(-live_optical_depth(p,up,BIG)*absorption);
+  var e=(environment(rd)*tr_forward+environment(up)*tr_up)*0.5;
   if(P.counts.x>0u){let li=choose_light(p);let l=sample_light(light_at(li),p);
     if(l.pdf>0.){e+=l.radiance*transmittance(p,l.dir,l.dist)*phase_hg(dot(rd,l.dir),g)/(l.pdf*light_selection_pdf(li,p));}}
   return e;
@@ -1669,7 +1670,7 @@ fn path(px: vec2f)->Sample {
             let start=begin+f32(step)*dt;
             let point=ro+rd*(start+rnd()*dt);let med=medium_at(point);
             let tr=exp(-live_optical_depth(ro+rd*start,rd,dt));
-            s.radiance+=limit_indirect(tp*med.albedo*(1.-tr)*medium_direct_live(point,rd,med.g),b);tp*=tr;
+            s.radiance+=limit_indirect(tp*med.albedo*(1.-tr)*medium_direct_live(point,rd,med.g,med.albedo),b);tp*=tr;
           }
         }else{tp*=exp(-live_optical_depth(ro,rd,end));}
       }else{

@@ -83,6 +83,13 @@ fn cases() -> Vec<Case> {
         .as_array()
         .unwrap()
         .iter()
+        // Decoding the auxiliary HEVC alpha layer requires VideoToolbox.
+        .filter(|c| {
+            cfg!(target_os = "macos")
+                || !c["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("hevc-alpha-"))
+        })
         .map(|c| Case {
             id: c["id"].as_str().unwrap().into(),
             path: fixtures().join(c["media"].as_str().unwrap()),

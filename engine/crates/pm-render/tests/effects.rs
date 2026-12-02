@@ -659,11 +659,17 @@ void main() {
     float weights = 0.0;
     if (tile) {
       vec2 axis = u_pass == 1 ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+      // Compare the tap with the edge in pixels. On Vulkan the normalized
+      // value of a tap exactly at the edge can round past 1.0 when cropped.
+      vec2 size = round(1.0 / u_texel);
+      vec2 center = 2.0 * floor(v_st * size) + 1.0;
       for (int i = -16; i <= 16; i++) {
         float t = float(i) / 16.0;
         float w = exp(-4.5 * t * t);
-        vec2 uv = logicalUV + axis * (u_radius * t) * u_texel;
-        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+        vec2 delta = axis * (u_radius * t);
+        vec2 tap = center + delta;
+        vec2 uv = logicalUV + delta * u_texel;
+        if (all(greaterThanEqual(tap, vec2(0.0))) && all(lessThanEqual(tap, size))) {
           sum += texture(u_tex, clamp(uv * 0.5, halfTexel, vec2(0.5) - halfTexel)) * w;
         }
         weights += w;
@@ -1958,9 +1964,18 @@ fn corner_pin_extension_identity_translation_and_deterministic_snaps() {
         make(json!({"amount":ch(json!(100)),"every":ch(json!(12)),"sharpness":ch(json!(100))}));
     let a = render(&mut r, &doc, &res, 0., &request()).unwrap();
     let held = render(&mut r, &doc, &res, 11. / 30., &request()).unwrap();
-    let b = render(&mut r, &doc, &res, 12. / 30., &request()).unwrap();
     assert_eq!(a, held);
-    assert!(max_diff(&a, &b) > 0.1);
+    let snapped: Vec<_> = [12., 24., 36.]
+        .into_iter()
+        .map(|frame| render(&mut r, &doc, &res, frame / 30., &request()).unwrap())
+        .collect();
+    assert!(snapped.iter().any(|pixels| max_diff(&a, pixels) > 0.1));
+    for (&frame, first) in [12., 24., 36.].iter().zip(&snapped) {
+        assert_eq!(
+            *first,
+            render(&mut r, &doc, &res, frame / 30., &request()).unwrap()
+        );
+    }
     assert_eq!(a, render(&mut r, &doc, &res, 0., &request()).unwrap());
 }
 

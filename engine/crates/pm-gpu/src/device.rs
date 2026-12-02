@@ -1,20 +1,26 @@
 //! The engine's wgpu device (plan section 8, "Device").
 //!
-//! One [`Gpu`] per engine process: a Metal device on the high-performance
+//! One [`Gpu`] per engine process: a device on the selected
 //! adapter with the features the render graph needs. `rgba32float`
 //! filtering and blending (32-bit precision) are requested when the adapter
 //! has them (S2: every reference machine reports both); without them
 //! 32-bit precision is unavailable and [`Gpu::supports_precision`] says so.
+
+use std::sync::{Arc, OnceLock};
 
 use pm_protocol::color::Precision;
 use pm_protocol::interop::AdapterIdentity;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
-    #[error("no Metal adapter: {0}")]
+    #[error("no compatible GPU adapter: {0}")]
     Adapter(String),
     #[error("device request failed: {0}")]
     Device(String),
+    #[error("GPU device lost: {0}")]
+    Lost(String),
+    #[error("GPU poll failed: {0}")]
+    Poll(#[from] wgpu::PollError),
     #[error("the adapter lacks {0}")]
     Missing(&'static str),
 }
@@ -27,6 +33,7 @@ pub struct Gpu {
     /// The Metal `registryID`, used to match Chromium's GPU process.
     pub registry_id: Option<u64>,
     pub limits: wgpu::Limits,
+    health: DeviceHealth,
 }
 
 /// Features the render graph needs on every device.
@@ -40,24 +47,94 @@ pub fn required_features() -> wgpu::Features {
 /// math mode for color-critical programs, `crate::msl`), and pass
 /// timestamps (the job engine's GPU time per submission, contract 13).
 pub fn optional_features() -> wgpu::Features {
+    let passthrough = if cfg!(target_os = "macos") {
+        wgpu::Features::PASSTHROUGH_SHADERS
+    } else {
+        wgpu::Features::empty()
+    };
     wgpu::Features::FLOAT32_FILTERABLE
         | wgpu::Features::FLOAT32_BLENDABLE
-        | wgpu::Features::PASSTHROUGH_SHADERS
+        | passthrough
         | wgpu::Features::TIMESTAMP_QUERY
 }
 
-impl Gpu {
-    /// A device on the high-performance Metal adapter.
-    pub fn new(label: &str) -> Result<Gpu, DeviceError> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+/// Request the offscreen adapter used by the native engine.
+///
+/// On Linux, `PM_GPU_ADAPTER=nvidia` or `amd` selects by Vulkan vendor ID.
+/// Any other nonempty value is a case-insensitive adapter-name substring,
+/// such as `radeon 860m`. An unmatched override returns the available names.
+/// With the variable unset, wgpu selects a high-performance adapter.
+pub fn request_adapter() -> Result<wgpu::Adapter, DeviceError> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    #[cfg(target_os = "macos")]
+    {
         desc.backends = wgpu::Backends::METAL;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| DeviceError::Adapter(e.to_string()))?;
-        Self::from_adapter(&adapter, label)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desc.backends = wgpu::Backends::VULKAN;
+    }
+    desc.flags = desc.flags.with_env();
+    let instance = wgpu::Instance::new(desc);
+
+    #[cfg(target_os = "linux")]
+    if let Ok(selection) = std::env::var("PM_GPU_ADAPTER") {
+        let selection = selection.trim().to_ascii_lowercase();
+        if !selection.is_empty() {
+            let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+            let names: Vec<_> = adapters.iter().map(|a| a.get_info().name).collect();
+            return adapters
+                .into_iter()
+                .find(|adapter| {
+                    let info = adapter.get_info();
+                    match selection.as_str() {
+                        "nvidia" => info.vendor == 0x10de,
+                        "amd" => info.vendor == 0x1002,
+                        _ => info.name.to_ascii_lowercase().contains(&selection),
+                    }
+                })
+                .ok_or_else(|| {
+                    DeviceError::Adapter(format!(
+                        "PM_GPU_ADAPTER={selection:?} matched no Vulkan device. Available: {}",
+                        names.join(", ")
+                    ))
+                });
+        }
+    }
+
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|e| DeviceError::Adapter(e.to_string()))
+}
+
+/// Loss state shared by the owning device and engine paths using it.
+#[derive(Clone)]
+pub struct DeviceHealth(Arc<OnceLock<String>>);
+
+impl DeviceHealth {
+    pub fn track(device: &wgpu::Device) -> Self {
+        let state = Arc::new(OnceLock::new());
+        let loss = state.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = loss.set(format!("{reason:?}: {message}"));
+        });
+        Self(state)
+    }
+
+    pub fn check(&self) -> Result<(), DeviceError> {
+        match self.0.get() {
+            Some(message) => Err(DeviceError::Lost(message.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Gpu {
+    /// A device on the selected adapter.
+    pub fn new(label: &str) -> Result<Gpu, DeviceError> {
+        Self::from_adapter(&request_adapter()?, label)
     }
 
     /// A device on a given adapter.
@@ -99,12 +176,14 @@ impl Gpu {
         }))
         .map_err(|e| DeviceError::Device(e.to_string()))?;
         let registry_id = metal_registry_id(&device);
+        let health = DeviceHealth::track(&device);
         Ok(Gpu {
             device,
             queue,
             info: adapter.get_info(),
             registry_id,
             limits,
+            health,
         })
     }
 
@@ -122,18 +201,36 @@ impl Gpu {
 
     /// The adapter identity of contract 3.
     pub fn adapter_identity(&self) -> AdapterIdentity {
-        match self.registry_id {
-            Some(id) => AdapterIdentity::Metal {
+        if let Some(id) = self.registry_id {
+            return AdapterIdentity::Metal {
                 registry_id: id.to_string(),
                 name: self.info.name.clone(),
+            };
+        }
+        match self.info.backend {
+            wgpu::Backend::Vulkan => AdapterIdentity::Vulkan {
+                // wgpu's portable AdapterInfo does not expose the Vulkan UUID;
+                // vendor/device are stable for one installed adapter and keep
+                // engine/client matching deterministic on Linux.
+                uuid: format!("{:04x}:{:04x}", self.info.vendor, self.info.device),
+                name: self.info.name.clone(),
             },
-            None => AdapterIdentity::Software,
+            _ if self.info.device_type == wgpu::DeviceType::Cpu => AdapterIdentity::Software,
+            _ => AdapterIdentity::Software,
         }
     }
 
+    pub fn health(&self) -> DeviceHealth {
+        self.health.clone()
+    }
+
     /// Waits until every submitted command buffer has completed.
-    pub fn wait_idle(&self) {
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    pub fn wait_idle(&self) -> Result<(), DeviceError> {
+        self.health.check()?;
+        let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.health.check()?;
+        polled?;
+        Ok(())
     }
 }
 
@@ -273,4 +370,12 @@ mod tests {
         let resource = metal_texture_allocation(&texture).unwrap();
         assert!(resource.allocated_bytes >= 17 * 19 * 4);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn waiting_on_a_destroyed_device_reports_loss() {
+    let gpu = Gpu::new("device loss test").unwrap();
+    gpu.device.destroy();
+    assert!(matches!(gpu.wait_idle(), Err(DeviceError::Lost(_))));
 }

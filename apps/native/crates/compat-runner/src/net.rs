@@ -7,15 +7,17 @@
 //! checked at the request and at every redirect; a name that changes its answer
 //! between that check and NSURLSession's own lookup is not caught.
 use pm_runtime_v8::{Cancellation, Error, FetchRequest, FetchResponse, HostRequest, Result};
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+#[cfg(any(target_os = "macos", test))]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+#[cfg(target_os = "macos")]
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
+#[cfg(any(target_os = "macos", test))]
 use url::{Host, Url};
 
+#[cfg(target_os = "macos")]
 const MAX_REDIRECTS: usize = 8;
 
 /// Who a request is for.
@@ -34,8 +36,10 @@ pub enum Reach {
     Origin(&'static str),
 }
 /// Media downloads follow at most this many redirects.
+#[cfg(target_os = "macos")]
 const MEDIA_REDIRECTS: usize = 5;
 
+#[cfg(any(target_os = "macos", test))]
 fn local_v4(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     ip.is_private()
@@ -48,6 +52,7 @@ fn local_v4(ip: Ipv4Addr) -> bool {
         || (a == 100 && (64..128).contains(&b))
         || (a == 198 && (b == 18 || b == 19))
 }
+#[cfg(any(target_os = "macos", test))]
 fn local_v6(ip: Ipv6Addr) -> bool {
     let first = ip.segments()[0];
     ip.is_loopback()
@@ -58,6 +63,7 @@ fn local_v6(ip: Ipv6Addr) -> bool {
         || first & 0xffc0 == 0xfec0
         || ip.to_ipv4_mapped().is_some_and(local_v4)
 }
+#[cfg(any(target_os = "macos", test))]
 fn local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => local_v4(ip),
@@ -65,6 +71,7 @@ fn local(ip: IpAddr) -> bool {
     }
 }
 /// Worker-only: a hostname is looked up here.
+#[cfg(any(target_os = "macos", test))]
 fn admit(url: &str, reach: Reach) -> Result<()> {
     if reach == Reach::Open {
         return Ok(());
@@ -105,6 +112,7 @@ fn admit(url: &str, reach: Reach) -> Result<()> {
 }
 
 /// Credentials set for one origin never follow a redirect to another.
+#[cfg(target_os = "macos")]
 fn same_origin(a: &str, b: &str) -> bool {
     match (Url::parse(a), Url::parse(b)) {
         (Ok(a), Ok(b)) => a.origin() == b.origin(),
@@ -112,6 +120,7 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
 type Slot = Arc<Mutex<Option<Result<FetchResponse>>>>;
 
 #[cfg(target_os = "macos")]
@@ -379,11 +388,13 @@ mod system {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct Http {
     result: Slot,
     task: Arc<Mutex<Option<system::Task>>>,
     cancelled: Arc<AtomicBool>,
 }
+#[cfg(target_os = "macos")]
 impl HostRequest for Http {
     fn poll(&mut self) -> Option<Result<FetchResponse>> {
         self.result.lock().unwrap().take()
@@ -416,6 +427,7 @@ pub fn stream(
 ) -> Result<Box<dyn HostRequest>> {
     begin(request, reach, Some(chunks))
 }
+#[cfg(target_os = "macos")]
 fn begin(
     request: FetchRequest,
     reach: Reach,
@@ -447,6 +459,17 @@ fn begin(
         }
     });
     Ok(Box::new(http))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn begin(
+    _: FetchRequest,
+    _: Reach,
+    _: Option<std::sync::mpsc::Sender<Streamed>>,
+) -> Result<Box<dyn HostRequest>> {
+    Err(Error::Host(
+        "Extension HTTP requests are unsupported on Linux".into(),
+    ))
 }
 
 /// Worker-only: the whole response, or the first failure.

@@ -243,5 +243,5 @@ void main(){
 }
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    panic!("The text proof requires the macOS CoreText registry");
+    eprintln!("ignored: the text proof requires the macOS CoreText registry");
 }

@@ -129,8 +129,12 @@ fn an_effect_saved_before_the_fix_clips_as_it_did() {
         ("levelsIndividual", json!({}), [1.0, 0.5, 0.0]),
     ] {
         let version = pm_fx_defs::catalog::main_catalog().current(id).unwrap();
-        let before =
-            pm_fx_defs::catalog::effect_version(version.metadata.get("version")).unwrap() - 1;
+        // Grain v2 already removed the clamp; v3 replaced the algorithm.
+        let before = if id == "grain" {
+            1
+        } else {
+            pm_fx_defs::catalog::effect_version(version.metadata.get("version")).unwrap() - 1
+        };
         let out = pixel(&mut renderer, &graded(id, Some(before), neutral, WIDE));
         for c in 0..3 {
             assert!(

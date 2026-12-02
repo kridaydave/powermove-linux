@@ -1105,13 +1105,18 @@ pub fn validate_scene(scene: &Map) -> Check {
     }
     if let Some(v) = scene.get("camera") {
         let c = object(v, "scene.camera")?;
-        keys(c, "scene.camera", &["projection", "p"])?;
+        keys(c, "scene.camera", &["projection", "autoOrient", "p"])?;
         if let Some(v) = c.get("projection") {
             enumeration(
                 v,
                 "scene.camera.projection",
                 &["perspective", "orthographic"],
             )?;
+        }
+        if let Some(v) = c.get("autoOrient") {
+            let path = "scene.camera.autoOrient";
+            enumeration(v, path, &["target", "off"])
+                .map_err(|_| bad(path, "expected \"target\" or \"off\""))?;
         }
         if let Some(v) = c.get("p") {
             let p = object(v, "scene.camera.p")?;
@@ -1165,6 +1170,29 @@ mod tests {
             _ => panic!("object"),
         }
     }
+
+    #[test]
+    fn accepts_camera_auto_orient_modes_and_omission() {
+        for scene in [
+            r#"{"camera":{"autoOrient":"target"}}"#,
+            r#"{"camera":{"autoOrient":"off"}}"#,
+            r#"{"camera":{}}"#,
+        ] {
+            validate_scene(&parse(scene)).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_camera_auto_orient_modes() {
+        for value in [r#""free""#, r#""Target""#, r#""""#, "true", "null", "0"] {
+            let scene = parse(&format!(r#"{{"camera":{{"autoOrient":{value}}}}}"#));
+            assert_eq!(
+                validate_scene(&scene).unwrap_err(),
+                "scene.camera.autoOrient: expected \"target\" or \"off\""
+            );
+        }
+    }
+
     #[test]
     fn rejects_foreign_scene_schema_and_mesh_refinements() {
         for (scene, needle) in [

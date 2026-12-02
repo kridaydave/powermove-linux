@@ -156,9 +156,9 @@ fn shader_cache_ignores_unused_time_and_preserves_animated_output() {
     let mut r = renderer();
     let (w, h) = (97, 51);
     let static_source =
-        "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.125, 0.5, p.y / 128.0, 1.0); }";
+        "void main() { fragColor = vec4(0.125, 0.5, gl_FragCoord.y / 128.0, 1.0); }";
     let moving_source =
-        "void mainImage(out vec4 c, in vec2 p) { c = vec4(iTime / 2.0, p.y / 128.0, 0.5, 1.0); }";
+        "void main() { fragColor = vec4(iTime / 2.0, gl_FragCoord.y / 128.0, 0.5, 1.0); }";
     let doc = document(
         w,
         h,

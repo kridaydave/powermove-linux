@@ -67,6 +67,7 @@ fn the_kit_has_one_segmented_control() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "checks the AppKit NSSegmentedControl implementation")]
 fn every_native_segmented_control_is_the_glass_one() {
     let mut sources = vec![];
     files(&root().join("crates/app/src"), &[".rs"], &mut sources);

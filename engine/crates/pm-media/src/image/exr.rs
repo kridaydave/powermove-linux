@@ -48,6 +48,23 @@ fn slot(name: &str, gray: bool) -> Option<&'static [usize]> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn v2x(v: exr_attr_v2i_t) -> i32 {
+    unsafe { v.__bindgen_anon_1.__bindgen_anon_1.x }
+}
+#[cfg(target_os = "linux")]
+fn v2y(v: exr_attr_v2i_t) -> i32 {
+    unsafe { v.__bindgen_anon_1.__bindgen_anon_1.y }
+}
+#[cfg(not(target_os = "linux"))]
+fn v2x(v: exr_attr_v2i_t) -> i32 {
+    v.x
+}
+#[cfg(not(target_os = "linux"))]
+fn v2y(v: exr_attr_v2i_t) -> i32 {
+    v.y
+}
+
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     let cpath = CString::new(
         path.to_str()
@@ -82,7 +99,7 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
         unsafe { exr_get_display_window(c, part, &mut disp) },
         "display window",
     )?;
-    let (dx0, dy0, dx1, dy1) = (dw.min.x, dw.min.y, dw.max.x, dw.max.y);
+    let (dx0, dy0, dx1, dy1) = (v2x(dw.min), v2y(dw.min), v2x(dw.max), v2y(dw.max));
     let w = (dx1 as i64 - dx0 as i64 + 1).max(0) as usize;
     let h = (dy1 as i64 - dy0 as i64 + 1).max(0) as usize;
     let mut chl: *const exr_attr_chlist_t = std::ptr::null();
@@ -196,17 +213,17 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
             y = ci.start_y + ci.height.max(1);
         }
     } else {
-        let (mut tx, mut ty): (i32, i32) = (0, 0);
-        check(
-            unsafe { exr_get_tile_counts(c, part, 0, 0, &mut tx, &mut ty) },
-            "tile counts",
-        )?;
         let (mut tw, mut th) = (0u32, 0u32);
         let (mut lm, mut rm) = (0, 0);
         check(
             unsafe { exr_get_tile_descriptor(c, part, &mut tw, &mut th, &mut lm, &mut rm) },
             "tile descriptor",
         )?;
+        if tw == 0 || th == 0 {
+            return Err(MediaError::invalid("OpenEXR tile size"));
+        }
+        let tx = w.div_ceil(tw as usize) as i32;
+        let ty = h.div_ceil(th as usize) as i32;
         for j in 0..ty {
             for i in 0..tx {
                 let mut ci = exr_chunk_info_t::default();
@@ -223,9 +240,9 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
         }
     }
     // Place the data window in the display window.
-    let (vx0, vy0) = (disp.min.x, disp.min.y);
-    let vw = (disp.max.x as i64 - vx0 as i64 + 1).max(0) as usize;
-    let vh = (disp.max.y as i64 - vy0 as i64 + 1).max(0) as usize;
+    let (vx0, vy0) = (v2x(disp.min), v2y(disp.min));
+    let vw = (v2x(disp.max) as i64 - vx0 as i64 + 1).max(0) as usize;
+    let vh = (v2y(disp.max) as i64 - vy0 as i64 + 1).max(0) as usize;
     let (out, ow, oh) = if (vx0, vy0, vw, vh) == (dx0, dy0, w, h) {
         (buf, w, h)
     } else {

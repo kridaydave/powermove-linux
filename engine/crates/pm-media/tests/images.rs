@@ -51,6 +51,12 @@ fn e2e_still_fixtures() {
         r[0] >= 250 && r[1] <= 3 && r[2] <= 3 && r[3] == 255,
         "{r:?}"
     );
+    #[cfg(target_os = "linux")]
+    {
+        let preview = image::imageio::read_preview(&f.join("still-red.png"), &pool, 32).unwrap();
+        assert_eq!((preview.frame.format.width, preview.frame.format.height), (32, 18));
+        assert_eq!(px8(&preview.frame, 1, 1), r);
+    }
     let a = image::read(&f.join("still-alpha.png"), &pool).unwrap();
     assert_eq!(a.color.alpha, AlphaMode::Straight);
     let w = a.frame.format.width;
@@ -61,6 +67,7 @@ fn e2e_still_fixtures() {
     for (name, backend) in [
         ("still.tiff", ImageBackend::ImageCrate),
         ("still.webp", ImageBackend::ImageCrate),
+        #[cfg(target_os = "macos")]
         ("still.heic", ImageBackend::ImageIo),
         ("still.avif", ImageBackend::Dav1d),
     ] {
@@ -349,6 +356,7 @@ fn exif_orientation_is_applied() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HEIC decoding")]
 fn heic_profiles_are_classified() {
     let pool = FramePool::new(0);
     let s = image::read(&fixtures_dir().join("still.heic"), &pool).unwrap();
@@ -397,9 +405,15 @@ fn write_tiled_exr(
             0
         );
         // Display window 4 pixels larger on every side.
+        #[cfg(target_os = "linux")]
+        let point = |x, y| exr_attr_v2i_t {
+            __bindgen_anon_1: exr_attr_v2i_t__bindgen_ty_1 { arr: [x, y] },
+        };
+        #[cfg(not(target_os = "linux"))]
+        let point = |x, y| exr_attr_v2i_t { x, y };
         let disp = exr_attr_box2i_t {
-            min: exr_attr_v2i_t { x: -4, y: -4 },
-            max: exr_attr_v2i_t { x: w + 3, y: h + 3 },
+            min: point(-4, -4),
+            max: point(w + 3, h + 3),
         };
         assert_eq!(exr_set_display_window(ctx, part, &disp), 0);
         assert_eq!(
@@ -456,12 +470,12 @@ fn write_tiled_exr(
 }
 
 #[test]
-fn openexr_tiled_zip_and_dwaa() {
+fn openexr_tiled_zip() {
     let dir = tempfile::Builder::new()
         .prefix("pm-media-images-")
         .tempdir()
         .unwrap();
-    use pm_media::sys::openexr::{EXR_COMPRESSION_DWAA, EXR_COMPRESSION_ZIP};
+    use pm_media::sys::openexr::EXR_COMPRESSION_ZIP;
     let pool = FramePool::new(0);
     let (w, h) = (40, 24);
     let px: Vec<f32> = (0..w * h * 4)
@@ -500,7 +514,25 @@ fn openexr_tiled_zip_and_dwaa() {
         0.0,
         "outside the data window is transparent black"
     );
-    // DWAA (lossy, half): decodes through OpenEXRCore and stays close.
+}
+
+#[test]
+fn openexr_tiled_dwaa() {
+    use pm_media::sys::openexr::{EXR_COMPRESSION_DWAA, exr_get_library_version};
+    let (mut major, mut minor, mut patch) = (0, 0, 0);
+    let mut suffix = std::ptr::null();
+    // SAFETY: Every version out-parameter points to initialized storage.
+    unsafe { exr_get_library_version(&mut major, &mut minor, &mut patch, &mut suffix) };
+    if (major, minor, patch) < (3, 1, 13) {
+        eprintln!("OpenEXRCore {major}.{minor}.{patch} lacks working DWAA encoding");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let pool = FramePool::new(0);
+    let (w, h) = (40, 24);
+    let px: Vec<f32> = (0..w * h * 4)
+        .map(|i| ((i * 37) % 1000) as f32 / 250.0 - 0.5)
+        .collect();
     let dwaa = tmp(&dir, "tiled-dwaa.exr");
     write_tiled_exr(&dwaa, w as i32, h as i32, true, EXR_COMPRESSION_DWAA, &px);
     let d = image::read(&dwaa, &pool).unwrap();
@@ -589,6 +621,7 @@ fn psd16(v: u8, x: usize, y: usize) -> u16 {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO TGA and PSD decoding")]
 fn tga_and_psd_are_recognized_and_read_exactly() {
     let dir = tempfile::Builder::new()
         .prefix("pm-media-images-")
@@ -678,6 +711,7 @@ fn px16(f: &DecodedFrame, x: usize) -> [u16; 4] {
 /// with their BT.2100 transfer: the PQ or HLG codes as stored, at 16 bits,
 /// with their H.273 description, not flattened to SDR light.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HEIC decoding")]
 fn hdr_heic_stills_are_read_with_their_transfer() {
     let pool = FramePool::new(0);
     let dir = fixtures_dir().join("hdr-stills");
@@ -715,6 +749,7 @@ fn hdr_heic_stills_are_read_with_their_transfer() {
 /// content peak the headroom. Read for their SDR base only, they are the
 /// base image their own decoder gives.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HDR gain-map composition")]
 fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
     let pool = FramePool::new(0);
     let dir = fixtures_dir().join("hdr-stills");

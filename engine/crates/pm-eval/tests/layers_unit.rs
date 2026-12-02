@@ -650,3 +650,39 @@ fn scene_camera_aims_through_the_parent_space() {
     assert_eq!(lights.len(), 1, "no light layer: the studio sun");
     assert_eq!(scope.clip_time(&comp.layers()[0], -1.0), 0.0);
 }
+
+#[test]
+fn studio_camera_queries_follow_the_render_pose_in_both_orientation_modes() {
+    for (mode, backward) in [("target", [-0.6, 0.0, 0.8]), ("off", [0.0, 0.0, 1.0])] {
+        let camera = serde_json::json!({
+            "id": "cam",
+            "type": "extension",
+            "from": 0,
+            "dur": 10,
+            "on": true,
+            "threeD": true,
+            "p": { "position.z": { "v": 8.0 } },
+            "d": {
+                "definition": "powermove.3d.camera",
+                "data": { "camera": { "autoOrient": mode, "p": { "targetX": { "v": 6.0 } } } }
+            }
+        });
+        let d = doc(&project(&[camera.to_string()]));
+        let comp = Comp::resolve(&d, "C").unwrap();
+        let mut ev = Evaluator::new();
+        let mut scope = Scope::open(&mut ev, &comp);
+        let mut host = ObjectHost::default();
+        let camera = scope.composition_camera3d(0.0, &mut host).unwrap();
+        let pose = scope.scene_camera(0.0).unwrap();
+        for (actual, expected) in camera
+            .world
+            .iter()
+            .zip(pm_eval::scene3d::camera_matrix(&pose))
+        {
+            assert!((actual - expected).abs() < 1e-12, "{mode}: {camera:?}");
+        }
+        for (actual, expected) in camera.world[8..11].iter().zip(backward) {
+            assert!((actual - expected).abs() < 1e-12, "{mode}: {camera:?}");
+        }
+    }
+}

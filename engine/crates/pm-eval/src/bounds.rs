@@ -733,7 +733,7 @@ impl<'d> Scope<'_, 'd> {
             None => {}
         }
         if is_type(layer, "group") {
-            return self.group_bounds_with_measure(layer, time, measure, host);
+            return self.group_bounds_with_measure(layer, time, measure, host, true);
         }
         if is_type(layer, "extension") && self.backgroundless_scene(layer, time, host)? {
             return self.scene_bounds3d(layer, time, host);
@@ -852,7 +852,24 @@ impl<'d> Scope<'_, 'd> {
         measure: &mut dyn TextMeasure,
         host: &mut dyn LayerHost,
     ) -> JsResult<Option<Bounds>> {
-        self.group_bounds_with_measure(group, time, &mut Some(measure), host)
+        self.group_bounds_with_measure(group, time, &mut Some(measure), host, true)
+    }
+
+    /// Bounds used by the affine edit tools. Ordinary groups retain the 2D
+    /// editor union used by the legacy placement and alignment commands.
+    /// Model groups still use their own 3D bounds.
+    pub fn editor_bounds(
+        &mut self,
+        layer: &'d Node,
+        time: f64,
+        measure: &mut dyn TextMeasure,
+        host: &mut dyn LayerHost,
+    ) -> JsResult<Option<Bounds>> {
+        if is_type(layer, "group") {
+            self.group_bounds_with_measure(layer, time, &mut Some(measure), host, false)
+        } else {
+            self.bounds(layer, time, measure, host)
+        }
     }
 
     fn group_bounds_with_measure(
@@ -861,13 +878,14 @@ impl<'d> Scope<'_, 'd> {
         time: f64,
         measure: &mut Option<&mut dyn TextMeasure>,
         host: &mut dyn LayerHost,
+        projective: bool,
     ) -> JsResult<Option<Bounds>> {
         if self.is_model_group(group)? {
             return self.model_group_bounds3d(group, time, host);
         }
         let gid = node::get(group, b"id").to_js();
         let mut children: Vec<&'d Node> = Vec::new();
-        let mut any_3d = self.is_3d_layer(group)?;
+        let mut any_3d = projective && self.is_3d_layer(group)?;
         for child in self.layers() {
             if is_type(child, "group") {
                 continue;
@@ -879,7 +897,7 @@ impl<'d> Scope<'_, 'd> {
             if !inside || !self.active(child, time)? {
                 continue;
             }
-            any_3d |= flag(child, "threeD");
+            any_3d |= projective && flag(child, "threeD");
             children.push(child);
         }
         if children.is_empty() {

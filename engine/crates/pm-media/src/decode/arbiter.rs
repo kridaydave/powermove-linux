@@ -5,7 +5,9 @@
 //! limits inside one process (tests, the CLI host); the engine host plugs in
 //! one backed by main.
 
-use crate::apple::cf::fcc;
+const fn fcc(s: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*s)
+}
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

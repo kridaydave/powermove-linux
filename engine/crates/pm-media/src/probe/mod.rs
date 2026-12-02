@@ -405,9 +405,29 @@ fn measure_unstated_audio_lengths(input: &Input, streams: &mut [StreamProbe]) {
     };
     for (index, end) in unstated.into_iter().zip(ends) {
         let stream = &mut streams[index];
+        let start = stream.start_pts.unwrap_or(0);
         stream.duration_pts = end
-            .map(|end| end - stream.start_pts.unwrap_or(0))
+            .map(|end| {
+                let ticks = end - start;
+                input.matroska_aac_length(index, ticks).unwrap_or(ticks)
+            })
             .filter(|&d| d > 0);
+        let Some(audio) = &stream.audio else { continue };
+        let Some(priming) = audio.priming.as_ref() else {
+            continue;
+        };
+        if input.format_name().starts_with("matroska")
+            && audio.sample_rate > 0
+            && stream.timebase[0] > 0
+        {
+            // Report the presented span, excluding the coded delay.
+            let delay = (priming.samples as f64 / audio.sample_rate as f64
+                * stream.timebase[1] as f64
+                / stream.timebase[0] as f64)
+                .round() as i64;
+            stream.start_pts = Some(start.saturating_add(delay));
+            stream.duration_pts = stream.duration_pts.map(|d| d.saturating_sub(delay).max(0));
+        }
     }
 }
 
@@ -512,7 +532,16 @@ fn audio_probe(path: &Path, input: &Input, i: usize, container: &str) -> AudioPr
                 &codec,
                 rate,
                 (*par).initial_padding as i64,
-            ),
+            )
+            .or_else(|| {
+                input
+                    .matroska_aac_priming(i)
+                    .map(|samples| timing::Priming {
+                        samples,
+                        padding: None,
+                        source: timing::PrimingSource::Codec,
+                    })
+            }),
             codec,
             sample_rate: rate,
             channels: (*par).ch_layout.nb_channels,
@@ -671,6 +700,7 @@ fn video_probe(path: &Path, input: &Input, v: usize) -> Result<(VideoProbe, Fram
 
 /// HEVC with alpha: VideoToolbox's `AlphaChannelMode` format extension
 /// (derived from the bitstream's alpha channel information SEI).
+#[cfg(target_os = "macos")]
 fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
     use crate::apple::cf::*;
     if info.codec != "hevc" {
@@ -689,6 +719,12 @@ fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
     } else {
         AlphaMode::Straight
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hevc_alpha_mode(info: &CodecInfo, _idx: &FrameIndex) -> Option<AlphaMode> {
+    let _ = info;
+    None
 }
 
 /// `clap`: cleanApertureWidthN/D, HeightN/D, horizOffN/D, vertOffN/D.
@@ -785,6 +821,7 @@ fn first_frame_fields(input: &Input, v: usize, idx: &FrameIndex, path: &Path) ->
 fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCost {
     let order = backends(info, idx);
     let backend = order[0];
+    #[cfg(target_os = "macos")]
     let hardware = backend == Backend::VideoToolbox && {
         let f = idx
             .config
@@ -798,6 +835,8 @@ fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCo
             });
         f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0
     };
+    #[cfg(not(target_os = "macos"))]
+    let hardware = false;
     let syncs: Vec<usize> = (0..idx.samples.len())
         .filter(|&k| idx.samples[k].key)
         .collect();

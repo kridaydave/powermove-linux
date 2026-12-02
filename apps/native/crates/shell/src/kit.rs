@@ -12,8 +12,9 @@
 use crate::{
     motion::{Motion, animate},
     symbol::{Weight, rasterize},
-    text::TextField,
 };
+#[cfg(target_os = "macos")]
+use crate::text::TextField;
 use gpui::{prelude::*, *};
 use pm_design::{
     Elevation, Text, Tokens,
@@ -378,6 +379,7 @@ impl Kit {
     }
     /// A search field: a soft fill with no edge, a magnifier, the native
     /// field, and a right-aligned shortcut hint.
+    #[cfg(target_os = "macos")]
     pub fn search(&self, field: Option<Entity<TextField>>, hint: Option<&str>) -> Div {
         let t = &self.t;
         let missing = field.is_none();
@@ -416,6 +418,7 @@ impl Kit {
             }))
     }
     /// A header's shared face for the search and pull-down AppKit controls.
+    #[cfg(target_os = "macos")]
     pub fn header_well(&self, control: Entity<crate::native_control::NativeControl>) -> Div {
         let t = &self.t;
         div()
@@ -619,7 +622,7 @@ impl Kit {
     /// glass by `popover_frame` and stays clear.)
     pub fn menu(&self) -> Div {
         let t = &self.t;
-        div()
+        let surface = div()
             .flex()
             .flex_col()
             .relative()
@@ -629,8 +632,10 @@ impl Kit {
             .elevated(t, Elevation::Menu)
             .text_role(t, Text::Body)
             .text_color(rgb(t.colors.text))
-            .occlude()
-            .child(crate::native_control::native_occlusion_backdrop())
+            .occlude();
+        #[cfg(target_os = "macos")]
+        let surface = surface.child(crate::native_control::native_occlusion_backdrop());
+        surface
     }
     /// A menu's one highlight, the first child of [`Kit::menu`]: `top` is the
     /// lit row's offset from the first row, `None` while nothing is lit (as

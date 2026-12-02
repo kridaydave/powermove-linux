@@ -88,6 +88,15 @@ pub(crate) fn tiff_short(path: &Path, tag: u16) -> Result<Option<u16>> {
 }
 
 pub fn read(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillImage> {
+    read_scaled(path, pool, format, None)
+}
+
+pub(super) fn read_scaled(
+    path: &Path,
+    pool: &FramePool,
+    format: ImageFormat,
+    max_edge: Option<u32>,
+) -> Result<StillImage> {
     let err = |e: image::ImageError| MediaError::Image(e.to_string());
     let reader = image::ImageReader::open(path)?.with_guessed_format()?;
     let mut decoder = reader.into_decoder().map_err(err)?;
@@ -104,8 +113,39 @@ pub fn read(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillI
     } else {
         decoder.orientation().map(exif_number).unwrap_or(1)
     };
-    let color_type = decoder.color_type();
     let img = DynamicImage::from_decoder(decoder).map_err(err)?;
+    let associated = format == ImageFormat::Tiff && tiff_short(path, 338)? == Some(1);
+    finish(
+        path,
+        img,
+        pool,
+        format,
+        max_edge,
+        profile,
+        orientation,
+        ImageBackend::ImageCrate,
+        associated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    path: &Path,
+    mut img: DynamicImage,
+    pool: &FramePool,
+    format: ImageFormat,
+    max_edge: Option<u32>,
+    profile: Option<Vec<u8>>,
+    orientation: u8,
+    backend: ImageBackend,
+    associated: bool,
+) -> Result<StillImage> {
+    let color_type = img.color();
+    if let Some(edge) = max_edge
+        && img.width().max(img.height()) > edge
+    {
+        img = img.resize(edge, edge, image::imageops::FilterType::Triangle);
+    }
     let (w, h) = (img.width() as usize, img.height() as usize);
     let label = format!("{format:?} {color_type:?}").to_lowercase();
     let (frame, bits, float) = match &img {
@@ -148,10 +188,7 @@ pub fn read(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillI
         } else {
             Transfer::DisplayE
         },
-        if format == ImageFormat::Tiff
-            && color_type.has_alpha()
-            && tiff_short(path, 338)? == Some(1)
-        {
+        if color_type.has_alpha() && associated {
             AlphaMode::Premultiplied
         } else if color_type.has_alpha() {
             AlphaMode::Straight
@@ -170,13 +207,143 @@ pub fn read(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillI
     Ok(StillImage {
         frame,
         format,
-        backend: ImageBackend::ImageCrate,
+        backend,
         bit_depth: bits,
         float,
         color,
         orientation,
         oriented: true,
     })
+}
+
+/// TIFF models the generic image adapter cannot expose at native precision.
+#[cfg(target_os = "linux")]
+pub(super) fn read_linux_tiff(
+    path: &Path,
+    pool: &FramePool,
+    max_edge: Option<u32>,
+) -> Result<StillImage> {
+    let photo = tiff_photometric(path)?;
+    let (img, backend) = if photo == Some(3) {
+        use crate::ff::{Input, PacketReader, decoder::FfDecoder};
+
+        let palette =
+            tiff_palette(path)?.ok_or_else(|| MediaError::invalid("TIFF without a color table"))?;
+        let input = Input::open(path)?;
+        let stream = input
+            .best_video()
+            .ok_or_else(|| MediaError::invalid("no TIFF stream"))?;
+        let index = crate::index::build(path, &input, stream)?;
+        let mut decoder = FfDecoder::new(&input, stream, None, pool.clone(), 1)?;
+        let packets =
+            PacketReader::new(path, stream)?.read(&index, &index.decode_plan_for_frame(0))?;
+        (
+            decoder.tiff_palette(&packets, &palette)?,
+            ImageBackend::Ffmpeg,
+        )
+    } else {
+        (read_extended_tiff(path, photo)?, ImageBackend::ImageCrate)
+    };
+    let orientation = tiff_short(path, 274)?
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or(1) as u8;
+    let associated = tiff_short(path, 338)? == Some(1);
+    finish(
+        path,
+        img,
+        pool,
+        ImageFormat::Tiff,
+        max_edge,
+        tiff_icc(path)?,
+        orientation,
+        backend,
+        associated,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_extended_tiff(path: &Path, photo: Option<u16>) -> Result<DynamicImage> {
+    use tiff::decoder::{Decoder, DecodingResult};
+    let err = |e: tiff::TiffError| MediaError::Image(e.to_string());
+    let mut decoder =
+        Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?)).map_err(err)?;
+    let (w, h) = decoder.dimensions().map_err(err)?;
+    let (channels, gray) = match decoder.colortype().map_err(err)? {
+        tiff::ColorType::RGB(_) => (3, false),
+        tiff::ColorType::RGBA(_) => (4, false),
+        tiff::ColorType::Gray(_) => (1, true),
+        tiff::ColorType::Multiband { num_samples: 2, .. } if matches!(photo, Some(0 | 1)) => {
+            (2, true)
+        }
+        _ => return Err(MediaError::unsupported("TIFF color model")),
+    };
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| MediaError::invalid("TIFF dimensions overflow"))?;
+    let count = pixels
+        .checked_mul(channels)
+        .ok_or_else(|| MediaError::invalid("TIFF sample count overflow"))?;
+    let mut samples = DecodingResult::U8(Vec::new());
+    let layout = decoder.read_image_to_buffer(&mut samples).map_err(err)?;
+    if !matches!(layout.planes, 1) && layout.planes != channels {
+        return Err(MediaError::unsupported("TIFF sample layout"));
+    }
+    let into_rgba = |len| {
+        if len != count {
+            return Err(MediaError::decode("incomplete TIFF planes"));
+        }
+        Ok((0..pixels).map(|i| {
+            let index = |ch| {
+                if layout.planes == 1 {
+                    i * channels + ch
+                } else {
+                    ch * pixels + i
+                }
+            };
+            [
+                Some(index(0)),
+                Some(index(if gray { 0 } else { 1 })),
+                Some(index(if gray { 0 } else { 2 })),
+                (channels == 2 || channels == 4).then(|| index(channels - 1)),
+            ]
+        }))
+    };
+    let invalid_size = || MediaError::invalid("TIFF dimensions do not match its samples");
+    match samples {
+        DecodingResult::F16(values) => {
+            let rgba = into_rgba(values.len())?
+                .flat_map(|indices| indices.map(|i| i.map_or(1.0, |i| values[i].to_f32())))
+                .collect();
+            image::ImageBuffer::from_raw(w, h, rgba)
+                .map(DynamicImage::ImageRgba32F)
+                .ok_or_else(invalid_size)
+        }
+        DecodingResult::F32(values) => {
+            let rgba = into_rgba(values.len())?
+                .flat_map(|indices| indices.map(|i| i.map_or(1.0, |i| values[i])))
+                .collect();
+            image::ImageBuffer::from_raw(w, h, rgba)
+                .map(DynamicImage::ImageRgba32F)
+                .ok_or_else(invalid_size)
+        }
+        DecodingResult::U16(values) => {
+            let rgba = into_rgba(values.len())?
+                .flat_map(|indices| indices.map(|i| i.map_or(u16::MAX, |i| values[i])))
+                .collect();
+            image::ImageBuffer::from_raw(w, h, rgba)
+                .map(DynamicImage::ImageRgba16)
+                .ok_or_else(invalid_size)
+        }
+        DecodingResult::U8(values) => {
+            let rgba = into_rgba(values.len())?
+                .flat_map(|indices| indices.map(|i| i.map_or(u8::MAX, |i| values[i])))
+                .collect();
+            image::ImageBuffer::from_raw(w, h, rgba)
+                .map(DynamicImage::ImageRgba8)
+                .ok_or_else(invalid_size)
+        }
+        _ => Err(MediaError::unsupported("TIFF sample format")),
+    }
 }
 
 /// ICC's TIFF tag is UNDEFINED, which some versions of the TIFF decoder's

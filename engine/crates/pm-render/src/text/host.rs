@@ -15,7 +15,7 @@ use pm_text::host::{BrokerResolver, FontBroker, FontHealth};
 
 /// The fonts a renderer lays text out with, over a broker (the interactive
 /// engine's render thread and the job engine's lanes).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct EngineFonts {
     measure: pm_eval::text_measure::CompatMeasure<BrokerResolver>,
     generation: u64,
@@ -23,7 +23,7 @@ pub struct EngineFonts {
     broker: FontBroker,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl EngineFonts {
     /// Fonts at the broker's current generation.
     pub fn new(broker: &FontBroker, health: &FontHealth) -> Self {
@@ -39,7 +39,7 @@ impl EngineFonts {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl crate::text::TextFonts for EngineFonts {
     fn measure(&mut self) -> &mut dyn pm_eval::text_geom::TextMeasure {
         &mut self.measure
@@ -76,7 +76,7 @@ impl crate::text::TextFonts for EngineFonts {
 }
 
 /// A renderer's fonts and their state, as a rendering thread keeps them.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone)]
 pub struct RenderFonts {
     pub broker: FontBroker,
@@ -85,7 +85,7 @@ pub struct RenderFonts {
     reinstall: Arc<AtomicBool>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl std::fmt::Debug for RenderFonts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenderFonts")
@@ -95,7 +95,7 @@ impl std::fmt::Debug for RenderFonts {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl RenderFonts {
     pub fn new(broker: FontBroker) -> Self {
         RenderFonts {

@@ -359,21 +359,49 @@ pub fn user_lock_root() -> PathBuf {
         })
     }
     .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    #[cfg(target_os = "macos")]
+    let directory = "Library/Application Support/Powermove Locks";
+    #[cfg(not(target_os = "macos"))]
+    let directory = ".local/share/powermove/locks";
     match home {
-        Some(home) => home.join("Library/Application Support/Powermove Locks"),
+        Some(home) => home.join(directory),
         None => std::env::temp_dir().join("com.powermove.locks"),
     }
 }
-/// A volume only this Mac writes (`MNT_LOCAL`), where flock is authoritative.
+/// A volume known to be local, where flock is authoritative.
 pub(crate) fn is_local_volume(path: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(existing(path).as_os_str().as_bytes()) else {
         return false;
     };
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: valid path and output storage, read only on success.
-    unsafe {
-        libc::statfs(c.as_ptr(), stat.as_mut_ptr()) == 0
-            && stat.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+    let stat = unsafe {
+        if libc::statfs(c.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return false;
+        }
+        stat.assume_init()
+    };
+    #[cfg(target_os = "macos")]
+    {
+        stat.f_flags & libc::MNT_LOCAL as u32 != 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Unknown filesystems (including FUSE and network mounts) retain
+        // the shared on-volume lock.
+        [
+            libc::EXT4_SUPER_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::XFS_SUPER_MAGIC,
+            libc::F2FS_SUPER_MAGIC,
+            libc::TMPFS_MAGIC,
+        ]
+        .contains(&stat.f_type)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stat;
+        false
     }
 }
 /// The record lock beside a project on a volume other machines write.
@@ -441,6 +469,7 @@ pub fn is_synced(path: &Path) -> bool {
                 || s.starts_with("com~apple~clouddocs")
         })
     }
+    #[cfg(target_os = "macos")]
     fn provided(path: &Path) -> bool {
         let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
@@ -461,7 +490,11 @@ pub fn is_synced(path: &Path) -> bool {
         }
     }
     let resolved = fs::canonicalize(existing(path)).unwrap_or_else(|_| path.to_path_buf());
-    named(path) || named(&resolved) || resolved.ancestors().any(provided)
+    #[cfg(target_os = "macos")]
+    if resolved.ancestors().any(provided) {
+        return true;
+    }
+    named(path) || named(&resolved)
 }
 fn existing(path: &Path) -> &Path {
     let mut p = path;

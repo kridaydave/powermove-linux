@@ -2,7 +2,7 @@
 //! reading (tags where the file has them, the engine's defaults for the
 //! original's size where it has none) is written into the proxy, and the
 //! picture each decodes to agrees.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,8 +13,11 @@ use pm_protocol::priority::{ProxyFormat, ProxySize};
 use pm_proxy::{GenerationControl, GenerationRequest, ProxyStore, generate_with_disk_probe};
 
 fn tools() -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh"));
-    (dir.join("bin/ffmpeg"), dir.join("bin/ffprobe"))
+    if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR").map(PathBuf::from) {
+        (dir.join("bin/ffmpeg"), dir.join("bin/ffprobe"))
+    } else {
+        (PathBuf::from("ffmpeg"), PathBuf::from("ffprobe"))
+    }
 }
 
 fn run(cmd: &mut Command) -> Vec<u8> {

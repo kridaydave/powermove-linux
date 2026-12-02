@@ -1,13 +1,18 @@
 //! Exportable surfaces: IOSurfaces wrapped as Metal textures and adopted by
 //! wgpu (contract 3, `export_surface`; plan section 18 item 2).
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+#[cfg(target_os = "macos")]
 use objc2_io_surface::{
     IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceAllocSize, kIOSurfaceBytesPerElement,
     kIOSurfaceBytesPerRow, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
 };
+#[cfg(target_os = "macos")]
 use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage,
@@ -18,20 +23,26 @@ use pm_protocol::interop::{SurfaceFormat, SurfaceRequest};
 use super::BridgeOutError;
 
 /// `kCVPixelFormatType_32BGRA` and `kCVPixelFormatType_64RGBAHalf`.
+#[cfg(target_os = "macos")]
 const FOURCC_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+#[cfg(target_os = "macos")]
 const FOURCC_RGHA: u32 = u32::from_be_bytes(*b"RGhA");
 
 /// A retained IOSurface. IOSurface references are reference counted
 /// atomically and the IOSurface API is thread-safe, so a reference may move
 /// between threads.
+#[cfg(target_os = "macos")]
 pub struct SharedIoSurface(pub CFRetained<IOSurfaceRef>);
 
 // SAFETY: see the type comment; pixels are only touched under IOSurface locks
 // (tests) or by the GPU.
+#[cfg(target_os = "macos")]
 unsafe impl Send for SharedIoSurface {}
 // SAFETY: as above.
+#[cfg(target_os = "macos")]
 unsafe impl Sync for SharedIoSurface {}
 
+#[cfg(target_os = "macos")]
 impl SharedIoSurface {
     pub fn bytes_per_row(&self) -> u32 {
         self.0.bytes_per_row() as u32
@@ -56,8 +67,20 @@ impl SharedIoSurface {
 }
 
 /// One exported surface: the IOSurface and the wgpu texture over it.
+#[cfg(target_os = "macos")]
 pub struct ExportedSurface {
     pub iosurface: SharedIoSurface,
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub size: Size,
+    pub format: SurfaceFormat,
+}
+
+/// One exported Linux surface. Until a zero-copy dma-buf viewer path exists,
+/// this is an ordinary wgpu texture whose bytes can be read back or copied by
+/// the host.
+#[cfg(not(target_os = "macos"))]
+pub struct ExportedSurface {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub size: Size,
@@ -73,6 +96,7 @@ pub fn wgpu_format(format: SurfaceFormat) -> Result<wgpu::TextureFormat, BridgeO
     }
 }
 
+#[cfg(target_os = "macos")]
 fn metal_format(format: SurfaceFormat) -> Result<(MTLPixelFormat, u32), BridgeOutError> {
     match format {
         SurfaceFormat::Bgra8Unorm => Ok((MTLPixelFormat::BGRA8Unorm, FOURCC_BGRA)),
@@ -84,6 +108,7 @@ fn metal_format(format: SurfaceFormat) -> Result<(MTLPixelFormat, u32), BridgeOu
 impl ExportedSurface {
     /// Creates an IOSurface of the request's size and format and adopts it as
     /// a render-target texture on `device` (a Metal device).
+    #[cfg(target_os = "macos")]
     pub fn create(device: &wgpu::Device, request: &SurfaceRequest) -> Result<Self, BridgeOutError> {
         let Size { width, height } = request.size;
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
@@ -198,5 +223,51 @@ impl ExportedSurface {
             size: request.size,
             format: request.format,
         })
+    }
+
+    /// Creates an ordinary render-target texture of the request's size and
+    /// format on Linux and other non-Metal platforms.
+    #[cfg(not(target_os = "macos"))]
+    pub fn create(device: &wgpu::Device, request: &SurfaceRequest) -> Result<Self, BridgeOutError> {
+        let Size { width, height } = request.size;
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(BridgeOutError::Size(request.size));
+        }
+        let format = wgpu_format(request.format)?;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer pool surface"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok(Self {
+            texture,
+            view,
+            size: request.size,
+            format: request.format,
+        })
+    }
+
+    /// Reads tightly packed surface bytes after submitted GPU work has
+    /// completed (tests, diagnostics, and shared-memory presentation).
+    #[cfg(not(target_os = "macos"))]
+    pub fn read(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Vec<u8>, crate::readback::ReadbackError> {
+        crate::readback::read_raw(device, queue, &self.texture)
     }
 }

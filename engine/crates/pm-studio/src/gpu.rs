@@ -265,16 +265,12 @@ impl Renderer {
     #[cfg(not(all(feature="metalfx",target_os="macos")))]
     pub fn allocated_gpu_bytes(&self)->Option<u64>{None}
     pub fn new(width: u32, height: u32) -> Result<Renderer, String> {
-        crate::validation::target_bytes(width,height,u64::MAX)?;
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-        let rt_ok = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var_os("STUDIO_NO_RT").is_none();
+        crate::validation::target_bytes(width, height, u64::MAX)?;
+        let adapter = pm_gpu::device::request_adapter().map_err(|e| e.to_string())?;
+        let rt_ok = adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && std::env::var_os("STUDIO_NO_RT").is_none();
         let have = adapter.limits();
         let mut limits = wgpu::Limits {
             max_storage_buffer_binding_size: have.max_storage_buffer_binding_size,

@@ -251,7 +251,12 @@ function vectorPath(index: number, count: number): any {
 
 /** FNV-1a 64 over the little-endian IEEE bits of each coordinate. */
 function pointsDigest(points: Array<[number, number]>): string {
-  const bytes = new Uint8Array(new Float64Array(points.flat()).buffer);
+  const view = new DataView(new ArrayBuffer(points.length * 16));
+  points.flat().forEach((n, i) => {
+    if (Number.isNaN(n)) view.setBigUint64(i * 8, 0x7ff8000000000000n, true);
+    else view.setFloat64(i * 8, n, true);
+  });
+  const bytes = new Uint8Array(view.buffer);
   let hash = 0xcbf29ce484222325n;
   for (const byte of bytes) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
   return hash.toString(16).padStart(16, '0');

@@ -21,31 +21,31 @@
 //!   offline mix, and the encoder above.
 
 pub mod atomic;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod chroma_policy;
 pub mod convert;
 pub mod dither;
 pub mod evidence;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod gpu_time;
 pub mod hdr;
 pub mod mp4box;
 pub(crate) mod par;
 pub mod pipeline;
 pub mod png;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod raster;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 mod readback;
 pub mod render;
 pub mod schedule;
 pub mod settings;
 pub mod software;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod stills;
 pub mod timescale;
 pub mod verify;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod webm;
 
 #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -124,8 +124,10 @@ impl Sink for OutputSink {
 
     fn video(&mut self, index: u64, input: &EncoderInput) -> Result<(), Error> {
         match self {
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.video(index, input),
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.video(index, input),
             OutputSink::Software(s) => s.video(index, input),
@@ -135,8 +137,10 @@ impl Sink for OutputSink {
 
     fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
         match self {
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.video(index, &input),
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.video_owned(index, input),
             OutputSink::Software(s) => s.video_owned(index, input),
@@ -146,8 +150,10 @@ impl Sink for OutputSink {
 
     fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error> {
         match self {
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.audio(interleaved),
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.audio(interleaved),
             OutputSink::Software(s) => s.audio(interleaved),
@@ -157,6 +163,7 @@ impl Sink for OutputSink {
 
     fn idle(&mut self) -> Result<(), Error> {
         match self {
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.idle(),
             _ => Ok(()),
@@ -165,8 +172,10 @@ impl Sink for OutputSink {
 
     fn finish(self) -> Result<Delivered, Error> {
         match self {
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.finish(),
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.finish(),
             OutputSink::Software(s) => s.finish(),
@@ -176,6 +185,7 @@ impl Sink for OutputSink {
 
     fn count_checked(&mut self, checked: std::sync::Arc<std::sync::atomic::AtomicU64>) {
         match self {
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.count_checked(checked),
             OutputSink::Software(s) => s.count_checked(checked),
@@ -190,8 +200,10 @@ impl Sink for OutputSink {
 
     fn finish_with_cancel(self, cancel: &AtomicBool) -> Result<Delivered, Error> {
         match self {
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.finish_with_cancel(cancel),
+            #[cfg(feature = "engine")]
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.finish_with_cancel(cancel),
             OutputSink::Software(s) => s.finish_with_cancel(cancel),

@@ -106,6 +106,7 @@ fn fill(q: &mut QueryContext) -> bool {
 /// extension measuring in it measures what it always measured (a
 /// typewriter caret placed from such a measurement lands where it always
 /// landed). Off main only: it waits on the registry.
+#[cfg(target_os = "macos")]
 pub fn page_faces(wanted: &[(String, u16, bool)]) -> Vec<pm_compat_host::PageFace> {
     use pm_text::font::{FontDesc, FontResolver};
     let Some(fonts) = FONTS.get() else {

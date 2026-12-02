@@ -1,0 +1,1060 @@
+mod engine;
+mod panel_input;
+mod panel_view;
+mod panels;
+mod project;
+mod workspace_preview;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use gpui::{
+    App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Task,
+    Window, WindowBounds, WindowOptions, px, size,
+};
+use gpui_wgpu::{WgpuContextHandle, wgpu};
+use pm_engine_service::linux_audio as audio;
+use pm_kernel::{
+    Call, Caller, Command, HistoryCall, KernelActor, KernelConfig, KernelHandle, Published, Reply,
+    Request, SelectionCall, TimingCommand,
+    session::{SessionHandle, SessionSource, ShellCall, ShellReply},
+};
+use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
+use pm_panel_timeline::TimelineModel;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--help") {
+        println!(
+            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "--export") {
+        ensure!(
+            args.len() == 3,
+            "Usage: powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
+        );
+        let out = engine::export_file(args[1].as_ref(), PathBuf::from(&args[2]))?;
+        println!("{}", out.display());
+        return Ok(());
+    }
+
+    let mut args = args.into_iter();
+    let mut shared_workspace = false;
+    let mut profile = None;
+    let mut path = None;
+    while let Some(arg) = args.next() {
+        if cfg!(debug_assertions) && arg == "--workspace-preview" {
+            shared_workspace = true;
+        } else if arg == "--profile" {
+            profile = Some(PathBuf::from(
+                args.next().context("--profile needs a directory")?,
+            ));
+        } else if arg.as_encoded_bytes().starts_with(b"--") || path.is_some() {
+            bail!("Use powermove-native --help for supported arguments");
+        } else {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+    let profile = match profile {
+        Some(profile) => profile,
+        None => project::profile()?,
+    };
+    let fonts = engine::Fonts::start()?;
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        backup_root: Some(profile.join("backups")),
+        text: Some(fonts.kernel()),
+        ..Default::default()
+    });
+    let kernel = actor.handle();
+    let audio = audio::Audio::new()?;
+    let window_error = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let launch = pm_shell::linux::run({
+        let fonts = fonts.render();
+        let error_out = window_error.clone();
+        move |cx: &mut App| {
+            cx.set_gpu_requirements(Box::new(engine::preview_device_requirements()));
+            let bounds = Bounds::centered(None, size(px(1190.), px(770.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some(pm_shell::linux::APP_ID.into()),
+                ..Default::default()
+            };
+            let opened = if shared_workspace {
+                workspace_preview::open(options, kernel, profile, fonts, audio, path, cx).map(|_| ())
+            } else {
+                cx.open_window(options, |window, cx| {
+                    window.set_window_title("Powermove");
+                    cx.new(|cx| {
+                        let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                        window.focus(&editor.focus, cx);
+                        editor.attach(path, cx);
+                        editor
+                    })
+                }).map(|_| ())
+            };
+            if let Err(problem) = opened {
+                *error_out.borrow_mut() = Some(problem);
+                cx.quit();
+            }
+        }
+    });
+    actor.shutdown();
+    launch?;
+    if let Some(error) = window_error.borrow_mut().take() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+struct Editor {
+    kernel: KernelHandle,
+    profile: PathBuf,
+    ready: bool,
+    busy: bool,
+    session: Option<SessionHandle>,
+    published: Option<Arc<Published>>,
+    timeline: TimelineModel,
+    inspector: Option<Inspector>,
+    fonts: pm_render::text::host::RenderFonts,
+    preview_gpu: Option<WgpuContextHandle>,
+    preview: Arc<Mutex<Option<engine::Preview>>>,
+    picture: Option<Arc<wgpu::Texture>>,
+    preview_error: Option<String>,
+    media: Option<Arc<engine::Media>>,
+    preview_running: bool,
+    preview_requested: bool,
+    time: f64,
+    playing: Option<(Instant, f64)>,
+    play_run: u64,
+    play_task: Option<Task<()>>,
+    audio: audio::Audio,
+    status: String,
+    focus: FocusHandle,
+    menu_bar: Entity<pm_shell::linux::MenuBar>,
+    panels: panels::Panels,
+    timeline_bounds: Bounds<gpui::Pixels>,
+}
+
+#[derive(Clone, Copy)]
+enum Pick {
+    Project,
+    Media,
+}
+
+#[derive(Clone, Copy)]
+enum Destination {
+    Project,
+    ProjectCopy,
+    Export,
+}
+
+impl Editor {
+    fn new(
+        kernel: KernelHandle,
+        profile: PathBuf,
+        fonts: pm_render::text::host::RenderFonts,
+        audio: audio::Audio,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.entity().downgrade();
+        let menu_bar = cx.new(|_| {
+            pm_shell::linux::MenuBar::new(
+                {
+                    let editor = editor.clone();
+                    move |item, cx| {
+                        editor
+                            .upgrade()
+                            .is_some_and(|editor| editor.read(cx).menu_available(item))
+                    }
+                },
+                move |item, window, cx| {
+                    let _ = editor.update(cx, |editor, cx| editor.menu_command(item, window, cx));
+                },
+            )
+        });
+        Self {
+            kernel,
+            profile,
+            ready: false,
+            busy: false,
+            session: None,
+            published: None,
+            timeline: TimelineModel::default(),
+            inspector: None,
+            fonts,
+            preview_gpu: None,
+            preview: Arc::new(Mutex::new(None)),
+            picture: None,
+            preview_error: None,
+            media: None,
+            preview_running: false,
+            preview_requested: false,
+            time: 0.,
+            playing: None,
+            play_run: 0,
+            play_task: None,
+            audio,
+            status: "Opening workspace…".into(),
+            focus: cx.focus_handle(),
+            menu_bar,
+            panels: panels::Panels::default(),
+            timeline_bounds: Bounds::default(),
+        }
+    }
+
+    fn attach(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let kernel = self.kernel.clone();
+        let profile = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            let result = project::attach(&kernel, profile).await;
+            let _ = this.update(cx, |editor, cx| match result {
+                Ok(()) => {
+                    editor.ready = true;
+                    editor.status.clear();
+                    editor.mount_panels(false, cx);
+                    if let Some(path) = path {
+                        editor.open(SessionSource::File(path), cx);
+                    }
+                    cx.notify();
+                }
+                Err(error) => editor.message(error.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status = message.into();
+        cx.notify();
+    }
+
+    fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
+        if !self.ready || self.busy {
+            return;
+        }
+        self.pause();
+        self.busy = true;
+        self.message("Opening project…", cx);
+        let kernel = self.kernel.clone();
+        let previous = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            let result = project::open(&kernel, source).await;
+            let result = match (result, previous) {
+                (Ok(opened), Some(previous)) => {
+                    match project::shell(&kernel, ShellCall::DeferClose(previous)).await {
+                        Ok(_) => Ok(opened),
+                        Err(error) => {
+                            let _ = project::shell(&kernel, ShellCall::DeferClose(opened.0)).await;
+                            Err(error)
+                        }
+                    }
+                }
+                (result, _) => result,
+            };
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                match result {
+                    Ok((session, published, notice)) => {
+                        editor.session = Some(session);
+                        editor.time = 0.;
+                        editor.media = None;
+                        editor.inspector = None;
+                        editor.picture = None;
+                        editor.preview_error = None;
+                        editor.adopt(published, cx);
+                        editor.mount_panels(true, cx);
+                        editor.message(notice.unwrap_or_default(), cx);
+                    }
+                    Err(error) => editor.message(error.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        if !self.ready || self.busy {
+            return;
+        }
+        let prompt = match pick {
+            Pick::Project => "Open Project",
+            Pick::Media => "Import Media",
+        };
+        self.busy = true;
+        cx.notify();
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                Ok::<_, anyhow::Error>(chosen.await??.and_then(|paths| paths.into_iter().next()))
+            }
+            .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                cx.notify();
+                match result {
+                    Ok(Some(path)) => match pick {
+                        Pick::Project => editor.open(SessionSource::File(path), cx),
+                        Pick::Media => editor.import(path, cx),
+                    },
+                    Ok(None) => {}
+                    Err(error) => editor.message(error.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn choose_destination(&mut self, destination: Destination, cx: &mut Context<Self>) {
+        if self.busy || self.session.is_none() {
+            return;
+        }
+        let current = self.published.as_ref().and_then(|p| p.path.as_ref());
+        if matches!(destination, Destination::Project) && current.is_some() {
+            self.save(None, cx);
+            return;
+        }
+        let directory = current
+            .and_then(|path| path.parent())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| self.profile.clone());
+        let name = match destination {
+            Destination::Project | Destination::ProjectCopy => "Untitled.pmv",
+            Destination::Export => "Export.mp4",
+        };
+        self.busy = true;
+        cx.notify();
+        let chosen = cx.prompt_for_new_path(&directory, Some(name));
+        let session = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async { Ok::<_, anyhow::Error>(chosen.await??) }.await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                cx.notify();
+                if session != editor.session {
+                    return;
+                }
+                match result {
+                    Ok(Some(mut path)) => match destination {
+                        Destination::Project | Destination::ProjectCopy => {
+                            if path.extension().is_none() {
+                                path.set_extension("pmv");
+                            }
+                            editor.save(Some(path), cx);
+                        }
+                        Destination::Export => {
+                            if path.extension().is_none() {
+                                path.set_extension("mp4");
+                            }
+                            editor.export(path, cx);
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => editor.message(error.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.message("Saving project…", cx);
+        let kernel = self.kernel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let call = match path {
+                    Some(path) => ShellCall::SaveAs {
+                        session: session.clone(),
+                        path,
+                        replace: false,
+                    },
+                    None => ShellCall::Save(session.clone()),
+                };
+                let reply = project::shell(&kernel, call).await?;
+                ensure!(
+                    matches!(reply, ShellReply::Saved { .. }),
+                    "Save did not complete"
+                );
+                Ok::<_, anyhow::Error>(kernel.published(&session.project))
+            }
+            .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                match result {
+                    Ok(published) => {
+                        if let Some(published) = published {
+                            editor.adopt(published, cx);
+                        }
+                        editor.message("Project saved", cx);
+                    }
+                    Err(error) => editor.message(error.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn export(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.pause();
+        self.busy = true;
+        self.message("Exporting composition…", cx);
+        let fonts = self.fonts.sibling();
+        let time = self.time;
+        let media = self
+            .media
+            .clone()
+            .filter(|media| media.matches(&published.media));
+        let work = cx.background_spawn(async move {
+            let media = match media {
+                Some(media) => media,
+                None => Arc::new(engine::Media::resolve(
+                    &published.snapshot,
+                    published.media.clone(),
+                )?),
+            };
+            engine::export(published.snapshot.clone(), &media.paths, path, time, fonts)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                let status = match result {
+                    Ok(path) => format!("Exported {}", path.display()),
+                    Err(error) => format!("Export failed: {error:#}"),
+                };
+                editor.message(status, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn drop_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pmv")) {
+            self.open(SessionSource::File(path.to_owned()), cx);
+        } else {
+            self.import(path.to_owned(), cx);
+        }
+    }
+
+    fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.pause();
+        self.busy = true;
+        self.message("Importing media…", cx);
+        let profile = self.profile.clone();
+        let time = self.time;
+        let project_id = published.project.clone();
+        let kernel = self.kernel.clone();
+        let work =
+            cx.background_spawn(async move { project::import(&profile, &published, &path, time) });
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let (layer, request) = work.await?;
+                apply(&kernel, &project_id, request, Some(layer)).await
+            }
+            .await;
+            let _ = this.update(cx, |editor, cx| editor.finish_edit(result, cx));
+        })
+        .detach();
+    }
+
+    fn adopt(&mut self, published: Arc<Published>, cx: &mut Context<Self>) {
+        let redraw = self.published.as_ref().is_none_or(|old| {
+            old.snapshot.doc_id != published.snapshot.doc_id
+                || old.revision() != published.revision()
+                || !old.media.shares_entries_with(&published.media)
+        });
+        let same_project = self.published.as_ref().is_some_and(|old| old.project == published.project);
+        self.timeline.sync(&published);
+        match &mut self.inspector {
+            Some(inspector) => inspector.sync(published.clone()),
+            None => self.inspector = Some(Inspector::new(published.clone(), Default::default())),
+        }
+        self.published = Some(published);
+        if same_project {
+            self.publish_panels();
+        }
+        if redraw {
+            self.clamp_time();
+            self.request_preview(cx);
+        }
+        cx.notify();
+    }
+
+    fn request_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_requested = true;
+        if self.preview_running {
+            return;
+        }
+        let (Some(published), Some(gpu)) = (self.published.clone(), self.preview_gpu.clone())
+        else {
+            return;
+        };
+        self.preview_requested = false;
+        self.preview_running = true;
+        let stamp = (published.snapshot.doc_id, published.revision());
+        let table = published.media.clone();
+        let time = self.time;
+        let playing = self.playing.is_some();
+        let play_run = self.play_run;
+        let media = self.media.clone().filter(|media| media.matches(&table));
+        let preview = self.preview.clone();
+        let worker = preview.clone();
+        let fonts = self.fonts.sibling();
+        let trace = std::env::var_os("PM_LINUX_PREVIEW_TRACE").is_some();
+        let work = cx.background_spawn(async move {
+            let mut engine = worker.lock().unwrap_or_else(|error| error.into_inner());
+            let engine = engine.get_or_insert_with(|| {
+                engine::Preview::new(gpu.device().clone(), gpu.queue().clone(), fonts)
+            });
+            engine.prewarm(&published.snapshot);
+            let media = match media {
+                Some(media) => media,
+                None => Arc::new(engine::Media::resolve(&published.snapshot, table)?),
+            };
+            let started = Instant::now();
+            let rendered = engine.frame(
+                &published.snapshot,
+                &media.paths,
+                engine::ticks(time),
+                playing,
+            );
+            if trace {
+                eprintln!(
+                    "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    rendered.is_ok()
+                );
+            }
+            Ok::<_, anyhow::Error>((rendered, media))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.preview_running = false;
+                let current = editor
+                    .published
+                    .as_ref()
+                    .is_some_and(|p| (p.snapshot.doc_id, p.revision()) == stamp);
+                if current && Arc::ptr_eq(&editor.preview, &preview) {
+                    match result {
+                        Ok((rendered, media)) => {
+                            let changed = !editor.media.as_ref().is_some_and(|old| Arc::ptr_eq(old, &media));
+                            editor.media = Some(media);
+                            if changed {
+                                editor.publish_panels();
+                            }
+                            if editor.play_run == play_run
+                                && editor.playing.is_some() == playing
+                                && (playing || editor.time == time)
+                            {
+                                match rendered {
+                                    Ok((image, failure)) => {
+                                        editor.picture = Some(image);
+                                        editor.preview_error = failure;
+                                        if trace && playing {
+                                            let host = pm_audio::clock::host_now_us();
+                                            let audio = match editor.audio.time(play_run) {
+                                                audio::AudioTime::Playing(time) => time,
+                                                _ => f64::NAN,
+                                            };
+                                            eprintln!("PM_PREVIEW_READY time={time:.6} audio={audio:.6} host_us={host}");
+                                        }
+                                    }
+                                    Err(error) => {
+                                        editor.preview_error = Some(format!("Preview failed: {error:#}"));
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            editor.preview_error = Some(format!("Preview failed: {error:#}"))
+                        }
+                    }
+                }
+                if editor.preview_requested {
+                    editor.request_preview(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_preview_device(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self
+            .preview_gpu
+            .as_ref()
+            .is_some_and(|gpu| !gpu.device_lost())
+        {
+            return;
+        }
+        self.picture = None;
+        let Some(gpu) = WgpuContextHandle::from_window(window).filter(|gpu| !gpu.device_lost())
+        else {
+            return;
+        };
+        if std::env::var_os("PM_LINUX_PREVIEW_TRACE").is_some() {
+            let adapter = gpu.adapter_info();
+            eprintln!(
+                "PM_PREVIEW adapter={:?} backend={:?} device={:#06x}",
+                adapter.name, adapter.backend, adapter.device
+            );
+        }
+        self.preview_gpu = Some(gpu);
+        self.preview = Arc::new(Mutex::new(None));
+        self.request_preview(cx);
+    }
+
+    fn clamp_time(&mut self) {
+        let frame = 1. / self.timeline.index.fps.max(1.);
+        let end = (self.timeline.index.duration - frame).max(0.);
+        self.time = self.time.clamp(0., end);
+    }
+
+    fn seek(&mut self, time: f64, cx: &mut Context<Self>) {
+        self.pause();
+        let fps = self.timeline.index.fps.max(1.);
+        self.time = (time * fps).round() / fps;
+        self.clamp_time();
+        self.request_preview(cx);
+        self.publish_panels();
+        cx.notify();
+    }
+
+    fn pause(&mut self) {
+        self.playing = None;
+        self.play_task = None;
+        self.audio.pause();
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        if self.playing.is_some() {
+            self.seek(self.time, cx);
+            return;
+        }
+        let Some(media) = self
+            .media
+            .clone()
+            .filter(|media| media.matches(&published.media))
+        else {
+            return;
+        };
+        let frame = 1. / self.timeline.index.fps.max(1.);
+        if self.time + frame >= self.timeline.index.duration {
+            self.time = 0.;
+        }
+        self.play_run += 1;
+        self.audio.play(
+            self.play_run,
+            published.snapshot.clone(),
+            media,
+            engine::ticks(self.time),
+        );
+        self.playing = Some((Instant::now(), self.time));
+        self.publish_panels();
+        let executor = cx.background_executor().clone();
+        self.play_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                executor.timer(Duration::from_millis(16)).await;
+                let keep = this
+                    .update(cx, |editor, cx| editor.tick(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((started, from)) = self.playing else {
+            return false;
+        };
+        let current = match self.audio.time(self.play_run) {
+            audio::AudioTime::Playing(time) => {
+                self.playing = Some((Instant::now(), time));
+                time
+            }
+            audio::AudioTime::Starting => {
+                self.playing = Some((Instant::now(), from));
+                return true;
+            }
+            audio::AudioTime::Unavailable => from + started.elapsed().as_secs_f64(),
+        };
+        let fps = self.timeline.index.fps.max(1.);
+        let previous = self.time;
+        self.time = ((current * fps).floor() / fps).max(previous);
+        self.clamp_time();
+        if previous != self.time {
+            self.request_preview(cx);
+            cx.notify();
+        }
+        if current >= self.timeline.index.duration {
+            self.playing = None;
+            self.audio.pause();
+            self.request_preview(cx);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn finish_edit(&mut self, result: Result<Arc<Published>>, cx: &mut Context<Self>) {
+        self.busy = false;
+        match result {
+            Ok(published) => {
+                self.adopt(published, cx);
+                self.message("", cx);
+            }
+            Err(error) => self.message(error.to_string(), cx),
+        }
+    }
+
+    fn submit(&mut self, request: Request, select: Option<String>, cx: &mut Context<Self>) {
+        let Some(published) = self.published.as_ref().filter(|_| !self.busy) else {
+            return;
+        };
+        let project_id = published.project.clone();
+        self.pause();
+        self.busy = true;
+        let kernel = self.kernel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = apply(&kernel, &project_id, request, select).await;
+            let _ = this.update(cx, |editor, cx| editor.finish_edit(result, cx));
+        })
+        .detach();
+    }
+
+    fn commands(
+        &mut self,
+        label: &str,
+        commands: Vec<Command>,
+        select: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(published) = &self.published {
+            self.submit(project::transaction(published, label, commands), select, cx);
+        }
+    }
+
+    fn add(&mut self, kind: &str, cx: &mut Context<Self>) {
+        let (layer, command) = project::add_layer(kind, None, self.time, None, Default::default());
+        self.commands("Add Layer", vec![command], Some(layer), cx);
+    }
+
+    fn select(&mut self, id: String, add: bool, cx: &mut Context<Self>) {
+        if let Some(published) = &self.published {
+            let call = SelectionCall::Layers { ids: vec![id], add };
+            let request = Request::new(Caller::native(), call.user())
+                .with_document(published.snapshot.doc_id);
+            self.submit(request, None, cx);
+        }
+    }
+
+    fn split(&mut self, cx: &mut Context<Self>) {
+        let layers = self.timeline.selection.layers().to_vec();
+        if layers.is_empty() {
+            return;
+        }
+        let new_ids: Vec<_> = layers.iter().map(|_| pm_kernel::new_id("L")).collect();
+        let selected = new_ids.first().cloned();
+        let command = TimingCommand::Split {
+            layer_ids: layers,
+            time: self.time,
+            new_ids,
+        };
+        self.commands("Split", vec![command.into()], selected, cx);
+    }
+
+    fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if let Some(published) = &self.published {
+            let call = if redo {
+                HistoryCall::Redo
+            } else {
+                HistoryCall::Undo
+            };
+            let request = Request::new(Caller::native(), Call::History(call))
+                .with_document(published.snapshot.doc_id);
+            self.submit(request, None, cx);
+        }
+    }
+
+    fn property(&mut self, id: PropertyId, value: Option<f64>, cx: &mut Context<Self>) {
+        let Some(inspector) = &mut self.inspector else {
+            return;
+        };
+        let caller = Caller::native();
+        let request = match value {
+            Some(value) => inspector.set(
+                caller,
+                Binding::Property(id),
+                pm_model::Value::Number(value),
+                self.time,
+            ),
+            None => inspector.property_action(caller, &[id], PropertyAction::Diamond, self.time),
+        };
+        match request {
+            Ok(request) => self.submit(request, None, cx),
+            Err(error) => self.message(error.to_string(), cx),
+        }
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke.key;
+        let mods = event.keystroke.modifiers;
+        if window.has_active_prompt() {
+            return;
+        }
+        if key == "escape" && self.menu_bar.update(cx, |bar, cx| bar.dismiss(cx)) {
+            window.focus(&self.focus, cx);
+        } else if mods.secondary() {
+            let item = self
+                .menu_bar
+                .read(cx)
+                .shortcut(event, |item| self.menu_available(item));
+            if let Some(item) = item {
+                self.menu_bar.update(cx, |bar, cx| bar.dismiss(cx));
+                self.menu_command(&item, window, cx);
+            } else if mods.number_of_modifiers() == 1 {
+                // Keep the simple editor's existing New and Redo shortcuts.
+                match key.as_str() {
+                    "n" => self.open(SessionSource::New(project::new_project()), cx),
+                    "y" => self.history(true, cx),
+                    _ => return,
+                }
+            } else {
+                return;
+            }
+        } else {
+            let frame = 1. / self.timeline.index.fps.max(1.);
+            match key.as_str() {
+                "space" if self.focus.is_focused(window) => self.toggle_play(cx),
+                "tab" if mods.shift => window.focus_prev(cx),
+                "tab" => window.focus_next(cx),
+                "left" => self.seek(self.time - frame, cx),
+                "right" => self.seek(self.time + frame, cx),
+                "home" => self.seek(0., cx),
+                "end" => self.seek(self.timeline.index.duration, cx),
+                "delete" | "backspace" => self.delete_selected(cx),
+                _ => return,
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.timeline.selection.layers().to_vec();
+        if !ids.is_empty() {
+            let command = pm_kernel::LayerCommand::DeleteAt {
+                layer_ids: ids,
+                time: self.time,
+            };
+            self.commands("Delete Layers", vec![command.into()], None, cx);
+        }
+    }
+
+    fn menu_available(&self, item: &pm_shell::menu::Item) -> bool {
+        self.command_available(&item.command)
+    }
+
+    fn command_available(&self, command: &str) -> bool {
+        match command {
+            "performMiniaturize:" | "performZoom:" | "toggleFullScreen:" => true,
+            "newProject" | "open" => self.ready && !self.busy,
+            "delete" | "split" => !self.busy && !self.timeline.selection.layers().is_empty(),
+            "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo" | "redo"
+            | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
+            | "nextFrame" => self.published.is_some() && !self.busy,
+            _ => false,
+        }
+    }
+
+    fn menu_command(
+        &mut self,
+        item: &pm_shell::menu::Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_prompt() || !self.menu_available(item) {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        self.edit_command(&item.command, window, cx);
+    }
+
+    fn edit_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let frame = 1. / self.timeline.index.fps.max(1.);
+        match command {
+            "newProject" => self.open(SessionSource::New(project::new_project()), cx),
+            "open" => self.pick(Pick::Project, cx),
+            "save" => self.choose_destination(Destination::Project, cx),
+            "saveAs" => self.choose_destination(Destination::ProjectCopy, cx),
+            "import" => self.pick(Pick::Media, cx),
+            "export" => self.choose_destination(Destination::Export, cx),
+            "contextUndo" | "undo" => self.history(false, cx),
+            "contextRedo" | "redo" => self.history(true, cx),
+            "delete" => self.delete_selected(cx),
+            "split" => self.split(cx),
+            "newSolid" => self.add("solid", cx),
+            "newShape" => self.add("shape", cx),
+            "play" => self.toggle_play(cx),
+            "gotoStart" => self.seek(0., cx),
+            "gotoEnd" => self.seek(self.timeline.index.duration, cx),
+            "prevFrame" => self.seek(self.time - frame, cx),
+            "nextFrame" => self.seek(self.time + frame, cx),
+            "performMiniaturize:" => window.minimize_window(),
+            "performZoom:" => window.zoom_window(),
+            "toggleFullScreen:" => window.toggle_fullscreen(),
+            _ => {}
+        }
+    }
+}
+
+async fn apply(
+    kernel: &KernelHandle,
+    project_id: &str,
+    request: Request,
+    select: Option<String>,
+) -> Result<Arc<Published>> {
+    let reply = kernel
+        .call(project_id, request)
+        .await
+        .context("The project service stopped")??;
+    match reply.reply {
+        Reply::Throw(error) => bail!("{error}"),
+        Reply::Edit(result) if !result.ok => {
+            bail!("{}", result.message.unwrap_or_else(|| "Edit failed".into()));
+        }
+        _ => {}
+    }
+    if let Some(layer) = select {
+        let call = SelectionCall::Layers {
+            ids: vec![layer],
+            add: false,
+        };
+        kernel
+            .call(project_id, Request::new(Caller::native(), call.user()))
+            .await
+            .context("The project service stopped")??;
+    }
+    kernel
+        .published(project_id)
+        .context("The project was closed")
+}
+
+mod view;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_project_edit_import_save_and_reopen() {
+        pollster::block_on(async {
+            let temporary = tempfile::tempdir().unwrap();
+            let profile = temporary.path().join("profile");
+            let actor = KernelActor::spawn(KernelConfig {
+                journal_root: Some(profile.join("journals")),
+                backup_root: Some(profile.join("backups")),
+                lock_root: Some(profile.join("locks")),
+                ..Default::default()
+            });
+            let kernel = actor.handle();
+            project::attach(&kernel, profile.clone()).await.unwrap();
+            let (session, opened, _) =
+                project::open(&kernel, SessionSource::New(project::new_project()))
+                    .await
+                    .unwrap();
+            let (solid, add) = project::add_layer("solid", None, 0., None, Default::default());
+            let changed = apply(
+                &kernel,
+                &session.project,
+                project::transaction(&opened, "Add Layer", vec![add]),
+                Some(solid.clone()),
+            )
+            .await
+            .unwrap();
+            let mut inspector = Inspector::new(changed.clone(), Default::default());
+            let opacity = Binding::Property(PropertyId::new(&solid, "opacity"));
+            let request = inspector
+                .set(
+                    Caller::native(),
+                    opacity.clone(),
+                    pm_model::Value::Number(75.),
+                    0.,
+                )
+                .unwrap();
+            let changed = apply(&kernel, &session.project, request, None)
+                .await
+                .unwrap();
+            let media = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../engine/fixtures/h264-aac.mp4");
+            let (layer, import) = project::import(&profile, &changed, &media, 1.).unwrap();
+            let imported = apply(&kernel, &session.project, import, Some(layer))
+                .await
+                .unwrap();
+            let asset = pm_export::render::asset_ids(&imported.snapshot.document)
+                .into_iter()
+                .next()
+                .unwrap();
+            assert!(imported.media.get(&asset).is_some());
+
+            let path = temporary.path().join("edit.pmv");
+            let saved = project::shell(
+                &kernel,
+                ShellCall::SaveAs {
+                    session: session.clone(),
+                    path: path.clone(),
+                    replace: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(saved, ShellReply::Saved { .. }));
+            project::shell(&kernel, ShellCall::DeferClose(session))
+                .await
+                .unwrap();
+
+            let (_, reopened, _) = project::open(&kernel, SessionSource::File(path))
+                .await
+                .unwrap();
+            assert_eq!(reopened.snapshot.layers(None).len(), 2);
+            assert!(reopened.media.get(&asset).is_some());
+            let mut inspector = Inspector::new(reopened, Default::default());
+            assert_eq!(
+                inspector
+                    .binding_state(&opacity, 0.)
+                    .unwrap()
+                    .value
+                    .as_f64(),
+                Some(75.)
+            );
+            actor.shutdown();
+        });
+    }
+}

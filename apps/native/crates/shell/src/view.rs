@@ -916,6 +916,7 @@ impl Editor {
                 v.session_pending = false;
                 v.persist_session();
                 // A group moves as one: its other tabs take the new frame.
+                #[cfg(target_os = "macos")]
                 if let Some(h) = &v.host {
                     h.borrow().persist_other_tabs();
                 }
@@ -1250,6 +1251,7 @@ impl Editor {
             }
             ("panel", "close") => {
                 // The frame that shows it closed: its feel line (`PM_FEEL_TRACE`).
+                #[cfg(target_os = "macos")]
                 gpui_macos::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
@@ -1411,6 +1413,7 @@ impl Editor {
                 }
             }
             ("layout", "save") if rest.is_empty() => {
+                #[cfg(target_os = "macos")]
                 if let Some(h) = &self.host {
                     h.borrow().prompt_workspace_name(&workspace::save_name(
                         workspace::record_name(&self.record),
@@ -1432,6 +1435,7 @@ impl Editor {
                 self.status = format!("Saved workspace “{name}”");
             }),
             ("layout", "edit") => {
+                #[cfg(target_os = "macos")]
                 if let Some(h) = &self.host {
                     let json = serde_json::to_string_pretty(&self.record).unwrap_or_default();
                     h.borrow().edit_workspace_definition(&json);
@@ -1480,6 +1484,52 @@ impl Editor {
         cx.notify();
         true
     }
+    #[cfg(target_os = "linux")]
+    fn dispatch_linux_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(host) = self.host.clone() else { return false };
+        if window.has_active_prompt() {
+            return false;
+        }
+        if host.borrow().menu_key(event, cx) {
+            return true;
+        }
+        let stroke = &event.keystroke;
+        let modifiers = stroke.modifiers;
+        let traversal = match stroke.key.as_str() {
+            "tab" if !modifiers.modified() || modifiers.shift && modifiers.number_of_modifiers() == 1 => {
+                Some(if modifiers.shift { "shellFocusPrevious" } else { "shellFocusNext" })
+            }
+            "tab" | "f6" if modifiers.secondary() && !modifiers.alt && !modifiers.platform => {
+                Some(if modifiers.shift { "shellPanelPrevious" } else { "shellPanelNext" })
+            }
+            _ => None,
+        };
+        if let Some(name) = traversal {
+            self.command(Command { token: None, name: name.into(), args: vec![] }, window, cx);
+            return true;
+        }
+        let Some(key) = host.borrow_mut().submit_key(event, window.has_focused_text_input()) else {
+            return false;
+        };
+        let (token, mut effects) = key;
+        while let Some(effect) = effects.pop_front() {
+            match effect {
+                crate::keyboard::Effect::Dispatch { token, command, args, class } => {
+                    self.command(Command { token: Some(token), name: command, args }, window, cx);
+                    effects.extend(host.borrow_mut().advance_key(token, class));
+                }
+                crate::keyboard::Effect::Replay(id) => {
+                    effects.extend(host.borrow_mut().finish_replay(id));
+                    if token == id {
+                        return false;
+                    }
+                }
+                crate::keyboard::Effect::Consumed(_) => {}
+            }
+        }
+        true
+    }
+
     /// Pointer focus has no panel ring. Keep AppKit and GPUI in agreement so
     /// the previous field, toolbar control or splitter cannot retain arrows.
     pub fn focus_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1561,7 +1611,7 @@ impl Editor {
         }
 
         // Resolve a review drag from the actual divider, never screen constants.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         if let Some(rest) = cmd.name.strip_prefix("reviewSplitter:") {
             let parts: Vec<_> = rest.split(':').collect();
             if let [panel, action, offset] = parts.as_slice()
@@ -1591,7 +1641,7 @@ impl Editor {
         self.slides.armed = true;
         // Development builds: `--open reviewViews` with `--save-dir` writes
         // the window's AppKit view tree there.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         if let Some((action, index)) = cmd
             .name
             .strip_prefix("reviewTab:")
@@ -1605,7 +1655,7 @@ impl Editor {
         // `pointer:x:y`, `click:x:y`, `dblclick:x:y`, `drag:x:y:x:y`: pointer
         // input without the pointer, for a review of the running app. It is
         // dispatched after this update: input re-enters the window.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         if matches!(
             cmd.name.split(':').next(),
             Some("pointer" | "click" | "dblclick" | "drag" | "press" | "move" | "release")
@@ -1618,7 +1668,7 @@ impl Editor {
         }
         // `reviewResize:-240:-140`: a stepped resize that measures whether
         // hosted controls stay attached (`resize.txt` in `--save-dir`).
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         if let Some((dw, dh)) = cmd
             .name
             .strip_prefix("reviewResize:")
@@ -1631,7 +1681,7 @@ impl Editor {
         }
         // `reviewPopup:hover:3`, `leave:`, `type:exp`, `key:down`: the open
         // palette or menu, as the pointer and the keyboard drive it.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         if let Some((action, value)) = cmd
             .name
             .strip_prefix("reviewPopup:")
@@ -1642,7 +1692,7 @@ impl Editor {
             }
             return;
         }
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         if cmd.name == "reviewViews" {
             if let (Some(host), Ok(dir)) = (&self.host, std::env::var("PM_NATIVE_REVIEW_SAVE_DIR"))
             {
@@ -1653,6 +1703,7 @@ impl Editor {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
         if cmd.name == "shellReplayComplete" {
             if let (Some(token), Some(host)) = (cmd.token, &self.host) {
                 host.borrow_mut().replayed(token);
@@ -1687,12 +1738,14 @@ impl Editor {
             } else {
                 let first = self.panel_order.first().map(|id| &self.panel_focus[id]);
                 let from_toolbar = cmd.args.first().and_then(|v| v.as_bool()) == Some(true);
+                #[cfg(target_os = "macos")]
                 let boundary = window.focused(cx).is_none()
                     || if reverse {
                         first.is_some_and(|h| h.is_focused(window))
                     } else {
                         self.workspace_focus.is_focused(window)
                     };
+                #[cfg(target_os = "macos")]
                 if boundary
                     && !from_toolbar
                     && self
@@ -1754,6 +1807,7 @@ impl Editor {
         if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
             // Keep the toolbar's tool group in step with keyboard/menu selection.
             self.tool = cmd.name.clone();
+            #[cfg(target_os = "macos")]
             if let Some(h) = &self.host {
                 h.borrow().select_tool(&cmd.name);
             }
@@ -1788,7 +1842,9 @@ impl Editor {
                     h.borrow_mut().open_palette(&state);
                 }
             }
+            #[cfg(target_os = "macos")]
             "fieldMenu" => {
+                #[cfg(target_os = "macos")]
                 if let Some(h) = &self.host {
                     h.borrow_mut().popup(true);
                 }
@@ -1802,7 +1858,14 @@ impl Editor {
                         .host
                         .as_ref()
                         .map(|h| {
+                            #[cfg(target_os = "macos")]
                             let (x, y) = h.borrow().pointer();
+                            #[cfg(target_os = "linux")]
+                            let (x, y) = {
+                                let _ = h;
+                                let position = window.mouse_position();
+                                (position.x.into(), position.y.into())
+                            };
                             point(px(x), px(y))
                         })
                         .unwrap_or_else(|| window.mouse_position());
@@ -1870,9 +1933,12 @@ impl Editor {
                 }
             }
             "layout:define" => self.define_workspace(&cmd.args),
+            #[cfg(target_os = "macos")]
             "settings" => crate::open_settings(cx),
+            #[cfg(target_os = "macos")]
             "newWindow" => crate::open_editor(cx),
             // Tabs mode: a new tab of this window; else a new window.
+            #[cfg(target_os = "macos")]
             "newTab" => crate::open_editor_tab(cx, self.window_id),
             // The window's tab group changed (a tab joined): the session
             // records it.
@@ -1894,7 +1960,10 @@ impl Editor {
             name if name.starts_with("tool") && name.len() > 4 => {}
             name if self.shell_command(name, cx) => {}
             name => {
-                handled = self.host.as_ref().is_some_and(|h| h.borrow().system(name));
+                #[cfg(target_os = "macos")]
+                { handled = self.host.as_ref().is_some_and(|h| h.borrow().system(name)); }
+                #[cfg(target_os = "linux")]
+                { handled = crate::native::system(name, window, cx); }
                 if !handled {
                     eprintln!("shell: unhandled command {name}");
                 }
@@ -2447,7 +2516,10 @@ impl Editor {
     /// While a drag is in progress, the button's real state: a release that
     /// AppKit delivered elsewhere (or not at all) still ends the drag at
     /// once, so a dragged panel never stays in flight (owner feedback W4).
-    fn watch_release(&mut self, cx: &mut Context<Self>) {
+    fn watch_release(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+        let cx = _cx;
         if self.host.is_none() {
             return;
         }
@@ -2475,6 +2547,7 @@ impl Editor {
             }
         })
         .detach();
+        }
     }
     fn begin_panel_drag(
         &mut self,
@@ -2780,7 +2853,7 @@ impl Editor {
         items.push(MenuEntry::submenu("Dock", dock));
         items
     }
-    fn tab_menu(&self, id: &str, position: Point<Pixels>, cx: &mut App) {
+    fn tab_menu(&self, id: &str, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(h) = &self.host else { return };
         let at = (f32::from(position.x), f32::from(position.y));
         let entries = self.tab_menu_entries(id, cx);
@@ -2790,10 +2863,12 @@ impl Editor {
         };
         if let Some(entries) = entries {
             h.borrow().context_menu(&entries, at.0, at.1);
+            #[cfg(target_os = "linux")]
+            cx.notify();
         }
     }
     /// The status bar's workspace pop-up: presets (current checked) and saved ones.
-    fn workspace_menu(&self, position: Point<Pixels>) {
+    fn workspace_menu(&self, position: Point<Pixels>, _cx: &mut Context<Self>) {
         let Some(h) = &self.host else { return };
         // Built-ins, then saved workspaces (a quiet separator between).
         let mut items = vec![];
@@ -2809,12 +2884,15 @@ impl Editor {
             );
         }
         items.push(MenuEntry::separator());
+        #[cfg(target_os = "macos")]
         items.push(MenuEntry::item("Save Workspace…", "layout:save"));
         // Was in the panel menu; the original app's panel menu has no
         // workspace items.
         items.push(MenuEntry::item("Reset Workspace", "layout:reset"));
         h.borrow()
             .context_menu(&items, f32::from(position.x), f32::from(position.y));
+        #[cfg(target_os = "linux")]
+        _cx.notify();
     }
 }
 /// A token colour at an alpha (`translucency.*`, `Tokens::edge`, `Tokens::line`).
@@ -3106,23 +3184,29 @@ impl Editor {
         let (ground, ground_alpha) = t.ground();
         // The sidebar column's ground is the host's (`Host::sync_sidebar`):
         // the same tint is painted everywhere else, the title bar included.
+        #[cfg(target_os = "macos")]
         let clear = self
             .host
             .as_ref()
             .map_or(0., |h| h.borrow().sidebar_width());
+        #[cfg(target_os = "macos")]
         let host = self.host.clone();
+        #[cfg(target_os = "linux")]
+        let clear = 0.;
         div()
             .id("editor")
             .role(Role::Group)
             .accessibility_id("shell.editor")
             .aria_label("Powermove editor")
             .size_full()
+            .track_focus(&self.focus)
             .relative()
             .child(Self::titlebar_band(top))
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
+                        #[cfg(target_os = "macos")]
                         if let Some(host) = host {
                             host.borrow().stage_native_panels(&NativePanelGeometry::default());
                         }
@@ -3190,7 +3274,21 @@ impl Render for Editor {
         } else {
             scene.into_any_element()
         };
-        div().relative().size_full().child(scene).children(self.drag_overlay(w, cx))
+        let root = div().id("editor-root").relative().size_full().child(scene)
+            .children(self.drag_overlay(w, cx));
+        #[cfg(target_os = "linux")]
+        let root = if let Some(host) = &self.host {
+            root.child(host.borrow().chrome(w, cx)).capture_key_down(cx.listener(
+                |editor, event, window, cx| {
+                    if editor.dispatch_linux_key(event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+        } else {
+            root
+        };
+        root
     }
 }
 
@@ -3228,6 +3326,10 @@ impl Editor {
         let t = self.tokens.clone();
         let m = t.metrics;
         let c = t.colors.clone();
+        #[cfg(target_os = "linux")]
+        if let Some(host) = &self.host {
+            host.borrow_mut().sync_window(w);
+        }
         let viewport = w.viewport_size();
         let native_top = self
             .host
@@ -3235,6 +3337,7 @@ impl Editor {
             .map_or(m.toolbar, |h| h.borrow().toolbar_inset());
         let integration = self.integration.clone();
         let extension_menus = integration.as_ref().is_some_and(|i| i.has_extension_context_menus(cx));
+        #[cfg(target_os = "macos")]
         if let Some(host) = &self.host {
             host.borrow().extension_toolbar_context.set(extension_menus);
         }
@@ -3559,7 +3662,7 @@ impl Editor {
                 in_viewer,
             ));
         }
-        let native = self.host.is_some();
+        let native = cfg!(target_os = "macos") && self.host.is_some();
         let canvas_viewer = viewer;
         let viewer_corners = self
             .host
@@ -3574,6 +3677,7 @@ impl Editor {
         // paints first, after the render below has resolved the panel rects.
         let native_geometry = Rc::new(OnceCell::<NativePanelGeometry>::new());
         let paint_geometry = native_geometry.clone();
+        #[cfg(target_os = "macos")]
         let host = self.host.clone();
         #[cfg(test)]
         let native_ground_holes = self.native_ground_holes.clone();
@@ -3693,6 +3797,7 @@ impl Editor {
                                 );
                             }
                         }
+                        #[cfg(target_os = "macos")]
                         if let Some(host) = &host {
                             host.borrow().stage_native_panels(panels);
                         }
@@ -5000,7 +5105,7 @@ impl Editor {
                         .get_or_init(std::time::Instant::now)
                         .elapsed()
                         .as_secs_f64();
-                    empty = empty.child(crate::welcome_view::spinner(
+                    empty = empty.child(crate::spinner::spinner(
                         if t.accessibility.reduce_motion {
                             0.
                         } else {
@@ -5628,8 +5733,8 @@ impl Editor {
                             .id("status-workspace")
                             .track_focus(&self.workspace_focus)
                             .tab_index(2000)
-                            .on_click(cx.listener(|this, e: &ClickEvent, _, _| {
-                                this.workspace_menu(e.position())
+                            .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                                this.workspace_menu(e.position(), cx)
                             }))
                             .role(Role::Button)
                             .aria_label(format!("Workspace: {workspace}"))
@@ -5699,8 +5804,15 @@ fn fill_rounded_off(
 #[cfg(test)]
 mod keyboard_tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::sync::Arc;
 
+    #[cfg(target_os = "linux")]
+    fn app() -> HeadlessAppContext {
+        HeadlessAppContext::new(gpui_linux::current_platform(true).text_system())
+    }
+
+    #[cfg(target_os = "macos")]
     fn app() -> HeadlessAppContext {
         HeadlessAppContext::with_platform(
             Arc::new(gpui_parley::ParleyTextSystem::new(
@@ -5801,6 +5913,7 @@ mod keyboard_tests {
     /// panel hover changes no corner pixel; with the pointer in a corner's
     /// hit zone its grip shows, and every pixel it changes lies inside the
     /// panel's rounded shape. Both schemes, every panel, every corner.
+    #[cfg(target_os = "macos")]
     #[::core::prelude::v1::test]
     fn panel_corners_change_only_inside_the_panel_and_only_for_the_grip() {
         for scheme in [pm_design::Scheme::Dark, pm_design::Scheme::Light] {
@@ -5916,6 +6029,7 @@ mod keyboard_tests {
             });
         }
     }
+    #[cfg(target_os = "macos")]
     #[::core::prelude::v1::test]
     fn area_corners_headless_capture() {
         let Some(dir) = std::env::var_os("PM_PANEL_CORNERS_CAPTURE_DIR") else {
@@ -7286,11 +7400,12 @@ mod tests {
             AppContext, HeadlessAppContext, MouseButton, MouseDownEvent, MouseMoveEvent,
             MouseUpEvent, px, size,
         };
-        use std::sync::Arc;
-
-        let mut cx = HeadlessAppContext::new(Arc::new(gpui_parley::ParleyTextSystem::new(
+        #[cfg(target_os = "macos")]
+        let mut cx = HeadlessAppContext::new(std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(
             gpui_parley::SystemFonts::Load,
         )));
+        #[cfg(target_os = "linux")]
+        let mut cx = HeadlessAppContext::new(gpui_linux::current_platform(true).text_system());
         for id in [
             "agent",
             "inspector",
@@ -9171,6 +9286,7 @@ mod tests {
         fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
     }
 
+    #[cfg(target_os = "macos")]
     #[::core::prelude::v1::test]
     fn scrolled_extension_bodies_stay_inside_their_panels() {
         use gpui::AppContext;
@@ -9332,7 +9448,7 @@ mod slide_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod dock_tab_capture_tests {
     use super::*;
     use std::sync::Arc;

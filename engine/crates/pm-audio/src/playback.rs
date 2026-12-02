@@ -817,8 +817,8 @@ pub struct PlaybackStats {
 }
 
 impl Playback {
-    /// Starts playback on the default output device (CoreAudio through
-    /// `cpal`), mixing at `format`. The transport starts stopped at 0.
+    /// Starts playback on CPAL's default output device, mixing at `format`.
+    /// The transport starts stopped at 0.
     pub fn start(
         format: MixFormat,
         cache: Arc<SourceCache>,

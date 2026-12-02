@@ -58,8 +58,6 @@ use crate::temporal::{
 pub fn interpolates_color(key: &[u8]) -> bool {
     key == b"c.color"
         || key == b"c.strokeColor"
-        || key == b"m.color"
-        || key == b"m.emissive"
         || ((key.starts_with(b"mi.") || key.starts_with(b"ms."))
             && (key.ends_with(b".color") || key.ends_with(b".emissionColor")))
 }

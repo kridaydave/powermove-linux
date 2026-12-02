@@ -1,11 +1,12 @@
 //! The CLI's text fonts (`docs/engine/text.md`, "Fonts on render threads").
 //!
-//! `pm-cli` renders on its main thread, so the CoreText registry answers
+//! `pm-cli` renders on its main thread, so the system font registry answers
 //! the renderer's layout directly (`pm_text::served::DirectServer`) with
 //! the full fonts it reads. The renderer's font cache seeds model the
 //! editor renderer whose exports the CLI reproduces: its UI text laid out
 //! at `--ui-scale` (default 2, a Retina display; amendment 19).
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
 /// The device scale factor the CLI assumes for the editor's UI text.
@@ -16,7 +17,7 @@ pub const DEFAULT_UI_SCALE: f32 = 2.0;
 /// thread, or a platform without one); text and captions then stay
 /// unsupported.
 pub fn install(renderer: &mut pm_render::Renderer, ui_scale: f32) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let Some(registry) = pm_text::registry::CoreTextRegistry::try_new() else {
             return false;
@@ -31,7 +32,7 @@ pub fn install(renderer: &mut pm_render::Renderer, ui_scale: f32) -> bool {
         ))));
         true
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (renderer, ui_scale);
         false

@@ -432,11 +432,13 @@ fn path_values(v: &Value) -> PathValues {
     }
 }
 
-/// FNV-1a 64 over the little-endian bits of every coordinate, as the generator computes it.
+/// FNV-1a over coordinate bits with a canonical NaN. JavaScript and Rust
+/// each permit different NaN signs and payloads for arithmetic results.
 fn points_digest(points: &[Point]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for p in points {
         for c in [p.x, p.y] {
+            let c = if c.is_nan() { f64::NAN } else { c };
             for byte in c.to_bits().to_le_bytes() {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
             }

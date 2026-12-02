@@ -911,7 +911,7 @@ pub fn group_placement(
             .layers()
             .get(group)
             .ok_or_else(|| JsThrow::type_error("Group not found"))?;
-        s.group_bounds(g, time, measure, host)
+        s.editor_bounds(g, time, measure, host)
     })?;
     let Some(b) = bounds else {
         return Ok(None);

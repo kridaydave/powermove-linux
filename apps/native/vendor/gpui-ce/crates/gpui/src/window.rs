@@ -6266,6 +6266,13 @@ impl Window {
         }
     }
 
+    /// Whether the currently focused element registered an active text input
+    /// handler on the last frame. Shortcut routers use this to let text fields
+    /// keep editing commands and character input.
+    pub fn has_focused_text_input(&self) -> bool {
+        self.focused_text_input_active && self.rendered_frame.focus == self.focus
+    }
+
     /// Sets an input handler, such as [`ElementInputHandler`][element_input_handler], which interfaces with the
     /// platform to receive textual input with proper integration with concerns such
     /// as IME interactions. This handler will be active for the upcoming frame until the following frame is

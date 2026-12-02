@@ -329,6 +329,67 @@ fn has_alpha(v: &Value) -> bool {
     })
 }
 
+pub(crate) fn configure_video_encoder(
+    cmd: &mut Command,
+    recipe: &ProxyRecipe,
+    allow_software_fallback: bool,
+) -> Result<()> {
+    let videotoolbox = cfg!(target_os = "macos");
+    let pix = match (videotoolbox, recipe.codec()) {
+        (true, "prores_4444") => "ayuv64le",
+        (true, "hevc_10") => "p010le",
+        (true, _) => "p216le",
+        (false, "prores_4444") if recipe.source_has_alpha => "yuva444p10le",
+        (false, "prores_4444") => "yuv444p10le",
+        (false, "hevc_10") => "yuv420p10le",
+        (false, _) => "yuv422p10le",
+    };
+    // Sequences normalize their frames to a common transfer and encode
+    // viewing proxies at the software codec's 10-bit input precision.
+    // Imported movies still require a proxy with the source's depth.
+    if !videotoolbox && recipe.source_depth > 10 && !allow_software_fallback {
+        return Err(ProxyError::InvalidMedia(
+            "the software proxy encoder accepts sources up to 10 bits per component".into(),
+        ));
+    }
+    let prores = if videotoolbox {
+        "prores_videotoolbox"
+    } else {
+        "prores_ks"
+    };
+    cmd.args(["-pix_fmt", pix]);
+    if videotoolbox && allow_software_fallback {
+        cmd.args(["-allow_sw", "1"]);
+    }
+    match recipe.codec() {
+        "prores_4444" => {
+            cmd.args(["-c:v", prores, "-profile:v", "4444"]);
+        }
+        "prores_proxy" => {
+            cmd.args(["-c:v", prores, "-profile:v", "proxy"]);
+        }
+        "prores_lt" => {
+            cmd.args(["-c:v", prores, "-profile:v", "lt"]);
+        }
+        "prores_hq" => {
+            cmd.args(["-c:v", prores, "-profile:v", "hq"]);
+        }
+        "hevc_10" => {
+            let encoder = if videotoolbox {
+                "hevc_videotoolbox"
+            } else {
+                "libx265"
+            };
+            cmd.args(["-c:v", encoder, "-profile:v", "main10", "-tag:v", "hvc1"]);
+            if !videotoolbox {
+                cmd.args(["-x265-params", "pools=none:frame-threads=1:log-level=error"]);
+            }
+        }
+        _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
+    }
+    Ok(())
+}
+
 /// The source stores R′G′B′ (or palette) samples, which the proxy converts
 /// to Y′CbCr.
 fn rgb_source(v: &Value) -> bool {
@@ -461,9 +522,21 @@ fn transcode(
     // writes the frame's properties into the bitstream, and an untagged
     // source's frames have none.
     let [(_, primaries), (_, transfer), (_, matrix), _] = &reading;
+    let scale_matrix = if output_matrix == "bt2020nc" {
+        "bt2020"
+    } else {
+        output_matrix
+    };
     let scale = if rgb_source {
+        // Expand the palette before swscale applies the output color matrix.
+        // Its direct pal8-to-YUV path uses a fixed matrix.
+        let expand_palette = if string(source_video, "pix_fmt") == Some("pal8") {
+            "format=rgba,"
+        } else {
+            ""
+        };
         format!(
-            "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={output_matrix},\
+            "{expand_palette}scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={scale_matrix},\
              setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={output_matrix}:range=tv",
             recipe.width, recipe.height
         )
@@ -486,37 +559,7 @@ fn transcode(
         "-enc_time_base",
         "demux",
     ]);
-    let pix = match recipe.codec() {
-        "prores_4444" => "ayuv64le",
-        "hevc_10" => "p010le",
-        _ => "p216le",
-    };
-    cmd.args(["-pix_fmt", pix]);
-    match recipe.codec() {
-        "prores_4444" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "4444"]);
-        }
-        "prores_proxy" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "proxy"]);
-        }
-        "prores_lt" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "lt"]);
-        }
-        "prores_hq" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "hq"]);
-        }
-        "hevc_10" => {
-            cmd.args([
-                "-c:v",
-                "hevc_videotoolbox",
-                "-profile:v",
-                "main10",
-                "-tag:v",
-                "hvc1",
-            ]);
-        }
-        _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
-    }
+    configure_video_encoder(&mut cmd, recipe, false)?;
     // Tag every field explicitly with the original's reading: VideoToolbox
     // otherwise may write a different matrix and still leave the source's
     // container tags copied over, and an untagged field would be read by the
@@ -558,7 +601,12 @@ fn transcode(
     {
         cmd.arg("-video_track_timescale").arg(den.to_string());
     }
-    cmd.args(["-movflags", "use_metadata_tags", "-f", "mov"]);
+    let movflags = if cfg!(target_os = "macos") {
+        "use_metadata_tags"
+    } else {
+        "use_metadata_tags+write_colr"
+    };
+    cmd.args(["-movflags", movflags, "-f", "mov"]);
     // The encoder's progress, for the task's bar (overwritten each period).
     let progress = NamedTempFile::new_in(request.store.root())?;
     cmd.arg("-progress").arg(progress.path());
@@ -907,8 +955,11 @@ fn validate(
         } else {
             "bt709"
         };
+        // Software ProRes may leave the FFmpeg range field unspecified.
+        // Its effective range is already checked using the engine probe.
         if string(dst, "color_space") != Some(expected_matrix)
-            || string(dst, "color_range") != Some("tv")
+            || (cfg!(target_os = "macos") || output_video.is_none())
+                && string(dst, "color_range") != Some("tv")
         {
             return Err(fail("proxy RGB conversion tags are wrong"));
         }

@@ -51,6 +51,13 @@ fn ffmpeg() -> std::path::PathBuf {
 
 /// A 20-frame 64 × 64 clip, frame `i` at [`level`], muxed as `path`'s
 /// extension says with `mux` options.
+fn h264_codec() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    return &["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M"];
+    #[cfg(not(target_os = "macos"))]
+    &["-c:v", "libx264", "-b:v", "8M"]
+}
+
 fn steps_clip(path: &std::path::Path, codec: &[&str], mux: &[&str]) {
     use std::io::Write;
     let frame = (SIDE * SIDE * 3) as usize;
@@ -144,7 +151,7 @@ fn a_late_first_timestamp_is_clip_time_zero_on_every_surface() {
     let dir =
         Clean(std::env::temp_dir().join(format!("pm-render-source-origin-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
-    let h264: &[&str] = &["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M"];
+    let h264 = h264_codec();
     let mpeg4: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "2"];
     let mpeg2: &[&str] = &["-c:v", "mpeg2video", "-q:v", "2", "-g", "6", "-bf", "2"];
     let cases: [(&str, &[&str], &[&str]); 5] = [
@@ -218,7 +225,7 @@ fn a_one_frame_movie_shows_its_frame() {
     let dir =
         Clean(std::env::temp_dir().join(format!("pm-render-one-frame-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
-    let h264: &[&str] = &["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M"];
+    let h264 = h264_codec();
     let mut preview = Renderer::headless().unwrap();
     let mut export = Renderer::headless().unwrap();
     for (name, mux) in [
@@ -369,7 +376,7 @@ fn an_older_project_shows_the_frames_its_edits_selected() {
     let dir =
         Clean(std::env::temp_dir().join(format!("pm-render-legacy-timing-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
-    let h264: &[&str] = &["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M"];
+    let h264 = h264_codec();
     let plain: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "0"];
     let reordered: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "2"];
     let vp9: &[&str] = &["-c:v", "libvpx-vp9", "-crf", "12", "-b:v", "0", "-g", "6"];
@@ -813,20 +820,9 @@ fn a_proxy_shows_the_frames_its_original_shows() {
         Clean(std::env::temp_dir().join(format!("pm-render-proxy-timing-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     // H.264 states its pictures progressive, as a proxy must keep them.
-    let h264: &[&str] = &[
-        "-c:v",
-        "h264_videotoolbox",
-        "-allow_sw",
-        "1",
-        "-b:v",
-        "8M",
-        "-g",
-        "6",
-        "-bf",
-        "0",
-    ];
+    let h264 = [h264_codec(), &["-g", "6", "-bf", "0"]].concat();
     let base = dir.0.join("zero.mp4");
-    steps_clip(&base, h264, &[]);
+    steps_clip(&base, &h264, &[]);
     retime_track(
         &base,
         &dir.0.join("empty-edit.mp4"),

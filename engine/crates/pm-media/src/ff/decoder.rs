@@ -405,6 +405,22 @@ impl FfDecoder {
 
     /// Sends one packet (`None` drains) and appends every frame now available.
     pub fn send(&mut self, p: Option<&Packet>, out: &mut Vec<DecodedFrame>) -> Result<()> {
+        self.send_with(p, |decoder, pts| {
+            let f = unsafe { ff::av_frame_alloc() };
+            if f.is_null() {
+                return Err(MediaError::OutOfMemory(0));
+            }
+            unsafe { ff::av_frame_move_ref(f, decoder.frame) };
+            out.push(decoder.adopt(pts, f)?);
+            Ok(())
+        })
+    }
+
+    fn send_with(
+        &mut self,
+        p: Option<&Packet>,
+        mut receive: impl FnMut(&mut Self, i64) -> Result<()>,
+    ) -> Result<()> {
         unsafe {
             match p {
                 Some(p) => {
@@ -485,12 +501,64 @@ impl FfDecoder {
                 } else {
                     (*self.frame).best_effort_timestamp
                 };
-                let f = ff::av_frame_alloc();
-                ff::av_frame_move_ref(f, self.frame);
-                out.push(self.adopt(pts, f)?);
+                let result = receive(self, pts);
+                ff::av_frame_unref(self.frame);
+                result?;
             }
         }
         Ok(())
+    }
+
+    /// Decode TIFF indices with FFmpeg; use the file's full 16-bit color
+    /// table because FFmpeg's PAL8 entries are already reduced to 8 bits.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tiff_palette(
+        &mut self,
+        packets: &[Packet],
+        palette: &[[u16; 3]],
+    ) -> Result<image::DynamicImage> {
+        let mut image = None;
+        for packet in packets.iter().map(Some).chain([None]) {
+            self.send_with(packet, |decoder, _| {
+                let frame = unsafe { &*decoder.frame };
+                if frame.format != ff::AV_PIX_FMT_PAL8
+                    || frame.width <= 0
+                    || frame.height <= 0
+                    || frame.data[0].is_null()
+                {
+                    return Err(MediaError::decode("TIFF did not decode to palette indices"));
+                }
+                let (w, h) = (frame.width as usize, frame.height as usize);
+                let mut rgb = Vec::new();
+                let samples = w
+                    .checked_mul(h)
+                    .and_then(|n| n.checked_mul(3))
+                    .ok_or_else(|| MediaError::invalid("TIFF dimensions overflow"))?;
+                rgb.try_reserve_exact(samples)
+                    .map_err(|_| MediaError::OutOfMemory(samples.saturating_mul(2)))?;
+                for y in 0..h {
+                    let row = unsafe {
+                        std::slice::from_raw_parts(
+                            frame.data[0].offset(y as isize * frame.linesize[0] as isize),
+                            w,
+                        )
+                    };
+                    for &index in row {
+                        let entry = palette.get(index as usize).ok_or_else(|| {
+                            MediaError::invalid("TIFF index outside its color table")
+                        })?;
+                        rgb.extend_from_slice(entry);
+                    }
+                }
+                image = image::ImageBuffer::from_raw(w as u32, h as u32, rgb)
+                    .map(image::DynamicImage::ImageRgb16);
+                Ok(())
+            })?;
+            if let Some(image) = image.take() {
+                return Ok(image);
+            }
+        }
+        Err(MediaError::decode("FFmpeg output no TIFF image"))
     }
 
     /// Wraps a decoded frame. Frames already in pool slots are used as they

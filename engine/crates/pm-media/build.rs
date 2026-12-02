@@ -115,12 +115,149 @@ fn bindings(name: &str, header: &str, include: &[&Path], allow: &[&str], out: &P
         .expect("write bindings");
 }
 
+fn pkg_config(args: &[&str]) -> String {
+    let out = Command::new("pkg-config")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("run pkg-config {args:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "pkg-config {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("pkg-config output is utf-8")
+}
+
+fn pkg_config_includes(packages: &[&str]) -> Vec<PathBuf> {
+    let mut args = vec!["--cflags-only-I"];
+    args.extend_from_slice(packages);
+    pkg_config(&args)
+        .split_whitespace()
+        .filter_map(|arg| arg.strip_prefix("-I"))
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn pkg_config_lib_paths(packages: &[&str]) -> Vec<PathBuf> {
+    let mut args = vec!["--libs-only-L"];
+    args.extend_from_slice(packages);
+    pkg_config(&args)
+        .split_whitespace()
+        .filter_map(|arg| arg.strip_prefix("-L"))
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn linux_ffmpeg() -> (Vec<PathBuf>, Option<PathBuf>) {
+    if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR").map(PathBuf::from) {
+        if dir.join("include/libavcodec/avcodec.h").is_file()
+            && dir.join("lib/libavcodec.so").is_file()
+        {
+            return (vec![dir.join("include")], Some(dir.join("lib")));
+        }
+        println!(
+            "cargo:warning=PM_FFMPEG_DIR={} is not a Linux FFmpeg prefix; using system FFmpeg",
+            dir.display()
+        );
+    }
+    let packages = ["libavformat", "libavcodec", "libavutil", "libswscale"];
+    let mut include = pkg_config_includes(&packages);
+    if include.is_empty() {
+        include.push(PathBuf::from("/usr/include"));
+    }
+    (include, None)
+}
+
+fn linux_main(out: &Path) {
+    println!("cargo:rerun-if-env-changed=PM_FFMPEG_DIR");
+    let ff_packages = ["libavformat", "libavcodec", "libavutil", "libswscale"];
+    let (ff_includes, custom_ff_lib) = linux_ffmpeg();
+    for dir in pkg_config_lib_paths(&ff_packages) {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    if let Some(lib) = &custom_ff_lib {
+        println!("cargo:rustc-link-search=native={}", lib.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+        println!("cargo:ffmpeg_lib={}", lib.display());
+    }
+    for lib in ["avformat", "avcodec", "avutil", "swscale"] {
+        println!("cargo:rustc-link-lib=dylib={lib}");
+    }
+
+    bindings(
+        "ffmpeg",
+        "#include <libavformat/avformat.h>\n#include <libavcodec/avcodec.h>\n#include <libavutil/avutil.h>\n\
+         #include <libavutil/pixdesc.h>\n#include <libavutil/imgutils.h>\n#include <libavutil/buffer.h>\n\
+         #include <libavutil/frame.h>\n#include <libavutil/dict.h>\n#include <libavutil/opt.h>\n\
+         #include <libavutil/mastering_display_metadata.h>\n#include <libavutil/display.h>\n\
+         #include <libavutil/channel_layout.h>\n#include <libavutil/samplefmt.h>\n#include <libavutil/error.h>\n\
+         #include <libavutil/log.h>\n#include <libavutil/timecode.h>\n#include <libswscale/swscale.h>\n",
+        &ff_includes.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        &[
+            "av_.*",
+            "avformat_.*",
+            "avcodec_.*",
+            "avio_.*",
+            "AV.*",
+            "FF_.*",
+            "LIBAV.*",
+            "sws_.*",
+            "Sws.*",
+            "SWS_.*",
+        ],
+        out,
+    );
+
+    for dir in pkg_config_lib_paths(&["dav1d"]) {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    println!("cargo:rustc-link-lib=dylib=dav1d");
+    let mut dav1d_include = pkg_config_includes(&["dav1d"]);
+    dav1d_include.push(PathBuf::from("/usr/include"));
+    bindings(
+        "dav1d",
+        "#include <dav1d/dav1d.h>\n",
+        &dav1d_include.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        &["dav1d_.*", "Dav1d.*", "DAV1D_.*"],
+        out,
+    );
+
+    let exr_include = pkg_config_includes(&["OpenEXR"]);
+    for dir in pkg_config_lib_paths(&["OpenEXR"]) {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    println!("cargo:rustc-link-lib=dylib=OpenEXRCore");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    let mut exr_dirs = vec![PathBuf::from("/usr/include")];
+    exr_dirs.extend(exr_include);
+    bindings(
+        "openexr",
+        "#include <OpenEXR/openexr.h>\n",
+        &exr_dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        &["exr_.*", "EXR_.*", "_priv_exr.*"],
+        out,
+    );
+
+    println!("cargo:rustc-link-lib=dylib=turbojpeg");
+    bindings(
+        "turbojpeg",
+        "#include <stddef.h>\n#include <turbojpeg.h>\n",
+        &[Path::new("/usr/include")],
+        &["tj.*", "TJ.*"],
+        out,
+    );
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PM_FFMPEG_DIR");
     println!("cargo:rerun-if-env-changed=PM_MEDIA_NATIVE_DIR");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        linux_main(&out);
+        return;
+    }
 
     // FFmpeg dylibs. Symlinked into OUT_DIR so `cargo test` and `cargo run`
     // put them on the dynamic library path for this crate and its dependents

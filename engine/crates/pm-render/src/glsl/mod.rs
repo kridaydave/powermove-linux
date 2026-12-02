@@ -272,6 +272,108 @@ pub fn half_store(msl: &str, entry_point: &str) -> Option<String> {
     ))
 }
 
+/// A Vulkan RGBA16F attachment can truncate on store. Quantize the
+/// translated fragment's location-zero result explicitly, while leaving
+/// its other outputs (if any) alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn vulkan_half_store(mut module: naga::Module) -> Option<naga::Module> {
+    use naga::{Expression as E, MathFunction as M, Statement as S, SwizzleComponent as C};
+
+    let entry = module
+        .entry_points
+        .iter_mut()
+        .find(|ep| ep.stage == naga::ShaderStage::Fragment)?;
+    let function = &mut entry.function;
+    let result = function.result.as_ref()?;
+    let color_binding = |binding: &Option<naga::Binding>| {
+        matches!(binding, Some(naga::Binding::Location { location: 0, .. }))
+    };
+    let (color_ty, members) = match &module.types[result.ty].inner {
+        naga::TypeInner::Struct { members, .. } => (
+            members
+                .iter()
+                .find(|member| color_binding(&member.binding))?
+                .ty,
+            members.as_slice(),
+        ),
+        _ if color_binding(&result.binding) => (result.ty, &[][..]),
+        _ => return None,
+    };
+    if !matches!(
+        module.types[color_ty].inner,
+        naga::TypeInner::Vector {
+            size: naga::VectorSize::Quad,
+            scalar: naga::Scalar::F32
+        }
+    ) {
+        return None;
+    }
+    // Naga's SPIR-V importer gives the entry wrapper a single final return.
+    let S::Return { value: Some(value) } = *function.body.last()? else {
+        return None;
+    };
+    let start = function.expressions.len();
+    let span = naga::Span::UNDEFINED;
+    let mut append = |expr| function.expressions.append(expr, span);
+    let mut outputs: Vec<_> = members
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            append(E::AccessIndex {
+                base: value,
+                index: index as u32,
+            })
+        })
+        .collect();
+    let color_index = members
+        .iter()
+        .position(|member| color_binding(&member.binding));
+    let color = color_index.map_or(value, |index| outputs[index]);
+    let mut pair = |a, b| {
+        let vector = append(E::Swizzle {
+            size: naga::VectorSize::Bi,
+            vector: color,
+            pattern: [a, b, C::X, C::X],
+        });
+        let packed = append(E::Math {
+            fun: M::Pack2x16float,
+            arg: vector,
+            arg1: None,
+            arg2: None,
+            arg3: None,
+        });
+        append(E::Math {
+            fun: M::Unpack2x16float,
+            arg: packed,
+            arg1: None,
+            arg2: None,
+            arg3: None,
+        })
+    };
+    let xy = pair(C::X, C::Y);
+    let zw = pair(C::Z, C::W);
+    let rounded = append(E::Compose {
+        ty: color_ty,
+        components: vec![xy, zw],
+    });
+    let value = if let Some(index) = color_index {
+        outputs[index] = rounded;
+        append(E::Compose {
+            ty: result.ty,
+            components: outputs,
+        })
+    } else {
+        rounded
+    };
+    let last = function.body.len() - 1;
+    function.body.cull(last..);
+    function
+        .body
+        .push(S::Emit(function.expressions.range_from(start)), span);
+    function.body.push(S::Return { value: Some(value) }, span);
+    Some(module)
+}
+
 /// A stage compiled from MSL `source` (passthrough).
 pub fn msl_stage(
     device: &wgpu::Device,

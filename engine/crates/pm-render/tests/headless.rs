@@ -1128,16 +1128,14 @@ fn solid_clip(path: &std::path::Path, color: &str) {
         })
         .join("bin/ffmpeg");
     let source = format!("color=c={color}:size=160x90:rate=30:duration=2");
+    let encoder = if cfg!(target_os = "macos") {
+        "h264_videotoolbox"
+    } else {
+        "libx264"
+    };
     let ok = std::process::Command::new(bin)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
-        .args([
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            "2M",
-            "-pix_fmt",
-            "yuv420p",
-        ])
+        .args(["-c:v", encoder, "-b:v", "2M", "-pix_fmt", "yuv420p"])
         .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
         .args(["-colorspace", "bt709"])
         .arg(path)

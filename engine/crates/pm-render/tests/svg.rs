@@ -846,6 +846,10 @@ fn evidence(name: &str, rows: &[Measured]) {
 /// The two-part rule for every document at today's common placements:
 /// `contain`, `cover` and `stretch` boxes, rotated and not.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires PM_SVG_FRAME_REF or a legacy app capture"
+)]
 fn svg_images_meet_the_reference_and_todays_interiors() {
     let mut renderer = Renderer::headless().unwrap();
     let mut failures = Vec::new();
@@ -886,6 +890,10 @@ fn svg_images_meet_the_reference_and_todays_interiors() {
 /// of an animated scale (each frame's own scale): compare output-resolution
 /// engine frames with captured legacy-app frames at the same placement.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires PM_SVG_FRAME_REF or a legacy app capture"
+)]
 fn svg_sharpness_under_scale() {
     let mut renderer = Renderer::headless().unwrap();
     let mut failures = Vec::new();
@@ -1090,6 +1098,10 @@ fn svg_semantics_follow_the_triage() {
 /// agree within 2 CV except
 /// where the triage decided otherwise (A, B, C above; blur precision).
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires a complete svg-gate Chromium capture"
+)]
 fn svg_probe_documents_against_chromium() {
     let capture = support::newest_capture("svg-gate-")
         .expect("the SVG gate requires a complete svg-gate-* Chromium capture");

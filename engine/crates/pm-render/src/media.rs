@@ -440,6 +440,11 @@ fn still_facts_from(
             return Err(ProbeIssue::Unsupported(Feature::ImageSequence));
         }
         crate::stills::rejected(path).map_err(ProbeIssue::Unreadable)?;
+        if crate::stills::is_netpbm(path) {
+            return Err(ProbeIssue::Unsupported(Feature::Media(
+                "stills of an unrecognized format".into(),
+            )));
+        }
         let read;
         let still = match decoded {
             Some(still) => still,
@@ -1809,6 +1814,7 @@ impl MediaCache {
         let packed = (still.frame.format.layout == pm_media::frame::Layout::Rgba)
             .then_some(still.frame.format.as_ref());
         let normalized = if packed.is_some() {
+            importer.prepare_planes(queue, &imported);
             Normalized::Rgb {
                 rgba: imported.textures[0].clone(),
             }
@@ -2474,7 +2480,10 @@ impl MediaCache {
                 recycled.extend([np, nc, nn]);
                 Some(out)
             }
-            None if codes.is_some() => None,
+            None if codes.is_some() => {
+                importer.prepare_planes(queue, &imported);
+                None
+            }
             // Only the source pass reads it, by texel: luma without alpha
             // goes to R32Float (the same loaded values; bwdif above keeps
             // RGBA32Float).

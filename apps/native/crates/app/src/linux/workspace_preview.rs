@@ -1,0 +1,179 @@
+//! Bring-up of the shared dock host with the existing Linux document session.
+//! The desktop controller and authored panel renderer have their own platform work.
+use super::{Editor, Published, audio};
+use gpui::{AnyElement, App, AppContext, Entity, IntoElement, Styled, Window, WindowOptions, px};
+use pm_kernel::KernelHandle;
+use pm_shell::{Command, integration::Integration, layout::Rect};
+use std::{path::PathBuf, rc::Rc, sync::Arc};
+
+pub(super) fn open(
+    options: WindowOptions,
+    kernel: KernelHandle,
+    profile: PathBuf,
+    fonts: pm_render::text::host::RenderFonts,
+    audio: audio::Audio,
+    path: Option<PathBuf>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    pm_shell::linux::open_integrated(
+        options,
+        move |host, _, cx| {
+            let tokens = host.borrow().tokens().clone();
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::new(
+                    kernel,
+                    profile,
+                    fonts,
+                    audio,
+                    cx,
+                );
+                editor.panels.host = Some(host);
+                editor.attach(path, cx);
+                editor
+            });
+            let owner = editor.downgrade();
+            let welcome = cx.new(|cx| {
+                use pm_shell::welcome::{Button, Frame};
+                let actions = Rc::new(move |action: &str, cx: &mut App| {
+                    let _ = owner.update(cx, |editor, cx| match action {
+                        "new" => editor.open(pm_kernel::session::SessionSource::New(super::project::new_project()), cx),
+                        "open" => editor.pick(super::Pick::Project, cx),
+                        _ => {}
+                    });
+                });
+                let mut view = pm_shell::welcome_view::WelcomeView::new(tokens, Frame {
+                    surface: "linux-welcome".into(),
+                    title: "Welcome to Powermove".into(),
+                    line: "Create a project or open an existing Powermove file.".into(),
+                    buttons: vec![Button::new("new", "New Project"), Button::new("open", "Open Project…")],
+                    default: Some("new".into()),
+                    centred: true,
+                    preview: Some("welcome".into()),
+                    ..Frame::default()
+                }, actions, cx);
+                view.stage = true;
+                view.ground = true;
+                view
+            });
+            Rc::new(Bridge(editor, welcome))
+        },
+        cx,
+    )?;
+    Ok(())
+}
+
+struct Bridge(Entity<Editor>, Entity<pm_shell::welcome_view::WelcomeView>);
+
+impl Bridge {
+    fn published<'a>(&self, cx: &'a App) -> Option<&'a Arc<Published>> {
+        self.0.read(cx).published.as_ref()
+    }
+}
+
+impl Integration for Bridge {
+    fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
+        cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
+    }
+
+    fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool {
+        self.0.update(cx, |editor, cx| {
+            match command.name.as_str() {
+                "settings" if editor.panels.application.is_some() => {
+                    editor.open_panel_window("settings", window, cx);
+                    return true;
+                }
+                "agent" if editor.panels.application.is_some() => {
+                    editor.open_panel_window("agent", window, cx);
+                    return true;
+                }
+                "export" if editor.panels.project.is_some() && !editor.busy => {
+                    editor.open_panel_window("export", window, cx);
+                    return true;
+                }
+                _ => {}
+            }
+            if editor.command_available(&command.name) {
+                editor.edit_command(&command.name, window, cx);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    fn disabled(&self, cx: &App) -> std::collections::BTreeSet<String> {
+        let editor = self.0.read(cx);
+        pm_shell::menu::menus()
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .filter(|item| !item.command.is_empty())
+            .map(|item| item.command)
+            .filter(|name| {
+                !matches!(name.as_str(),
+                    "quit" | "closeTab" | "closeWindow" | "palette" | "toggleSidebar" |
+                    "toggleInspector" | "maximizePanel" | "restorePanel" | "panels"
+                ) && !(matches!(name.as_str(), "settings" | "agent") && editor.panels.application.is_some()
+                ) && !editor.command_available(name)
+            })
+            .collect()
+    }
+
+    fn panel(
+        &self,
+        id: &str,
+        bounds: Rect,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if let Some(panel) = self.0.read(cx).panel_view(id) {
+            return Some(panel.into_any_element());
+        }
+        self.0.update(cx, |editor, cx| {
+            match id {
+                "viewer" => {
+                    editor.sync_preview_device(window, cx);
+                    Some(editor.viewer_view(cx).h(px((bounds.h - pm_shell::scale().metrics.header).max(0.))).into_any_element())
+                }
+                "inspector" => Some(editor.inspector_view(true, cx).into_any_element()),
+                "timeline" => Some(editor.timeline_view(true, cx).into_any_element()),
+                _ => None,
+            }
+        })
+    }
+
+    fn header(
+        &self,
+        id: &str,
+        _: Rect,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let _ = tabbed;
+        let panel = self.0.read(cx).panel_view(id)?;
+        panel.update(cx, |view, cx| view.header(window, cx))
+    }
+
+    fn home(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        if self.published(cx).is_some() {
+            return None;
+        }
+        Some(self.1.clone().into_any_element())
+    }
+
+    fn project_id(&self, cx: &App) -> Option<String> {
+        self.published(cx).map(|p| p.project.clone())
+    }
+
+    fn status(&self, cx: &App) -> String {
+        let editor = self.0.read(cx);
+        editor.preview_error.as_deref().filter(|_| editor.status.is_empty())
+            .unwrap_or(&editor.status).to_owned()
+    }
+
+    fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
+        if let Some(path) = paths.first() {
+            self.0.update(cx, |editor, cx| editor.drop_file(path, cx));
+        }
+    }
+}

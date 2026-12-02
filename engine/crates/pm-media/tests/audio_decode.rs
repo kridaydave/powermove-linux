@@ -7,19 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
+mod common;
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
-fn ffmpeg() -> PathBuf {
-    let dir = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        });
-    dir.join("bin/ffmpeg")
-}
+use common::ffmpeg_bin as ffmpeg;
 
 /// Generates a file with `ffmpeg -f lavfi -i <source> <args> <out>` in the
 /// caller's test directory, which remains alive while decoders use the file.

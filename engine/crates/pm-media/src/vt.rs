@@ -14,14 +14,22 @@
 //! buffer is checked against the request. Sessions are reused across seeks;
 //! each seek first submits an end-of-sequence sample (S6 finding 1).
 
+#[cfg(target_os = "macos")]
 use crate::apple::cf::*;
 use crate::error::{MediaError, Result};
-use crate::ff::{CodecInfo, Packet};
+#[cfg(target_os = "macos")]
+use crate::ff::Packet;
+use crate::ff::CodecInfo;
+#[cfg(target_os = "macos")]
 use crate::frame::{CvBuffer, DecodedFrame, Pixels, corevideo_format, fourcc::*};
 use crate::index::FrameIndex;
+#[cfg(target_os = "macos")]
 use pm_time::Rational;
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex, Once};
 
 /// What a decoded frame is for: ProRes 422 decodes to 16-bit `v216` when it
@@ -34,9 +42,11 @@ pub enum DecodePurpose {
 }
 
 /// Sample description extension atoms: (type, payload).
+#[cfg(target_os = "macos")]
 pub type Atoms = Vec<([u8; 4], Vec<u8>)>;
 
 /// How a stream decodes through VideoToolbox.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VtConfig {
@@ -66,6 +76,7 @@ pub struct VtConfig {
     pub prores_header: bool,
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe { VTRegisterProfessionalVideoWorkflowVideoDecoders() });
@@ -76,6 +87,7 @@ pub fn is_prores_fourcc(f: &[u8; 4]) -> bool {
     matches!(f, b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x")
 }
 
+#[cfg(target_os = "macos")]
 impl VtConfig {
     /// Chooses the VideoToolbox codec, configuration atoms, and output
     /// format, or says why VideoToolbox is not the backend for this stream.
@@ -238,6 +250,7 @@ pub fn prores_fourcc(profile: i32) -> [u8; 4] {
 }
 
 /// Parameter-set NAL units from an hvcC (every array) or avcC (SPS, PPS).
+#[cfg(target_os = "macos")]
 fn parameter_sets(codec: u32, cfg: &[u8]) -> Option<Vec<&[u8]>> {
     let mut out = vec![];
     if codec == fcc(b"hvc1") {
@@ -276,6 +289,7 @@ fn parameter_sets(codec: u32, cfg: &[u8]) -> Option<Vec<&[u8]>> {
 /// count, and for HEVC with alpha `ContainsAlphaChannel` (without which
 /// VideoToolbox decodes only the base layer). Other codecs use the sample
 /// entry atoms.
+#[cfg(target_os = "macos")]
 fn format_description(
     codec: u32,
     atoms: &[([u8; 4], Vec<u8>)],
@@ -479,6 +493,10 @@ pub fn annexb_to_length_prefixed(b: &[u8]) -> Vec<u8> {
 }
 
 /// One output callback: (status, info flags, buffer, presentation time value).
+#[cfg(target_os = "macos")]
+mod macos_impl {
+use super::*;
+
 type Output = (OSStatus, u32, Option<Cf>, CMTime);
 
 struct Collector {
@@ -834,6 +852,11 @@ impl Drop for VtDecoder {
         }
     }
 }
+
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_impl::VtDecoder;
 
 #[cfg(test)]
 mod tests {

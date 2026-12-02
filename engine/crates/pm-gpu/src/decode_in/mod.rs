@@ -17,17 +17,22 @@
 
 pub mod deinterlace;
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
 use objc2_metal::{
     MTLBuffer, MTLDevice, MTLPixelFormat, MTLResourceOptions, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
+#[cfg(target_os = "macos")]
 use pm_media::apple::cf::*;
 use pm_media::frame::{DecodedFrame, Layout, PixelFormat, Pixels, PlaneFormat};
 use pm_protocol::color::ColorDescription;
 use pm_protocol::common::{PixelRect, Size};
 use pm_protocol::interop::DecodedFrameDesc;
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -63,6 +68,7 @@ pub fn required_features() -> wgpu::Features {
     wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
 }
 
+#[cfg(target_os = "macos")]
 fn plane_formats(f: PlaneFormat) -> (MTLPixelFormat, wgpu::TextureFormat) {
     match f {
         PlaneFormat::R8 => (MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm),
@@ -85,6 +91,20 @@ fn plane_formats(f: PlaneFormat) -> (MTLPixelFormat, wgpu::TextureFormat) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn plane_format(f: PlaneFormat) -> wgpu::TextureFormat {
+    match f {
+        PlaneFormat::R8 => wgpu::TextureFormat::R8Unorm,
+        PlaneFormat::Rg8 => wgpu::TextureFormat::Rg8Unorm,
+        PlaneFormat::R16 => wgpu::TextureFormat::R16Unorm,
+        PlaneFormat::Rg16 => wgpu::TextureFormat::Rg16Unorm,
+        PlaneFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+        PlaneFormat::Rgba16 => wgpu::TextureFormat::Rgba16Unorm,
+        PlaneFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        PlaneFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+    }
+}
+
 /// A decoded frame's planes as wgpu textures over the decoder's memory.
 pub struct ImportedFrame {
     pub textures: Vec<wgpu::Texture>,
@@ -96,9 +116,30 @@ pub struct ImportedFrame {
     /// The contract 3 descriptor, when the layout has one and the frame
     /// carries its color.
     pub desc: Option<DecodedFrameDesc>,
+    /// CPU frame whose planes upload on first use. `import` has no queue
+    /// argument. The first GPU pass prepares the planes with its queue.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) source: std::sync::Mutex<Option<DecodedFrame>>,
 }
 
 impl ImportedFrame {
+    /// Wraps decoded planes already resident in GPU textures.
+    pub fn from_textures(
+        textures: Vec<wgpu::Texture>,
+        format: Arc<PixelFormat>,
+        aliased: bool,
+        desc: Option<DecodedFrameDesc>,
+    ) -> Self {
+        Self {
+            textures,
+            format,
+            aliased,
+            desc,
+            #[cfg(not(target_os = "macos"))]
+            source: std::sync::Mutex::new(None),
+        }
+    }
+
     /// Raw YUV planes that can be normalized when sampled by the source
     /// pass. Other layouts still need the dedicated normalization pass.
     pub fn progressive_yuv_codes(&self, range: pm_protocol::color::Range) -> Option<[f32; 5]> {
@@ -156,9 +197,12 @@ struct Params {
 /// One per wgpu device.
 pub struct DecodeImporter {
     device: wgpu::Device,
+    #[cfg(target_os = "macos")]
     mtl: Retained<ProtocolObject<dyn MTLDevice>>,
     /// Identifies the device for slot wrapper caching.
+    #[cfg(target_os = "macos")]
     device_id: u64,
+    #[cfg(target_os = "macos")]
     cache: Cf,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
@@ -179,10 +223,13 @@ pub struct DecodeImporter {
 const FREE_TEXTURES: usize = 4;
 
 /// An `MTLBuffer` over one pool slot, cached on the slot.
+#[cfg(target_os = "macos")]
 struct SlotBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
 
 // Metal buffers are thread-safe objects.
+#[cfg(target_os = "macos")]
 unsafe impl Send for SlotBuffer {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for SlotBuffer {}
 
 impl DecodeImporter {
@@ -193,30 +240,34 @@ impl DecodeImporter {
         {
             return Err(ImportError::No16BitNorm);
         }
-        let mtl = unsafe {
-            let hal = device
-                .as_hal::<wgpu_hal::api::Metal>()
-                .ok_or(ImportError::NotMetal)?;
-            hal.raw_device().clone()
+        #[cfg(target_os = "macos")]
+        let (mtl, device_id, cache) = {
+            let mtl = unsafe {
+                let hal = device
+                    .as_hal::<wgpu_hal::api::Metal>()
+                    .ok_or(ImportError::NotMetal)?;
+                hal.raw_device().clone()
+            };
+            let device_id = mtl.registryID();
+            let mut cache: CVMetalTextureCacheRef = std::ptr::null_mut();
+            let st = unsafe {
+                CVMetalTextureCacheCreate(
+                    kCFAllocatorDefault,
+                    std::ptr::null(),
+                    Retained::as_ptr(&mtl) as *mut std::ffi::c_void,
+                    std::ptr::null(),
+                    &mut cache,
+                )
+            };
+            if st != 0 {
+                return Err(ImportError::CoreVideo {
+                    what: "CVMetalTextureCacheCreate".into(),
+                    status: st,
+                });
+            }
+            let cache = unsafe { Cf::from_create(cache as CFTypeRef) }.unwrap();
+            (mtl, device_id, cache)
         };
-        let device_id = mtl.registryID();
-        let mut cache: CVMetalTextureCacheRef = std::ptr::null_mut();
-        let st = unsafe {
-            CVMetalTextureCacheCreate(
-                kCFAllocatorDefault,
-                std::ptr::null(),
-                Retained::as_ptr(&mtl) as *mut std::ffi::c_void,
-                std::ptr::null(),
-                &mut cache,
-            )
-        };
-        if st != 0 {
-            return Err(ImportError::CoreVideo {
-                what: "CVMetalTextureCacheCreate".into(),
-                status: st,
-            });
-        }
-        let cache = unsafe { Cf::from_create(cache as CFTypeRef) }.unwrap();
         let tex = |b| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -303,8 +354,11 @@ impl DecodeImporter {
         };
         Ok(DecodeImporter {
             device: device.clone(),
+            #[cfg(target_os = "macos")]
             mtl,
+            #[cfg(target_os = "macos")]
             device_id,
+            #[cfg(target_os = "macos")]
             cache,
             pipeline,
             layout,
@@ -322,6 +376,7 @@ impl DecodeImporter {
         })
     }
 
+    #[cfg(target_os = "macos")]
     fn wrap(
         &self,
         raw: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -365,6 +420,7 @@ impl DecodeImporter {
         }
     }
 
+    #[cfg(target_os = "macos")]
     /// Imports every plane of a decoded frame (contract 3 invariant 1: one
     /// texture per plane, in order, no pixel copies).
     pub fn import(&self, frame: &DecodedFrame) -> Result<ImportedFrame> {
@@ -478,12 +534,104 @@ impl DecodeImporter {
             (Some(layout), Some(color)) => Some(descriptor(&f, layout, color)),
             _ => None,
         };
+        Ok(ImportedFrame::from_textures(textures, f, aliased, desc))
+    }
+
+    /// Imports every plane of a decoded frame. Linux planes are ordinary
+    /// wgpu textures whose contents upload on first use in [`Self::normalize_into`].
+    #[cfg(not(target_os = "macos"))]
+    pub fn import(&self, frame: &DecodedFrame) -> Result<ImportedFrame> {
+        let f = frame.format.clone();
+        let Pixels::Pool(pf) = &frame.pixels;
+        if pf.planes.len() != f.planes.len() {
+            return Err(ImportError::Unsupported("pool plane count".into()));
+        }
+        let mut textures = Vec::with_capacity(f.planes.len());
+        for p in &f.planes {
+            textures.push(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("decoded plane"),
+                size: wgpu::Extent3d {
+                    width: p.width as u32,
+                    height: p.height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: plane_format(p.format),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }));
+        }
+        let desc = match (f.decoded_layout(), frame.color) {
+            (Some(layout), Some(color)) => Some(descriptor(&f, layout, color)),
+            _ => None,
+        };
         Ok(ImportedFrame {
-            textures,
-            format: f,
-            aliased,
-            desc,
+            source: std::sync::Mutex::new(Some(frame.clone())),
+            ..ImportedFrame::from_textures(textures, f, false, desc)
         })
+    }
+
+    /// Makes the decoder's planes ready to sample directly. CoreVideo
+    /// and Metal pool imports already alias the decoder's storage.
+    pub fn prepare_planes(&self, queue: &wgpu::Queue, imp: &ImportedFrame) {
+        #[cfg(target_os = "macos")]
+        let _ = (queue, imp);
+        #[cfg(not(target_os = "macos"))]
+        self.upload_pending(queue, imp);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn upload_pending(&self, queue: &wgpu::Queue, imp: &ImportedFrame) {
+        let mut source = imp.source.lock().unwrap();
+        let Some(frame) = source.take() else {
+            return;
+        };
+        let Pixels::Pool(pf) = &frame.pixels;
+        for (desc, (plane, texture)) in imp
+            .format
+            .planes
+            .iter()
+            .zip(pf.planes.iter().zip(&imp.textures))
+        {
+            let bpp = desc.format.bytes();
+            let row_bytes = desc.width * bpp;
+            let needed = plane.stride.saturating_mul(desc.height.saturating_sub(1)) + row_bytes;
+            if needed > plane.slot.len() - plane.offset.min(plane.slot.len()) {
+                continue;
+            }
+            let src = unsafe { std::slice::from_raw_parts(plane.ptr(), needed) };
+            let (data, bytes_per_row): (std::borrow::Cow<'_, [u8]>, u32) = if plane.stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize == 0 {
+                (std::borrow::Cow::Borrowed(src), plane.stride as u32)
+            } else {
+                let mut packed = vec![0u8; row_bytes * desc.height];
+                for y in 0..desc.height {
+                    packed[y * row_bytes..(y + 1) * row_bytes]
+                        .copy_from_slice(&src[y * plane.stride..y * plane.stride + row_bytes]);
+                }
+                (std::borrow::Cow::Owned(packed), row_bytes as u32)
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(desc.height as u32),
+                },
+                wgpu::Extent3d {
+                    width: desc.width as u32,
+                    height: desc.height as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     /// Records the section 13 normalization of an imported frame into
@@ -537,6 +685,7 @@ impl DecodeImporter {
         range: pm_protocol::color::Range,
         luma_only: bool,
     ) -> Result<Normalized> {
+        self.prepare_planes(queue, imp);
         let f = &imp.format;
         let n = f.norm_as(range);
         let unorm_max = |pf: PlaneFormat| match pf {
@@ -711,7 +860,10 @@ impl DecodeImporter {
 
     /// Releases CoreVideo's texture cache entries no longer in use.
     pub fn flush_cache(&self) {
-        unsafe { CVMetalTextureCacheFlush(self.cache.as_mut_ptr(), 0) }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            CVMetalTextureCacheFlush(self.cache.as_mut_ptr(), 0)
+        }
     }
 
     /// Drops the normalization textures kept for reuse (nothing is being

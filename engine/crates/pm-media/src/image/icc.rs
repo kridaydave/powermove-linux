@@ -236,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "uses the macOS ColorSync system profiles")]
     fn system_profiles() {
         let dir = std::path::Path::new("/System/Library/ColorSync/Profiles");
         let read = |n: &str| std::fs::read(dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));

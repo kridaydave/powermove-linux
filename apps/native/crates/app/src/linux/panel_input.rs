@@ -1,0 +1,284 @@
+//! Single-line GPUI input for authored panel fields on Wayland and X11.
+use gpui::{prelude::*, *};
+use std::{cell::RefCell, ops::Range, rc::Rc};
+
+pub(super) enum Edit {
+    Input(String),
+    Commit(String),
+    Enter,
+    Cancel,
+}
+
+pub(super) struct Field {
+    pub focus: FocusHandle,
+    pub text: String,
+    pub placeholder: String,
+    pub disabled: bool,
+    pub tokens: pm_design::Tokens,
+    saved: String,
+    anchor: usize,
+    cursor: usize,
+    marked: Option<Range<usize>>,
+    layout: Rc<RefCell<Option<(Bounds<Pixels>, ShapedText)>>>,
+}
+
+impl EventEmitter<Edit> for Field {}
+
+impl Field {
+    pub fn new(text: String, tokens: pm_design::Tokens, cx: &mut Context<Self>) -> Self {
+        let len = text.len();
+        Self {
+            focus: cx.focus_handle().tab_stop(true),
+            saved: text.clone(),
+            text,
+            placeholder: String::new(),
+            disabled: false,
+            tokens,
+            anchor: len,
+            cursor: len,
+            marked: None,
+            layout: Rc::default(),
+        }
+    }
+
+    pub fn sync(&mut self, published: String, focused: bool) {
+        if self.saved != published && !focused {
+            self.set(published.clone());
+        }
+        self.saved = published;
+    }
+
+    fn set(&mut self, text: String) {
+        self.text = text;
+        self.anchor = self.text.len();
+        self.cursor = self.anchor;
+        self.marked = None;
+    }
+
+    fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+
+    fn from_utf16(&self, range: Range<usize>) -> Range<usize> {
+        utf16_to_utf8_offset(&self.text, range.start)..utf16_to_utf8_offset(&self.text, range.end)
+    }
+
+    fn to_utf16(&self, range: Range<usize>) -> Range<usize> {
+        utf8_to_utf16_offset(&self.text, range.start)..utf8_to_utf16_offset(&self.text, range.end)
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
+        let text = text.replace(['\r', '\n'], " ");
+        let start = range.start;
+        self.text.replace_range(range, &text);
+        self.cursor = start + text.len();
+        self.anchor = self.cursor;
+        start..self.cursor
+    }
+
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
+        if self.text != self.saved && self.marked.is_none() {
+            self.saved = self.text.clone();
+            cx.emit(Edit::Commit(self.text.clone()));
+        }
+    }
+
+    fn edited(&self, cx: &mut Context<Self>) {
+        cx.emit(Edit::Input(self.text.clone()));
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let modifiers = stroke.modifiers;
+        if modifiers.secondary() && !modifiers.alt && !modifiers.shift && self.marked.is_none() {
+            match stroke.key.as_str() {
+                "a" => { self.anchor = 0; self.cursor = self.text.len(); }
+                "c" | "x" => {
+                    let selected = self.selection();
+                    if !selected.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(self.text[selected.clone()].to_owned()));
+                        if stroke.key == "x" {
+                            self.replace(selected, "");
+                            self.edited(cx);
+                        }
+                    }
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.replace(self.selection(), &text);
+                        self.edited(cx);
+                    }
+                }
+                _ => return,
+            }
+        } else if !modifiers.secondary() && !modifiers.alt && !modifiers.platform && self.marked.is_none() {
+            let selection = self.selection();
+            let before = self.text[..self.cursor].char_indices().next_back().map_or(0, |(index, _)| index);
+            let after = self.text[self.cursor..].chars().next().map_or(self.cursor, |ch| self.cursor + ch.len_utf8());
+            match stroke.key.as_str() {
+                "left" | "right" | "home" | "end" => {
+                    self.cursor = match stroke.key.as_str() {
+                        "home" => 0,
+                        "end" => self.text.len(),
+                        "left" if modifiers.shift || selection.is_empty() => before,
+                        "right" if modifiers.shift || selection.is_empty() => after,
+                        "left" => selection.start,
+                        _ => selection.end,
+                    };
+                    if !modifiers.shift {
+                        self.anchor = self.cursor;
+                    }
+                }
+                "backspace" | "delete" => {
+                    let range = if !selection.is_empty() { selection }
+                        else if stroke.key == "backspace" { before..self.cursor }
+                        else { self.cursor..after };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "enter" => {
+                    self.commit(cx);
+                    cx.emit(Edit::Enter);
+                }
+                "escape" => {
+                    self.set(self.saved.clone());
+                    cx.emit(Edit::Cancel);
+                }
+                _ => return,
+            }
+        } else {
+            return;
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+}
+
+impl EntityInputHandler for Field {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        let bytes = self.from_utf16(range);
+        *adjusted = Some(self.to_utf16(bytes.clone()));
+        self.text.get(bytes).map(str::to_owned)
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        Some(UTF16Selection { range: self.to_utf16(self.selection()), reversed: self.cursor < self.anchor })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.clone().map(|range| self.to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            self.edited(cx);
+        }
+    }
+
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        let range = range.map(|range| self.from_utf16(range)).or(self.marked.take()).unwrap_or_else(|| self.selection());
+        self.marked = None;
+        self.replace(range, text);
+        self.edited(cx);
+    }
+
+    fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, selection: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
+        let range = range.map(|range| self.from_utf16(range)).or(self.marked.take()).unwrap_or_else(|| self.selection());
+        let marked = self.replace(range, text);
+        if let Some(selection) = selection {
+            let slice = &self.text[marked.clone()];
+            self.anchor = marked.start + utf16_to_utf8_offset(slice, selection.start);
+            self.cursor = marked.start + utf16_to_utf8_offset(slice, selection.end);
+        }
+        self.marked = (!marked.is_empty()).then_some(marked);
+        cx.notify();
+    }
+
+    fn bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.borrow();
+        let Some((bounds, text)) = layout.as_ref() else { return Some(bounds) };
+        let range = self.from_utf16(range);
+        let a = text.visual_position_for_byte_index(range.start, bounds.size.height)?.x;
+        let b = text.visual_position_for_byte_index(range.end, bounds.size.height)?.x;
+        Some(Bounds::new(bounds.origin + point(a.min(b), px(0.)), size((a-b).abs().max(px(1.)), bounds.size.height)))
+    }
+
+    fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        let layout = self.layout.borrow();
+        let (bounds, text) = layout.as_ref()?;
+        let pos = text.closest_byte_index_for_pixel_point(point - bounds.origin, bounds.size.height)
+            .unwrap_or_else(|edge| edge).min(self.text.len());
+        Some(utf8_to_utf16_offset(&self.text, pos))
+    }
+
+    fn set_selected_text_range(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
+        let bytes = self.from_utf16(range);
+        self.anchor = bytes.start;
+        self.cursor = bytes.end;
+        cx.notify();
+    }
+}
+
+impl Render for Field {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let style = window.text_style();
+        let tokens = &self.tokens;
+        let focused = self.focus.is_focused(window) && !self.disabled;
+        let placeholder = self.text.is_empty() && !focused;
+        let content = if placeholder { &self.placeholder } else { &self.text };
+        let run = TextRun {
+            len: content.len(),
+            font: style.font(),
+            color: if placeholder { rgb(tokens.colors.muted).into() } else { style.color },
+            ..Default::default()
+        };
+        let text = window.text_system().shape_text(content.to_owned(), px(tokens.typography.body), &[run], None, Some(1)).ok();
+        let selected = self.selection();
+        let cursor = self.cursor;
+        let accent = tokens.colors.focus;
+        let selection = tokens.colors.selected_fill;
+        let layout = self.layout.clone();
+        let focus = self.focus.clone();
+        let field = cx.entity();
+        div().id("panel-field").role(Role::TextInput)
+            .track_focus(&self.focus)
+            .aria_value(self.text.clone()).aria_disabled(self.disabled)
+            .w_full().h(px(tokens.metrics.field)).relative().overflow_hidden()
+            .when(!self.disabled, |e| e.cursor_text().on_key_down(cx.listener(Field::key))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |field, event: &MouseDownEvent, window, cx| {
+                    let all = !field.focus.is_focused(window) || event.click_count > 1;
+                    window.focus(&field.focus, cx);
+                    if all {
+                        field.anchor = 0;
+                        field.cursor = field.text.len();
+                    } else if let Some(at) = field.character_index_for_point(event.position, window, cx) {
+                        field.cursor = utf16_to_utf8_offset(&field.text, at);
+                        if !event.modifiers.shift { field.anchor = field.cursor; }
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                })))
+            .child(canvas(|_, _, _| (), move |mut bounds, (), window, cx| {
+                if focused {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, field), cx);
+                }
+                let Some(text) = text else { return };
+                let x = |index| text.visual_position_for_byte_index(index, bounds.size.height).map_or(px(0.), |p| p.x);
+                let offset = if focused { (x(cursor) - bounds.size.width + px(2.)).max(px(0.)) } else { px(0.) };
+                bounds.origin.x -= offset;
+                if focused {
+                    let a = x(selected.start);
+                    let b = x(selected.end);
+                    let (left, width, ink) = if selected.is_empty() { (x(cursor), px(1.), accent) }
+                        else { (a.min(b), (a-b).abs(), selection) };
+                    let shade = Bounds::new(bounds.origin + point(left, px(2.)), size(width, (bounds.size.height - px(4.)).max(px(0.))));
+                    window.paint_quad(PaintQuad::new(shade).background(rgb(ink)));
+                }
+                let _ = text.paint(bounds.origin, bounds.size.height, TextAlign::Left, None, window, cx);
+                layout.replace(Some((bounds, text)));
+            }).size_full())
+    }
+}

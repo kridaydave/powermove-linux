@@ -48,6 +48,10 @@ fn entries(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS development bundle profile guard"
+)]
 fn a_development_build_started_bare_opens_nothing() {
     let home = tempfile::tempdir().unwrap();
     let (code, stderr) = run(home.path(), &[]);

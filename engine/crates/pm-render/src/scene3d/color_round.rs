@@ -288,6 +288,15 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             ),
         );
         let red = draw(&gpu, (&module, Some("vs")), (&module, Some("fs")), 4, None);
-        assert_eq!(red[0], 3278.0 / 32768.0);
+        let nearest = 3278.0 / 32768.0;
+        // Vulkan permits the fixed-function resolve to store the mean
+        // toward zero. The two adjacent half codes bound that conversion.
+        #[cfg(target_os = "linux")]
+        assert!(
+            red.iter().all(|&v| v == nearest || v == 3276.0 / 32768.0),
+            "{red:?}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(red[0], nearest);
     }
 }

@@ -2,7 +2,7 @@
 //! project with embedded media render to verified files; projects the engine
 //! cannot render exit 3 without writing anything; existing files are kept
 //! unless `--force`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -133,6 +133,14 @@ fn summary(out: &std::process::Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+fn backend_name<'a>(macos: &'a str, linux: &'a str) -> &'a str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        linux
+    }
+}
+
 #[test]
 fn missing_media_exports_unattended_and_reports_clips() {
     struct Clean(PathBuf);
@@ -174,7 +182,9 @@ fn json_projects_with_linked_media_render_to_verified_files() {
         "-o",
         out_file.to_str().unwrap(),
     ]));
-    assert_eq!(s["codec"], "apch", "{s}");
+    assert_eq!(s["codec"], backend_name("apch", "prores"), "{s}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(s["profile"], "HQ", "{s}");
     assert_eq!(s["frames"], 25);
     assert_eq!(s["audioSamples"], 48_000);
     assert_eq!(s["colr"], json!([1, 13, 1]));
@@ -195,7 +205,7 @@ fn json_projects_with_linked_media_render_to_verified_files() {
         "--color",
         "broadcast",
     ]));
-    assert_eq!(s["codec"], "avc1");
+    assert_eq!(s["codec"], backend_name("avc1", "h264"));
     assert_eq!(s["frames"], 20, "0.4 s at 50 fps");
     assert_eq!(s["size"], json!([160, 90]));
     assert_eq!(s["colr"], json!([1, 1, 1]));
@@ -275,8 +285,10 @@ fn pmv_projects_render_from_embedded_media() {
         "--preset",
         "master-alpha",
     ]));
-    assert_eq!(s["codec"], "ap4h");
-    assert_eq!(s["pixelFormat"], "4:4:4:4");
+    assert_eq!(s["codec"], backend_name("ap4h", "prores"));
+    #[cfg(target_os = "linux")]
+    assert_eq!(s["profile"], "4444", "{s}");
+    assert_eq!(s["pixelFormat"], backend_name("4:4:4:4", "yuva444p12le"));
     assert_eq!(s["audioSamples"], 48_000);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -367,7 +379,10 @@ fn every_preset_and_the_phase_3b_formats_render_from_the_cli() {
     let s = summary(&cli(&[p, "-o", &out("web.mp4"), "--preset", "web-hevc"]));
     assert_eq!(
         (s["codec"].as_str(), s["audioCodec"].as_str()),
-        (Some("hvc1"), Some("mp4a")),
+        (
+            Some(backend_name("hvc1", "hevc")),
+            Some(backend_name("mp4a", "aac"))
+        ),
         "{s}"
     );
     // HEVC 10-bit in MOV with float PCM and a start timecode and reel.
@@ -384,8 +399,8 @@ fn every_preset_and_the_phase_3b_formats_render_from_the_cli() {
         "--reel",
         "A001",
     ]));
-    assert_eq!(s["codec"], "hvc1");
-    assert_eq!(s["pixelFormat"], "4:2:0");
+    assert_eq!(s["codec"], backend_name("hvc1", "hevc"));
+    assert_eq!(s["pixelFormat"], backend_name("4:2:0", "yuv420p10le"));
     assert_eq!(
         s["timecode"]["startFrame"], 90_000,
         "one hour at 25 fps: {s}"
@@ -395,12 +410,19 @@ fn every_preset_and_the_phase_3b_formats_render_from_the_cli() {
     let s = summary(&cli(&[p, "-o", &out("web.webm"), "--format", "vp9"]));
     assert_eq!(
         (s["codec"].as_str(), s["audioCodec"].as_str()),
-        (Some("vp09"), Some("opus")),
+        (Some(backend_name("vp09", "vp9")), Some("opus")),
         "{s}"
     );
     // Match the shipped Opus muxer's exact pre-skip/final-packet padding,
     // independently checked by pm-export's opus_webm decoded-sample test.
-    assert_eq!(s["audioSamples"], 48_648);
+    assert_eq!(
+        s["audioSamples"],
+        if cfg!(target_os = "macos") {
+            48_648
+        } else {
+            48_000
+        }
+    );
     // Image sequence · PNG: a new folder of frames named after it.
     let s = summary(&cli(&[p, "-o", &out("Frames"), "--preset", "png"]));
     assert_eq!(

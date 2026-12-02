@@ -45,13 +45,14 @@ pub fn corpus_dir() -> PathBuf {
 }
 
 pub fn ffmpeg_bin() -> PathBuf {
-    let dir = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        });
-    dir.join("bin/ffmpeg")
+    if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR") {
+        return PathBuf::from(dir).join("bin/ffmpeg");
+    }
+    #[cfg(target_os = "macos")]
+    return PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+    #[cfg(not(target_os = "macos"))]
+    PathBuf::from("ffmpeg")
 }
 
 pub fn videos(dir: &Path, filter: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
@@ -412,6 +413,7 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
                 copied += 1;
             }
             match &f.pixels {
+                #[cfg(target_os = "macos")]
                 Pixels::CoreVideo(_) => {}
                 Pixels::Pool(p) => assert!(
                     p.planes

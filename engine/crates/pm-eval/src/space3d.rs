@@ -197,7 +197,7 @@ impl Camera3d {
 }
 
 /// The 3D transform channels and their defaults (`CHANNELS_3D`).
-pub const CHANNELS_3D: [(&str, f64); 11] = [
+pub const CHANNELS_3D: [(&str, f64); 9] = [
     ("perspective", 50.0),
     ("position.z", 0.0),
     ("anchor.z", 0.0),
@@ -207,8 +207,6 @@ pub const CHANNELS_3D: [(&str, f64); 11] = [
     ("orientation.x", 0.0),
     ("orientation.y", 0.0),
     ("orientation.z", 0.0),
-    ("dofBlur", 0.0),
-    ("dofFocus", 0.0),
 ];
 
 pub const IDENTITY4: Mat4 = [

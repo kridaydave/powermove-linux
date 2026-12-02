@@ -174,6 +174,8 @@ pub struct GpuProgram {
     /// The fragment stage for RGBA16F targets ([`crate::glsl::half_store`]),
     /// built on first use.
     fragment_half: Option<crate::glsl::Stage>,
+    #[cfg(target_os = "linux")]
+    fragment_half_vulkan: Option<pm_gpu::glsl::naga::Module>,
     layout: wgpu::PipelineLayout,
     pub fragment_layout: wgpu::BindGroupLayout,
     pub vertex_layout: wgpu::BindGroupLayout,
@@ -364,6 +366,8 @@ impl GpuProgram {
             });
         let inactive_fragment = program.fragment.reflection.inactive_members;
         let inactive_vertex = program.vertex.reflection.inactive_members;
+        #[cfg(target_os = "linux")]
+        let fragment_half_vulkan = crate::glsl::vulkan_half_store(program.fragment.module.clone());
         let scopes = push_scopes(device);
         let stages = crate::glsl::stage_module(
             device,
@@ -420,6 +424,8 @@ impl GpuProgram {
             vertex,
             fragment,
             fragment_half: None,
+            #[cfg(target_os = "linux")]
+            fragment_half_vulkan,
             layout,
             fragment_layout,
             vertex_layout,
@@ -468,6 +474,18 @@ impl GpuProgram {
                 }
             }
             let scopes = push_scopes(device);
+            #[cfg(target_os = "linux")]
+            if format == wgpu::TextureFormat::Rgba16Float
+                && let Some(module) = self.fragment_half_vulkan.take()
+            {
+                self.fragment_half = Some(crate::glsl::stage_module(
+                    device,
+                    "pm legacy fragment (nearest half)",
+                    module,
+                    pm_gpu::glsl::naga::ShaderStage::Fragment,
+                    &[],
+                )?);
+            }
             let fragment = match &self.fragment_half {
                 Some(half) if format == wgpu::TextureFormat::Rgba16Float => half,
                 _ => &self.fragment,

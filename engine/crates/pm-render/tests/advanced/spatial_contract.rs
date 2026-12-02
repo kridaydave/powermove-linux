@@ -220,7 +220,10 @@ fn e06_all_saved_spatial_revisions_match_independent_hdr_alpha_edge_pixels() {
                 });
                 for i in 0..4 {
                     assert!(
-                        (f64::from(actual[i]) - expected[i]).abs() <= 1. / 1024.,
+                        (f64::from(actual[i]) - expected[i]).abs() <= 1. / 1024.
+                            || (depth != 32
+                                && i < 3
+                                && half_within(actual[i], expected[i] as f32, 2)),
                         "{id} v{version},depth {depth},pixel {index},channel {i}: {} != {}",
                         actual[i],
                         expected[i]

@@ -320,6 +320,49 @@ impl Input {
         }
     }
 
+    /// A native FFmpeg AAC encode muxed with a one-frame negative lead.
+    /// Matroska has no AAC-specific priming field, and this muxer keeps
+    /// the encoder's first (priming) packet at its negative timestamp.
+    pub(crate) fn matroska_aac_priming(&self, stream: usize) -> Option<i64> {
+        if !self.format_name().starts_with("matroska")
+            || self.codec_id(stream) != ff::AV_CODEC_ID_AAC
+            || !self
+                .stream_metadata(stream, "ENCODER")
+                .is_some_and(|s| s.starts_with("Lavc") && s.ends_with(" aac"))
+        {
+            return None;
+        }
+        let st = unsafe { &*self.st(stream) };
+        let rate = unsafe { (*st.codecpar).sample_rate };
+        if rate <= 0 || st.time_base.num <= 0 || st.time_base.den <= 0 {
+            return None;
+        }
+        let frame = 1024;
+        let lead =
+            unsafe { ff::av_rescale_q(frame, ff::AVRational { num: 1, den: rate }, st.time_base) };
+        (st.start_time < 0 && st.start_time.abs_diff(-lead) <= 1).then_some(frame)
+    }
+
+    /// FFmpeg's Matroska muxer records the AAC track duration including
+    /// priming here, with the last packet's original (unpadded) duration.
+    /// Older demuxers report the last packet's full codec frame instead.
+    pub(crate) fn matroska_aac_length(&self, stream: usize, packet_length: i64) -> Option<i64> {
+        self.matroska_aac_priming(stream)?;
+        let text = self.stream_metadata(stream, "DURATION")?;
+        let mut parts = text.split(':');
+        let hours = parts.next()?.parse::<f64>().ok()?;
+        let minutes = parts.next()?.parse::<f64>().ok()?;
+        let seconds = parts.next()?.parse::<f64>().ok()?;
+        let len = hours * 3600.0 + minutes * 60.0 + seconds;
+        let st = unsafe { &*self.st(stream) };
+        let unit = f64::from(st.time_base.num) / f64::from(st.time_base.den);
+        let duration = (len / unit).round() as i64;
+        // Only trust a positive length which agrees to within a final AAC frame.
+        let frame = 1024.0 / f64::from(unsafe { (*st.codecpar).sample_rate });
+        (duration > 0 && duration.abs_diff(packet_length) as f64 <= (frame / unit).ceil())
+            .then_some(duration)
+    }
+
     /// The latest packet end of each of `streams` read from `from`
     /// (microseconds) to the end of the file.
     fn read_ends(&self, streams: &[usize], from: i64) -> Result<Vec<Option<i64>>> {
@@ -330,6 +373,9 @@ impl Input {
                 "seek for stream ends",
             )?;
             let mut pkt = ff::av_packet_alloc();
+            if pkt.is_null() {
+                return Err(MediaError::OutOfMemory(0));
+            }
             let result = loop {
                 let r = ff::av_read_frame(self.fmt, pkt);
                 if r == ff::AVERROR_EOF {
@@ -353,7 +399,29 @@ impl Input {
                 if let Some(at) = at
                     && time != ff::AV_NOPTS_VALUE
                 {
-                    let packet_end = time + (*pkt).duration.max(0);
+                    let stream = streams[at];
+                    let st = &*self.st(stream);
+                    let rate = (*st.codecpar).sample_rate;
+                    let mut size = 0;
+                    let trim =
+                        ff::av_packet_get_side_data(pkt, ff::AV_PKT_DATA_SKIP_SAMPLES, &mut size);
+                    let discard = if size >= 8 && !trim.is_null() && rate > 0 {
+                        let samples = u32::from_le_bytes([
+                            *trim.add(4),
+                            *trim.add(5),
+                            *trim.add(6),
+                            *trim.add(7),
+                        ]);
+                        ff::av_rescale_q(
+                            i64::from(samples),
+                            ff::AVRational { num: 1, den: rate },
+                            st.time_base,
+                        )
+                    } else {
+                        0
+                    };
+                    let duration = (*pkt).duration.max(0);
+                    let packet_end = time.saturating_add(duration.saturating_sub(discard).max(0));
                     ends[at] = Some(ends[at].map_or(packet_end, |e: i64| e.max(packet_end)));
                 }
                 ff::av_packet_unref(pkt);

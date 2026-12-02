@@ -49,7 +49,6 @@ mod data;
 pub mod delivery;
 pub mod figma;
 pub mod media_import;
-#[cfg(target_os = "macos")]
 pub mod svg_import;
 mod models;
 mod properties;
@@ -4189,7 +4188,13 @@ fn is_main_thread() -> bool {
     unsafe { pthread_main_np() == 1 }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn is_main_thread() -> bool {
+    // SAFETY: these queries have no preconditions.
+    unsafe { libc::gettid() == libc::getpid() }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn is_main_thread() -> bool {
     false
 }

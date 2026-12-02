@@ -119,6 +119,23 @@ fn stills_are_at_least_as_close_to_the_reference_as_today() {
             rejected += 1;
             continue;
         }
+        #[cfg(not(target_os = "macos"))]
+        if matches!(
+            name,
+            "tiff-cmyka.tiff"
+                | "tiff-ycbcr-jpeg.tiff"
+                | "e2e/still.heic"
+                | "arithmetic12.jpg"
+                | "arithmetic12-progressive.jpg"
+        ) {
+            // These TIFF models and HEIC use ImageIO. The deeper arithmetic
+            // JPEG cases require the pinned TurboJPEG 3.x build.
+            assert!(
+                matches!(probe_image(&path), Err(ProbeIssue::Unreadable(_))),
+                "{name}"
+            );
+            continue;
+        }
         assert_eq!(probe_image(&path), Ok(()), "{name}");
         let reference = support::still_reference::reference(&path);
         let size = (reference.width, reference.height);

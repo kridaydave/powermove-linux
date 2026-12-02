@@ -659,11 +659,11 @@ impl IdleLeaseHandle {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = timeout;
-            return if self.revoked.load(Ordering::Acquire) {
+            if self.revoked.load(Ordering::Acquire) {
                 IdleArmOutcome::Revoked
             } else {
                 IdleArmOutcome::Unavailable
-            };
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -741,7 +741,7 @@ impl Executor {
             #[cfg(target_os = "macos")]
             let performance = performance_cores();
             #[cfg(not(target_os = "macos"))]
-            let performance = None;
+            let performance: Option<usize> = None;
             let count = worker_count(available);
             if crate::profile::enabled() {
                 crate::profile::worker_event(format!(
@@ -788,20 +788,15 @@ impl Executor {
             let handle = std::thread::Builder::new()
                 .name(format!("pm-audio-prepare-{i}"))
                 .spawn(move || {
-                    // Darwin's thread-specific priority leaves the renderer and
-                    // real-time callback unchanged. Linux uses the calling TID.
-                    //
                     // The initial QoS covers startup and fallback idle waits.
                     // Once an exact-period lease is armed, the worker parks
                     // under its private Mach time constraint and drops that
                     // guard immediately on waking. The claimed job enters
-                    // its own playback's actual audio schedule.
+                    // its own playback's actual audio schedule. On Linux,
+                    // workers keep inherited priority so urgent starts can
+                    // compete for CPU, and park when idle.
                     #[cfg(target_os = "macos")]
                     set_qos(QOS_USER_INTERACTIVE, 0);
-                    #[cfg(target_os = "linux")]
-                    unsafe {
-                        libc::setpriority(libc::PRIO_PROCESS, 0, 15);
-                    }
                     #[cfg(target_os = "macos")]
                     let mut parked_schedule: Option<(
                         u64,

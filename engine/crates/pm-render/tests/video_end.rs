@@ -47,17 +47,16 @@ fn steps_clip(path: &std::path::Path, fps: u32) {
     for i in 0..FRAMES {
         raw.extend(std::iter::repeat_n(level(i) as u8, frame));
     }
-    let mut child = std::process::Command::new(ffmpeg())
+    let mut command = std::process::Command::new(ffmpeg());
+    command
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
         .args(["-s", &format!("{SIDE}x{SIDE}"), "-r", &fps.to_string()])
-        .args([
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "h264_videotoolbox",
-            "-allow_sw",
-            "1",
-        ])
+        .args(["-i", "pipe:0"]);
+    #[cfg(target_os = "macos")]
+    command.args(["-c:v", "h264_videotoolbox", "-allow_sw", "1"]);
+    #[cfg(not(target_os = "macos"))]
+    command.args(["-c:v", "libx264"]);
+    let mut child = command
         .args(["-b:v", "8M", "-pix_fmt", "yuv420p"])
         .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
         .args(["-colorspace", "bt709"])

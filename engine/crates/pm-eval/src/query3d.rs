@@ -717,7 +717,6 @@ impl<'d> Scope<'_, 'd> {
         let layers: Vec<&'d Node> = self.layers().iter().collect();
         let mut worlds: HashMap<String, Mat4> = HashMap::new();
         let mut starts: HashMap<String, f64> = HashMap::new();
-        let mut camera_layer = None;
         for l in &layers {
             match Role3d::of(l) {
                 Some(Role3d::Object) if self.active(l, time)? => {
@@ -741,9 +740,6 @@ impl<'d> Scope<'_, 'd> {
                         },
                     );
                 }
-                Some(Role3d::Camera) if camera_layer.is_none() && self.active(l, time)? => {
-                    camera_layer = Some(*l);
-                }
                 _ => {}
             }
         }
@@ -760,18 +756,9 @@ impl<'d> Scope<'_, 'd> {
             &versions,
             &mut objects,
         );
-        let (lens, position, target) = lens(obj(scene, "camera"), None, &mut Stored)?;
-        let world = match camera_layer {
-            Some(l) => {
-                // `position.setFromMatrixPosition(world)`,
-                // `up.set(0, 1, 0).transformDirection(world)`, `lookAt(target)`.
-                let w = self.world3d(l, time, false)?;
-                let target = self.world_aim3d(l, time)?.unwrap_or([0.0; 3]);
-                let up = query::normalize([w[4], w[5], w[6]]);
-                query::camera_world([w[12], w[13], w[14]], target, up)
-            }
-            None => query::camera_world(position, target, [0.0, 1.0, 0.0]),
-        };
+        let (lens, _, _) = lens(obj(scene, "camera"), None, &mut Stored)?;
+        let pose = self.scene_camera(time)?;
+        let world = query::camera_world(pose.position, pose.target, pose.up);
         let (w, h) = self.comp_size();
         let built = Arc::new(CompositionScene3d {
             scene: objects,
