@@ -1849,6 +1849,27 @@ impl Editor {
                     h.borrow_mut().popup(true);
                 }
             }
+            #[cfg(target_os = "linux")]
+            "panels" | "workspaces" => {
+                let state = self.menu_state_with_focus(window, cx);
+                let entries: Vec<_> = if cmd.name == "panels" {
+                    state.panels.iter()
+                        .map(|(id, title)| {
+                            MenuEntry::item(title.clone(), format!("panel:show:{id}"))
+                                .checked(state.open.contains(id))
+                        }).collect()
+                } else {
+                    state.workspaces.iter()
+                        .map(|(id, name, _)| {
+                            MenuEntry::item(name.clone(), format!("workspace:{id}"))
+                                .checked(state.workspace == *id)
+                        }).collect()
+                };
+                if let Some(host) = &self.host {
+                    let at = window.mouse_position();
+                    host.borrow().context_menu(&entries, at.x.into(), at.y.into());
+                }
+            }
             "maximizePanel" => {
                 if self.maximized_panel.take().is_none() {
                     // The panel under the pointer as it is now (a key press
@@ -3201,7 +3222,7 @@ impl Editor {
             .size_full()
             .track_focus(&self.focus)
             .relative()
-            .child(Self::titlebar_band(top))
+            .when(cfg!(target_os = "macos"), |root| root.child(Self::titlebar_band(top)))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -5647,7 +5668,7 @@ impl Editor {
             })
             .into_iter();
         root = root
-            .child(Self::titlebar_band(native_top))
+            .when(cfg!(target_os = "macos"), |root| root.child(Self::titlebar_band(native_top)))
             .children(toolbar_strip);
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);

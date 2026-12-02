@@ -151,7 +151,10 @@ pub fn export(
         bail!("Choose a .mp4 video or .png still destination");
     };
     render_delivery(
-        snapshot, media, path, ExportSettings {
+        snapshot,
+        media,
+        path,
+        ExportSettings {
             format,
             alpha: AlphaOutput::None,
             quality: QualityTier::High,
@@ -166,7 +169,10 @@ pub fn export(
             dither: image,
             draft_from_proxies: false,
             delivery: Default::default(),
-        }, fonts, &AtomicBool::new(false), &mut |_| {},
+        },
+        fonts,
+        &AtomicBool::new(false),
+        &mut |_| {},
     )
 }
 
@@ -182,6 +188,10 @@ pub(super) fn render_delivery(
     let gpu =
         pm_gpu::Gpu::new("Powermove Linux export").context("Initialize the Vulkan renderer")?;
     let mut renderer = Renderer::new(gpu.device, gpu.queue);
+    renderer
+        .set_main_effects_for_document(&snapshot.document)
+        .map_err(anyhow::Error::msg)
+        .context("Load the composition's effects")?;
     fonts.sync(&mut renderer, &mut None);
     let job = ExportJob {
         composition: snapshot.render_comp(),

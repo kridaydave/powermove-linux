@@ -29,7 +29,7 @@ pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--help") {
         println!(
-            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
+            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png\nDebug builds also accept --workspace-preview."
         );
         return Ok(());
     }
@@ -86,7 +86,8 @@ pub fn run() -> Result<()> {
                 ..Default::default()
             };
             let opened = if shared_workspace {
-                workspace_preview::open(options, kernel, profile, fonts, audio, path, cx).map(|_| ())
+                workspace_preview::open(options, kernel, profile, fonts, audio, path, cx)
+                    .map(|_| ())
             } else {
                 cx.open_window(options, |window, cx| {
                     window.set_window_title("Powermove");
@@ -96,7 +97,8 @@ pub fn run() -> Result<()> {
                         editor.attach(path, cx);
                         editor
                     })
-                }).map(|_| ())
+                })
+                .map(|_| ())
             };
             if let Err(problem) = opened {
                 *error_out.borrow_mut() = Some(problem);
@@ -447,7 +449,10 @@ impl Editor {
     }
 
     fn drop_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pmv")) {
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pmv"))
+        {
             self.open(SessionSource::File(path.to_owned()), cx);
         } else {
             self.import(path.to_owned(), cx);
@@ -484,11 +489,28 @@ impl Editor {
                 || old.revision() != published.revision()
                 || !old.media.shares_entries_with(&published.media)
         });
-        let same_project = self.published.as_ref().is_some_and(|old| old.project == published.project);
+        let same_project = self
+            .published
+            .as_ref()
+            .is_some_and(|old| old.project == published.project);
         self.timeline.sync(&published);
         match &mut self.inspector {
             Some(inspector) => inspector.sync(published.clone()),
             None => self.inspector = Some(Inspector::new(published.clone(), Default::default())),
+        }
+        if let Some(host) = &self.panels.host {
+            let title = published
+                .snapshot
+                .root()
+                .and_then(|root| root.get("name"))
+                .and_then(|name| name.to_value().as_str().map(str::to_owned))
+                .unwrap_or_else(|| "Powermove".into());
+            host.borrow().set_document_metadata(
+                &title,
+                "",
+                published.dirty,
+                published.path.as_deref(),
+            );
         }
         self.published = Some(published);
         if same_project {
@@ -527,7 +549,7 @@ impl Editor {
             let engine = engine.get_or_insert_with(|| {
                 engine::Preview::new(gpu.device().clone(), gpu.queue().clone(), fonts)
             });
-            engine.prewarm(&published.snapshot);
+            engine.prewarm(&published.snapshot)?;
             let media = match media {
                 Some(media) => media,
                 None => Arc::new(engine::Media::resolve(&published.snapshot, table)?),
@@ -887,8 +909,8 @@ impl Editor {
             "performMiniaturize:" | "performZoom:" | "toggleFullScreen:" => true,
             "newProject" | "open" => self.ready && !self.busy,
             "delete" | "split" => !self.busy && !self.timeline.selection.layers().is_empty(),
-            "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo" | "redo"
-            | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
+            "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
+            | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
             | "nextFrame" => self.published.is_some() && !self.busy,
             _ => false,
         }

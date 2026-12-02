@@ -2,7 +2,7 @@
 
 The Linux editor builds from `apps/native` for x86_64. It uses GPUI's Wayland
 and X11 backends with wgpu. The simple Linux editor is the current default
-while the shared desktop workspace is being ported. Its viewer uses
+while the shared desktop controller is being ported. The viewer uses
 `pm-engine-service` to render SDR preview frames on the window's GPU device.
 The viewer queues pipeline warm-up when a composition changes. Opening a
 project can take longer with a cold shader cache or large embedded media.
@@ -50,6 +50,30 @@ Space to play or pause, and the inspector's number and keyframe controls to
 edit the selected layer. Save writes a portable `.pmv` project. Export offers
 H.264 MP4 for the composition or PNG for the current frame, based on the
 destination extension.
+
+### Shared workspace preview
+
+Debug builds can open the shared GPUI dock workspace with the Linux project session:
+
+```sh
+"$CARGO_TARGET_DIR/debug/powermove-native" --workspace-preview \
+  --profile /tmp/powermove-workspace-preview /path/to/project.pmv
+```
+
+Omit the project path to see the Welcome view. The preview mounts the authored
+TSX Project, Properties, Effect Controls, Effects, Settings, Agent and Export
+panels through V8. It uses the Linux SDR viewer, transport and timeline.
+Settings, Agent and the Export sheet open in auxiliary GPUI windows. On a
+project, Ctrl+E opens the Export sheet. The destination chooser uses the
+desktop portal. The immediate render path uses the sheet's delivery options.
+The render queue and PNG sequence destination flow are pending.
+
+The shared key resolver treats Ctrl as the primary modifier. The preview
+supports the commands that its Linux project session implements. Its
+GPUI fields support single-line text and numeric input, with basic mouse
+selection, clipboard and input method integration. Use a separate profile for
+the preview while the desktop controller, panel adapters, and startup flow
+are under development.
 
 ### GPU and playback diagnostics
 
@@ -128,8 +152,8 @@ cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-accepta
 
 The acceptance inventory distinguishes executable headless checks from
 missing workflow integration. The full native keyboard dispatch inventory
-requires the macOS shell, and its remaining workflow gates require their
-corresponding UI, application hosts, or service fixtures. The pinned
+still needs the full desktop controller and its workflow fixtures. The shell
+suite runs a targeted Linux host keyboard-dispatch test. The pinned
 acceptance report also records differences in the shared MCP catalog,
 shortcut policy, and Studio camera defaults.
 
@@ -140,10 +164,10 @@ inspector. GPUI provides the Wayland and X11 window backends, XDG portal open
 and save dialogs, and a window frame-capture path backed by wgpu. Media
 decoding and MP4 export use FFmpeg. Export opens a destination picker.
 
-The full desktop workspace and panel host still depend on AppKit. The Linux
-editor does not mount the built-in panel bundle, the full Export panel,
-Studio3D controls, or the Agent panel. The Metal presenter and overlays,
-HDR/EDR preview, disk render cache, WebKit compatibility host, account
-sign-in, Sparkle updates, ScreenCaptureKit recording, Quick Look, haptics,
-and the Seatbelt sandbox are unavailable. The Linux build of Aero core uses
-the existing unavailable stub.
+The shared dock preview uses the same view and layout code as macOS. The
+full application startup, session controller, macOS panel presentation,
+multiwindow project routing, and Timeline and Viewer Chrome adapters remain
+Apple-specific. Linux uses the simple timeline with an SDR texture. Viewer
+gizmos, scopes, HDR/EDR, disk render cache, WebKit compatibility, sign-in,
+Sparkle updates, ScreenCaptureKit, Quick Look, haptics, and Seatbelt are
+pending. The Linux build of Aero core reports that it is unavailable.

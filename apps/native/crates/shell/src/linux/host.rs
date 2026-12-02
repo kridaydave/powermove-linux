@@ -1,13 +1,13 @@
 //! GPUI window host for the shared dock editor.
+pub(crate) use crate::host_contract::NativePanelGeometry;
+pub use crate::host_contract::{Command, MenuState};
+pub use crate::menu::MenuEntry;
 use crate::{
     integration::Integration,
     keyboard::{self, Class, Effect, Key, Resolver},
     layout::Rect,
     view::Editor,
 };
-pub use crate::host_contract::{Command, MenuState};
-pub(crate) use crate::host_contract::NativePanelGeometry;
-pub use crate::menu::MenuEntry;
 use gpui::{prelude::*, *};
 use pm_design::{Accessibility, Scheme, Tokens};
 use std::{
@@ -50,22 +50,38 @@ impl Host {
         let menu = cx.new({
             let state = menu_state.clone();
             let sender = commands.clone();
-            move |_| crate::linux::MenuBar::new(
-                move |item, _| !state.borrow().disabled.contains(&item.command)
-                    && item.command != "checkForUpdates",
-                move |item, _, _| {
-                    let _ = sender.try_send(Command {
-                        name: item.command.clone(),
-                        args: item.args.clone(),
-                        token: None,
-                    });
-                },
-            )
+            move |_| {
+                crate::linux::MenuBar::new(
+                    move |item, _| {
+                        !state.borrow().disabled.contains(&item.command)
+                            && item.command != "checkForUpdates"
+                    },
+                    move |item, _, _| {
+                        let _ = sender.try_send(Command {
+                            name: item.command.clone(),
+                            args: item.args.clone(),
+                            token: None,
+                        });
+                    },
+                )
+            }
         });
-        let mut bindings = keyboard::shipped();
+        let mut bindings = crate::keymap::current();
         for binding in &mut bindings {
             binding.chord = canonical_chord(&binding.chord);
         }
+        let mut seen = std::collections::HashSet::new();
+        bindings.retain(|binding| {
+            seen.insert((
+                binding.chord.clone(),
+                binding.command.clone(),
+                binding.args.clone(),
+                binding.priority,
+                binding.in_fields,
+                binding.repeat,
+                binding.loose,
+            ))
+        });
         Self {
             menu,
             menu_state,
@@ -91,7 +107,12 @@ impl Host {
 
     pub(crate) fn sync_window(&mut self, window: &mut Window) {
         let b = window.bounds();
-        self.frame = [b.origin.x.into(), b.origin.y.into(), b.size.width.into(), b.size.height.into()];
+        self.frame = [
+            b.origin.x.into(),
+            b.origin.y.into(),
+            b.size.width.into(),
+            b.size.height.into(),
+        ];
         self.fullscreen = window.is_fullscreen();
         self.active = window.is_window_active();
         if let Some(title) = self.title.borrow().as_deref()
@@ -101,18 +122,44 @@ impl Host {
         }
     }
 
-    pub fn frame(&self) -> [f64; 4] { self.frame }
-    pub fn is_fullscreen(&self) -> bool { self.fullscreen }
-    pub fn is_key(&self) -> bool { self.active }
-    pub fn page_ids(&self) -> Vec<String> { Vec::new() }
-    pub fn tab_index(&self) -> usize { 0 }
-    pub fn tab_leader(&self) -> Option<u64> { None }
-    pub fn shown_project_name(&self) -> Option<String> { self.title.borrow().clone() }
-    pub fn toolbar_inset(&self) -> f32 { self.tokens.metrics.menu_row }
-    pub fn tokens(&self) -> &Tokens { &self.tokens }
-    pub fn update_tokens(&mut self, tokens: Tokens) { self.tokens = tokens; }
+    pub fn frame(&self) -> [f64; 4] {
+        self.frame
+    }
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+    pub fn is_key(&self) -> bool {
+        self.active
+    }
+    pub fn page_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn tab_index(&self) -> usize {
+        0
+    }
+    pub fn tab_leader(&self) -> Option<u64> {
+        None
+    }
+    pub fn shown_project_name(&self) -> Option<String> {
+        self.title.borrow().clone()
+    }
+    pub fn toolbar_inset(&self) -> f32 {
+        self.tokens.metrics.menu_row
+    }
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+    pub fn update_tokens(&mut self, tokens: Tokens) {
+        self.tokens = tokens;
+    }
 
-    pub fn set_document_metadata(&self, title: &str, _subtitle: &str, _edited: bool, _path: Option<&Path>) {
+    pub fn set_document_metadata(
+        &self,
+        title: &str,
+        _subtitle: &str,
+        _edited: bool,
+        _path: Option<&Path>,
+    ) {
         self.title.replace(Some(title.to_owned()));
     }
 
@@ -128,7 +175,9 @@ impl Host {
         self.canvas_focus.set(true);
     }
 
-    pub(crate) fn shell_owns_history(&self) -> bool { !self.keyboard_control_focus.get() }
+    pub(crate) fn shell_owns_history(&self) -> bool {
+        !self.keyboard_control_focus.get()
+    }
 
     pub fn context_menu(&self, entries: &[MenuEntry], x: f32, y: f32) {
         self.popup.replace(Some(Popup {
@@ -142,9 +191,12 @@ impl Host {
     }
 
     pub fn open_palette(&mut self, _state: &MenuState) {
-        let mut entries: Vec<_> = crate::menu::menus().into_iter()
+        let mut entries: Vec<_> = crate::menu::menus()
+            .into_iter()
             .flat_map(|(_, items)| items)
-            .filter(|item| !item.command.is_empty() && item.args.is_empty() && item.command != "palette")
+            .filter(|item| {
+                !item.command.is_empty() && item.args.is_empty() && item.command != "palette"
+            })
             .filter(|item| !self.menu_state.borrow().disabled.contains(&item.command))
             .map(|item| MenuEntry::item(item.label, item.command))
             .collect();
@@ -154,7 +206,11 @@ impl Host {
     }
 
     pub fn send_command(&self, name: &str, args: Vec<serde_json::Value>) {
-        let _ = self.commands.try_send(Command { name: name.into(), args, token: None });
+        let _ = self.commands.try_send(Command {
+            name: name.into(),
+            args,
+            token: None,
+        });
     }
 
     pub(crate) fn menu_key(&self, event: &KeyDownEvent, cx: &mut Context<Editor>) -> bool {
@@ -168,7 +224,11 @@ impl Host {
         self.menu.update(cx, |menu, cx| menu.dismiss(cx)) || open
     }
 
-    pub(crate) fn submit_key(&mut self, event: &KeyDownEvent, field: bool) -> Option<(u64, VecDeque<Effect>)> {
+    pub(crate) fn submit_key(
+        &mut self,
+        event: &KeyDownEvent,
+        field: bool,
+    ) -> Option<(u64, VecDeque<Effect>)> {
         let stroke = &event.keystroke;
         if stroke.modifiers.platform || event.prefer_character_input {
             return None;
@@ -187,7 +247,12 @@ impl Host {
         self.next_key = self.next_key.wrapping_add(1);
         let token = self.next_key;
         let effects = self.resolver.submit(Key {
-            token, chord, field, repeat: event.is_held, up: false, compat: false,
+            token,
+            chord,
+            field,
+            repeat: event.is_held,
+            up: false,
+            compat: false,
         });
         Some((token, effects.into()))
     }
@@ -205,39 +270,70 @@ impl Host {
         }
     }
 
-    pub(crate) fn finish_replay(&mut self, token: u64) -> Vec<Effect> { self.resolver.replayed(token) }
+    pub(crate) fn finish_replay(&mut self, token: u64) -> Vec<Effect> {
+        self.resolver.replayed(token)
+    }
 
     pub(crate) fn chrome(&self, window: &Window, cx: &mut Context<Editor>) -> Div {
         let t = &self.tokens;
         let viewport = window.viewport_size();
         let controls = window.window_controls();
         let client = matches!(window.window_decorations(), Decorations::Client { .. });
-        let chrome = div().absolute().top_0().left_0().right_0()
-            .h(px(self.toolbar_inset())).flex().items_center()
-            .text_color(rgb(t.colors.text)).bg(rgb(t.colors.window))
-            .child(self.menu.clone())
-            .child(div().h_full().flex_1().on_mouse_down(MouseButton::Left, |event, window, _| {
-                if event.click_count == 2 {
-                    window.zoom_window();
-                } else if !event.modifiers.modified() {
-                    window.start_window_move();
-                }
-            }))
-            .when(client && !window.is_fullscreen(), |bar| {
-                bar.children([
-                    (controls.minimize, "Minimize", "−", Window::minimize_window as fn(&Window)),
-                    (controls.maximize, "Maximize", "□", Window::zoom_window),
-                ].into_iter().filter(|(shown, ..)| *shown).map(|(_, name, glyph, action)| {
-                    control(t, name, glyph).on_click(move |_, window, _| action(window))
-                })).child(control(t, "Close", "×").on_click(|_, window, _| window.remove_window()))
-            });
+        let chrome =
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(self.toolbar_inset()))
+                .flex()
+                .items_center()
+                .text_color(rgb(t.colors.text))
+                .bg(rgb(t.colors.window))
+                .child(self.menu.clone())
+                .child(div().h_full().flex_1().on_mouse_down(
+                    MouseButton::Left,
+                    |event, window, _| {
+                        if event.click_count == 2 {
+                            window.zoom_window();
+                        } else if !event.modifiers.modified() {
+                            window.start_window_move();
+                        }
+                    },
+                ))
+                .when(client && !window.is_fullscreen(), |bar| {
+                    bar.children(
+                        [
+                            (
+                                controls.minimize,
+                                "Minimize",
+                                "−",
+                                Window::minimize_window as fn(&Window),
+                            ),
+                            (controls.maximize, "Maximize", "□", Window::zoom_window),
+                        ]
+                        .into_iter()
+                        .filter(|(shown, ..)| *shown)
+                        .map(|(_, name, glyph, action)| {
+                            control(t, name, glyph).on_click(move |_, window, _| action(window))
+                        }),
+                    )
+                    .child(control(t, "Close", "×").on_click(|_, window, _| window.remove_window()))
+                });
         let overlay = self.popup.borrow();
-        let Some(popup) = overlay.as_ref() else { return chrome };
+        let Some(popup) = overlay.as_ref() else {
+            return chrome;
+        };
         let radius = t.radius.lg;
         let inset = t.space.xs;
-        let menu = div().id("shell-context-menu").role(Role::Menu).overflow_y_scroll()
+        let menu = div()
+            .id("shell-context-menu")
+            .role(Role::Menu)
+            .overflow_y_scroll()
             .max_h((viewport.height - px(self.toolbar_inset())).max(px(t.metrics.menu_row)))
-            .p(px(inset)).rounded(px(radius)).bg(rgb(t.colors.floating))
+            .p(px(inset))
+            .rounded(px(radius))
+            .bg(rgb(t.colors.floating))
             .shadow(crate::kit::shadows(t, pm_design::Elevation::Menu))
             .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
                 if let Some(host) = &editor.host {
@@ -247,43 +343,86 @@ impl Host {
             }))
             .children(popup.entries.iter().enumerate().map(|(index, entry)| {
                 if entry.label.is_empty() {
-                    return div().h(px(1.)).my(px(inset)).bg(rgb(t.colors.separator)).into_any_element();
+                    return div()
+                        .h(px(1.))
+                        .my(px(inset))
+                        .bg(rgb(t.colors.separator))
+                        .into_any_element();
                 }
                 let command = entry.command.clone();
                 let submenu = entry.children.clone();
                 let active = entry.enabled && (!command.is_empty() || !submenu.is_empty());
-                div().id(index).role(Role::MenuItem).flex().items_center()
-                    .h(px(t.metrics.menu_row)).px(px(t.space.sm))
+                div()
+                    .id(index)
+                    .role(Role::MenuItem)
+                    .flex()
+                    .items_center()
+                    .h(px(t.metrics.menu_row))
+                    .px(px(t.space.sm))
                     .rounded(px(t.radius.nested(radius, inset)))
-                    .text_color(rgb(if active { t.colors.text } else { t.colors.muted }))
-                    .child(format!("{}{}", if entry.checked { "✓  " } else { "" }, entry.label))
+                    .text_color(rgb(if active {
+                        t.colors.text
+                    } else {
+                        t.colors.muted
+                    }))
+                    .child(format!(
+                        "{}{}",
+                        if entry.checked { "✓  " } else { "" },
+                        entry.label
+                    ))
                     .when(!submenu.is_empty(), |row| row.child("  ›"))
-                    .when(active, |row| row.cursor_pointer().hover_style(|s| s.bg(rgb(t.colors.hover)))
-                        .on_click(cx.listener(move |editor, event: &ClickEvent, window, cx| {
-                            if let Some(host) = &editor.host {
-                                if submenu.is_empty() {
-                                    host.borrow().dismiss_transients();
-                                } else {
-                                    let at = event.position();
-                                    host.borrow().context_menu(&submenu, at.x.into(), at.y.into());
+                    .when(active, |row| {
+                        row.cursor_pointer()
+                            .hover_style(|s| s.bg(rgb(t.colors.hover)))
+                            .on_click(cx.listener(move |editor, event: &ClickEvent, window, cx| {
+                                if let Some(host) = &editor.host {
+                                    if submenu.is_empty() {
+                                        host.borrow().dismiss_transients();
+                                    } else {
+                                        let at = event.position();
+                                        host.borrow().context_menu(
+                                            &submenu,
+                                            at.x.into(),
+                                            at.y.into(),
+                                        );
+                                    }
                                 }
-                            }
-                            if submenu.is_empty() {
-                                editor.command(Command { name: command.clone(), args: vec![], token: None }, window, cx);
-                            }
-                            cx.notify();
-                        })))
+                                if submenu.is_empty() {
+                                    editor.command(
+                                        Command {
+                                            name: command.clone(),
+                                            args: vec![],
+                                            token: None,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            }))
+                    })
                     .into_any_element()
             }));
-        chrome.child(div().absolute().left(popup.at.x).top(popup.at.y)
-            .child(deferred(anchored().snap_to_window().child(menu)).priority(2)))
+        chrome.child(
+            div()
+                .absolute()
+                .left(popup.at.x)
+                .top(popup.at.y)
+                .child(deferred(anchored().snap_to_window().child(menu)).priority(2)),
+        )
     }
 }
 
 fn control(t: &Tokens, label: &'static str, glyph: &'static str) -> Stateful<Div> {
-    div().id(label).role(Role::Button).aria_label(label)
-        .flex().items_center().justify_center()
-        .w(px(t.metrics.menu_row)).h_full()
+    div()
+        .id(label)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(t.metrics.menu_row))
+        .h_full()
         .hover_style(|d| d.bg(rgb(t.colors.hover)))
         .child(glyph)
 }
@@ -298,11 +437,13 @@ fn canonical_chord(chord: &str) -> String {
     chord.to_owned()
 }
 
-pub(crate) fn settings() -> Accessibility { Accessibility::default() }
+pub(crate) fn settings() -> Accessibility {
+    Accessibility::default()
+}
 
 pub(crate) fn system(name: &str, window: &mut Window, cx: &mut App) -> bool {
     match name {
-        "quit" => cx.quit(),
+        "quit" | crate::menu::QUIT_ACTION => cx.quit(),
         "closeWindow" | "closeTab" => window.remove_window(),
         "performMiniaturize:" => window.minimize_window(),
         "performZoom:" => window.zoom_window(),
@@ -319,7 +460,9 @@ pub fn open_integrated(
     cx: &mut App,
 ) -> anyhow::Result<WindowHandle<Editor>> {
     options.window_decorations = Some(WindowDecorations::Client);
-    options.app_id.get_or_insert_with(|| crate::linux::APP_ID.into());
+    options
+        .app_id
+        .get_or_insert_with(|| crate::linux::APP_ID.into());
     cx.open_window(options, move |window, cx| {
         window.set_window_title("Powermove");
         let scheme = match std::env::var("PM_NATIVE_APPEARANCE").as_deref() {
@@ -342,19 +485,72 @@ pub fn open_integrated(
         });
         editor.update(cx, |editor, cx| {
             editor.focus_canvas(window, cx);
-            cx.observe_window_appearance(window, |editor, window, cx| editor.follow_appearance(window, cx)).detach();
+            cx.observe_window_appearance(window, |editor, window, cx| {
+                editor.follow_appearance(window, cx)
+            })
+            .detach();
         });
         let handle = window.window_handle();
         let weak = editor.downgrade();
         cx.spawn(async move |cx| {
             while let Ok(command) = rx.recv().await {
-                if handle.update(cx, |_, window, cx| {
-                    weak.update(cx, |editor, cx| editor.command(command, window, cx))
-                }).is_err() {
+                if handle
+                    .update(cx, |_, window, cx| {
+                        weak.update(cx, |editor, cx| editor.command(command, window, cx))
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
-        }).detach();
+        })
+        .detach();
         editor
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, Editor, Integration, Rect, open_integrated};
+    use gpui::{AnyElement, App, Context, TestAppContext, Window, WindowOptions};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct KeyboardLog(Rc<RefCell<Vec<String>>>);
+
+    impl Integration for KeyboardLog {
+        fn observe(&self, _: &mut Context<Editor>) {}
+
+        fn command(&self, command: &Command, _: &mut Window, _: &mut App) -> bool {
+            self.0.borrow_mut().push(command.name.clone());
+            command.name != "open"
+        }
+
+        fn panel(&self, _: &str, _: Rect, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+            None
+        }
+
+        fn project_id(&self, _: &App) -> Option<String> {
+            None
+        }
+        fn status(&self, _: &App) -> String {
+            String::new()
+        }
+        fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
+    }
+
+    #[gpui::test]
+    fn linux_window_dispatches_control_and_replays_declined_keys(cx: &mut TestAppContext) {
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let handle = cx.update(|cx| {
+            open_integrated(
+                WindowOptions::default(),
+                |_, _, _| Rc::new(KeyboardLog(commands.clone())),
+                cx,
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle.into(), "ctrl-o ctrl-e super-e space");
+        assert_eq!(commands.borrow().as_slice(), &["open", "export", "play"]);
+    }
 }

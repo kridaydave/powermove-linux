@@ -1,7 +1,10 @@
 //! Bring-up of the shared dock host with the existing Linux document session.
 //! The desktop controller and authored panel renderer have their own platform work.
 use super::{Editor, Published, audio};
-use gpui::{AnyElement, App, AppContext, Entity, IntoElement, Styled, Window, WindowOptions, px};
+use gpui::{
+    AnyElement, App, AppContext, Entity, IntoElement, ParentElement, Styled, Window, WindowOptions,
+    div, px,
+};
 use pm_kernel::KernelHandle;
 use pm_shell::{Command, integration::Integration, layout::Rect};
 use std::{path::PathBuf, rc::Rc, sync::Arc};
@@ -20,13 +23,7 @@ pub(super) fn open(
         move |host, _, cx| {
             let tokens = host.borrow().tokens().clone();
             let editor = cx.new(|cx| {
-                let mut editor = Editor::new(
-                    kernel,
-                    profile,
-                    fonts,
-                    audio,
-                    cx,
-                );
+                let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
                 editor.panels.host = Some(host);
                 editor.attach(path, cx);
                 editor
@@ -36,21 +33,32 @@ pub(super) fn open(
                 use pm_shell::welcome::{Button, Frame};
                 let actions = Rc::new(move |action: &str, cx: &mut App| {
                     let _ = owner.update(cx, |editor, cx| match action {
-                        "new" => editor.open(pm_kernel::session::SessionSource::New(super::project::new_project()), cx),
+                        "new" => editor.open(
+                            pm_kernel::session::SessionSource::New(super::project::new_project()),
+                            cx,
+                        ),
                         "open" => editor.pick(super::Pick::Project, cx),
                         _ => {}
                     });
                 });
-                let mut view = pm_shell::welcome_view::WelcomeView::new(tokens, Frame {
-                    surface: "linux-welcome".into(),
-                    title: "Welcome to Powermove".into(),
-                    line: "Create a project or open an existing Powermove file.".into(),
-                    buttons: vec![Button::new("new", "New Project"), Button::new("open", "Open Project…")],
-                    default: Some("new".into()),
-                    centred: true,
-                    preview: Some("welcome".into()),
-                    ..Frame::default()
-                }, actions, cx);
+                let mut view = pm_shell::welcome_view::WelcomeView::new(
+                    tokens,
+                    Frame {
+                        surface: "linux-welcome".into(),
+                        title: "Welcome to Powermove".into(),
+                        line: "Create a project or open an existing Powermove file.".into(),
+                        buttons: vec![
+                            Button::new("new", "New Project"),
+                            Button::new("open", "Open Project…"),
+                        ],
+                        default: Some("new".into()),
+                        centred: true,
+                        preview: Some("welcome".into()),
+                        ..Frame::default()
+                    },
+                    actions,
+                    cx,
+                );
                 view.stage = true;
                 view.ground = true;
                 view
@@ -109,11 +117,22 @@ impl Integration for Bridge {
             .filter(|item| !item.command.is_empty())
             .map(|item| item.command)
             .filter(|name| {
-                !matches!(name.as_str(),
-                    "quit" | "closeTab" | "closeWindow" | "palette" | "toggleSidebar" |
-                    "toggleInspector" | "maximizePanel" | "restorePanel" | "panels"
-                ) && !(matches!(name.as_str(), "settings" | "agent") && editor.panels.application.is_some()
-                ) && !editor.command_available(name)
+                !matches!(
+                    name.as_str(),
+                    "quit"
+                        | pm_shell::menu::QUIT_ACTION
+                        | "closeTab"
+                        | "closeWindow"
+                        | "palette"
+                        | "toggleSidebar"
+                        | "toggleInspector"
+                        | "maximizePanel"
+                        | "restorePanel"
+                        | "panels"
+                        | "workspaces"
+                ) && !(matches!(name.as_str(), "settings" | "agent")
+                    && editor.panels.application.is_some())
+                    && !editor.command_available(name)
             })
             .collect()
     }
@@ -128,16 +147,19 @@ impl Integration for Bridge {
         if let Some(panel) = self.0.read(cx).panel_view(id) {
             return Some(panel.into_any_element());
         }
-        self.0.update(cx, |editor, cx| {
-            match id {
-                "viewer" => {
-                    editor.sync_preview_device(window, cx);
-                    Some(editor.viewer_view(cx).h(px((bounds.h - pm_shell::scale().metrics.header).max(0.))).into_any_element())
-                }
-                "inspector" => Some(editor.inspector_view(true, cx).into_any_element()),
-                "timeline" => Some(editor.timeline_view(true, cx).into_any_element()),
-                _ => None,
+        self.0.update(cx, |editor, cx| match id {
+            "viewer" => {
+                editor.sync_preview_device(window, cx);
+                Some(
+                    editor
+                        .viewer_view(cx)
+                        .h(px((bounds.h - pm_shell::scale().metrics.header).max(0.)))
+                        .into_any_element(),
+                )
             }
+            "inspector" => Some(editor.inspector_view(true, cx).into_any_element()),
+            "timeline" => Some(editor.timeline_view(true, cx).into_any_element()),
+            _ => None,
         })
     }
 
@@ -149,7 +171,9 @@ impl Integration for Bridge {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let _ = tabbed;
+        if tabbed {
+            return None;
+        }
         let panel = self.0.read(cx).panel_view(id)?;
         panel.update(cx, |view, cx| view.header(window, cx))
     }
@@ -158,7 +182,24 @@ impl Integration for Bridge {
         if self.published(cx).is_some() {
             return None;
         }
-        Some(self.1.clone().into_any_element())
+        let size = pm_shell::scale().metrics;
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(size.welcome_width))
+                        .h(px(size.welcome_height))
+                        .max_w_full()
+                        .max_h_full()
+                        .overflow_hidden()
+                        .child(self.1.clone()),
+                )
+                .into_any_element(),
+        )
     }
 
     fn project_id(&self, cx: &App) -> Option<String> {
@@ -167,8 +208,12 @@ impl Integration for Bridge {
 
     fn status(&self, cx: &App) -> String {
         let editor = self.0.read(cx);
-        editor.preview_error.as_deref().filter(|_| editor.status.is_empty())
-            .unwrap_or(&editor.status).to_owned()
+        editor
+            .preview_error
+            .as_deref()
+            .filter(|_| editor.status.is_empty())
+            .unwrap_or(&editor.status)
+            .to_owned()
     }
 
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {

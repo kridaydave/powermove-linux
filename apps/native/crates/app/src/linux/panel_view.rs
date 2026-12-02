@@ -1,7 +1,7 @@
 //! GPUI adapter for accepted V4 publications. The panel worker owns the
 //! authored tree and validates input against the generation and revision drawn.
-use crate::v4_compile::{Kit, Prepared, TokenTable};
 use super::panel_input::{Edit, Field};
+use crate::v4_compile::{Kit, Prepared, TokenTable};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
 use pm_design::Tokens;
@@ -56,8 +56,10 @@ impl PanelView {
             self.fields.clear();
         }
         self.prepared = Prepared::new(publication.surface.clone(), &self.table);
-        self.fields.retain(|id, _| self.prepared.node(*id).is_some());
-        self.scrolls.retain(|id, _| self.prepared.node(*id).is_some());
+        self.fields
+            .retain(|id, _| self.prepared.node(*id).is_some());
+        self.scrolls
+            .retain(|id, _| self.prepared.node(*id).is_some());
         self.publication = publication;
         cx.notify();
     }
@@ -75,18 +77,32 @@ impl PanelView {
     ) -> Option<Entity<Field>> {
         let id = node.id;
         let raw = self.publication.surface.node(id)?;
-        if raw.r#type != "input" || matches!(node.kit, Kit::Secure)
+        if raw.r#type != "input"
+            || matches!(node.kit, Kit::Secure)
             || (node.number.is_none() && raw.input.is_none())
-            || !["input", "change", "keydown"].iter().any(|key| raw.listeners.contains_key(*key))
+            || !["input", "change", "keydown"]
+                .iter()
+                .any(|key| raw.listeners.contains_key(*key))
                 && node.binding.is_none()
         {
             return None;
         }
-        let text = node.number.map(|facts| facts.text(facts.value))
-            .or_else(|| raw.input.as_ref().map(|input| input.displayed.clone())).unwrap_or_default();
-        let placeholder = raw.props.get("metadata").and_then(|m| m["placeholder"].as_str())
-            .unwrap_or_default().to_owned();
-        if self.fields.get(&id).is_some_and(|slot| slot.binding != node.binding || slot.semantic != node.semantic) {
+        let text = node
+            .number
+            .map(|facts| facts.text(facts.value))
+            .or_else(|| raw.input.as_ref().map(|input| input.displayed.clone()))
+            .unwrap_or_default();
+        let placeholder = raw
+            .props
+            .get("metadata")
+            .and_then(|m| m["placeholder"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if self
+            .fields
+            .get(&id)
+            .is_some_and(|slot| slot.binding != node.binding || slot.semantic != node.semantic)
+        {
             self.fields.remove(&id);
         }
         if let Some(slot) = self.fields.get(&id) {
@@ -106,46 +122,95 @@ impl PanelView {
             field
         });
         let events = cx.subscribe(&field, move |view, source, edit, cx| {
-            if view.fields.get(&id).is_some_and(|slot| slot.field == source) {
+            if view
+                .fields
+                .get(&id)
+                .is_some_and(|slot| slot.field == source)
+            {
                 view.field_event(id, edit, cx);
             }
         });
-        self.fields.insert(id, FieldSlot {
-            field: field.clone(), binding: node.binding.clone(), semantic: node.semantic.clone(),
-            _events: events, _blur: blur.expect("created with field"),
-        });
+        self.fields.insert(
+            id,
+            FieldSlot {
+                field: field.clone(),
+                binding: node.binding.clone(),
+                semantic: node.semantic.clone(),
+                _events: events,
+                _blur: blur.expect("created with field"),
+            },
+        );
         Some(field)
     }
 
     fn field_event(&self, id: Id, edit: &Edit, cx: &mut Context<Self>) {
-        let Some(raw) = self.publication.surface.node(id) else { return };
-        let Some(node) = self.prepared.node(id) else { return };
-        if node.disabled { return; }
+        let Some(raw) = self.publication.surface.node(id) else {
+            return;
+        };
+        let Some(node) = self.prepared.node(id) else {
+            return;
+        };
+        if node.disabled {
+            return;
+        }
         match edit {
             Edit::Input(text) if raw.listeners.contains_key("input") => {
-                self.send(id, "input", EventDetail {
-                    value: Some(json!(text)), ..Default::default()
-                }, cx);
+                self.send(
+                    id,
+                    "input",
+                    EventDetail {
+                        value: Some(json!(text)),
+                        ..Default::default()
+                    },
+                    cx,
+                );
             }
             Edit::Commit(text) => {
                 let value = if let Some(number) = node.number {
-                    let Ok(value) = text.parse::<f64>() else { return };
-                    if !value.is_finite() { return; }
-                    json!(value.clamp(number.min, number.max))
+                    let Ok(value) = text.parse::<f64>() else {
+                        return;
+                    };
+                    if !value.is_finite() {
+                        return;
+                    }
+                    json!(value.max(number.min).min(number.max))
                 } else {
                     json!(text)
                 };
                 if raw.listeners.contains_key("change") {
-                    self.send(id, "change", EventDetail { value: Some(value), ..Default::default() }, cx);
+                    self.send(
+                        id,
+                        "change",
+                        EventDetail {
+                            value: Some(value),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
                 } else if let Some(binding) = node.binding.as_deref()
                     && let Ok(ticket) = self.runtime.write(&self.publication.panel, binding, value)
                 {
-                    cx.spawn(async move |_, _| { let _ = ticket.await; }).detach();
+                    cx.spawn(async move |_, _| {
+                        let _ = ticket.await;
+                    })
+                    .detach();
                 }
             }
             Edit::Enter | Edit::Cancel if raw.listeners.contains_key("keydown") => {
-                let key = if matches!(edit, Edit::Enter) { "Enter" } else { "Escape" };
-                self.send(id, "keydown", EventDetail { key: Some(key.into()), ..Default::default() }, cx);
+                let key = if matches!(edit, Edit::Enter) {
+                    "Enter"
+                } else {
+                    "Escape"
+                };
+                self.send(
+                    id,
+                    "keydown",
+                    EventDetail {
+                        key: Some(key.into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
             }
             _ => {}
         }
@@ -185,7 +250,11 @@ impl PanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(node) = self.prepared.node(id).cloned().filter(|n| !n.hidden && skip != Some(id))
+        let Some(node) = self
+            .prepared
+            .node(id)
+            .cloned()
+            .filter(|n| !n.hidden && skip != Some(id))
         else {
             return div().into_any_element();
         };
@@ -241,9 +310,14 @@ impl PanelView {
                 .or_else(|| node.rich.map(|rich| rich.text))
                 .or_else(|| node.number.map(|number| number.text(number.value).into()))
                 .or_else(|| {
-                    node.children.is_empty().then(|| {
-                        raw.props.get("label").and_then(Value::as_str).map(SharedString::from)
-                    }).flatten()
+                    (node.children.is_empty() && node.symbol.is_none())
+                        .then(|| {
+                            raw.props
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .map(SharedString::from)
+                        })
+                        .flatten()
                 })
         };
         let toggle = matches!(
@@ -252,7 +326,11 @@ impl PanelView {
         ) && raw.listeners.contains_key("change");
         let checked = raw.props.get("value") == Some(&Value::Bool(true));
         if matches!(node.kit, Kit::Check(_)) || toggle {
-            element = element.child(match checked {
+            let on = match node.kit {
+                Kit::Check(on) => on,
+                _ => checked,
+            };
+            element = element.child(match on {
                 true => "✓",
                 false => "□",
             });
@@ -307,17 +385,23 @@ impl PanelView {
         if popup && self.menu == Some(id) {
             element = element.relative().child(
                 div().absolute().top(relative(1.)).right_0().child(
-                    deferred(anchored().snap_to_window().child(
-                        self.options(id, options.into_iter().flatten(), cx),
-                    )).priority(2),
+                    deferred(anchored().snap_to_window().child(self.options(
+                        id,
+                        options.into_iter().flatten(),
+                        cx,
+                    )))
+                    .priority(2),
                 ),
             );
         }
-        element.children(
-            node.children.into_iter()
-                .filter(|child| Some(*child) != skip)
-                .map(|child| self.element(child, skip, window, cx)),
-        ).into_any_element()
+        element
+            .children(
+                node.children
+                    .into_iter()
+                    .filter(|child| Some(*child) != skip)
+                    .map(|child| self.element(child, skip, window, cx)),
+            )
+            .into_any_element()
     }
 
     fn options<'a>(
@@ -329,7 +413,8 @@ impl PanelView {
         let tokens = &self.table.tokens;
         let inset = tokens.space.xs;
         let radius = tokens.radius.lg;
-        div().id("v4-linux-options")
+        div()
+            .id("v4-linux-options")
             .role(Role::Menu)
             .p(px(inset))
             .rounded(px(radius))
@@ -346,28 +431,41 @@ impl PanelView {
                 let label = option["label"].as_str()?.to_owned();
                 let value = option.get("v")?.clone();
                 let enabled = option["disabled"] != true;
-                Some(div().id(index)
-                    .role(Role::MenuItem)
-                    .aria_disabled(!enabled)
-                    .px(px(tokens.space.sm))
-                    .h(px(tokens.metrics.menu_row))
-                    .flex().items_center()
-                    .rounded(px(tokens.radius.nested(radius, inset)))
-                    .text_color(rgb(if enabled { tokens.colors.text } else { tokens.colors.muted }))
-                    .child(label)
-                    .when(enabled, |row| {
-                        row.cursor_pointer()
-                            .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                view.menu = None;
-                                view.send(id, "change", EventDetail {
-                                    value: Some(value.clone()),
-                                    ..Default::default()
-                                }, cx);
-                                cx.notify();
-                            }))
-                    }))
+                Some(
+                    div()
+                        .id(index)
+                        .role(Role::MenuItem)
+                        .aria_disabled(!enabled)
+                        .px(px(tokens.space.sm))
+                        .h(px(tokens.metrics.menu_row))
+                        .flex()
+                        .items_center()
+                        .rounded(px(tokens.radius.nested(radius, inset)))
+                        .text_color(rgb(if enabled {
+                            tokens.colors.text
+                        } else {
+                            tokens.colors.muted
+                        }))
+                        .child(label)
+                        .when(enabled, |row| {
+                            row.cursor_pointer()
+                                .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.menu = None;
+                                    view.send(
+                                        id,
+                                        "change",
+                                        EventDetail {
+                                            value: Some(value.clone()),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }))
+                        }),
+                )
             }))
     }
 }
@@ -375,10 +473,19 @@ impl PanelView {
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let skip = self.prepared.header.filter(|_| self.split_header);
-        let ids = self.publication.surface.node(0).map(|root| root.children.clone()).unwrap_or_default();
+        let ids = self
+            .publication
+            .surface
+            .node(0)
+            .map(|root| root.children.clone())
+            .unwrap_or_default();
         let tokens = &self.table.tokens;
-        div().id("v4-linux-panel").size_full()
-            .flex().flex_col().overflow_hidden()
+        div()
+            .id("v4-linux-panel")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .text_size(px(tokens.typography.body))
             .text_color(rgb(tokens.colors.text))
             .children(ids.into_iter().map(|id| self.element(id, skip, window, cx)))

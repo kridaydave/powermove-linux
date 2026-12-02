@@ -329,6 +329,8 @@ impl WelcomeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(target_os = "linux")]
+        let _ = window;
         let primary = self.frame.default.as_deref() == Some(&button.id);
         #[cfg(target_os = "macos")]
         if (self.stage || self.sheet) && crate::text::available(window) {
@@ -985,6 +987,8 @@ impl WelcomeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(target_os = "linux")]
+        let _ = window;
         #[cfg(target_os = "macos")]
         if crate::text::available(window) {
             let button = welcome::Button::new(id, label);
@@ -2795,17 +2799,22 @@ pub fn sheet_size() -> (f32, f32) {
     (wt().sheet_width, wt().sheet_height)
 }
 /// How long a step's field keeps asking for the keyboard after it arrives.
+#[cfg(target_os = "macos")]
 const FIELD_FOCUS_SECONDS: f64 = 0.5;
 /// The sign-in's six code cells, as wide together as the primary action.
+#[cfg(target_os = "macos")]
 const CELLS: usize = 6;
+#[cfg(target_os = "macos")]
 const SHAKE_SECONDS: f32 = 0.45;
 /// `Motion::values` keys: the sign-in's title by stage, and its parts.
 const TITLE_KEY: u64 = 0x5160_0000;
+#[cfg(target_os = "macos")]
 const SIGN_IN_KEY: u64 = 0x5160_0010;
 
 /// Three quarters of a ring, one turn a second (`time` in turns). Still
 /// under Reduce Motion. Also the kit's indeterminate progress row.
 /// The signed-in check, drawn in as `p` reaches 1.
+#[cfg(target_os = "macos")]
 fn check(size: f32, p: f32) -> impl IntoElement + use<> {
     canvas(
         |_, _, _| (),

@@ -35,14 +35,19 @@ impl Preview {
         }
     }
 
-    pub fn prewarm(&mut self, snapshot: &Snapshot) {
+    pub fn prewarm(&mut self, snapshot: &Snapshot) -> Result<()> {
         let stamp = (snapshot.doc_id, snapshot.revision);
         if self.prewarmed == Some(stamp) {
-            return;
+            return Ok(());
         }
+        self.renderer
+            .set_main_effects_for_document(&snapshot.document)
+            .map_err(anyhow::Error::msg)
+            .context("Load the composition's effects")?;
         self.renderer
             .prewarm_programs_for(&snapshot.document, &snapshot.render_comp());
         self.prewarmed = Some(stamp);
+        Ok(())
     }
 
     pub fn frame(
@@ -52,6 +57,7 @@ impl Preview {
         time: Ticks,
         playing: bool,
     ) -> Result<(Arc<wgpu::Texture>, Option<String>)> {
+        self.prewarm(snapshot)?;
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
         let composition = snapshot.render_comp();
