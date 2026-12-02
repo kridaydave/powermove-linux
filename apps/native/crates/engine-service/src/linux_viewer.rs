@@ -161,3 +161,6 @@ impl Media {
         self.table.shares_entries_with(table)
     }
 }
+
+#[path = "linux_viewer/overlay.rs"]
+pub mod overlay;

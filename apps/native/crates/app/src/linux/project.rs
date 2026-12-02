@@ -133,6 +133,7 @@ pub fn import(
     published: &Published,
     path: &Path,
     time: f64,
+    index: Option<usize>,
 ) -> Result<(String, Request)> {
     let name = path
         .file_name()
@@ -201,7 +202,10 @@ pub fn import(
     if kind == "video" {
         content.insert("embeddedAudio", Value::Bool(probe.audio_stream.is_some()));
     }
-    let (layer, place) = add_layer(kind, Some(name.into_owned()), time, duration, content);
+    let (layer, mut place) = add_layer(kind, Some(name.into_owned()), time, duration, content);
+    if let Command::Layer(LayerCommand::Add(layer)) = &mut place {
+        layer.index = index;
+    }
     let request = Request::new(
         Caller::native(),
         Call::AdmitMedia(MediaAdmission {

@@ -700,8 +700,11 @@ impl TimelineSurface {
         let m = &self.tokens.metrics;
         let size = self.tokens.typography.timecode;
         if self.audio.clock_width.is_none_or(|(previous, _)| previous != size) {
-            let slot = crate::playback::timecode_slot(&self.tokens);
-            self.audio.clock_width = Some((size, slot.w - m.border));
+            #[cfg(target_os = "macos")]
+            let width = crate::playback::timecode_slot(&self.tokens).w - m.border;
+            #[cfg(target_os = "linux")]
+            let width = (11. * size * 0.65).ceil();
+            self.audio.clock_width = Some((size, width));
         }
         let clock_width = self.audio.clock_width.unwrap().1 + m.border;
         let minimum_meter_left = m.inset + 3. * m.control + m.hit + 3. * m.gap + clock_width;
@@ -780,7 +783,7 @@ impl TimelineSurface {
             tip.text = Some(if d.path.contains("fade") {
                 format!("{:.2} s", d.value)
             } else {
-                format!("{} dB", crate::mixer_panel::format_db(db))
+                format!("{} dB", pm_panel_timeline::level::format_db(db))
             });
             frame.ops.push(tip);
         }
@@ -993,7 +996,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod kernel_tests {
     use super::*;
     use crate::v4_view_tests::{PROJECT, rig_project};
@@ -1070,7 +1073,7 @@ mod kernel_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod captures {
     use super::*;
     use crate::v4_view::{Natives, SurfaceView};
@@ -1386,7 +1389,7 @@ mod captures {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod gesture_tests {
     use super::*;
     // GPUI's attribute expands to #[test]; keep that name bound to Rust's

@@ -18,6 +18,12 @@ pub(super) struct PanelView {
     menu: Option<Id>,
     fields: HashMap<Id, FieldSlot>,
     split_header: bool,
+    inspector_scroll: ScrollHandle,
+    dragging: Option<Id>,
+    pub viewer: Option<(
+        Entity<super::viewer::Canvas>,
+        Entity<super::viewer::Timecode>,
+    )>,
 }
 
 struct FieldSlot {
@@ -26,6 +32,7 @@ struct FieldSlot {
     semantic: Option<SharedString>,
     _events: Subscription,
     _blur: Subscription,
+    scrub: Option<async_channel::Sender<(f64, bool)>>,
 }
 
 impl PanelView {
@@ -46,6 +53,9 @@ impl PanelView {
             menu: None,
             fields: HashMap::new(),
             split_header,
+            inspector_scroll: ScrollHandle::new(),
+            dragging: None,
+            viewer: None,
         }
     }
 
@@ -54,6 +64,8 @@ impl PanelView {
             self.scrolls.clear();
             self.menu = None;
             self.fields.clear();
+            self.dragging = None;
+            self.inspector_scroll = ScrollHandle::new();
         }
         self.prepared = Prepared::new(publication.surface.clone(), &self.table);
         self.fields
@@ -110,6 +122,7 @@ impl PanelView {
                 field.sync(text, field.focus.is_focused(window));
                 field.placeholder = placeholder;
                 field.disabled = node.disabled;
+                field.number = node.number;
             });
             return Some(slot.field.clone());
         }
@@ -118,6 +131,7 @@ impl PanelView {
             let mut field = Field::new(text, self.table.tokens.clone(), cx);
             field.placeholder = placeholder;
             field.disabled = node.disabled;
+            field.number = node.number;
             blur = Some(cx.on_blur(&field.focus, window, |field, _, cx| field.commit(cx)));
             field
         });
@@ -138,12 +152,13 @@ impl PanelView {
                 semantic: node.semantic.clone(),
                 _events: events,
                 _blur: blur.expect("created with field"),
+                scrub: None,
             },
         );
         Some(field)
     }
 
-    fn field_event(&self, id: Id, edit: &Edit, cx: &mut Context<Self>) {
+    fn field_event(&mut self, id: Id, edit: &Edit, cx: &mut Context<Self>) {
         let Some(raw) = self.publication.surface.node(id) else {
             return;
         };
@@ -164,6 +179,52 @@ impl PanelView {
                     },
                     cx,
                 );
+            }
+            Edit::Scrub(value) | Edit::FinishScrub(value) => {
+                let finish = matches!(edit, Edit::FinishScrub(_));
+                if let Some(binding) = node.binding.clone().filter(|_| !node.local_change) {
+                    let Some(slot) = self.fields.get_mut(&id) else {
+                        return;
+                    };
+                    let send = slot.scrub.get_or_insert_with(|| {
+                        let (send, receive) = async_channel::bounded(1);
+                        let runtime = self.runtime.clone();
+                        let panel = self.publication.panel.clone();
+                        cx.background_spawn(async move {
+                            if let Err(error) = scrub(runtime, panel, binding, receive).await {
+                                eprintln!("Number control: {error}");
+                            }
+                        })
+                        .detach();
+                        send
+                    });
+                    let _ = send.force_send((*value, finish));
+                    if finish {
+                        slot.scrub = None;
+                    }
+                } else if finish {
+                    self.send(
+                        id,
+                        "change",
+                        EventDetail {
+                            value: Some(json!(value)),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                } else if node.commit_on_release
+                    && let Some(number) = node.number
+                {
+                    self.send(
+                        id,
+                        "input",
+                        EventDetail {
+                            value: Some(json!(number.text(*value))),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
             }
             Edit::Commit(text) => {
                 let value = if let Some(number) = node.number {
@@ -216,6 +277,12 @@ impl PanelView {
         }
     }
 
+    pub fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.dragging.take() {
+            self.send(id, "dragend", EventDetail::default(), cx);
+        }
+    }
+
     pub fn scroll_to_start(&mut self, cx: &mut Context<Self>) {
         for scroll in self.scrolls.values() {
             scroll.set_offset(point(px(0.), px(0.)));
@@ -224,13 +291,17 @@ impl PanelView {
     }
 
     fn send(&self, target: Id, event: &str, detail: EventDetail, cx: &mut Context<Self>) {
-        let result = self.runtime.event(
+        let result = self.runtime.queue_activation(
             &self.publication.panel,
             self.publication.generation,
             self.publication.surface.revision(),
             target,
+            self.prepared
+                .node(target)
+                .and_then(|node| node.semantic.as_deref()),
             event,
             detail,
+            event == "input",
         );
         if let Ok(ticket) = result {
             let panel = self.publication.panel.clone();
@@ -286,6 +357,19 @@ impl PanelView {
                 tokens.colors.secondary,
                 window,
             ));
+        }
+        if let Some((canvas, clock)) = &self.viewer {
+            match node.semantic.as_deref() {
+                Some("viewer.canvas") => {
+                    return element
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(div().absolute().inset_0().child(canvas.clone()))
+                        .into_any_element();
+                }
+                Some("viewer.time") => return element.child(clock.clone()).into_any_element(),
+                _ => {}
+            }
         }
         if let Some(field) = field {
             return element.child(field).into_any_element();
@@ -371,6 +455,31 @@ impl PanelView {
                     }
                 }));
         }
+        if !node.disabled && node.events.drag_start {
+            let drag = PanelDrag {
+                panel: self.publication.panel.clone(),
+                label: raw
+                    .props
+                    .get("metadata")
+                    .and_then(|metadata| metadata["dragLabel"].as_str())
+                    .map(SharedString::from)
+                    .or_else(|| node.ax.as_ref().and_then(|ax| ax.label.clone()))
+                    .unwrap_or_else(|| "Media".into()),
+                item: node.drag_item,
+                tokens: tokens.clone(),
+            };
+            let view = cx.entity().downgrade();
+            element = element.on_drag(drag, move |drag, _, _, cx| {
+                let view = view.clone();
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        view.dragging = Some(id);
+                        view.send(id, "dragstart", EventDetail::default(), cx);
+                    });
+                });
+                cx.new(|_| drag.clone())
+            });
+        }
         if !node.disabled && node.events.context_menu {
             element = element.on_mouse_down(
                 MouseButton::Right,
@@ -398,7 +507,7 @@ impl PanelView {
             .children(
                 node.children
                     .into_iter()
-                    .filter(|child| Some(*child) != skip)
+                    .filter(|child| !popup && Some(*child) != skip)
                     .map(|child| self.element(child, skip, window, cx)),
             )
             .into_any_element()
@@ -485,10 +594,26 @@ impl Render for PanelView {
             .size_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
+            .min_h_0()
+            .when_else(
+                self.publication.panel == "inspector",
+                |element| {
+                    element
+                        .track_scroll(&self.inspector_scroll)
+                        .overflow_y_scroll()
+                },
+                |element| element.overflow_hidden(),
+            )
             .text_size(px(tokens.typography.body))
             .text_color(rgb(tokens.colors.text))
-            .children(ids.into_iter().map(|id| self.element(id, skip, window, cx)))
+            .children(ids.into_iter().map(|id| {
+                let content = self.element(id, skip, window, cx);
+                if self.publication.panel == "inspector" {
+                    div().flex_shrink_0().child(content).into_any_element()
+                } else {
+                    content
+                }
+            }))
     }
 }
 
@@ -503,4 +628,69 @@ fn pointer(at: Point<Pixels>, modifiers: Modifiers) -> EventDetail {
         ctrl_key: Some(modifiers.control),
         ..Default::default()
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct PanelDrag {
+    pub panel: String,
+    pub label: SharedString,
+    pub item: Option<SharedString>,
+    tokens: Tokens,
+}
+
+impl Render for PanelDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let tokens = &self.tokens;
+        div()
+            .px(px(tokens.space.sm))
+            .py(px(tokens.space.xs))
+            .rounded(px(tokens.radius.sm))
+            .bg(rgb(tokens.colors.floating))
+            .border_1()
+            .border_color(rgb(tokens.colors.separator))
+            .text_color(rgb(tokens.colors.text))
+            .text_size(px(tokens.typography.body))
+            .child(self.label.clone())
+    }
+}
+
+async fn scrub(
+    runtime: Arc<Builtins>,
+    panel: String,
+    binding: SharedString,
+    receive: async_channel::Receiver<(f64, bool)>,
+) -> anyhow::Result<()> {
+    let ack = runtime
+        .scrub_begin(&panel, None)?
+        .await
+        .ok_or_else(|| anyhow::anyhow!("The project closed"))??;
+    let pm_kernel::Reply::Gesture(gesture) = ack.reply else {
+        anyhow::bail!("Could not begin a property gesture");
+    };
+    let result = async {
+        let mut last = None;
+        while let Ok((value, finish)) = receive.recv().await {
+            if last != Some(value) {
+                let ack = runtime
+                    .scrub_step(&panel, &binding, gesture, json!(value))?
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("The project closed"))??;
+                if let pm_kernel::Reply::Throw(error) = ack.reply {
+                    return Err(anyhow::anyhow!("{error}"));
+                }
+                last = Some(value);
+            }
+            if finish {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    .await;
+    let commit = matches!(result, Ok(true));
+    runtime
+        .scrub_finish(&panel, gesture, commit)?
+        .await
+        .ok_or_else(|| anyhow::anyhow!("The project closed"))??;
+    result.map(|_| ())
 }

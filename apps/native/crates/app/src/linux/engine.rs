@@ -5,35 +5,18 @@ use pm_export::{
     Overwrite,
     render::{self, ExportJob, MediaPaths},
 };
-use pm_kernel::{
-    Snapshot,
-    text_host::{SharedTextHost, TextHost},
-};
+use pm_kernel::{Snapshot, text_host::SharedTextHost};
 use pm_protocol::{
     color::{OutputColor, Precision, QuickTimeTag},
     common::{FrameRate, Size, TICKS_PER_SECOND, TickRange, Ticks},
     priority::{AlphaOutput, ExportFormat, ExportSettings, QualityTier},
 };
 use pm_render::{Renderer, text::host::RenderFonts};
-use pm_text::host::{BrokerResolver, FontBroker, FontService};
+use pm_text::host::{FontBroker, FontService};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool, mpsc},
 };
-
-struct RegistryText(RenderFonts);
-
-impl TextHost for RegistryText {
-    fn measure(&self) -> Box<dyn pm_eval::text_geom::TextMeasure> {
-        Box::new(pm_eval::text_measure::CompatMeasure::new(
-            BrokerResolver::new(self.0.broker.clone(), self.0.health.clone()),
-        ))
-    }
-
-    fn take_failure(&self) -> Option<String> {
-        self.0.health.take_failure()
-    }
-}
 
 pub struct Fonts {
     render: RenderFonts,
@@ -78,7 +61,7 @@ impl Fonts {
     }
 
     pub fn kernel(&self) -> SharedTextHost {
-        SharedTextHost(Arc::new(RegistryText(self.render())))
+        crate::text_host::text_host(&self.render)
     }
 }
 

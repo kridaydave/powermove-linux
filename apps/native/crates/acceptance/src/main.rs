@@ -25,6 +25,7 @@ fn cli() -> Result<u8, String> {
     let mut reference_explicit = false;
     let mut corpus = vec![];
     let mut runtime_runner = None;
+    let mut desktop_runner = None;
     let mut compat_bundle = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -49,6 +50,12 @@ fn cli() -> Result<u8, String> {
                     args.next()
                         .ok_or("--runtime-runner requires executable path")?,
                 ))
+            }
+            "--desktop-runner" => {
+                desktop_runner = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("--desktop-runner requires a debug powermove-native executable")?,
+                ));
             }
             "--compat-bundle" => {
                 compat_bundle = Some(PathBuf::from(
@@ -79,7 +86,7 @@ fn cli() -> Result<u8, String> {
             }
             "--help" => {
                 println!(
-                    "pm-acceptance [--reference main|v1.2.0] [--workflow W033] [--case A517] [--strict] [--runtime-runner /path/to/pm-acceptance-runtime] [--compat-bundle /path/to/probes.js] [--format json|markdown|e2e-csv|blockers-csv|catalog] [--corpus /absolute/synthetic-corpus]\nExit: 0 no failures (blockers allowed), 1 failed assertion, 2 strict blockers, 3 invalid configuration. Corpus inputs are copied before opening; use public/synthetic data only."
+                    "pm-acceptance [--reference main|v1.2.0] [--workflow W033] [--case A517] [--strict] [--runtime-runner /path/to/pm-acceptance-runtime] [--compat-bundle /path/to/probes.js] [--desktop-runner /path/to/powermove-native] [--format json|markdown|e2e-csv|blockers-csv|catalog] [--corpus /absolute/synthetic-corpus]\nExit: 0 no failures (blockers allowed), 1 failed assertion, 2 strict blockers, 3 invalid configuration. Corpus inputs are copied before opening; use public/synthetic data only."
                 );
                 return Ok(0);
             }
@@ -123,13 +130,14 @@ fn cli() -> Result<u8, String> {
         compat_bundle,
     });
     if reference == "main" {
-        let report = pm_acceptance::main_reference::run(
+        let report = pm_acceptance::main_reference::run_with_desktop(
             &catalog,
             &filter,
             &corpus,
             runtime
                 .as_ref()
                 .map(|r| r as &dyn pm_acceptance::runtime::RuntimeHook),
+            desktop_runner.as_deref(),
         )?;
         match format.as_str() {
             "markdown" => print!("{}", report.markdown()),
@@ -141,6 +149,9 @@ fn cli() -> Result<u8, String> {
             ),
         }
         return Ok(report.exit_code(strict));
+    }
+    if desktop_runner.is_some() {
+        return Err("--desktop-runner supports the pinned main reference on Linux".into());
     }
     let report = run_with_runtime(
         &catalog,

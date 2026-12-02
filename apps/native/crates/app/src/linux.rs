@@ -1,20 +1,24 @@
+#[cfg(debug_assertions)]
+mod acceptance;
 mod engine;
+pub(crate) mod entry;
 mod panel_input;
-mod panel_view;
+pub(crate) mod panel_view;
 mod panels;
 mod project;
-mod workspace_preview;
+pub(crate) mod timeline;
+mod viewer;
+mod workspace;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Task,
-    Window, WindowBounds, WindowOptions, px, size,
+    AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Task, Window,
 };
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::linux_audio as audio;
 use pm_kernel::{
-    Call, Caller, Command, HistoryCall, KernelActor, KernelConfig, KernelHandle, Published, Reply,
-    Request, SelectionCall, TimingCommand,
+    Call, Caller, Command, HistoryCall, KernelHandle, Published, Reply, Request, SelectionCall,
+    TimingCommand,
     session::{SessionHandle, SessionSource, ShellCall, ShellReply},
 };
 use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
@@ -25,95 +29,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|arg| arg == "--help") {
-        println!(
-            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png\nDebug builds also accept --workspace-preview."
-        );
-        return Ok(());
-    }
-    if args.first().is_some_and(|arg| arg == "--export") {
-        ensure!(
-            args.len() == 3,
-            "Usage: powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
-        );
-        let out = engine::export_file(args[1].as_ref(), PathBuf::from(&args[2]))?;
-        println!("{}", out.display());
-        return Ok(());
-    }
-
-    let mut args = args.into_iter();
-    let mut shared_workspace = false;
-    let mut profile = None;
-    let mut path = None;
-    while let Some(arg) = args.next() {
-        if cfg!(debug_assertions) && arg == "--workspace-preview" {
-            shared_workspace = true;
-        } else if arg == "--profile" {
-            profile = Some(PathBuf::from(
-                args.next().context("--profile needs a directory")?,
-            ));
-        } else if arg.as_encoded_bytes().starts_with(b"--") || path.is_some() {
-            bail!("Use powermove-native --help for supported arguments");
-        } else {
-            path = Some(PathBuf::from(arg));
-        }
-    }
-    let profile = match profile {
-        Some(profile) => profile,
-        None => project::profile()?,
-    };
-    let fonts = engine::Fonts::start()?;
-    let actor = KernelActor::spawn(KernelConfig {
-        journal_root: Some(profile.join("journals")),
-        backup_root: Some(profile.join("backups")),
-        text: Some(fonts.kernel()),
-        ..Default::default()
-    });
-    let kernel = actor.handle();
-    let audio = audio::Audio::new()?;
-    let window_error = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let launch = pm_shell::linux::run({
-        let fonts = fonts.render();
-        let error_out = window_error.clone();
-        move |cx: &mut App| {
-            cx.set_gpu_requirements(Box::new(engine::preview_device_requirements()));
-            let bounds = Bounds::centered(None, size(px(1190.), px(770.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some(pm_shell::linux::APP_ID.into()),
-                ..Default::default()
-            };
-            let opened = if shared_workspace {
-                workspace_preview::open(options, kernel, profile, fonts, audio, path, cx)
-                    .map(|_| ())
-            } else {
-                cx.open_window(options, |window, cx| {
-                    window.set_window_title("Powermove");
-                    cx.new(|cx| {
-                        let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
-                        window.focus(&editor.focus, cx);
-                        editor.attach(path, cx);
-                        editor
-                    })
-                })
-                .map(|_| ())
-            };
-            if let Err(problem) = opened {
-                *error_out.borrow_mut() = Some(problem);
-                cx.quit();
-            }
-        }
-    });
-    actor.shutdown();
-    launch?;
-    if let Some(error) = window_error.borrow_mut().take() {
-        return Err(error);
-    }
-    Ok(())
-}
-
 struct Editor {
     kernel: KernelHandle,
     profile: PathBuf,
@@ -122,6 +37,11 @@ struct Editor {
     session: Option<SessionHandle>,
     published: Option<Arc<Published>>,
     timeline: TimelineModel,
+    timeline_surface: Option<Entity<crate::timeline_surface::TimelineSurface>>,
+    timeline_menu: Option<crate::timeline_surface::Choose>,
+    gesture_snapshot: Option<pm_kernel::Snapshot>,
+    viewer: viewer::Viewer,
+    looping: bool,
     inspector: Option<Inspector>,
     fonts: pm_render::text::host::RenderFonts,
     preview_gpu: Option<WgpuContextHandle>,
@@ -188,6 +108,11 @@ impl Editor {
             session: None,
             published: None,
             timeline: TimelineModel::default(),
+            timeline_surface: None,
+            timeline_menu: None,
+            gesture_snapshot: None,
+            viewer: viewer::Viewer::default(),
+            looping: false,
             inspector: None,
             fonts,
             preview_gpu: None,
@@ -213,6 +138,25 @@ impl Editor {
     fn attach(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
+        if self.panels.host.is_some() {
+            let events = kernel.subscribe();
+            let (send, pending) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                while events.recv().is_ok() {
+                    if send.try_send(()).is_err_and(|error| error.is_closed()) {
+                        break;
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                while pending.recv().await.is_ok() {
+                    if this.update(cx, |editor, cx| editor.refresh(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             let result = project::attach(&kernel, profile).await;
             let _ = this.update(cx, |editor, cx| match result {
@@ -264,12 +208,18 @@ impl Editor {
                 match result {
                     Ok((session, published, notice)) => {
                         editor.session = Some(session);
+                        editor.timeline_surface = None;
+                        editor.timeline_menu = None;
+                        editor.gesture_snapshot = None;
+                        editor.viewer = viewer::Viewer::default();
                         editor.time = 0.;
                         editor.media = None;
                         editor.inspector = None;
                         editor.picture = None;
                         editor.preview_error = None;
                         editor.adopt(published, cx);
+                        timeline::mount(editor, cx);
+                        viewer::mount(editor, cx);
                         editor.mount_panels(true, cx);
                         editor.message(notice.unwrap_or_default(), cx);
                     }
@@ -460,6 +410,16 @@ impl Editor {
     }
 
     fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.import_at(path, self.time, None, cx);
+    }
+
+    fn import_at(
+        &mut self,
+        path: PathBuf,
+        time: f64,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(published) = self.published.clone().filter(|_| !self.busy) else {
             return;
         };
@@ -467,11 +427,11 @@ impl Editor {
         self.busy = true;
         self.message("Importing media…", cx);
         let profile = self.profile.clone();
-        let time = self.time;
         let project_id = published.project.clone();
         let kernel = self.kernel.clone();
-        let work =
-            cx.background_spawn(async move { project::import(&profile, &published, &path, time) });
+        let work = cx.background_spawn(async move {
+            project::import(&profile, &published, &path, time, index)
+        });
         cx.spawn(async move |this, cx| {
             let result = async {
                 let (layer, request) = work.await?;
@@ -483,10 +443,39 @@ impl Editor {
         .detach();
     }
 
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = &self.published
+            && let Some(next) = self.kernel.published(&old.project)
+            && !Arc::ptr_eq(old, &next)
+        {
+            self.adopt(next, cx);
+        }
+    }
+
+    fn open_composition(&mut self, comp_id: String, cx: &mut Context<Self>) {
+        if let Some(published) = &self.published {
+            let document = published.snapshot.doc_id;
+            self.submit(
+                Request::new(
+                    Caller::native(),
+                    Call::OpenComposition { comp_id, document },
+                )
+                .with_document(document),
+                None,
+                cx,
+            );
+        }
+    }
+
     fn adopt(&mut self, published: Arc<Published>, cx: &mut Context<Self>) {
+        let changed = self
+            .published
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &published));
         let redraw = self.published.as_ref().is_none_or(|old| {
             old.snapshot.doc_id != published.snapshot.doc_id
                 || old.revision() != published.revision()
+                || old.snapshot.open_comp() != published.snapshot.open_comp()
                 || !old.media.shares_entries_with(&published.media)
         });
         let same_project = self
@@ -512,8 +501,19 @@ impl Editor {
                 published.path.as_deref(),
             );
         }
+        if self.panels.host.is_some() {
+            self.viewer.model =
+                pm_panel_viewerchrome::ViewModel::read(&published, self.kernel.state().revision)
+                    .ok();
+        }
         self.published = Some(published);
-        if same_project {
+        if changed {
+            self.refresh_gizmo(cx);
+        }
+        if changed && let Some(timeline) = self.timeline_surface.clone() {
+            cx.defer(move |cx| timeline.update(cx, |timeline, cx| timeline.published(cx)));
+        }
+        if same_project && changed {
             self.publish_panels();
         }
         if redraw {
@@ -534,7 +534,11 @@ impl Editor {
         };
         self.preview_requested = false;
         self.preview_running = true;
-        let stamp = (published.snapshot.doc_id, published.revision());
+        let stamp = (
+            published.snapshot.doc_id,
+            published.revision(),
+            published.snapshot.open_comp(),
+        );
         let table = published.media.clone();
         let time = self.time;
         let playing = self.playing.is_some();
@@ -543,6 +547,11 @@ impl Editor {
         let preview = self.preview.clone();
         let worker = preview.clone();
         let fonts = self.fonts.sibling();
+        let snapshot = self
+            .gesture_snapshot
+            .clone()
+            .filter(|snapshot| snapshot.doc_id == published.snapshot.doc_id)
+            .unwrap_or_else(|| published.snapshot.clone());
         let trace = std::env::var_os("PM_LINUX_PREVIEW_TRACE").is_some();
         let work = cx.background_spawn(async move {
             let mut engine = worker.lock().unwrap_or_else(|error| error.into_inner());
@@ -555,12 +564,7 @@ impl Editor {
                 None => Arc::new(engine::Media::resolve(&published.snapshot, table)?),
             };
             let started = Instant::now();
-            let rendered = engine.frame(
-                &published.snapshot,
-                &media.paths,
-                engine::ticks(time),
-                playing,
-            );
+            let rendered = engine.frame(&snapshot, &media.paths, engine::ticks(time), playing);
             if trace {
                 eprintln!(
                     "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={}",
@@ -577,13 +581,14 @@ impl Editor {
                 let current = editor
                     .published
                     .as_ref()
-                    .is_some_and(|p| (p.snapshot.doc_id, p.revision()) == stamp);
+                    .is_some_and(|p| (p.snapshot.doc_id, p.revision(), p.snapshot.open_comp()) == stamp);
                 if current && Arc::ptr_eq(&editor.preview, &preview) {
                     match result {
                         Ok((rendered, media)) => {
                             let changed = !editor.media.as_ref().is_some_and(|old| Arc::ptr_eq(old, &media));
                             editor.media = Some(media);
                             if changed {
+                                editor.update_timeline_media(cx);
                                 editor.publish_panels();
                             }
                             if editor.play_run == play_run
@@ -648,6 +653,59 @@ impl Editor {
         self.request_preview(cx);
     }
 
+    fn update_timeline_media(&self, cx: &mut Context<Self>) {
+        let (Some(timeline), Some(media)) = (self.timeline_surface.clone(), &self.media) else {
+            return;
+        };
+        let sources = media.paths.paths.clone();
+        cx.defer(move |cx| {
+            timeline.update(cx, |timeline, cx| timeline.set_audio_sources(sources, cx))
+        });
+    }
+
+    fn transport_command(
+        &mut self,
+        name: &str,
+        args: &[serde_json::Value],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.published.is_none() || self.busy {
+            return false;
+        }
+        match name {
+            "play" => self.toggle_play(cx),
+            "toggleLoop" => {
+                self.looping = !self.looping;
+                self.publish_panels();
+                cx.notify();
+            }
+            "stepFrames" => {
+                let Some(frames) = args.first().and_then(serde_json::Value::as_i64) else {
+                    return false;
+                };
+                self.seek(
+                    self.time + frames as f64 / self.timeline.index.fps.max(1.),
+                    cx,
+                );
+            }
+            "gotoWorkIn" | "gotoWorkOut" => {
+                let Some(model) = &self.viewer.model else {
+                    return false;
+                };
+                self.seek(
+                    if name == "gotoWorkIn" {
+                        model.transport.work.0
+                    } else {
+                        model.transport.work.1
+                    },
+                    cx,
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn clamp_time(&mut self) {
         let frame = 1. / self.timeline.index.fps.max(1.);
         let end = (self.timeline.index.duration - frame).max(0.);
@@ -659,6 +717,7 @@ impl Editor {
         let fps = self.timeline.index.fps.max(1.);
         self.time = (time * fps).round() / fps;
         self.clamp_time();
+        self.refresh_gizmo(cx);
         self.request_preview(cx);
         self.publish_panels();
         cx.notify();
@@ -737,10 +796,11 @@ impl Editor {
             cx.notify();
         }
         if current >= self.timeline.index.duration {
-            self.playing = None;
-            self.audio.pause();
-            self.request_preview(cx);
-            cx.notify();
+            let resume = self.looping;
+            self.seek(if resume { 0. } else { self.time }, cx);
+            if resume {
+                self.toggle_play(cx);
+            }
             return false;
         }
         true
@@ -905,13 +965,18 @@ impl Editor {
     }
 
     fn command_available(&self, command: &str) -> bool {
+        if self.viewer_available(command) || self.timeline_available(command) {
+            return true;
+        }
         match command {
             "performMiniaturize:" | "performZoom:" | "toggleFullScreen:" => true,
             "newProject" | "open" => self.ready && !self.busy,
             "delete" | "split" => !self.busy && !self.timeline.selection.layers().is_empty(),
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
-            | "nextFrame" => self.published.is_some() && !self.busy,
+            | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut" => {
+                self.published.is_some() && !self.busy
+            }
             _ => false,
         }
     }
@@ -963,6 +1028,11 @@ async fn apply(
     request: Request,
     select: Option<String>,
 ) -> Result<Arc<Published>> {
+    let document = kernel
+        .published(project_id)
+        .context("The project was closed")?
+        .snapshot
+        .doc_id;
     let reply = kernel
         .call(project_id, request)
         .await
@@ -980,7 +1050,12 @@ async fn apply(
             add: false,
         };
         kernel
-            .call(project_id, Request::new(Caller::native(), call.user()))
+            // This is the edit's automatic selection. An undo should step
+            // back over the edit, without a separate selection-only step.
+            .call(
+                project_id,
+                Request::new(Caller::native(), call).with_document(document),
+            )
             .await
             .context("The project service stopped")??;
     }
@@ -994,6 +1069,7 @@ mod view;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_kernel::{KernelActor, KernelConfig};
 
     #[test]
     fn linux_project_edit_import_save_and_reopen() {
@@ -1021,6 +1097,31 @@ mod tests {
             )
             .await
             .unwrap();
+            let document = changed.snapshot.doc_id;
+            let after_undo = apply(
+                &kernel,
+                &session.project,
+                Request::new(Caller::native(), Call::History(HistoryCall::Undo))
+                    .with_document(document),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                pm_kernel::model::find_layer(after_undo.snapshot.root().unwrap(), &solid).is_none()
+            );
+            let changed = apply(
+                &kernel,
+                &session.project,
+                Request::new(Caller::native(), Call::History(HistoryCall::Redo))
+                    .with_document(document),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                pm_kernel::model::find_layer(changed.snapshot.root().unwrap(), &solid).is_some()
+            );
             let mut inspector = Inspector::new(changed.clone(), Default::default());
             let opacity = Binding::Property(PropertyId::new(&solid, "opacity"));
             let request = inspector
@@ -1036,7 +1137,7 @@ mod tests {
                 .unwrap();
             let media = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../../engine/fixtures/h264-aac.mp4");
-            let (layer, import) = project::import(&profile, &changed, &media, 1.).unwrap();
+            let (layer, import) = project::import(&profile, &changed, &media, 1., None).unwrap();
             let imported = apply(&kernel, &session.project, import, Some(layer))
                 .await
                 .unwrap();

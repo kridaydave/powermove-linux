@@ -1,5 +1,4 @@
-//! Bring-up of the shared dock host with the existing Linux document session.
-//! The desktop controller and authored panel renderer have their own platform work.
+//! Shared dock workspace on the GPUI Linux window host.
 use super::{Editor, Published, audio};
 use gpui::{
     AnyElement, App, AppContext, Entity, IntoElement, ParentElement, Styled, Window, WindowOptions,
@@ -7,7 +6,7 @@ use gpui::{
 };
 use pm_kernel::KernelHandle;
 use pm_shell::{Command, integration::Integration, layout::Rect};
-use std::{path::PathBuf, rc::Rc, sync::Arc};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 pub(super) fn open(
     options: WindowOptions,
@@ -17,8 +16,10 @@ pub(super) fn open(
     audio: audio::Audio,
     path: Option<PathBuf>,
     cx: &mut App,
-) -> anyhow::Result<()> {
-    pm_shell::linux::open_integrated(
+) -> anyhow::Result<(gpui::WindowHandle<pm_shell::view::Editor>, Entity<Editor>)> {
+    let controller = Rc::new(RefCell::new(None));
+    let installed = controller.clone();
+    let window = pm_shell::linux::open_integrated(
         options,
         move |host, _, cx| {
             let tokens = host.borrow().tokens().clone();
@@ -28,6 +29,7 @@ pub(super) fn open(
                 editor.attach(path, cx);
                 editor
             });
+            *installed.borrow_mut() = Some(editor.clone());
             let owner = editor.downgrade();
             let welcome = cx.new(|cx| {
                 use pm_shell::welcome::{Button, Frame};
@@ -67,7 +69,10 @@ pub(super) fn open(
         },
         cx,
     )?;
-    Ok(())
+    Ok((
+        window,
+        controller.borrow_mut().take().expect("the editor opened"),
+    ))
 }
 
 struct Bridge(Entity<Editor>, Entity<pm_shell::welcome_view::WelcomeView>);
@@ -84,7 +89,18 @@ impl Integration for Bridge {
     }
 
     fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(trace) = cx.try_global::<super::acceptance::DispatchTrace>() {
+            trace.commands.borrow_mut().push(command.clone());
+        }
         self.0.update(cx, |editor, cx| {
+            if editor.vector_command(&command.name, &command.args, cx)
+                || editor.viewer_command(&command.name, cx)
+                || editor.timeline_effect(&command.name, &command.args, cx)
+                || editor.transport_command(&command.name, &command.args, cx)
+            {
+                return true;
+            }
             match command.name.as_str() {
                 "settings" if editor.panels.application.is_some() => {
                     editor.open_panel_window("settings", window, cx);
@@ -137,28 +153,25 @@ impl Integration for Bridge {
             .collect()
     }
 
-    fn panel(
-        &self,
-        id: &str,
-        bounds: Rect,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<AnyElement> {
+    fn panel(&self, id: &str, _: Rect, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        if id == "viewer" {
+            self.0
+                .update(cx, |editor, cx| editor.sync_preview_device(window, cx));
+        }
         if let Some(panel) = self.0.read(cx).panel_view(id) {
             return Some(panel.into_any_element());
         }
         self.0.update(cx, |editor, cx| match id {
-            "viewer" => {
-                editor.sync_preview_device(window, cx);
-                Some(
-                    editor
-                        .viewer_view(cx)
-                        .h(px((bounds.h - pm_shell::scale().metrics.header).max(0.)))
-                        .into_any_element(),
-                )
-            }
+            "viewer" => editor
+                .viewer
+                .canvas
+                .clone()
+                .map(|canvas| canvas.into_any_element()),
             "inspector" => Some(editor.inspector_view(true, cx).into_any_element()),
-            "timeline" => Some(editor.timeline_view(true, cx).into_any_element()),
+            "timeline" => editor
+                .timeline_surface
+                .clone()
+                .map(|timeline| super::timeline::view(timeline, editor.time).into_any_element()),
             _ => None,
         })
     }

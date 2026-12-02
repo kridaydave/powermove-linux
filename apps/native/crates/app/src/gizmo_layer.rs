@@ -4,12 +4,6 @@
 //! however long the engine takes to draw the picture under it (the picture
 //! follows on its own frames). Guides and safe areas stay in the engine's
 //! overlay.
-use objc2::{msg_send, rc::Retained, runtime::AnyObject};
-use objc2_core_graphics::{CGColor, CGColorSpace, CGMutablePath};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
-use pm_engine_service::OverlayLine;
-
 /// Where the lines go: the composition's rectangle in the viewer view's
 /// coordinates (points, top-left origin), and that view's size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,6 +42,17 @@ pub struct Mark {
     /// Drawn under the lines (a keyline), else over them.
     pub under: bool,
 }
+#[cfg(target_os = "macos")]
+pub use appkit::*;
+#[cfg(target_os = "macos")]
+mod appkit {
+use super::*;
+use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+use objc2_core_graphics::{CGColor, CGColorSpace, CGMutablePath};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
+use pm_engine_service::OverlayLine;
+
 /// The lines grouped by colour, in the viewer view's y-up layer points.
 pub fn segments(lines: &[OverlayLine], at: Placement) -> Vec<([f32; 4], Vec<[f64; 4]>)> {
     let mut groups: Vec<([f32; 4], Vec<[f64; 4]>)> = vec![];
@@ -330,4 +335,5 @@ mod tests {
         assert_eq!((r.origin.x, r.origin.y), (296.5, 234.));
         assert_eq!(groups[2].0.fill, Some(accent));
     }
+}
 }

@@ -19,6 +19,7 @@ pub(super) const PROJECT_PANELS: &[&str] = &[
     "inspector",
     "layer-effects",
     "fxbrowser",
+    "viewer",
     "export",
 ];
 const APPLICATION_PANELS: &[&str] = &["settings", "agent"];
@@ -47,6 +48,10 @@ struct PanelUpdate {
     published: Arc<super::Published>,
     time: f64,
     playing: bool,
+    looping: bool,
+    stage: [f32; 2],
+    frame_loading: bool,
+    frame_failed: bool,
     media: Option<Arc<engine::Media>>,
 }
 
@@ -55,6 +60,8 @@ async fn publish(runtime: Arc<Builtins>, requests: async_channel::Receiver<Panel
     while let Ok(update) = requests.recv().await {
         runtime.update_facts(json!({
             "time": update.time, "playhead": update.time, "playing": update.playing,
+            "looping": update.looping, "stage": update.stage,
+            "frameLoading": update.frame_loading, "frameFailed": update.frame_failed,
         }));
         if let Some(media) = update.media {
             let originals = &media.paths.paths;
@@ -184,6 +191,13 @@ impl Editor {
             published: published.clone(),
             time: self.time,
             playing: self.playing.is_some(),
+            looping: self.looping,
+            stage: [
+                self.viewer.stage.size.width.into(),
+                self.viewer.stage.size.height.into(),
+            ],
+            frame_loading: self.picture.is_none() && self.preview_error.is_none(),
+            frame_failed: self.picture.is_none() && self.preview_error.is_some(),
             media: self
                 .media
                 .clone()
@@ -224,28 +238,33 @@ impl Editor {
             if let Some(view) = mounted.views.get(&id) {
                 view.update(cx, |view, cx| view.install(publication, cx));
             } else {
-                let split_header = matches!(id.as_str(), "inspector" | "layer-effects" | "fxbrowser");
+                let split_header = matches!(
+                    id.as_str(),
+                    "inspector" | "layer-effects" | "fxbrowser" | "viewer"
+                );
                 let view = cx.new(|_| {
-                    PanelView::new(runtime.clone(), publication, tokens.clone(), split_header)
+                    let mut view =
+                        PanelView::new(runtime.clone(), publication, tokens.clone(), split_header);
+                    if id == "viewer" {
+                        view.viewer = self.viewer.canvas.clone().zip(self.viewer.clock.clone());
+                    }
+                    view
                 });
                 mounted.views.insert(id, view);
             }
             changed = true;
         }
         for error in runtime.take_errors() {
+            #[cfg(debug_assertions)]
+            if let Some(trace) = cx.try_global::<super::acceptance::DispatchTrace>() {
+                trace.panel_errors.borrow_mut().push(error.clone());
+            }
             eprintln!("Panel runtime: {error}");
         }
         for request in runtime.take_platform_requests() {
             if runtime.is_panel_generation(&request.panel, request.generation) {
                 self.panel_request(runtime, request, cx);
             }
-        }
-        if project
-            && let Some(old) = &self.published
-            && let Some(next) = self.kernel.published(&old.project)
-            && !Arc::ptr_eq(old, &next)
-        {
-            self.adopt(next, cx);
         }
         if changed {
             cx.notify();
@@ -288,6 +307,33 @@ impl Editor {
                 }))
             }
             "project.effect" => self.project_panel_effect(&request.input, cx),
+            "command" => {
+                self.panel_command(&request.input);
+                Ok(Value::Null)
+            }
+            "viewer.action" => match request.input["kind"].as_str() {
+                Some("command") => {
+                    self.panel_command(&request.input);
+                    Ok(Value::Null)
+                }
+                Some("seek") => {
+                    if let Some(time) = request.input["time"].as_f64() {
+                        self.seek(time, cx);
+                    }
+                    Ok(Value::Null)
+                }
+                Some("pause") => {
+                    self.seek(self.time, cx);
+                    Ok(Value::Null)
+                }
+                Some("openComposition") => {
+                    if let Some(id) = request.input["id"].as_str() {
+                        self.open_composition(id.into(), cx);
+                    }
+                    Ok(Value::Null)
+                }
+                _ => Err("This viewer action is unavailable on Linux".into()),
+            },
             "activatePanel" => {
                 if let Some(id) = request.input.as_str()
                     && let Some(host) = &self.panels.host
@@ -325,11 +371,26 @@ impl Editor {
                 }
                 Ok(Value::Null)
             }
-            operation => Err(format!(
-                "{operation} is unavailable in the Linux workspace preview"
-            )),
+            operation => Err(format!("{operation} is unavailable in the Linux workspace")),
         };
         runtime.platform_reply(request.id, result);
+    }
+
+    fn panel_command(&self, value: &Value) {
+        if let Some(name) = value["name"].as_str()
+            && let Some(host) = &self.panels.host
+        {
+            host.borrow()
+                .send_command(name, value["args"].as_array().cloned().unwrap_or_default());
+        }
+    }
+
+    pub(super) fn effect_visible(&self, layer: &str, effect: &str) -> Option<bool> {
+        self.panels
+            .project
+            .as_ref()?
+            .runtime
+            .viewer_effect_visible(layer, effect)
     }
 
     fn choose_panel_export(
@@ -357,7 +418,7 @@ impl Editor {
             let _ = runtime.observe_export_destination(Value::Null);
             let _ = runtime.observe_export(json!({
                 "phase":"failed",
-                "message":"This export requires a desktop service unavailable in the Linux workspace preview",
+                "message":"This export requires a desktop service unavailable in the Linux workspace",
             }));
             return;
         }
@@ -487,6 +548,117 @@ impl Editor {
         }).detach();
     }
 
+    pub(super) fn place_project_drag(
+        &mut self,
+        time: f64,
+        index: Option<usize>,
+        as_image: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(mounted), Some(published)) = (&self.panels.project, self.published.clone())
+        else {
+            return;
+        };
+        let runtime = mounted.runtime.clone();
+        let document = published.snapshot.doc_id;
+        let revision = published.revision();
+        let comp = published.snapshot.open_comp();
+        let work = cx.background_spawn(async move {
+            let drag = runtime.project_drag()?;
+            let (assets, compositions) = match drag.primary {
+                pm_panel_media::ItemId::Composition(id) => (vec![], vec![id]),
+                _ => (drag.assets, vec![]),
+            };
+            let svg = pm_builtins::media_import::SvgPlacement {
+                mode: if as_image {
+                    pm_builtins::svg_import::SvgMode::Image
+                } else {
+                    pm_builtins::svg_import::SvgMode::Editable
+                },
+                ..Default::default()
+            };
+            Some(pm_builtins::media_import::place_items_with_svg(
+                &published,
+                &assets,
+                &compositions,
+                time,
+                index,
+                None,
+                svg,
+            ))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |editor, cx| {
+                if let Some(view) = editor.panel_view(pm_builtins::PROJECT_PANEL) {
+                    view.update(cx, |view, cx| view.end_drag(cx));
+                }
+                let Some(published) = editor.published.as_ref().filter(|p| {
+                    p.snapshot.doc_id == document
+                        && p.snapshot.open_comp() == comp
+                        && p.revision() == revision
+                }) else {
+                    return;
+                };
+                match result {
+                    Some(Ok((layers, commands, _))) if !commands.is_empty() => editor.submit(
+                        super::project::transaction(published, "Place Project Media", commands),
+                        layers.into_iter().next(),
+                        cx,
+                    ),
+                    Some(Err(error)) => editor.message(error, cx),
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn drop_timeline_effect(
+        &mut self,
+        drop: crate::timeline_surface::EffectDrop,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(mounted), Some(published)) = (&self.panels.project, self.published.clone())
+        else {
+            return;
+        };
+        let Some(layer) = drop
+            .layer
+            .or_else(|| published.selection.layers().first().cloned())
+        else {
+            return;
+        };
+        let time = drop.at.unwrap_or(self.time);
+        let label = format!("Add {}", drop.label);
+        let runtime = mounted.runtime.clone();
+        let work = cx.background_spawn({
+            let layer = layer.clone();
+            async move { runtime.effect_commands(&drop.panel, &layer, &drop.definition, time) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |editor, cx| {
+                if !editor.published.as_ref().is_some_and(|current| {
+                    current.snapshot.doc_id == published.snapshot.doc_id
+                        && current.snapshot.open_comp() == published.snapshot.open_comp()
+                        && current.revision() == published.revision()
+                }) {
+                    return;
+                }
+                match result {
+                    Ok(commands) => editor.submit(
+                        super::project::transaction(&published, &label, commands),
+                        Some(layer),
+                        cx,
+                    ),
+                    Err(message) => editor.message(message, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     fn project_panel_effect(
         &mut self,
         value: &Value,
@@ -506,8 +678,7 @@ impl Editor {
             pm_panel_media::Effect::Focus(_) | pm_panel_media::Effect::ClearPreview => {}
             _ => {
                 return Err(
-                    "This Project panel action is unavailable in the Linux workspace preview"
-                        .into(),
+                    "This Project panel action is unavailable in the Linux workspace".into(),
                 );
             }
         }

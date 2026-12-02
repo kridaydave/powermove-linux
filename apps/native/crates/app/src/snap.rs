@@ -144,6 +144,8 @@ pub fn snap_with_rulers(
 }
 /// The system's alignment feedback when a move catches a guide.
 pub fn haptic() {
+    #[cfg(target_os = "macos")]
+    {
     use objc2_app_kit::{
         NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
         NSHapticFeedbackPerformer,
@@ -153,6 +155,7 @@ pub fn haptic() {
         NSHapticFeedbackPattern::Alignment,
         NSHapticFeedbackPerformanceTime::Now,
     );
+    }
 }
 impl GizmoSurface {
     /// viewer-chrome.md: 1 pt accent guides.

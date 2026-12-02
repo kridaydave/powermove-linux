@@ -1,0 +1,99 @@
+//! Linux desktop entry points and profile bootstrap.
+use super::{Editor, audio, engine, project, workspace};
+use anyhow::{Context as _, Result, bail, ensure};
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use pm_kernel::{KernelActor, KernelConfig};
+use std::path::PathBuf;
+
+pub fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(debug_assertions)]
+    if args.len() == 1 && args[0] == "--acceptance-keyboard" {
+        return super::acceptance::run();
+    }
+    if args.first().is_some_and(|arg| arg == "--help") {
+        println!(
+            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png\nSet POWERMOVE_LINUX_SIMPLE_EDITOR=1 to start the simple editor."
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "--export") {
+        ensure!(
+            args.len() == 3,
+            "Usage: powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
+        );
+        let out = engine::export_file(args[1].as_ref(), PathBuf::from(&args[2]))?;
+        println!("{}", out.display());
+        return Ok(());
+    }
+
+    let mut args = args.into_iter();
+    let mut shared_workspace =
+        std::env::var_os("POWERMOVE_LINUX_SIMPLE_EDITOR").is_none_or(|value| value != "1");
+    let mut profile = None;
+    let mut path = None;
+    while let Some(arg) = args.next() {
+        if arg == "--workspace-preview" {
+            shared_workspace = true;
+        } else if arg == "--profile" {
+            profile = Some(PathBuf::from(
+                args.next().context("--profile needs a directory")?,
+            ));
+        } else if arg.as_encoded_bytes().starts_with(b"--") || path.is_some() {
+            bail!("Use powermove-native --help for supported arguments");
+        } else {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+    let profile = match profile {
+        Some(profile) => profile,
+        None => project::profile()?,
+    };
+    let fonts = engine::Fonts::start()?;
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        backup_root: Some(profile.join("backups")),
+        text: Some(fonts.kernel()),
+        ..Default::default()
+    });
+    let kernel = actor.handle();
+    let audio = audio::Audio::new()?;
+    let window_error = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let launch = pm_shell::linux::run({
+        let fonts = fonts.render();
+        let error_out = window_error.clone();
+        move |cx: &mut App| {
+            cx.set_gpu_requirements(Box::new(engine::preview_device_requirements()));
+            let bounds = Bounds::centered(None, size(px(1190.), px(770.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some(pm_shell::linux::APP_ID.into()),
+                ..Default::default()
+            };
+            let opened = if shared_workspace {
+                workspace::open(options, kernel, profile, fonts, audio, path, cx).map(|_| ())
+            } else {
+                cx.open_window(options, |window, cx| {
+                    window.set_window_title("Powermove");
+                    cx.new(|cx| {
+                        let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                        window.focus(&editor.focus, cx);
+                        editor.attach(path, cx);
+                        editor
+                    })
+                })
+                .map(|_| ())
+            };
+            if let Err(problem) = opened {
+                *error_out.borrow_mut() = Some(problem);
+                cx.quit();
+            }
+        }
+    });
+    actor.shutdown();
+    launch?;
+    if let Some(error) = window_error.borrow_mut().take() {
+        return Err(error);
+    }
+    Ok(())
+}

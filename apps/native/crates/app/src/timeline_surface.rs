@@ -4,7 +4,10 @@
 //! No sample waits on V8, and the main thread never waits on the kernel.
 #[path = "timeline_audio.rs"]
 mod audio;
-use crate::v4_view::{Outline, TimelineOutline};
+#[cfg(target_os = "macos")]
+use crate::v4_view::{Outline, PanelDrag, TimelineOutline};
+#[cfg(target_os = "linux")]
+use crate::linux::panel_view::PanelDrag;
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
 use pm_engine_service::audio::GainPreview;
@@ -82,6 +85,12 @@ pub struct EffectDrop {
     pub at: Option<f64>,
 }
 pub trait Delegate: 'static {
+    fn can_paste_layers(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::layer_commands::can_paste();
+        #[cfg(target_os = "linux")]
+        return false;
+    }
     fn timing_preview(&self, _snapshot: Option<pm_kernel::Snapshot>, _cx: &mut App) {}
     fn audio_gain_preview(&self, _message: GainPreview, _cx: &mut App) {}
     /// Latest output-mix peaks, media tick and playback flag. The timeline
@@ -500,6 +509,7 @@ pub struct TimelineSurface {
     project: String,
     tokens: Tokens,
     delegate: Rc<dyn Delegate>,
+    #[cfg(target_os = "macos")]
     outline: Rc<Outline>,
     client: Option<TimelineClient>,
     queue: VecDeque<Job>,
@@ -667,13 +677,18 @@ const END_ROOM: f64 = 48.;
 /// The room a fitted view leaves after the composition's end (v1
 /// `frameView`), so the last strips' ends stand clear of the row scroller.
 const FIT_ROOM: f64 = 40.;
+#[cfg(target_os = "macos")]
+use crate::gizmo::NAVIGATION_IDLE;
+#[cfg(target_os = "linux")]
+const NAVIGATION_IDLE: std::time::Duration = std::time::Duration::from_millis(150);
 impl TimelineSurface {
     pub fn new(
         kernel: KernelHandle,
         project: String,
         tokens: Tokens,
         delegate: Rc<dyn Delegate>,
-        outline: Rc<Outline>,
+        #[cfg(target_os = "macos")]
+    outline: Rc<Outline>,
         offline: BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -685,7 +700,9 @@ impl TimelineSurface {
             layer_column,
             column_chosen: false,
         };
+        #[cfg(target_os = "macos")]
         outline.column.set(layer_column as f32);
+        #[cfg(target_os = "macos")]
         outline.bind_surface(cx.entity().downgrade());
         timeline_opened();
         let mut this = Self {
@@ -700,6 +717,7 @@ impl TimelineSurface {
             project: project.clone(),
             tokens: tokens.clone(),
             delegate,
+            #[cfg(target_os = "macos")]
             outline,
             client: None,
             queue: VecDeque::new(),
@@ -816,7 +834,9 @@ impl TimelineSurface {
         // it grows (the channel keeps one report), and the panel draws again
         // only when the bar would draw other points at this zoom (PM-431: an
         // untouched app drew the timeline nine times a second).
+        #[cfg(target_os = "macos")]
         let changes = crate::render_frames::watch();
+        #[cfg(target_os = "macos")]
         cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
                 if this.update(cx, |s, cx| s.render_bars_changed(cx)).is_err() {
@@ -877,6 +897,7 @@ impl TimelineSurface {
             let column = column.max(least_layer_column(&self.tokens.metrics));
             self.view.layer_column = column;
             self.view.column_chosen = true;
+            #[cfg(target_os = "macos")]
             self.outline.column.set(column as f32);
         }
     }
@@ -969,6 +990,7 @@ impl TimelineSurface {
             self.frame = None;
             self.graph = None;
             self.graph_fitted = None;
+            #[cfg(target_os = "macos")]
             self.outline.clear_composition(cx);
             cx.notify();
         }
@@ -1193,6 +1215,7 @@ impl TimelineSurface {
         self.graph_axis = false;
         self.graph_active_handle = None;
         self.readout = None;
+        #[cfg(target_os = "macos")]
         self.outline.layer_dragged.set(false);
         match gesture {
             Gesture::Dragging { .. } => {
@@ -1269,6 +1292,7 @@ impl TimelineSurface {
                 };
                 cx.background_executor().timer(wait).await;
                 let update = timeline.update(cx, |timeline, cx| {
+                    #[cfg(target_os = "macos")]
                     if !cfg!(test)
                         && !matches!(
                             timeline.gesture,
@@ -1627,14 +1651,17 @@ impl TimelineSurface {
             }
         }
         if stepped && moved_y {
-            stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx)
+            #[cfg(target_os = "linux")]
+            { stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx); }
+            #[cfg(target_os = "macos")]
+            { stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx)
                 && self.outline.step(
                     y,
                     self.visible_rows(),
                     (f32::from(self.bounds.size.height) - self.tokens.metrics.ruler) as f64,
                     window,
                     cx,
-                );
+                ); }
             if stepped {
                 let next_thumb = bar.rows_thumb();
                 stepped = match (self.rows_thumb_drawn, next_thumb) {
@@ -1663,7 +1690,7 @@ impl TimelineSurface {
     fn persist_when_idle(&mut self, draw: bool, cx: &mut Context<Self>) {
         self.idle_persist = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(crate::gizmo::NAVIGATION_IDLE)
+                .timer(NAVIGATION_IDLE)
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.idle_persist = None;
@@ -1687,6 +1714,7 @@ impl TimelineSurface {
     }
     /// The disk render cache changed: the scene takes its bars, and the
     /// panel draws again only when they would draw other points.
+    #[cfg(target_os = "macos")]
     pub(crate) fn render_bars_changed(&mut self, cx: &mut Context<Self>) {
         let Some(scene) = &self.scene else { return };
         let bars = crate::render_frames::bars(self.model.index.comp_id.as_deref());
@@ -1695,6 +1723,7 @@ impl TimelineSurface {
         next.bars = bars;
         let next = Arc::new(next);
         self.scene = Some(next.clone());
+        #[cfg(target_os = "macos")]
         self.outline.set_scene(Some(next));
         if seen {
             self.frame = None;
@@ -1702,6 +1731,7 @@ impl TimelineSurface {
         }
     }
     /// The render bars as the ruler draws them now: state and whole points.
+    #[cfg(target_os = "macos")]
     fn drawn_bars(&self, bars: &[pm_panel_timeline::render::Bar]) -> Vec<(BarState, i64, i64)> {
         let x = |t: f64| {
             (self.view.layer_column + (t - self.view.scroll_time) * self.view.pps).round() as i64
@@ -1710,6 +1740,7 @@ impl TimelineSurface {
     }
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
         self.frame = None;
+        #[cfg(target_os = "macos")]
         if let Some((y, column, rows)) = self.changed_outline_geometry() {
             self.outline.scrolled(y, column, rows, cx);
         }
@@ -2022,6 +2053,7 @@ impl TimelineSurface {
             self.expanded_properties
                 .set(self.has_expanded_properties());
             self.scene = Some(self.with_focus(built.scene));
+            #[cfg(target_os = "macos")]
             self.outline.set_scene(self.scene.clone());
             self.install_graph(built.graph);
             self.frame = None;
@@ -2049,6 +2081,7 @@ impl TimelineSurface {
             cx.defer(move |cx| delegate.timeline_outline(model, refresh, cx));
         }
         if refresh {
+            #[cfg(target_os = "macos")]
             self.outline.reconcile_timeline(cx);
             // Never let a stale/mismatched outline publication hold `pending_scene`
             // indefinitely and freeze timeline clicks while hovers keep running.
@@ -2089,6 +2122,7 @@ impl TimelineSurface {
     /// Keep a project timeline usable while its richer outline mounts, or if
     /// that worker was retired. The names use the very same scene as the bars.
     fn fallback_outline(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        #[cfg(target_os = "macos")]
         if self.outline.has_view() {
             return None;
         }
@@ -2156,6 +2190,7 @@ impl TimelineSurface {
         scene.mount_range(self.scroll_for_scene(model, scene, height), height)
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn can_show_outline(&self, outline: &TimelineOutline) -> bool {
         if !self
             .kernel
@@ -2185,11 +2220,15 @@ impl TimelineSurface {
             self.pending_scene_fallback = None;
             return;
         }
-        if self.outline.covers(
+        #[cfg(target_os = "macos")]
+        if !self.outline.covers(
             &built.model,
             &built.scene,
             self.scene_range(&built.model, &built.scene),
         ) {
+            return;
+        }
+        {
             self.pending_scene_fallback = None;
             let (built, hold_time_mapping) = self.pending_scene.take().unwrap();
             self.install_scene(built, hold_time_mapping, cx);
@@ -2262,6 +2301,7 @@ impl TimelineSurface {
         cx.defer(move |cx| delegate.tracks_view(view, cx));
         self.scene = Some(self.with_focus(built.scene.clone()));
         self.install_graph(built.graph);
+        #[cfg(target_os = "macos")]
         self.outline.set_scene(self.scene.clone());
         self.frame = None;
         self.clamp_scroll();
@@ -2380,6 +2420,7 @@ impl TimelineSurface {
             self.clamp_time();
             // The viewport can clamp vertical scroll without a wheel event.
             // Publish its native geometry after this render releases the view.
+            #[cfg(target_os = "macos")]
             if let Some((y, column, rows)) = self.changed_outline_geometry() {
                 let outline = self.outline.clone();
                 cx.defer(move |cx| outline.scrolled(y, column, rows, cx));
@@ -4213,7 +4254,9 @@ impl TimelineSurface {
         if self.suppress_left_up && event.pressed_button.is_some() {
             return true;
         }
-        let button_up = event.pressed_button.is_none()
+        let button_up = event.pressed_button.is_none();
+        #[cfg(target_os = "macos")]
+        let button_up = button_up
             || (!cfg!(test)
                 && !matches!(self.gesture, Gesture::Idle | Gesture::Pan { .. })
                 && !pm_shell::left_button_held());
@@ -4443,6 +4486,7 @@ impl TimelineSurface {
             let locked = locked_id.is_some();
             if !locked {
                 self.cursor = CursorStyle::ClosedHand;
+                #[cfg(target_os = "macos")]
                 self.outline.layer_dragged.set(true);
             }
             self.gesture = if locked {
@@ -5370,7 +5414,7 @@ impl TimelineSurface {
             host_row(&mut rows, empty_new_menu());
             host_row(&mut rows, serde_json::json!({
                 "command":"pasteLayers", "label":"Paste",
-                "disabled": !crate::layer_commands::can_paste(),
+                "disabled": !self.delegate.can_paste_layers(),
             }));
         }
         // What v1's extensions added under the ruler and between rows: New
@@ -5493,7 +5537,12 @@ impl TimelineSurface {
             cx,
             Box::new(move |index, cx| {
                 if let Some((command, args)) =
-                    index.and_then(|i| crate::layer_commands::layer_menu_choice(&rows, i))
+                    index.and_then(|i| {
+                        #[cfg(target_os = "macos")]
+                        return crate::layer_commands::layer_menu_choice(&rows, i);
+                        #[cfg(target_os = "linux")]
+                        return crate::linux::timeline::layer_menu_choice(&rows, i);
+                    })
                 {
                     delegate.run(&command, args, cx);
                 }
@@ -5551,7 +5600,12 @@ impl TimelineSurface {
             cx,
             Box::new(move |index, cx| {
                 if let Some((command, args)) =
-                    index.and_then(|i| crate::layer_commands::layer_menu_choice(&rows, i))
+                    index.and_then(|i| {
+                        #[cfg(target_os = "macos")]
+                        return crate::layer_commands::layer_menu_choice(&rows, i);
+                        #[cfg(target_os = "linux")]
+                        return crate::linux::timeline::layer_menu_choice(&rows, i);
+                    })
                 {
                     delegate.run(&command, args, cx);
                 }
@@ -5664,7 +5718,7 @@ impl TimelineSurface {
             && let Some((layer, _, key)) = self.model.index.key(id)
         {
             let time = layer.from + key.time + frame(sample.time_delta, fps);
-            let tc = crate::captions_panel::timecode(time, fps);
+            let tc = crate::timecode::timecode(time, fps);
             return match key.value.as_f64().filter(|_| !speed) {
                 Some(v) => format!(
                     "{}  ·  {tc}",
@@ -5677,7 +5731,7 @@ impl TimelineSurface {
         let time = format!(
             "{}{}",
             if d >= 0. { "+" } else { "\u{2212}" },
-            crate::captions_panel::timecode(d.abs(), fps)
+            crate::timecode::timecode(d.abs(), fps)
         );
         if speed {
             time
@@ -5973,7 +6027,7 @@ impl TimelineSurface {
         let name = if name.trim().is_empty() { "Marker".to_owned() } else { name };
         Some(format!(
             "{name} · {} · Right-click to remove",
-            crate::captions_panel::timecode(marker.time, self.model.index.fps)
+            crate::timecode::timecode(marker.time, self.model.index.fps)
         ))
     }
     #[cfg(test)]
@@ -6009,6 +6063,7 @@ impl TimelineSurface {
         self.focused = focused;
         if let Some(scene) = self.scene.take() {
             let scene = self.with_focus(scene);
+            #[cfg(target_os = "macos")]
             self.outline.set_scene(Some(scene.clone()));
             self.scene = Some(scene);
             self.frame = None;
@@ -7033,7 +7088,7 @@ fn build_with(
         layers,
         composition: model.index.comp_id.as_deref(),
     };
-    let mut scene = match Scene::from_model_reusing(&model, &presenter, tokens, 0., previous) {
+    let scene = match Scene::from_model_reusing(&model, &presenter, tokens, 0., previous) {
         Ok(scene) => scene,
         Err(error) => {
             eprintln!(
@@ -7043,7 +7098,12 @@ fn build_with(
             return None;
         }
     };
-    scene.bars = crate::render_frames::bars(model.index.comp_id.as_deref());
+    #[cfg(target_os = "macos")]
+    let scene = {
+        let mut scene = scene;
+        scene.bars = crate::render_frames::bars(model.index.comp_id.as_deref());
+        scene
+    };
     let graph = build_graph(&model, &published, tokens);
     let wanted = presenter.wanted.into_inner();
     Some(Built {
@@ -7425,7 +7485,7 @@ impl Render for TimelineSurface {
                 s.media_moved(event.bounds, event.event.position, cx);
             }))
             .on_drag_move(cx.listener(
-                |s, event: &DragMoveEvent<crate::v4_view::PanelDrag>, _, cx| {
+                |s, event: &DragMoveEvent<PanelDrag>, _, cx| {
                     let panel = event.drag(cx).panel.clone();
                     let definition = event.drag(cx).item.clone();
                     if panel == pm_builtins::PROJECT_PANEL {
@@ -7436,7 +7496,7 @@ impl Render for TimelineSurface {
                 },
             ))
             .can_drop(move |value, window, cx| {
-                let Some(drag) = value.downcast_ref::<crate::v4_view::PanelDrag>() else { return true; };
+                let Some(drag) = value.downcast_ref::<PanelDrag>() else { return true; };
                 if drag.panel != EFFECTS_PANEL { return true; }
                 let Some(definition) = &drag.item else { return true; };
                 drops_weak.upgrade().is_some_and(|surface|surface.read(cx).transition_drop_refusal(definition,window.mouse_position()).is_none())
@@ -7445,11 +7505,14 @@ impl Render for TimelineSurface {
                 cx.stop_propagation();
                 let what = Dropped::Files {
                     paths: paths.paths().to_vec(),
+                    #[cfg(target_os = "macos")]
                     alt: crate::platform::drop_option_held(window),
+                    #[cfg(target_os = "linux")]
+                    alt: window.modifiers().alt,
                 };
                 s.drop_media(what, window.mouse_position(), cx);
             }))
-            .on_drop(cx.listener(|s, drag: &crate::v4_view::PanelDrag, window, cx| {
+            .on_drop(cx.listener(|s, drag: &PanelDrag, window, cx| {
                 if drag.panel == pm_builtins::PROJECT_PANEL {
                     cx.stop_propagation();
                     let what = if window.modifiers().alt {
@@ -7922,7 +7985,7 @@ impl Render for TimelineSurface {
                                             }
                                         }
                                         });
-                                        let label = format!("{}{}", if at < 0. { "−" } else { "" }, crate::captions_panel::timecode(at.abs(), surface.model.index.fps));
+                                        let label = format!("{}{}", if at < 0. { "−" } else { "" }, crate::timecode::timecode(at.abs(), surface.model.index.fps));
                                         let runs = [TextRun { len: label.len(), font: window.text_style().font(), color: rgb_to_hsla(rgb(tokens.colors.text)), background_color: None, underline: None, strikethrough: None, letter_spacing: None }];
                                         let text = window.text_system().shape_line(label.into(), px(tokens.typography.minimum), &runs);
                                         let top = surface.frame.iter().flat_map(|f| &f.ops).find(|o| o.id.strip_prefix("clip:") == Some(id.as_str())).map_or(tokens.metrics.ruler, |o| o.bounds.y as f32);
@@ -8320,7 +8383,7 @@ impl TimelineSurface {
                             .child(format!(
                                 "{}{}",
                                 if value < 0. { "−" } else { "+" },
-                                crate::captions_panel::timecode(value.abs(), self.model.index.fps)
+                                crate::timecode::timecode(value.abs(), self.model.index.fps)
                             )),
                     )
             };

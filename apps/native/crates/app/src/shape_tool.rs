@@ -113,7 +113,7 @@ pub fn plan(published: &Published, shape: ShapeBox, time: f64, variant: &str) ->
     let mut properties = Map::new();
     properties.insert("position.x", Value::Number((shape.x0 + shape.x1) / 2.));
     properties.insert("position.y", Value::Number((shape.y0 + shape.y1) / 2.));
-    let place = crate::layer_commands::place_on_top(published, "shape", time, None);
+    let place = crate::layer_placement::place_on_top(published, "shape", time, None);
     let add = AddLayer {
         id: id.clone(),
         layer_type: "shape".into(),

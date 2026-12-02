@@ -2,6 +2,10 @@
 //! they register with the picture at any zoom; this element owns hit testing and
 //! runs each drag as one kernel gesture on a worker, never through V8.
 use crate::gizmo_layer::{Mark, Shape};
+#[cfg(target_os = "macos")]
+use crate::v4_view::PanelDrag;
+#[cfg(target_os = "linux")]
+use crate::linux::panel_view::PanelDrag;
 use gpui::{prelude::*, *};
 use pm_engine_service::OverlayLine;
 use pm_kernel::{
@@ -215,6 +219,7 @@ pub struct ViewFrame {
     pub size: [f64; 2],
 }
 pub trait Host: 'static {
+    #[cfg(target_os = "macos")]
     fn sample_color(&self, _: &App) -> Option<crate::colour_picker::SampleSource> {
         None
     }
@@ -542,6 +547,7 @@ pub struct GizmoSurface {
     effect_drag: Option<effect_handles::Drag>,
     effect_stop: Option<(usize, usize)>,
     effect_picker: Option<(usize, usize)>,
+    #[cfg(target_os = "macos")]
     effect_colour: Option<(Entity<crate::colour_picker::Picker>, Subscription, AnyWindowHandle)>,
     /// The layer a click would select under the pointer, outlined
     /// (viewer.ts hoverTargetId): its id and composition corners.
@@ -905,7 +911,7 @@ fn read_poses(
     if selected.is_empty() {
         return vec![];
     }
-    let roots = (selected.len() > 1).then(|| crate::layer_commands::transform_roots(list, selected));
+    let roots = (selected.len() > 1).then(|| crate::layer_placement::transform_roots(list, selected));
     let layers: std::collections::HashMap<_, _> =
         list.iter().map(|layer| (layer.id.as_str(), layer)).collect();
     let comp = p.snapshot.open_comp();
@@ -1274,6 +1280,7 @@ impl GizmoSurface {
             effect_drag: None,
             effect_stop: None,
             effect_picker: None,
+            #[cfg(target_os = "macos")]
             effect_colour: None,
             hover_box: None,
             hover_out: false,
@@ -1312,7 +1319,13 @@ impl GizmoSurface {
             cancelled_press: None,
             space_hand: false,
             space_panned: false,
+            #[cfg(target_os = "macos")]
             rulers: viewer_rulers::Rulers { guides_locked: pm_shell::viewer_preference("PowermoveGuidesLocked", false), ..Default::default() },
+            #[cfg(target_os = "linux")]
+            rulers: Default::default(),
+            #[cfg(target_os = "linux")]
+            snapping_enabled: true,
+            #[cfg(target_os = "macos")]
             snapping_enabled: pm_shell::viewer_preference("PowermoveViewerSnapping", true),
             cursor: CursorStyle::Arrow,
             focus: None,
@@ -1772,6 +1785,7 @@ impl GizmoSurface {
             lines.extend(studio);
             marks.extend(studio_marks);
         }
+        #[cfg(target_os = "macos")]
         lines.truncate(pm_engine_service::OverlayGeometry::MAX_LINES);
         // The composition's rectangle in the viewer view (the gizmo covers it).
         let at = crate::gizmo_layer::Placement {
@@ -1821,11 +1835,13 @@ impl GizmoSurface {
     }
     pub fn toggle_snapping(&mut self, cx: &mut Context<Self>) {
         self.snapping_enabled = !self.snapping_enabled;
+        #[cfg(target_os = "macos")]
         pm_shell::set_viewer_preference("PowermoveViewerSnapping", self.snapping_enabled);
         cx.notify();
     }
     pub fn toggle_guides_locked(&mut self, cx: &mut Context<Self>) {
         self.rulers.toggle_locked();
+        #[cfg(target_os = "macos")]
         pm_shell::set_viewer_preference("PowermoveGuidesLocked", self.rulers.guides_locked);
         cx.notify();
     }
@@ -2520,12 +2536,14 @@ impl GizmoSurface {
     }
     /// Content and handles reach the compositor as one navigation frame.
     fn zoom_view(&mut self, change: Navigate, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         unsafe {
             let _: () = objc2::msg_send![objc2::class!(CATransaction), begin];
             let _: () = objc2::msg_send![objc2::class!(CATransaction), setDisableActions:true];
         }
         self.host.navigate(change, cx);
         self.draw(cx);
+        #[cfg(target_os = "macos")]
         unsafe { let _: () = objc2::msg_send![objc2::class!(CATransaction), commit]; }
     }
     fn on_wheel(&mut self, event: &ScrollWheelEvent, line: Pixels, cx: &mut Context<Self>) {
@@ -2806,6 +2824,7 @@ impl GizmoSurface {
         }
         self.queue.push_back(Job::Step(commands, true));
         // The viewer trace's input time; untraced, no timestamp is read.
+        #[cfg(target_os = "macos")]
         if pm_engine_service::trace::enabled() {
             self.step_input
                 .get_or_insert_with(crate::session::Controller::event_time);
@@ -2965,6 +2984,7 @@ impl GizmoSurface {
             cx.notify();
             return true;
         }
+        #[cfg(target_os = "macos")]
         if self.effect_colour.is_some() {
             self.effects_finish_colour(false, cx); return true;
         }
@@ -4308,12 +4328,15 @@ impl Render for GizmoSurface {
                 });
                 s.host.drop_files_at(
                     paths.paths().to_vec(),
+                    #[cfg(target_os = "macos")]
                     crate::platform::drop_option_held(window),
+                    #[cfg(target_os = "linux")]
+                    window.modifiers().alt,
                     point,
                     cx,
                 );
             }))
-            .on_drag_over::<crate::v4_view::PanelDrag>(move |style, drag, _, _| {
+            .on_drag_over::<PanelDrag>(move |style, drag, _, _| {
                 if (drag.panel == pm_builtins::PROJECT_PANEL
                     && crate::svg_drop::project_filename(drag).is_none())
                     || drag.panel == crate::timeline_surface::EFFECTS_PANEL
@@ -4324,7 +4347,7 @@ impl Render for GizmoSurface {
                 }
             })
             .on_drop(
-                cx.listener(|s, drag: &crate::v4_view::PanelDrag, window, cx| {
+                cx.listener(|s, drag: &PanelDrag, window, cx| {
                     if drag.panel == pm_builtins::PROJECT_PANEL {
                         cx.stop_propagation();
                         let point = s
@@ -4620,7 +4643,7 @@ pub(crate) fn is_studio(p: &pm_kernel::Published, id: &str) -> bool {
 }
 
 fn snapping_suspended(enabled: bool, command_held: bool) -> bool { !enabled || command_held }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod snapping_toggle_tests {
     use super::*;
     #[::core::prelude::v1::test]
@@ -4640,7 +4663,7 @@ fn on_divider_reach(bounds: Bounds<Pixels>, at: Point<Pixels>, t: &pm_design::To
     bounds.contains(&at)
         && (at.x < left + reach || at.x > right - reach || at.y < top + reach || at.y > bottom - reach)
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod divider_reach_tests {
     use gpui::{Bounds, point, px, size};
     #[test]
@@ -4655,7 +4678,7 @@ mod divider_reach_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod layer_drag_profile {
     use super::{Drag, GizmoSurface, Hit, Host, Navigate, Tool, ViewFrame, read_at, snap};
     use gpui::{App, AppContext, Bounds, Pixels, TestAppContext, Window};

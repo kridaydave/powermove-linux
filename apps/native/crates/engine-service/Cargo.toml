@@ -42,7 +42,6 @@ mimalloc = { version = "0.1", default-features = false }
 pm-perf = { path = "../../../../engine/crates/pm-perf" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = "0.18"
 tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]

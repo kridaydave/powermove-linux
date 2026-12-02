@@ -331,7 +331,7 @@ impl EffectIndex {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
@@ -438,6 +438,7 @@ impl GizmoSurface {
         if self.effect_picker.is_some() {
             self.effect_picker = self.effect_stop;
             if self.effect_picker.is_none() {
+                #[cfg(target_os = "macos")]
                 if let Some((picker, _, _)) = self.effect_colour.take() {
                     picker.update(cx, |p, _| p.cancel_pending());
                 }
@@ -526,6 +527,7 @@ impl GizmoSurface {
             return false;
         }
         let at = self.to_comp(event.position, frame);
+        #[cfg(target_os = "macos")]
         if self.effect_colour.is_some() {
             if self
                 .effects_picker_bounds(frame)
@@ -599,6 +601,7 @@ impl GizmoSurface {
         let Some((i, j)) = self.effect_stop else {
             return false;
         };
+        #[cfg(target_os = "macos")]
         if self.effect_colour.is_some() {
             return false;
         }
@@ -646,7 +649,8 @@ impl GizmoSurface {
 
     pub(super) fn effects_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         if self.effect_drag.is_some() && self.host.playing(cx) {
-            if self.effect_colour.is_some() {
+            #[cfg(target_os = "macos")]
+        if self.effect_colour.is_some() {
                 self.effects_finish_colour(false, cx);
             } else {
                 self.on_up(false, None, cx);
@@ -926,6 +930,7 @@ impl GizmoSurface {
         ))
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn effects_open_colour(
         &mut self,
         i: usize,
@@ -978,6 +983,7 @@ impl GizmoSurface {
         self.effect_colour = Some((picker, subscription, window.window_handle()));
         cx.notify();
     }
+    #[cfg(target_os = "macos")]
     pub(super) fn effects_finish_colour(&mut self, commit: bool, cx: &mut Context<Self>) {
         if let Some((picker, _, handle)) = self.effect_colour.take() {
             picker.update(cx, |p, _| p.cancel_pending());
@@ -991,6 +997,7 @@ impl GizmoSurface {
         self.effects_release_drag(commit, cx);
         cx.notify();
     }
+    #[cfg(target_os = "macos")]
     pub(super) fn effects_picker_element(&self, cx: &App) -> Option<AnyElement> {
         let (picker, _, _) = self.effect_colour.as_ref()?;
         let b = self.effects_picker_bounds(self.host.frame(self.bounds, cx)?)?;
@@ -1006,13 +1013,19 @@ impl GizmoSurface {
             .into_any_element(),
         )
     }
-    #[cfg(test)]
+    #[cfg(target_os = "linux")]
+    fn effects_open_colour(&mut self, _: usize, _: usize, _: &mut Window, _: &mut Context<Self>) {}
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn effects_picker_element(&self, _: &App) -> Option<AnyElement> { None }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub fn effect_colour_entity(&self) -> Option<Entity<crate::colour_picker::Picker>> {
         self.effect_colour.as_ref().map(|(p, _, _)| p.clone())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod captures {
     use super::*;
     struct CaptureHost;

@@ -13,3 +13,5 @@ pub mod pro;
 pub mod runner;
 pub mod runtime;
 pub mod scenarios;
+
+mod desktop;

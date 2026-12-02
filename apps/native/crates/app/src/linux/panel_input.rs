@@ -1,5 +1,7 @@
 //! Single-line GPUI input for authored panel fields on Wayland and X11.
+use crate::v4_compile::NumberFacts;
 use gpui::{prelude::*, *};
+use pm_surface::kit::NumericMotion;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 pub(super) enum Edit {
@@ -7,6 +9,14 @@ pub(super) enum Edit {
     Commit(String),
     Enter,
     Cancel,
+    Scrub(f64),
+    FinishScrub(f64),
+}
+
+struct NumberDrag {
+    facts: NumberFacts,
+    motion: NumericMotion,
+    value: Option<f64>,
 }
 
 pub(super) struct Field {
@@ -14,6 +24,8 @@ pub(super) struct Field {
     pub text: String,
     pub placeholder: String,
     pub disabled: bool,
+    pub number: Option<NumberFacts>,
+    drag: Option<NumberDrag>,
     pub tokens: pm_design::Tokens,
     saved: String,
     anchor: usize,
@@ -33,6 +45,8 @@ impl Field {
             text,
             placeholder: String::new(),
             disabled: false,
+            number: None,
+            drag: None,
             tokens,
             anchor: len,
             cursor: len,
@@ -42,7 +56,7 @@ impl Field {
     }
 
     pub fn sync(&mut self, published: String, focused: bool) {
-        if self.saved != published && !focused {
+        if self.saved != published && !focused && self.drag.is_none() {
             self.set(published.clone());
         }
         self.saved = published;
@@ -85,6 +99,44 @@ impl Field {
 
     fn edited(&self, cx: &mut Context<Self>) {
         cx.emit(Edit::Input(self.text.clone()));
+        cx.notify();
+    }
+
+    fn scrub(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(drag) = &mut self.drag else { return };
+        let n = drag.facts;
+        let Some(value) = drag.motion.sample(
+            event.position.x.into(),
+            self.tokens.metrics.drag_threshold.into(),
+            n.step,
+            n.speed,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            (n.min, n.max),
+        ) else {
+            return;
+        };
+        if drag.value == Some(value) {
+            return;
+        }
+        drag.value = Some(value);
+        self.set(n.text(value));
+        cx.emit(Edit::Scrub(value));
+        cx.notify();
+    }
+
+    fn end_scrub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else { return };
+        if let Some(value) = drag.value {
+            cx.emit(Edit::FinishScrub(value));
+        } else {
+            window.focus(&self.focus, cx);
+            self.anchor = 0;
+            self.cursor = self.text.len();
+        }
         cx.notify();
     }
 
@@ -339,6 +391,7 @@ impl Render for Field {
         let layout = self.layout.clone();
         let focus = self.focus.clone();
         let field = cx.entity();
+        let track_scrub = self.drag.is_some();
         div()
             .id("panel-field")
             .role(Role::TextInput)
@@ -350,33 +403,72 @@ impl Render for Field {
             .relative()
             .overflow_hidden()
             .when(!self.disabled, |e| {
-                e.cursor_text()
-                    .on_key_down(cx.listener(Field::key))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |field, event: &MouseDownEvent, window, cx| {
-                            let all = !field.focus.is_focused(window) || event.click_count > 1;
-                            window.focus(&field.focus, cx);
-                            if all {
-                                field.anchor = 0;
-                                field.cursor = field.text.len();
-                            } else if let Some(at) =
-                                field.character_index_for_point(event.position, window, cx)
-                            {
-                                field.cursor = utf16_to_utf8_offset(&field.text, at);
-                                if !event.modifiers.shift {
-                                    field.anchor = field.cursor;
-                                }
-                            }
-                            cx.notify();
+                e.when_else(
+                    self.number.is_some() && !focused,
+                    |element| element.cursor(CursorStyle::ResizeLeftRight),
+                    |element| element.cursor_text(),
+                )
+                .on_key_down(cx.listener(Field::key))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |field, event: &MouseDownEvent, window, cx| {
+                        if let Some(facts) = field.number
+                            && !field.focus.is_focused(window)
+                            && event.click_count == 1
+                        {
+                            window.prevent_default();
                             cx.stop_propagation();
-                        }),
-                    )
+                            field.drag = Some(NumberDrag {
+                                facts,
+                                motion: NumericMotion::new(event.position.x.into(), facts.value),
+                                value: None,
+                            });
+                            cx.notify();
+                            return;
+                        }
+                        let all = !field.focus.is_focused(window) || event.click_count > 1;
+                        window.focus(&field.focus, cx);
+                        if all {
+                            field.anchor = 0;
+                            field.cursor = field.text.len();
+                        } else if let Some(at) =
+                            field.character_index_for_point(event.position, window, cx)
+                        {
+                            field.cursor = utf16_to_utf8_offset(&field.text, at);
+                            if !event.modifiers.shift {
+                                field.anchor = field.cursor;
+                            }
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
             })
             .child(
                 canvas(
                     |_, _, _| (),
                     move |mut bounds, (), window, cx| {
+                        if track_scrub {
+                            let source = field.downgrade();
+                            let move_field = source.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ =
+                                        move_field.update(cx, |field, cx| field.scrub(event, cx));
+                                }
+                            });
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && event.button == MouseButton::Left
+                                    {
+                                        let _ = source
+                                            .update(cx, |field, cx| field.end_scrub(window, cx));
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            );
+                        }
                         if focused {
                             window.handle_input(
                                 &focus,
@@ -422,5 +514,32 @@ impl Render for Field {
                 )
                 .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn ime_replaces_a_utf16_range_and_commits_once() {
+        let mut app = TestAppContext::single();
+        let field =
+            app.add_window(|_, cx| Field::new("A😺Z".to_owned(), pm_shell::scale().clone(), cx));
+        field
+            .update(&mut app, |field, window, cx| {
+                field.replace_and_mark_text_in_range(Some(1..3), "k", Some(1..1), window, cx);
+                field.replace_and_mark_text_in_range(None, "かな", Some(2..2), window, cx);
+                assert_eq!(field.marked_text_range(window, cx), Some(1..3));
+                assert_eq!(field.text, "AかなZ");
+                field.replace_text_in_range(None, "仮名", window, cx);
+                assert_eq!(field.marked_text_range(window, cx), None);
+                assert_eq!(field.text, "A仮名Z");
+                for character in ["r", "a", "p", "i", "d"] {
+                    field.replace_text_in_range(None, character, window, cx);
+                }
+                assert_eq!(field.text, "A仮名rapidZ");
+            })
+            .unwrap();
     }
 }

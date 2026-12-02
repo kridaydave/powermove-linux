@@ -1,5 +1,9 @@
 //! SVG drag target, aligned with the actual composition frame.
 use crate::gizmo::ViewFrame;
+#[cfg(target_os = "macos")]
+use crate::v4_view::PanelDrag;
+#[cfg(target_os = "linux")]
+use crate::linux::panel_view::PanelDrag;
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
 use pm_shell::kit::Recipes;
@@ -13,7 +17,7 @@ pub(crate) fn filename(paths: &ExternalPaths) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
-pub(crate) fn project_filename(drag: &crate::v4_view::PanelDrag) -> Option<&str> {
+pub(crate) fn project_filename(drag: &PanelDrag) -> Option<&str> {
     (drag.panel == pm_builtins::PROJECT_PANEL
         && pm_builtins::media_import::is_svg_path(std::path::Path::new(drag.label.as_ref())))
     .then_some(drag.label.as_ref())
@@ -34,10 +38,13 @@ pub(crate) fn overlay(
     let name = if let Some(paths) = drag.downcast_ref::<ExternalPaths>() {
         filename(paths)?
     } else {
-        project_filename(drag.downcast_ref::<crate::v4_view::PanelDrag>()?)?.to_owned()
+        project_filename(drag.downcast_ref::<PanelDrag>()?)?.to_owned()
     };
     let frame = frame()?;
     let offset = frame.origin - viewer.origin;
+    #[cfg(target_os = "linux")]
+    let flat = window.modifiers().alt;
+    #[cfg(target_os = "macos")]
     let flat = if drag.is::<ExternalPaths>() {
         crate::platform::drop_option_held(window)
     } else {

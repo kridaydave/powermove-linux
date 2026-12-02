@@ -780,6 +780,7 @@ impl GizmoSurface {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn pen_cursor_style(&self, at: [f64; 2], scale: f64) -> CursorStyle {
         use objc2::AnyThread;
         use objc2_app_kit::{NSCursor, NSImage};
@@ -804,6 +805,15 @@ impl GizmoSurface {
                 NSPoint::new(3., 16.),
             ))
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pen_cursor_style(&self, _: [f64; 2], _: f64) -> CursorStyle {
+        if self.pen.as_ref().is_some_and(|path| path.locked) {
+            CursorStyle::OperationNotAllowed
+        } else {
+            CursorStyle::Crosshair
+        }
     }
 
     pub(super) fn point_cursor(&self, at: [f64; 2], scale: f64, tool: Tool) -> CursorStyle {
@@ -1009,7 +1019,7 @@ impl GizmoSurface {
         } else {
             let id = new_id("L");
             let published = self.kernel.published(&self.project)?;
-            let place = crate::layer_commands::place_on_top(&published, "shape", time, None);
+            let place = crate::layer_placement::place_on_top(&published, "shape", time, None);
             add_layer = Some(AddLayer {
                 id: id.clone(),
                 layer_type: "shape".into(),

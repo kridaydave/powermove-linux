@@ -1,0 +1,237 @@
+# Linux port plan
+
+This repository ports [Powermove](https://github.com/iterative-computer/powermove)
+from macOS to Linux. This file records what works, what is left, and how the
+remaining work splits into chunks that can be picked up independently. Build
+and run steps are in [native/linux.md](native/linux.md).
+
+## Current state
+
+Tested on Ubuntu 26.04 (x86_64), Wayland (niri) and X11 (Xwayland),
+NVIDIA RTX 5050 (driver 595) and AMD Radeon 860M (Mesa RADV 26), Rust 1.96.1.
+
+Works:
+
+- **Engine** (`engine/`): Vulkan through wgpu, FFmpeg decode and export,
+  fontconfig fonts, CPAL/ALSA/PipeWire audio with monotonic presentation
+  timestamps, Linux memory detection and `malloc_trim` pressure relief.
+  `PM_GPU_ADAPTER=nvidia|amd|<name substring>` selects the GPU; device loss
+  returns an error instead of hanging. Last full locked workspace run on Radeon:
+  3,459 passed, 1 failed (timing-flaky 16-voice audio test), 94 ignored.
+  The ignored tests compare against Chromium, Metal, or macOS app captures and
+  each carries a reason.
+- **CLI export**: H.264 + stereo AAC MP4 on both GPUs.
+- **Desktop app** (`apps/native/`): GPUI on Wayland and X11. The shared dock
+  workspace is the default launch. It shows the shared timeline and canvas
+  tools, the viewer on GPUI's own wgpu device (no CPU readback), and the
+  authored V8 panels: Viewer, Project, Properties, Effect Controls, Effects,
+  Settings, Agent and Export. Menus are drawn in-window with Ctrl shortcuts.
+  Open/Save/Export dialogs use the XDG desktop portal. Verified: open and
+  create projects, import media, drag from Project to the timeline, scrub,
+  on-canvas transform gizmo, effect edits, playback with audio, and export
+  through the Export panel.
+- **Fallback**: `POWERMOVE_LINUX_SIMPLE_EDITOR=1` opens the earlier simple
+  Linux editor. `--workspace-preview` is an alias for the dock workspace.
+- **Stability**: multi-minute playback, seek and edit/undo soaks on both GPUs
+  ended without crashes or GPU faults.
+
+Not available on Linux (Apple-only, shown as unavailable): Sparkle updates,
+haptics, ScreenCaptureKit recording, Seatbelt sandbox, Quick Look, WebKit
+compatibility surfaces, and the Aero core benchmark.
+
+## How to contribute
+
+- Read [AGENTS.md](../AGENTS.md) first. The repository is public: run
+  `gitleaks git --pre-commit --staged --redact --ignore-gitleaks-allow`
+  before each commit and enable the hook with `git config core.hooksPath .githooks`.
+- Keep macOS code compiling. Put Linux code behind `#[cfg(target_os = "linux")]`
+  (or `not(target_os = "macos")`) next to the macOS implementation, and do not
+  rewrite macOS-only files you cannot build.
+- Use `--locked` builds and a separate `CARGO_TARGET_DIR` per checkout; a
+  full debug build is large (hundreds of GB across engine and native).
+- Use a throwaway profile (`--profile /tmp/...`) for manual testing.
+- For UI work, follow the concentric-radius rule (`Radii::nested`).
+- Put screenshots, logs and other evidence outside the repository.
+
+Each chunk below lists its goal, where to start, and what "done" means.
+Chunks in the same phase can run in parallel unless a dependency is noted.
+
+## Phase A: Close out the desktop port
+
+### A1. Test failures in the shell and built-ins
+
+- Goal: get `pm-shell` and `pm-builtins` to zero failures on Linux.
+- Current: `pm-shell` has about 6 failures. They are in key-resolver
+  regression models (for example
+  `escape_decline_bypasses_without_resolving_held_command`) and the
+  menu shortcut table
+  (`display_only_menu_items_carry_the_old_apps_registry_shortcuts`).
+  `pm-builtins` has 9 failures (342 passed), for example the Agent panel's
+  "Connect ChatGPT" text.
+- Approach: decide per test whether it is a Linux behavior bug (Ctrl vs Cmd
+  mapping, missing platform service) or an expectation that only holds on
+  macOS. Fix the first kind; gate the second with
+  `#[cfg_attr(not(target_os = "macos"), ignore = "reason")]`.
+  Never delete tests.
+- Done: `cargo test --locked -p pm-shell -p pm-builtins` passes on Linux.
+
+### A2. Broken test targets
+
+- Goal: the `panel-timeline`, `panel-viewerchrome` and engine-service
+  integration test targets compile on Linux.
+- Current: some test targets import macOS-only modules such as
+  `pm_engine_service::jobs`, `Scene`, `MediaCatalog` and `ViewerConfig`.
+- Approach: cfg-gate the macOS-only tests or port the needed module surface
+  to Linux.
+- Done: `cargo test --locked -p panel-timeline -p panel-viewerchrome -p pm-engine-service`
+  builds and passes.
+
+### A3. Acceptance suite coverage
+
+- Goal: run more of the pinned acceptance inventory on Linux.
+- Current: the baseline was 1,678 passed, 23 failed and 2,643 blocked; 2,543
+  of the blocked cases required the macOS desktop controller. The Linux desktop
+  driver (`crates/acceptance/src/desktop.rs`, `crates/app/src/linux/acceptance.rs`)
+  now runs supported keyboard-dispatch cases and the group-split end-to-end
+  case against the real controller.
+- Approach: extend the desktop driver context by context (timeline, viewer,
+  text, pen, shape, panels) and add the workflow fixtures each needs. Triage
+  the 23 failures separately: they come from MCP catalog drift, the Shift+G and
+  P shortcut changes, and a Studio3D camera default. Update the reference only
+  where upstream intentionally changed behavior.
+- Done: the blocked count drops with every context, the run report is in the
+  PR description, and no previously passing case regresses.
+
+### A4. Viewer overlays and on-canvas tools
+
+- Goal: Linux matches macOS for everything drawn over the viewer.
+- Current: the transform gizmo works. Coverage of the other overlays is
+  unverified.
+- Approach: check and port the remaining overlays to WGSL presentation in
+  `engine-service/src/linux_viewer/`. Start from `app/src/gizmo*.rs`,
+  `effect_handles.rs`, `pen_tool.rs`, `shape_tool.rs`, `text_edit.rs`
+  and `snap.rs`. The overlays are effect handles, mask and path editing, the
+  pen and shape tools, snapping guides, safe areas, rulers, and the text
+  caret and selection.
+- Done: screenshots of each tool on Wayland and X11, and a test for each
+  overlay's hit-testing.
+
+### A5. Input polish
+
+- Goal: text and drag input work reliably.
+- Items:
+  - Rapid typing can drop characters (seen with `wtype`). Trace key events
+    through `linux/panel_input.rs` and GPUI's text input path.
+  - Check IME composition (for example fcitx5 or ibus) in text layers and panel
+    fields.
+  - Check drag-and-drop from the file manager onto Project, the timeline and
+    the viewer, including multi-file and SVG drops (`svg_drop.rs`).
+  - Check clipboard copy and paste of layers and keyframes between windows.
+- Done: a written manual test matrix with results, and fixes for any failures.
+
+### A6. Panel layout issues
+
+- The Properties panel clipped its lower rows in the default workspace. Check
+  that scrolling fixes it at small window sizes.
+- Fix the warning about the unregistered settings key `ext.builtin.fxbrowser`.
+- Check docking, undocking, resizing and saving and restoring the workspace
+  layout across restarts.
+
+### A7. Export flow
+
+- Goal: the full Export panel works, not only immediate render.
+- Pending: the render queue, PNG sequence destination, the overwrite
+  confirmation, and progress/cancel in the auxiliary window.
+- Done: each export format produces a file that `ffprobe` validates, and
+  cancel leaves no partial output.
+
+### A8. Multi-window and project routing
+
+- Goal: several projects and auxiliary windows behave like macOS.
+- Items: open a second project in a new window, route menu commands to the
+  focused window, prompt about unsaved changes on close and quit, and keep a
+  recent-projects list.
+
+## Phase B: Platform services
+
+### B1. Config, cache and credentials
+
+- Store config under `$XDG_CONFIG_HOME`, cache under `$XDG_CACHE_HOME`, and
+  data under `$XDG_DATA_HOME`. This includes the disk render cache and the
+  shader caches.
+- Store credentials in the Secret Service (libsecret, through the `keyring`
+  crate or the D-Bus API) instead of the macOS Keychain. Never write tokens to
+  plain files.
+- Sign-in for the Agent panel (ChatGPT/OpenAI connect) through the desktop's
+  default browser and a loopback redirect.
+
+### B2. Desktop integration
+
+- Add a `.desktop` file, icons in the hicolor sizes, a MIME type for `.pmv`
+  with an "open with" association, and AppStream metadata.
+- Use `xdg-open` and the OpenURI portal for "Reveal in Files" and links.
+
+### B3. Updates and packaging
+
+- Package as an AppImage and/or Flatpak. A Flatpak needs portal-only file
+  access, which the app already uses for dialogs.
+- Linux CI: a GitHub Actions job on Ubuntu with lavapipe for software Vulkan,
+  so GPU tests run headless. Don't add any release or publish workflow without
+  the maintainer's approval.
+- Updates: rely on the package manager or Flatpak. Sparkle stays macOS-only.
+
+### B4. Screen recording (optional)
+
+- Replace ScreenCaptureKit with the ScreenCast portal plus PipeWire streams.
+
+## Phase C: Engine follow-ups
+
+### C1. Audio startup deadline
+
+- The 16-voice playback test passes reliably only with a Linux-specific
+  21.333 ms deadline. The strict 10.667 ms check is opt-in. Profiling pointed
+  to time-stretch computation and producer thread scheduling.
+- Approach: pre-warm the stretch state, set real-time or elevated priority for
+  the audio producer through rtkit when available, and measure with the strict
+  check enabled.
+
+### C2. NVIDIA driver crash
+
+- An early renderer test run crashed with SIGSEGV inside the NVIDIA userspace
+  driver. It has not reproduced in serial, 4-thread or 16-thread retries.
+- If it comes back, capture a core dump, the `VK_LAYER_KHRONOS_validation`
+  output and `dmesg` (NVRM Xid lines). Then file it with a minimal repro.
+
+### C3. Cold-start shader compile time
+
+- With empty shader caches, the first frame took more than 2 minutes on both
+  GPUs. Persist wgpu pipeline caches (`PipelineCache` on Vulkan) under the XDG
+  cache directory, and warm the pipelines for the common effects in the
+  background at startup.
+
+### C4. HDR and color
+
+- Linux renders SDR previews only. Add HDR through Wayland color-management
+  (`wp_color_management_v1`) where the compositor supports it. Add scopes
+  (waveform, vectorscope) on the shared GPU path.
+
+### C5. Hardware video decode and encode
+
+- Add VA-API (AMD/Intel) and NVDEC/NVENC (NVIDIA) through FFmpeg hwaccel,
+  falling back to software. Benchmark 4K H.264/HEVC playback before and after.
+
+### C6. Formatting and lint debt
+
+- About 100 engine files fail `cargo fmt --check` (the same files fail
+  upstream), and the native build has unused-import warnings in the media and
+  app crates. Clean these up in standalone PRs with no behavior change.
+
+## Phase D: Cleanup
+
+- When the dock workspace covers its features, remove the simple editor and its
+  adapters (`app/src/linux/{engine,project}.rs` and the
+  `POWERMOVE_LINUX_SIMPLE_EDITOR` path).
+- Keep up with upstream: merge new `iterative-computer/powermove` commits
+  regularly and resolve cfg boundaries in the platform layers.
+- Track parity in a table in `docs/native/linux.md`, feature by feature against
+  macOS.

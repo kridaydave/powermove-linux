@@ -272,6 +272,23 @@ pub fn run(
     corpus: &[PathBuf],
     runtime: Option<&dyn RuntimeHook>,
 ) -> Result<MainReport, String> {
+    run_with_desktop(catalog, filter, corpus, runtime, None)
+}
+
+pub fn run_with_desktop(
+    catalog: &Catalog,
+    filter: &Filter,
+    corpus: &[PathBuf],
+    runtime: Option<&dyn RuntimeHook>,
+    desktop: Option<&std::path::Path>,
+) -> Result<MainReport, String> {
+    if desktop.is_some() && !cfg!(target_os = "linux") {
+        return Err("The desktop keyboard driver currently runs on Linux".into());
+    }
+    let native_cases = match desktop {
+        Some(executable) => crate::desktop::run(executable, &snapshot(), &declarations(), filter)?,
+        None => Default::default(),
+    };
     catalog.validate()?;
     if snapshot()["reference"] != REFERENCE || declarations()["revision"] != REFERENCE {
         return Err("main reference fixture drift".into());
@@ -488,6 +505,15 @@ pub fn run(
             "prior-decline",
             "menu-once",
         ] {
+            let case = format!("{id}.{context}");
+            if let Some(result) = native_cases.get(&case) {
+                cases.push(execute(
+                    &case, "W010", "main-key-integration",
+                    "Linux GPUI keyboard dispatch and resulting desktop controller state",
+                    || result.as_ref().map_or(Ok(()), |error| Err(error.clone())),
+                ));
+                continue;
+            }
             cases.push(blocked(format!("{id}.{context}"),"W010","main-key-integration","main:native-keyboard-dispatch",format!("Real native shell dispatch {} → {} {}; priority {}, fields={}, repeat={}, loose={} under {context}. Source {REFERENCE}:{}",value["chord"],value["command"],value["args"],value["priority"],value["in_fields"],value["repeat"],value["loose"],value["source"]),true));
         }
     }
@@ -596,6 +622,15 @@ pub fn run(
             ),
             backings[workflow]["needs_macos"] == true,
         );
+        if let Some(receipt) = native_cases.get(&result.id) {
+            result = execute(
+                &result.id,
+                workflow,
+                "main-e2e-declaration",
+                "Pinned group split through the Linux GPUI controller",
+                || receipt.as_ref().map_or(Ok(()), |error| Err(error.clone())),
+            );
+        }
         // Main's declaration and operation parameters match the strict authored
         // curve oracle exactly. Preserve its measured failure in this verdict.
         if file.ends_with("/agent-keyframe-easing.spec.ts")

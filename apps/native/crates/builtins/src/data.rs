@@ -177,7 +177,7 @@ impl Backend {
             .folding_grades(panel == "layer-effects")
             .grouping_points(panel == "inspector")
             .adding_to_selection(panel == "inspector"),
-            extension: format!("ext.builtin.{panel}"),
+            extension: format!("ext.builtin-{panel}"),
             native,
             panel_id: panel.into(),
             service_revision: 0,

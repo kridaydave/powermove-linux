@@ -1,9 +1,9 @@
 # Build and run Powermove on Linux
 
 The Linux editor builds from `apps/native` for x86_64. It uses GPUI's Wayland
-and X11 backends with wgpu. The simple Linux editor is the current default
-while the shared desktop controller is being ported. The viewer uses
-`pm-engine-service` to render SDR preview frames on the window's GPU device.
+and X11 backends with wgpu. The shared dock workspace opens by default.
+Its viewer uses `pm-engine-service` to render SDR preview frames on the
+window's GPU device.
 The viewer queues pipeline warm-up when a composition changes. Opening a
 project can take longer with a cold shader cache or large embedded media.
 
@@ -40,40 +40,30 @@ cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin 
 "$CARGO_TARGET_DIR/debug/powermove-native" --profile /tmp/powermove-test-profile /path/to/project.pmv
 ```
 
-By default the editor uses `${XDG_DATA_HOME:-$HOME/.local/share}/powermove/native`.
-The in-window menu bar uses the shared desktop menu definitions. For supported
-commands, Control is the primary shortcut modifier. Rows whose actions need
-the full desktop workspace are disabled.
-New creates a composition. Import adds an image, video, or audio layer and
-retains its original in the profile. Use the ruler or arrow keys to seek,
-Space to play or pause, and the inspector's number and keyframe controls to
-edit the selected layer. Save writes a portable `.pmv` project. Export offers
-H.264 MP4 for the composition or PNG for the current frame, based on the
-destination extension.
+The editor stores its profile under
+`${XDG_DATA_HOME:-$HOME/.local/share}/powermove/native`. Use `--profile` to
+open an isolated profile. Launch without a project path to open Welcome.
 
-### Shared workspace preview
+The dock hosts the shared native timeline and canvas tools, plus the
+authored Viewer, Project, Properties, Effect Controls, Effects, Settings,
+Agent and Export panels. Ctrl is the primary menu shortcut modifier.
+New Project creates a composition. Import Media retains the original and
+places a layer. You can also drag an asset from Project to the timeline.
+Drag the ruler to scrub, select a layer to edit it on canvas, and press
+Space to play or pause. Save writes a portable `.pmv` project.
 
-Debug builds can open the shared GPUI dock workspace with the Linux project session:
+Settings, Agent and Export open in auxiliary GPUI windows. Ctrl+E opens
+Export. The destination picker uses the desktop portal, and the immediate
+render uses the sheet's delivery options. The render queue and PNG
+sequence destination flow are pending.
+
+The simple editor can still be launched through the environment.
 
 ```sh
-"$CARGO_TARGET_DIR/debug/powermove-native" --workspace-preview \
-  --profile /tmp/powermove-workspace-preview /path/to/project.pmv
+POWERMOVE_LINUX_SIMPLE_EDITOR=1 "$CARGO_TARGET_DIR/debug/powermove-native"
 ```
 
-Omit the project path to see the Welcome view. The preview mounts the authored
-TSX Project, Properties, Effect Controls, Effects, Settings, Agent and Export
-panels through V8. It uses the Linux SDR viewer, transport and timeline.
-Settings, Agent and the Export sheet open in auxiliary GPUI windows. On a
-project, Ctrl+E opens the Export sheet. The destination chooser uses the
-desktop portal. The immediate render path uses the sheet's delivery options.
-The render queue and PNG sequence destination flow are pending.
-
-The shared key resolver treats Ctrl as the primary modifier. The preview
-supports the commands that its Linux project session implements. Its
-GPUI fields support single-line text and numeric input, with basic mouse
-selection, clipboard and input method integration. Use a separate profile for
-the preview while the desktop controller, panel adapters, and startup flow
-are under development.
+The `--workspace-preview` flag remains an alias for the dock workspace.
 
 ### GPU and playback diagnostics
 
@@ -95,9 +85,10 @@ in milliseconds, and the video and audio media times when each playback
 frame is ready. The viewer currently renders at up to 960 pixels on the
 longest edge.
 
-Linux audio uses CPAL's default ALSA output. With the PipeWire ALSA plugin,
-`pactl list sink-inputs` shows `alsa_playback.powermove-native` during
-playback. The audio device clocks video playback. The editor falls back to a
+Linux audio uses the shared `pm-audio` playback stream through CPAL's
+default ALSA output. With the PipeWire ALSA plugin, `pactl list sink-inputs`
+shows an ALSA stream from `powermove-native` during playback. The audio
+device's monotonic presentation timestamps clock video playback. The editor falls back to a
 monotonic clock if the device is unavailable. Seeking pauses audio and draws
 the requested video frame. Press Play to resume there.
 
@@ -150,24 +141,37 @@ Linux V8 archive. Install the JavaScript dependencies in
 cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-acceptance-runtime
 ```
 
-The acceptance inventory distinguishes executable headless checks from
-missing workflow integration. The full native keyboard dispatch inventory
-still needs the full desktop controller and its workflow fixtures. The shell
-suite runs a targeted Linux host keyboard-dispatch test. The pinned
-acceptance report also records differences in the shared MCP catalog,
-shortcut policy, and Studio camera defaults.
+The pinned main report can also drive the Linux desktop for the supported
+keyboard cases. Run it in an active Wayland or X11 session with a debug app
+build.
+
+```sh
+cargo +1.96.1 build --locked --manifest-path apps/native/Cargo.toml \
+  -p pm-acceptance -p pm-acceptance-runtime -p pm-native-app
+bun build apps/native/crates/acceptance/runtime/compat-probes.ts --target=browser \
+  --format=iife --outfile=/tmp/powermove-compat-probes.js
+"$CARGO_TARGET_DIR/debug/pm-acceptance" --reference main \
+  --runtime-runner "$CARGO_TARGET_DIR/debug/pm-acceptance-runtime" \
+  --desktop-runner "$CARGO_TARGET_DIR/debug/powermove-native" \
+  --compat-bundle /tmp/powermove-compat-probes.js --format json
+```
+
+The desktop driver checks normal and held-key dispatch, command arguments,
+and the resulting state for a set of editing, transport and tool commands.
+It also runs the pinned group-split end-to-end case over the same controller.
+The pinned inventory still records pending keyboard contexts and full
+workflow fixtures.
 
 ## Platform coverage
 
-The simple Linux editor shows the project, SDR viewer, timeline, and basic
-inspector. GPUI provides the Wayland and X11 window backends, XDG portal open
-and save dialogs, and a window frame-capture path backed by wgpu. Media
-decoding and MP4 export use FFmpeg. Export opens a destination picker.
+The Linux entry point and controller use the shared GPUI dock, kernel session,
+native timeline, canvas gesture code and authored panels. The viewer
+renders SDR video and a separate WGSL pass for selection geometry, transform
+handles and the anchor. The shared GPUI canvas draws vector and effect
+control details alongside it.
 
-The shared dock preview uses the same view and layout code as macOS. The
-full application startup, session controller, macOS panel presentation,
-multiwindow project routing, and Timeline and Viewer Chrome adapters remain
-Apple-specific. Linux uses the simple timeline with an SDR texture. Viewer
-gizmos, scopes, HDR/EDR, disk render cache, WebKit compatibility, sign-in,
-Sparkle updates, ScreenCaptureKit, Quick Look, haptics, and Seatbelt are
-pending. The Linux build of Aero core reports that it is unavailable.
+Apple-specific onboarding, multiwindow project routing and restoration,
+canvas text editing, gradient colour popovers, HDR/EDR, scopes, the disk
+render cache, WebKit compatibility, some account services, updates,
+ScreenCaptureKit, Quick Look, haptics, and Seatbelt remain pending. The
+Linux build of Aero core reports that it is unavailable.

@@ -83,5 +83,22 @@ pub mod linux_audio;
 #[cfg(all(target_os = "linux", feature = "kernel"))]
 pub mod linux_viewer;
 
+/// Geometry is normalized to the content viewport. Colours are linear P3 RGBA.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OverlayLine {
+    pub ends: [f32; 4],
+    pub color: [f32; 4],
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub struct SurfaceReply {
+    pub stamp: crate::policy::Stamp,
+    pub time: pm_protocol::common::Ticks,
+    pub hit: Option<pm_render::scene3d::provider::SurfaceHit>,
+}
+
 #[cfg(target_os = "macos")]
 include!("macos.rs");

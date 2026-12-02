@@ -21,7 +21,19 @@
 //!   Select tool, edits it.
 use super::{GizmoSurface, inverse_point, transform};
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use gpui_macos::native_text::TextEvent;
+
+#[cfg(target_os = "linux")]
+pub enum TextEvent {
+    Changed(String),
+    Committed(String),
+    Cancelled,
+    Selection { start: usize, end: usize },
+    Key(&'static str),
+    Blurred,
+    Submitted(String),
+}
 use pm_kernel::{
     Call, Caller, Command, ContentCommand, GestureCall, LayerCommand, PropertyCommand, Reply,
     Request, SelectionCall, TextCommand, WriteBody,
@@ -701,6 +713,7 @@ impl GizmoSurface {
             // before that, they arrived with no field to take them and ran
             // as shortcuts, so the first texts under load came out empty
             // (PM-465).
+            #[cfg(target_os = "macos")]
             if input.focused() {
                 pm_shell::typing::field_ready();
             } else {
@@ -1271,8 +1284,8 @@ fn add_text(
     if width.is_some() {
         properties.insert("anchor.y", Value::Number(0.0));
     }
-    let duration = crate::layer_commands::text_layer_duration(published, time);
-    let place = crate::layer_commands::place_on_top(published, "text", time, duration);
+    let duration = crate::layer_placement::text_layer_duration(published, time);
+    let place = crate::layer_placement::place_on_top(published, "text", time, duration);
     let add = AddLayer {
         id: id.into(),
         layer_type: "text".into(),
@@ -1590,6 +1603,7 @@ fn text_under(
         .map(|l| l.id)
 }
 
+#[cfg(target_os = "macos")]
 fn ns_rect(b: Bounds<Pixels>) -> objc2_foundation::NSRect {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     NSRect::new(
@@ -1601,7 +1615,9 @@ fn ns_rect(b: Bounds<Pixels>) -> objc2_foundation::NSRect {
     )
 }
 /// The P-TEXT canvas slot over the viewer.
+#[cfg(target_os = "macos")]
 struct NativeInput(gpui_macos::native_text::NativeTextSlot);
+#[cfg(target_os = "macos")]
 impl TextInput for NativeInput {
     fn value(&self) -> String {
         self.0.value()
@@ -1656,6 +1672,7 @@ impl TextInput for NativeInput {
         pm_shell::flush_typing();
     }
 }
+#[cfg(target_os = "macos")]
 pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
@@ -1673,7 +1690,7 @@ pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>>
     Some(Rc::new(NativeInput(slot)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     // Not a glob: gpui's own `test` attribute would shadow the standard one.
     use super::{Align, Layout, Line, first_line, paragraph_range, word_range};

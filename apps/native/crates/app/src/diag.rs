@@ -1,9 +1,11 @@
 //! Opt-in main-thread diagnostics (`PM_NATIVE_MAIN_TRACE=1`). Off by default:
 //! no timer, probe or output in normal runs. Lines go to stderr as
 //! `PM_MAIN {json}` so stdout stays reserved for MCP and the perf gate.
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 use std::{
     sync::OnceLock,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub fn enabled() -> bool {
@@ -93,6 +95,7 @@ impl Queue {
 }
 
 /// Starts the process clock (call first thing in `main`).
+#[cfg(target_os = "macos")]
 pub fn mark_start() {
     if enabled() {
         start();
@@ -100,8 +103,10 @@ pub fn mark_start() {
 }
 
 /// Milestones of one open (`{"open": stage, "ms": since the open began}`).
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 pub struct OpenTimer(Option<Instant>);
+#[cfg(target_os = "macos")]
 impl OpenTimer {
     pub fn begin(&mut self) {
         self.0 = (enabled() || gpui_macos::launch::enabled()).then(Instant::now);
@@ -152,7 +157,10 @@ impl Drop for Span {
             let ms = start.elapsed().as_secs_f64() * 1000.;
             if ms >= 1. {
                 // `end`: host seconds, the clock of input events and frames.
+                #[cfg(target_os = "macos")]
                 line(serde_json::json!({"span":self.label,"ms":ms,"end":gpui_macos::feel::now()}));
+                #[cfg(target_os = "linux")]
+                line(serde_json::json!({"span":self.label,"ms":ms,"end":pm_audio::clock::host_now_us() as f64 / 1e6}));
             }
         }
     }
@@ -162,6 +170,7 @@ impl Drop for Span {
 /// person's click reads `mouse`; anything else, e.g. another app quitting
 /// and the system choosing this one, reads its event type or `none`), so an
 /// unattended run can tell a focus steal from a person.
+#[cfg(target_os = "macos")]
 fn report_activation() {
     use objc2_app_kit::{NSApplication, NSApplicationDidBecomeActiveNotification, NSEventType};
     let block = block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
@@ -196,8 +205,10 @@ fn report_activation() {
 /// not paint or handle input.
 /// Live editor controllers, for the probe line: a closed window's editor
 /// must go (stability soak).
+#[cfg(target_os = "macos")]
 pub static EDITORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(target_os = "macos")]
 pub fn install_probe(cx: &mut gpui::App) {
     // High frequency latency sampling is opt-in, even when trace logging is on.
     if !enabled() || std::env::var_os("PM_NATIVE_RESPONSIVENESS_PROBE").is_none() {
@@ -235,6 +246,7 @@ pub fn install_probe(cx: &mut gpui::App) {
 /// (`pm_telemetry::main_thread`, shared with the hang watchdog) is over 50 ms
 /// late, samples the main thread every 20 ms, then reports the return
 /// addresses with the image's load address for `atos -l`. Tracing runs only.
+#[cfg(target_os = "macos")]
 mod stall_sampler {
     use pm_telemetry::main_thread as main;
     use std::time::Duration;
@@ -297,6 +309,7 @@ mod tests {
 /// a hidden app the moment one of its windows is ordered in, so the main
 /// thread's stack at that moment names the caller (an ordering of ours, or the
 /// person's click on the Dock). Logged only with the diagnostics on.
+#[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 pub fn trace_unhide() {
     if !enabled() {
