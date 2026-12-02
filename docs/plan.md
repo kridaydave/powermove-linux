@@ -61,13 +61,13 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A1. Test failures in the shell and built-ins
 
 - Goal: get `pm-shell` and `pm-builtins` to zero failures on Linux.
-- Current: `pm-shell` has about 6 failures. They are in key-resolver
-  regression models (for example
-  `escape_decline_bypasses_without_resolving_held_command`) and the
-  menu shortcut table
-  (`display_only_menu_items_carry_the_old_apps_registry_shortcuts`).
-  `pm-builtins` has 9 failures (342 passed), for example the Agent panel's
-  "Connect ChatGPT" text.
+- Current: `pm-shell` has 327 passed and 6 failed. The failures are pinned
+  shortcut assignments, a pinned menu shortcut label
+  (`display_only_menu_items_carry_the_old_apps_registry_shortcuts`) and the
+  Escape bypass (`escape_decline_bypasses_without_resolving_held_command`).
+  `pm-builtins` has 342 passed and 9 failed, in the Agent panel (for example
+  the "Connect ChatGPT" text), media import, Properties, Easing, fonts and
+  Trim Paths.
 - Approach: decide per test whether it is a Linux behavior bug (Ctrl vs Cmd
   mapping, missing platform service) or an expectation that only holds on
   macOS. Fix the first kind; gate the second with
@@ -75,25 +75,32 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
   Never delete tests.
 - Done: `cargo test --locked -p pm-shell -p pm-builtins` passes on Linux.
 
-### A2. Broken test targets
+### A2. Timeline and engine-service test targets
 
-- Goal: the `panel-timeline`, `panel-viewerchrome` and engine-service
-  integration test targets compile on Linux.
-- Current: some test targets import macOS-only modules such as
-  `pm_engine_service::jobs`, `Scene`, `MediaCatalog` and `ViewerConfig`.
-- Approach: cfg-gate the macOS-only tests or port the needed module surface
-  to Linux.
-- Done: `cargo test --locked -p panel-timeline -p panel-viewerchrome -p pm-engine-service`
+- Goal: the timeline and engine-service test suites pass on Linux.
+- Current: `pm-panel-timeline` has 348 passed and 2 failed (graph and editor
+  paint snapshots). `pm-panel-viewerchrome` passes (65/65), as do the portable
+  engine-service tests (`--lib --test av`, 69/69). The broader engine-service
+  integration targets still import AppKit-only modules such as
+  `pm_engine_service::jobs`, `Scene`, `MediaCatalog` and `ViewerConfig`, and
+  don't compile on Linux.
+- Approach: check whether the paint snapshots differ because of Linux font
+  rasterization (add a Linux reference with a reason) or a real paint bug.
+  Then cfg-gate the macOS-only integration tests, or port the module surface
+  they need.
+- Done: `cargo test --locked -p pm-panel-timeline -p pm-panel-viewerchrome -p pm-engine-service`
   builds and passes.
 
 ### A3. Acceptance suite coverage
 
 - Goal: run more of the pinned acceptance inventory on Linux.
-- Current: the baseline was 1,678 passed, 23 failed and 2,643 blocked; 2,543
-  of the blocked cases required the macOS desktop controller. The Linux desktop
-  driver (`crates/acceptance/src/desktop.rs`, `crates/app/src/linux/acceptance.rs`)
-  now runs supported keyboard-dispatch cases and the group-split end-to-end
-  case against the real controller.
+- Current: 1,737 passed, 23 failed and 2,584 blocked, up from 1,678 / 23 /
+  2,643. 2,484 of the blocked cases are still marked macOS-dependent. The
+  Linux desktop driver (`crates/acceptance/src/desktop.rs`,
+  `crates/app/src/linux/acceptance.rs`) runs 58 normal and held-key cases and
+  the group-split end-to-end case against the real controller. It checks GPUI
+  command receipts and the resulting kernel state. The run command is in
+  [native/linux.md](native/linux.md).
 - Approach: extend the desktop driver context by context (timeline, viewer,
   text, pen, shape, panels) and add the workflow fixtures each needs. Triage
   the 23 failures separately: they come from MCP catalog drift, the Shift+G and
@@ -105,14 +112,17 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A4. Viewer overlays and on-canvas tools
 
 - Goal: Linux matches macOS for everything drawn over the viewer.
-- Current: the transform gizmo works. Coverage of the other overlays is
-  unverified.
-- Approach: check and port the remaining overlays to WGSL presentation in
-  `engine-service/src/linux_viewer/`. Start from `app/src/gizmo*.rs`,
-  `effect_handles.rs`, `pen_tool.rs`, `shape_tool.rs`, `text_edit.rs`
-  and `snap.rs`. The overlays are effect handles, mask and path editing, the
-  pen and shape tools, snapping guides, safe areas, rulers, and the text
-  caret and selection.
+- Current: the transform marks, bounds and anchor draw in a WGSL pass
+  (`engine-service/src/linux_viewer/overlay.wgsl`). Path detail and effect
+  handles use the shared GPUI canvas. Layer move and mask vertex editing are
+  verified.
+- Missing: some viewer channel and quality controls, 3D picking and
+  presentation, native canvas text editing, and gradient popovers.
+- Not yet verified: the pen and shape tools, snapping guides, safe areas,
+  rulers, and the text caret and selection.
+- Approach: start from `app/src/gizmo*.rs`, `effect_handles.rs`,
+  `pen_tool.rs`, `shape_tool.rs`, `text_edit.rs`, `snap.rs` and
+  `app/src/linux/viewer.rs`.
 - Done: screenshots of each tool on Wayland and X11, and a test for each
   overlay's hit-testing.
 
@@ -120,20 +130,21 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 
 - Goal: text and drag input work reliably.
 - Items:
-  - Rapid typing can drop characters (seen with `wtype`). Trace key events
-    through `linux/panel_input.rs` and GPUI's text input path.
-  - Check IME composition (for example fcitx5 or ibus) in text layers and panel
-    fields.
+  - Done: typing at 8 ms per key in a panel field kept every character.
+    Wayland input-method preedit and commit work in panel fields. Dragging a
+    Project item onto the timeline works.
+  - Check IME with real fcitx5 and ibus, on X11, and in canvas text layers.
   - Check drag-and-drop from the file manager onto Project, the timeline and
     the viewer, including multi-file and SVG drops (`svg_drop.rs`).
   - Check clipboard copy and paste of layers and keyframes between windows.
+  - The Linux timeline uses the shared native outline fallback. Compare it with
+    the macOS timeline rendering.
 - Done: a written manual test matrix with results, and fixes for any failures.
 
 ### A6. Panel layout issues
 
-- The Properties panel clipped its lower rows in the default workspace. Check
-  that scrolling fixes it at small window sizes.
-- Fix the warning about the unregistered settings key `ext.builtin.fxbrowser`.
+- The Properties panel now scrolls to its lower rows, and number scrubbing
+  with undo works. Check it at small window sizes.
 - Check docking, undocking, resizing and saving and restoring the workspace
   layout across restarts.
 
@@ -148,9 +159,13 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A8. Multi-window and project routing
 
 - Goal: several projects and auxiliary windows behave like macOS.
-- Items: open a second project in a new window, route menu commands to the
-  focused window, prompt about unsaved changes on close and quit, and keep a
-  recent-projects list.
+- Current: Linux still runs its own project and app services
+  (`app/src/linux/{project,engine}.rs`) under the shared shell. That is less
+  than the macOS session controller covers.
+- Items: onboarding and account services, more of the macOS session command
+  surface, opening a second project in a new window, project tabs and
+  restoring them, routing menu commands to the focused window, prompting about
+  unsaved changes on close and quit, and a recent-projects list.
 
 ## Phase B: Platform services
 
