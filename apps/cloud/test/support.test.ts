@@ -1,0 +1,356 @@
+import { expect, test } from 'bun:test';
+import { and, eq } from 'drizzle-orm';
+import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
+import { withData } from './db';
+import { seedSession } from './helpers';
+import { type Stack, buyPack, stack, subscribe } from './billing-helpers';
+import { user, verification } from '../src/db/auth-schema';
+import { aeroBlocks, moderationLog } from '../src/db/schema';
+
+/* Support (Median): Mallo's tools route, and signing people in to the help site (the app's ticket, or the browser). */
+
+const hex = (bytes: number) => Array.from(crypto.getRandomValues(new Uint8Array(bytes)), b => b.toString(16).padStart(2, '0')).join('');
+/** A well-formed Median key, made up for the test. */
+const testKey = () => ['median', 'key', hex(16), hex(32)].join('_');
+
+async function signature(key: string, body: string): Promise<string> {
+  const secret = await medianSecret(key, 'tools');
+  const hmac = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const t = Date.now();
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', hmac, new TextEncoder().encode(`${t}.${body}`)));
+  return `t=${t},v1=${Array.from(mac, b => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+type Visitor = { externalId?: string; verified?: boolean };
+/** A tool call exactly as Median sends it: a signed POST. */
+async function call(s: Stack, tool: string, input: Record<string, unknown> = {}, visitor: Visitor = {}, extra: { toolCallId?: string; approvedBy?: string } = {}) {
+  const body = JSON.stringify({ tool, input, toolCallId: extra.toolCallId ?? crypto.randomUUID(), context: { conversationId: 'conv_test', visitor, ...(extra.approvedBy && { approvedBy: extra.approvedBy }) } });
+  const r = await s.app.request('/v1/median', { method: 'POST', headers: { 'content-type': 'application/json', 'median-signature': await signature(s.env.MEDIAN_KEY!, body) }, body }, s.env);
+  expect(r.status).toBe(200);
+  expect(r.headers.get('cache-control')).toBe('private, no-store');
+  return await r.json() as { result?: any; error?: { code: string; message: string } };
+}
+const as = (s: Stack, userId = s.user.id): Visitor => ({ externalId: userId, verified: true });
+
+async function supported(data: Parameters<typeof stack>[0]) {
+  const s = await stack(data);
+  s.env.MEDIAN_KEY = testKey();
+  s.env.MEDIAN_TOOLS_URL = 'https://cloud.trypowermove.com/v1/median';
+  return s;
+}
+
+const TOOLS = {
+  accountStatus: 'low', signOutEverywhere: 'medium', billingHistory: 'low', billingPortalLink: 'medium', startCheckout: 'medium',
+  resumeSubscription: 'medium', cancelSubscription: 'high', refundInvoice: 'high', aeroUsage: 'low', grantCredits: 'high', adjustExtraUsage: 'high', resumeExtraUsage: 'high', unblockAero: 'high',
+  myExtensions: 'low', latestVersion: 'low',
+};
+
+test('the tools route: anonymous and wrong-key requests get 401 with no tool names; Median’s signed read gets the manifest', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      const attempts: RequestInit[] = [{ method: 'GET' }, { method: 'GET', headers: { authorization: `Bearer ${testKey()}` } }, { method: 'POST', body: '{"tool":"accountStatus"}' },
+        { method: 'POST', body: '{"tool":"accountStatus"}', headers: { 'median-signature': await signature(testKey(), '{"tool":"accountStatus"}') } }];
+      for (const init of attempts) {
+        const r = await s.app.request('/v1/median', init, s.env);
+        expect(r.status).toBe(401);
+        expect(r.headers.get('cache-control')).toBe('private, no-store');
+        const text = await r.text();
+        for (const name of Object.keys(TOOLS)) expect(text).not.toContain(name);
+      }
+      const r = await s.app.request('/v1/median', { headers: { 'median-signature': await signature(s.env.MEDIAN_KEY!, '') } }, s.env);
+      expect(r.status).toBe(200);
+      expect(r.headers.get('cache-control')).toBe('private, no-store');
+      const manifest = await r.json() as { tools: Array<{ name: string; risk: string; description: string }>; diagnostics: boolean };
+      expect(Object.fromEntries(manifest.tools.map(t => [t.name, t.risk]))).toEqual(TOOLS);
+      for (const t of manifest.tools) expect(t.description.length).toBeLessThanOrEqual(500);
+      expect(manifest.diagnostics).toBe(true);
+    } finally { await s.stop(); }
+  }));
+
+test('account tools refuse without a verified visitor and read only that visitor’s account', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      for (const tool of ['accountStatus', 'billingHistory', 'aeroUsage', 'myExtensions', 'billingPortalLink', 'startCheckout', 'signOutEverywhere', 'cancelSubscription', 'grantCredits', 'adjustExtraUsage', 'resumeExtraUsage', 'unblockAero']) {
+        const input = tool === 'grantCredits' ? { credits: 10, reason: 'goodwill' } : tool === 'adjustExtraUsage' ? { credits: 10, reason: 'test' } : tool === 'resumeExtraUsage' ? { payments: 'all' } : tool === 'cancelSubscription' ? { reason: 'other' } : {};
+        expect((await call(s, tool, input)).result).toEqual({ known: false });
+        // An id the page claimed but nobody signed is no one.
+        expect((await call(s, tool, input, { externalId: s.user.id, verified: false })).result).toEqual({ known: false });
+      }
+      expect((await call(s, 'refundInvoice', { invoiceId: 'in_x' })).result).toEqual({ known: false });
+      const status = (await call(s, 'accountStatus', {}, as(s))).result;
+      expect(status).toMatchObject({ known: true, email: 'jude@example.com', plan: 'Free', status: null, credits: { included: 0, used: 0, remaining: 0 }, signedInDevices: 1, aeroPausedForReview: false });
+      expect((await call(s, 'billingHistory', {}, as(s))).result).toEqual({ known: true, hasBillingAccount: false, invoices: [] });
+      expect((await call(s, 'billingPortalLink', {}, as(s))).result).toEqual({ known: true, ok: false, reason: 'no_billing_account' });
+      expect((await call(s, 'myExtensions', {}, as(s))).result).toEqual({ known: true, handle: null, extensions: [] });
+    } finally { await s.stop(); }
+  }));
+
+test('billing workflow: checkout, history, cancel at period end, resume, and a refund that revokes the period', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      const checkout = (await call(s, 'startCheckout', {}, as(s))).result;
+      expect(checkout).toMatchObject({ known: true, ok: true, plan: 'aerolite' });
+      expect(checkout.url).toStartWith(`${s.stripe.url}/checkout/`);
+      await s.stripe.pay(checkout.url.split('/').at(-1));
+      expect((await call(s, 'startCheckout', {}, as(s))).result).toEqual({ known: true, ok: false, reason: 'has_plan' });
+      expect((await call(s, 'accountStatus', {}, as(s))).result).toMatchObject({ plan: 'Aerolite', status: 'active', cancelAtPeriodEnd: false, credits: { included: 1000, remaining: 1000 } });
+
+      const history = (await call(s, 'billingHistory', {}, as(s))).result;
+      expect(history.invoices).toHaveLength(1);
+      const [invoice] = history.invoices;
+      expect(invoice).toMatchObject({ amountPaid: 9.99, currency: 'usd', status: 'paid', reversed: null });
+      expect(invoice.hostedInvoiceUrl).toContain(invoice.id);
+
+      // Someone else asking about this invoice is told nothing.
+      const other = await seedSession(data, s.env, 'other@example.com');
+      expect((await call(s, 'refundInvoice', { invoiceId: invoice.id }, as(s, other.id), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: false, reason: 'not_found' });
+      expect((await call(s, 'billingHistory', {}, as(s, other.id))).result).toEqual({ known: true, hasBillingAccount: false, invoices: [] });
+
+      const cancelId = crypto.randomUUID();
+      expect((await call(s, 'cancelSubscription', { reason: 'not_using' }, as(s), { toolCallId: cancelId, approvedBy: 'Jude' })).result).toMatchObject({ ok: true, status: 'updated', cancelAtPeriodEnd: true });
+      expect((await call(s, 'cancelSubscription', { reason: 'not_using' }, as(s), { toolCallId: cancelId, approvedBy: 'Jude' })).result).toMatchObject({ ok: true, status: 'unchanged' });
+      expect((await call(s, 'accountStatus', {}, as(s))).result).toMatchObject({ plan: 'Aerolite', status: 'active', cancelAtPeriodEnd: true });
+      expect((await call(s, 'resumeSubscription', {}, as(s))).result).toMatchObject({ ok: true, status: 'updated', cancelAtPeriodEnd: false });
+      expect((await call(s, 'accountStatus', {}, as(s))).result).toMatchObject({ cancelAtPeriodEnd: false });
+      expect((await call(s, 'resumeSubscription', {}, as(s))).result).toMatchObject({ ok: true, status: 'unchanged' });
+
+      const portal = (await call(s, 'billingPortalLink', {}, as(s))).result;
+      expect(portal.url).toStartWith(`${s.stripe.url}/portal/`);
+
+      expect((await call(s, 'refundInvoice', { invoiceId: invoice.id }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, amount: 9.99, refundStatus: 'succeeded' });
+      expect((await call(s, 'accountStatus', {}, as(s))).result).toMatchObject({ credits: { remaining: 0 } });
+      expect((await call(s, 'refundInvoice', { invoiceId: invoice.id }, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: false, reason: 'already_reversed', how: 'charge.refunded' });
+      expect((await call(s, 'billingHistory', {}, as(s))).result.invoices[0].reversed).toBe('charge.refunded');
+
+      const log = await data.db.select({ action: moderationLog.action, actor: moderationLog.actor }).from(moderationLog).where(eq(moderationLog.userId, s.user.id));
+      expect(log).toEqual([{ action: 'support_cancel_subscription', actor: 'median:Jude' }, { action: 'support_refund_invoice', actor: 'median:Jude' }]);
+    } finally { await s.stop(); }
+  }));
+
+test('credits: goodwill is extra usage, once per call, bounded, in credits or dollars; the review pause lifts once', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      // Extra usage needs no plan to be granted: it waits on the account until there is one.
+      expect((await call(s, 'grantCredits', { credits: 50, reason: 'failed_run' }, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', credits: 50, extraUsage: { remaining: 50 } });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toEqual({ remaining: 50, usable: false, paused: false, pausedFor: [], adjustments: [] });
+      await subscribe(s);
+      const id = crypto.randomUUID();
+      const granted = (await call(s, 'grantCredits', { credits: 20_000, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result;
+      expect(granted).toEqual({ known: true, ok: true, status: 'updated', credits: 20_000, extraUsage: { remaining: 20_050 } });
+      expect((await call(s, 'grantCredits', { credits: 20_000, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toMatchObject({ status: 'unchanged', extraUsage: { remaining: 20_050 } });
+      // Dollars at the extra usage price, whatever the internal credit cost: $2.50 is 250 credits.
+      const fromDollars = 250;
+      expect((await call(s, 'grantCredits', { dollars: 2.5, reason: 'goodwill' }, as(s))).result).toMatchObject({ status: 'updated', credits: fromDollars, extraUsage: { remaining: 20_050 + fromDollars } });
+      for (const input of [{ credits: 20_001 }, { credits: 0 }, { credits: 1.5 }, { dollars: 1_000 }, { dollars: 0.001 }, { credits: 5, dollars: 1 }, {}]) {
+        expect((await call(s, 'grantCredits', { ...input, reason: 'goodwill' }, as(s))).error?.code).toBe('execution_failed');
+      }
+      expect((await call(s, 'grantCredits', { credits: 5, reason: 'goodwill' }, as(s), { toolCallId: '' })).error?.code).toBe('execution_failed');
+      // The plan's credits are untouched: goodwill is its own pool.
+      const status = (await call(s, 'accountStatus', {}, as(s))).result;
+      expect(status.credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
+      expect(status.extraUsage).toEqual({ remaining: 20_050 + fromDollars, usable: true, paused: false, pausedFor: [], adjustments: [] });
+      const usage = (await call(s, 'aeroUsage', {}, as(s))).result;
+      expect(usage).toMatchObject({ known: true, plan: 'Aerolite', credits: { included: 1000 }, extraUsage: { remaining: 20_050 + fromDollars, usable: true, paused: false }, days: [], requests: [] });
+
+      await data.db.insert(aeroBlocks).values({ userId: s.user.id, reason: 'spend over hold' });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.aeroPausedForReview).toBe(true);
+      expect((await call(s, 'unblockAero', {}, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated' });
+      expect((await call(s, 'unblockAero', {}, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'unchanged' });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.aeroPausedForReview).toBe(false);
+    } finally { await s.stop(); }
+  }));
+
+test('a refunded extra usage payment: accountStatus shows the pause and the payment; adjustExtraUsage settles it by hand, once per call, never below zero; resumeExtraUsage lifts it', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      await subscribe(s);
+      const pack = await buyPack(s);
+      await s.stripe.refundPayment(pack.sessionId);
+      const paused = (await call(s, 'accountStatus', {}, as(s))).result.extraUsage;
+      expect(paused).toMatchObject({ remaining: 1000, usable: false, paused: true, pausedFor: [{ payment: pack.paymentIntent, reason: 'charge.refunded' }] });
+      // The teammate takes back the refunded, unspent pack.
+      const id = crypto.randomUUID();
+      const settle = { credits: -1000, reason: 'refund of an unspent $5 pack', cause: pack.paymentIntent };
+      expect((await call(s, 'adjustExtraUsage', settle, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', extraUsage: { remaining: 0 } });
+      expect((await call(s, 'adjustExtraUsage', settle, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'unchanged', extraUsage: { remaining: 0 } });
+      // Never below zero; whole, bounded, explained.
+      expect((await call(s, 'adjustExtraUsage', { credits: -1, reason: 'more' }, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: false, reason: 'not_enough_extra_usage', extraUsage: { remaining: 0 } });
+      for (const input of [{ credits: 0, reason: 'x' }, { credits: 1.5, reason: 'x' }, { credits: 20_001, reason: 'x' }, { credits: 5, reason: ' ' }]) {
+        expect((await call(s, 'adjustExtraUsage', input, as(s))).error?.code).toBe('execution_failed');
+      }
+      expect((await call(s, 'adjustExtraUsage', { credits: 250, reason: 'goodwill after the refund' }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ status: 'updated', extraUsage: { remaining: 250 } });
+      expect((await call(s, 'resumeExtraUsage', { payments: ' ' }, as(s))).error?.code).toBe('execution_failed');
+      // Resume every pause open now (one call, its id kept).
+      const resume = crypto.randomUUID();
+      expect((await call(s, 'resumeExtraUsage', { payments: 'all' }, as(s), { toolCallId: resume, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', resumed: [pack.paymentIntent] });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toMatchObject({ remaining: 250, usable: true, paused: false, pausedFor: [], adjustments: [{ payment: pack.paymentIntent, credits: -1000 }, { payment: null, credits: 250 }] });
+      // A later refund pauses again; the earlier resume, sent again, never clears it.
+      const second = await buyPack(s);
+      await s.stripe.refundPayment(second.sessionId);
+      expect((await call(s, 'resumeExtraUsage', { payments: 'all' }, as(s), { toolCallId: resume, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'unchanged', resumed: [] });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toMatchObject({ paused: true, pausedFor: [{ payment: second.paymentIntent, reason: 'charge.refunded' }] });
+      // Naming another payment resumes nothing; naming this one resumes it.
+      expect((await call(s, 'resumeExtraUsage', { payments: pack.paymentIntent }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ status: 'unchanged', resumed: [] });
+      expect((await call(s, 'resumeExtraUsage', { payments: `${second.paymentIntent}` }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ status: 'updated', resumed: [second.paymentIntent] });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toMatchObject({ paused: false, pausedFor: [] });
+      const log = await data.db.select({ action: moderationLog.action }).from(moderationLog).where(eq(moderationLog.userId, s.user.id));
+      expect(log.map(l => l.action)).toEqual(['support_adjust_extra_usage', 'support_adjust_extra_usage', 'support_resume_extra_usage', 'support_resume_extra_usage']);
+    } finally { await s.stop(); }
+  }));
+
+test('signOutEverywhere ends every session of that account and no other', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      const other = await seedSession(data, s.env, 'other@example.com');
+      expect((await call(s, 'signOutEverywhere', {}, as(s))).result).toEqual({ known: true, ok: true, status: 'updated', signedOut: 1, remaining: 0 });
+      expect((await s.request('/v1/me', { method: 'GET' })).status).toBe(401);
+      expect((await s.request('/v1/me', { method: 'GET' }, other.headers)).status).toBe(200);
+      expect((await call(s, 'signOutEverywhere', {}, as(s))).result).toMatchObject({ status: 'unchanged', signedOut: 0 });
+    } finally { await s.stop(); }
+  }));
+
+test('latestVersion reads the newest published Mac release, and says so when GitHub is unreachable', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    const real = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!String(input).startsWith('https://api.github.com/')) return real(input, init);
+        return Response.json([
+          { draft: true, prerelease: false, tag_name: 'v9.9.9', published_at: '2026-11-29T00:00:00Z', html_url: 'https://github.com/x/draft', assets: [{ name: 'Powermove-9.9.9-arm64.dmg', browser_download_url: 'https://example.com/draft.dmg' }] },
+          { draft: false, prerelease: false, tag_name: 'v2.0.5', published_at: '2026-11-29T01:09:46Z', html_url: 'https://github.com/iterative-computer/powermove/releases/tag/v2.0.5', assets: [{ name: 'Powermove-2.0.5-arm64.dmg', browser_download_url: 'https://example.com/2.0.5.dmg' }] },
+        ]);
+      }) as typeof fetch;
+      expect((await call(s, 'latestVersion')).result).toEqual({ available: true, version: '2.0.5', publishedAt: '2026-11-29T01:09:46Z', download: 'https://example.com/2.0.5.dmg', releaseNotes: 'https://github.com/iterative-computer/powermove/releases/tag/v2.0.5' });
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('https://api.github.com/') ? new Response('rate limited', { status: 403 }) : real(input, init)) as typeof fetch;
+      expect((await call(s, 'latestVersion')).result).toEqual({ available: false, releases: 'https://github.com/iterative-computer/powermove/releases' });
+    } finally { globalThis.fetch = real; await s.stop(); }
+  }));
+
+/** The Median site token a sign-in redirect carries, checked against the key it must be signed with. */
+async function siteToken(s: Stack, location: string | null, request: string) {
+  const url = new URL(location!);
+  expect(`${url.origin}${url.pathname}`).toBe('https://api.median.sh/sites/sign-in');
+  const token = url.searchParams.get('token')!;
+  const [header, claims, mac] = token.split('.');
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(await medianSiteSigningKey(s.env.MEDIAN_KEY!)), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  expect(await crypto.subtle.verify('HMAC', key, Buffer.from(mac!, 'base64url'), new TextEncoder().encode(`${header}.${claims}`))).toBe(true);
+  expect(JSON.parse(Buffer.from(header!, 'base64url').toString())).toMatchObject({ alg: 'HS256', kid: publicKeyFromMedianKey(s.env.MEDIAN_KEY!) });
+  const body = JSON.parse(Buffer.from(claims!, 'base64url').toString());
+  expect(body).toMatchObject({ aud: 'median-site', req: request });
+  expect(body.exp - body.iat).toBeLessThanOrEqual(600);
+  return body as { sub: string; email: string; name?: string };
+}
+const cookieFrom = (r: Response, name: string) => r.headers.getSetCookie().find(c => c.startsWith(`${name}=`))?.split(';')[0] ?? null;
+const own = { origin: 'https://cloud.trypowermove.com', 'content-type': 'application/json' };
+
+test('the app’s ticket signs this browser in to the help site once: same origin only, single use, short-lived', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      expect((await s.request('/v1/support/ticket', { method: 'POST', body: '{}' }, {})).status).toBe(401);
+      const mint = async () => {
+        const r = await s.request('/v1/support/ticket', { method: 'POST', body: '{}' });
+        expect(r.status).toBe(200);
+        expect(r.headers.get('cache-control')).toBe('no-store');
+        return await r.json() as { ticket: string; expiresIn: number };
+      };
+      const open = (ticket: string, headers: Record<string, string> = own) =>
+        s.app.request('/v1/support/open', { method: 'POST', headers, body: JSON.stringify({ ticket }) }, s.env);
+      const site = (request: string, cookie?: string | null) =>
+        s.app.request(`/v1/support/site?median_request=${request}`, { headers: cookie ? { cookie } : {} }, s.env);
+
+      // The page the app opens carries no ticket in the URL a server sees, and goes on to the help site.
+      const landing = await s.app.request('/v1/support/open', {}, s.env);
+      expect(landing.status).toBe(200);
+      expect(landing.headers.get('content-security-policy')).toContain("connect-src 'self'");
+      expect(await landing.text()).toContain('"https://support.trypowermove.com/support"');
+
+      const { ticket, expiresIn } = await mint();
+      expect(expiresIn).toBe(120);
+      // Stored hashed: the ticket itself is nowhere in the database.
+      expect((await data.db.select().from(verification)).some(row => row.id.includes(ticket) || row.value.includes(ticket))).toBe(false);
+
+      // Another site can't sign a browser in with a ticket (login CSRF), and doesn't use it up.
+      expect((await open(ticket, { origin: 'https://evil.example', 'content-type': 'application/json' })).status).toBe(403);
+      expect((await open(ticket, { 'content-type': 'application/json' })).status).toBe(403);
+
+      const r = await open(ticket);
+      expect(r.status).toBe(200);
+      expect(await r.json() as unknown).toEqual({ signedIn: true });
+      const raw = r.headers.getSetCookie().find(c => c.startsWith('__Host-pm-support='))!;
+      for (const part of ['HttpOnly', 'Secure', 'SameSite=Lax', 'Path=/', 'Max-Age=1800']) expect(raw).toContain(part);
+      const visit = cookieFrom(r, '__Host-pm-support');
+      // Used once: the same ticket again signs nobody in.
+      expect(await (await open(ticket)).json() as unknown).toEqual({ signedIn: false });
+      expect(await (await open('not-a-ticket')).json() as unknown).toEqual({ signedIn: false });
+
+      // The site's sign-in route signs that account in, and the cookie is spent.
+      const signed = await site('req_one', visit);
+      expect(signed.status).toBe(302);
+      expect(signed.headers.get('cache-control')).toContain('no-store');
+      expect(signed.headers.getSetCookie().some(c => c.startsWith('__Host-pm-support=;') && c.includes('Max-Age=0'))).toBe(true);
+      expect(await siteToken(s, signed.headers.get('location'), 'req_one')).toMatchObject({ sub: s.user.id, email: 'jude@example.com', name: 'Jude' });
+
+      // Spent, unknown, or nobody: the browser sign-in page, coming back to this same request.
+      for (const cookie of [visit, '__Host-pm-support=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', null]) {
+        const nobody = await site('req_two', cookie);
+        expect(nobody.status).toBe(302);
+        const to = new URL(nobody.headers.get('location')!);
+        expect(to.pathname).toBe('/v1/support/sign-in');
+        expect(to.searchParams.get('return')).toEndWith('/v1/support/site?median_request=req_two');
+      }
+      // A bearer session is not a browser: it never signs the site in.
+      expect(new URL((await s.app.request('/v1/support/site?median_request=req_three', { headers: s.user.headers }, s.env)).headers.get('location')!).pathname).toBe('/v1/support/sign-in');
+      expect((await s.app.request('/v1/support/site', {}, s.env)).status).toBe(404);
+      expect((await site('bad%20request')).status).toBe(404);
+
+      const late = await mint();
+      await data.db.update(verification).set({ expiresAt: new Date(Date.now() - 1000) }).where(and(eq(verification.value, s.user.id)));
+      expect(await (await open(late.ticket)).json() as unknown).toEqual({ signedIn: false });
+    } finally { await s.stop(); }
+  }));
+
+test('browser sign-in for the help site: the page only returns to our own route, and an email code signs the browser in', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      const back = 'https://cloud.trypowermove.com/v1/support/site?median_request=req_email';
+      for (const bad of ['https://evil.example/v1/support/site?median_request=x', 'https://cloud.trypowermove.com/v1/me?median_request=x',
+        'https://cloud.trypowermove.com/v1/support/site?median_request=x&next=https://evil.example', 'javascript:alert(1)', '']) {
+        const r = await s.app.request(`/v1/support/sign-in?return=${encodeURIComponent(bad)}`, {}, s.env);
+        expect(r.status).toBe(400);
+        expect(await r.text()).not.toContain('evil.example');
+        const google = await s.app.request(`/v1/support/google?return=${encodeURIComponent(bad)}`, {}, s.env);
+        expect(google.headers.get('location')).toBe('https://support.trypowermove.com/support');
+      }
+      const page = await s.app.request(`/v1/support/sign-in?return=${encodeURIComponent(back)}`, {}, s.env);
+      expect(page.status).toBe(200);
+      expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+      const html = await page.text();
+      expect(html).toContain(`/v1/support/google?return=${encodeURIComponent(back)}`);
+      expect(html).toContain('Email me a code');
+
+      const email = 'mara@example.com';
+      expect((await s.app.request('/v1/auth/email/send', { method: 'POST', headers: own, body: JSON.stringify({ email }) }, s.env)).status).toBe(200);
+      const otp = (s.env.EMAIL as unknown as { outbox: Array<{ text: string }> }).outbox.at(-1)!.text.match(/\b\d{6}\b/)![0];
+      const verify = (headers: Record<string, string>, code = otp) => s.app.request('/v1/support/email', { method: 'POST', headers, body: JSON.stringify({ email, otp: code }) }, s.env);
+      expect((await verify({ origin: 'https://evil.example', 'content-type': 'application/json' })).status).toBe(403);
+      expect((await verify(own, otp === '000000' ? '111111' : '000000')).status).toBe(400);
+      const ok = await verify(own);
+      expect(ok.status).toBe(200);
+      const session = ok.headers.getSetCookie().find(c => c.includes('session_token='))!;
+      expect(session).toContain('HttpOnly');
+      const signed = await s.app.request('/v1/support/site?median_request=req_email', { headers: { cookie: session.split(';')[0]! } }, s.env);
+      expect(signed.status).toBe(302);
+      const claims = await siteToken(s, signed.headers.get('location'), 'req_email');
+      const [mara] = await data.db.select().from(user).where(eq(user.email, email));
+      expect(claims).toMatchObject({ sub: mara!.id, email });
+    } finally { await s.stop(); }
+  }));

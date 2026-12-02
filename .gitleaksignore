@@ -1,0 +1,97 @@
+# Reviewed historical false positives only. Each fingerprint is bound to one
+# exact commit, file, rule and line; future changes are still scanned.
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+e692be728447ec0f9150461ba574fa5d7d5a017a:apps/desktop/src/main/cloud/publish.test.ts:aws-access-token:199
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+cb3f99a622e8f083532d978a16a5f34a129728bc:apps/desktop/src/main/cloud/publish.test.ts:aws-access-token:199
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+e997ea5b0681019db513fc8650b2dcc5e40b6b04:apps/cloud/test/publish.test.ts:generic-api-key:347
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+58a452a62c69bf054b5797b1e6eb12bfd43fb222:apps/cloud/test/publish.test.ts:generic-api-key:347
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+7e32090d1f36069766d4074071f0ed78132caec8:apps/desktop/src/main/env/ipc.test.ts:generic-api-key:123
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+dc2f48e824da33710240501ba151524bc5198934:apps/desktop/src/main/env/ipc.test.ts:generic-api-key:123
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+5d8ba6ac7f011cd2bb2b1d32fefe7792b7b21828:packages/registry/test/scan.test.ts:slack-bot-token:9
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+5d8ba6ac7f011cd2bb2b1d32fefe7792b7b21828:packages/registry/test/scan.test.ts:jwt:12
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+5d8ba6ac7f011cd2bb2b1d32fefe7792b7b21828:packages/registry/test/scan.test.ts:aws-access-token:6
+
+# Synthetic test fixture for secret scanning or environment-variable handling.
+5d8ba6ac7f011cd2bb2b1d32fefe7792b7b21828:packages/registry/test/scan.test.ts:gitlab-pat:8
+
+# Animation/keyboard property, not a credential.
+9cb93254c426d75079e34b99ba926d96b46f4352:apps/desktop/src/extensions/timeline/timeline.ts:generic-api-key:2268
+
+# Animation/keyboard property, not a credential.
+0d2fa4867cdd9e9d91aa361519fc5d8dbcb9b2fe:src/extensions/timeline/timeline.ts:generic-api-key:2104
+
+# Animation/keyboard property, not a credential.
+c848300241fef98b3c369c73471d65610710f184:src/extensions/keymap-default/keymap.test.ts:generic-api-key:87
+
+# Synthetic values in upstream fx's own tests (vendored libfx core, fx 8fbe9b8,
+# apps/native/vendor/fx): sequential hex, 0011..eeff keys, a hand-built fake JWT,
+# a short gho_ sample. Reviewed 2026-11-24.
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2162
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2208
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:4578
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6167
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6304
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6400
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/auth/credentials.zig:generic-api-key:1814
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/mcp_host/owner_wire.zig:generic-api-key:812
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/mcp_host/owner_core.zig:generic-api-key:678
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/mcp_host/owner.zig:generic-api-key:1428
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1236
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1516
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/gateway/host_stream_provider.zig:generic-api-key:862
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/shared/text_utils.zig:generic-api-key:2492
+375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/workspace/capture_store.zig:generic-api-key:5432
+
+# vendor/fx (Apache-2.0, vendored 2026-11-24 in 36a9c4baf): synthetic keys inside fx test blocks that exercise its own
+# secret masking (sk-live…, gho_42…, gw-key…, 001122… hex keys, an acct_fixture JWT). Reviewed 2026-11-28; not credentials.
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2162
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2208
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:4578
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6167
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6304
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6400
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/auth/credentials.zig:generic-api-key:1814
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/mcp_host/owner.zig:generic-api-key:1428
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/mcp_host/owner_core.zig:generic-api-key:678
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/mcp_host/owner_wire.zig:generic-api-key:812
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/shared/text_utils.zig:generic-api-key:2492
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1236
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1516
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/workspace/capture_store.zig:generic-api-key:5432
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/gateway/host_stream_provider.zig:generic-api-key:862
+
+# Same reviewed synthetic fixtures as the upstream entries above, re-introduced
+# by the merge that imports upstream history (pre-commit fingerprints).
+apps/cloud/test/publish.test.ts:generic-api-key:410
+apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2162
+apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2208
+apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:4578
+apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6167
+apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6304
+apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6400
+apps/native/vendor/fx/src/core/mcp_host/owner_wire.zig:generic-api-key:812
+apps/native/vendor/fx/src/core/mcp_host/owner_core.zig:generic-api-key:678
+apps/native/vendor/fx/src/core/mcp_host/owner.zig:generic-api-key:1428
+apps/native/vendor/fx/src/core/auth/credentials.zig:generic-api-key:1814
+apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1236
+apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1516
+apps/native/vendor/fx/src/gateway/host_stream_provider.zig:generic-api-key:862
+apps/native/vendor/fx/src/core/workspace/capture_store.zig:generic-api-key:5432
+apps/native/vendor/fx/src/core/shared/text_utils.zig:generic-api-key:2492
