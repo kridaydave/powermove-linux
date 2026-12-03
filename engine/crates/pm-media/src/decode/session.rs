@@ -217,6 +217,11 @@ impl Session {
         self.decoder.info()
     }
 
+    /// Whether the decoder has already been closed and must not be reused.
+    pub(super) fn decoder_closed(&self) -> bool {
+        self.decoder.closed()
+    }
+
     /// See [`Decoder::invalidate_hardware`].
     #[doc(hidden)]
     pub fn invalidate_hardware(&mut self) -> bool {

@@ -626,6 +626,13 @@ impl FfDecoder {
         self.dr1 = false;
     }
 
+    /// Whether the decoder's codec context has been closed early after a
+    /// hardware failure.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn closed(&self) -> bool {
+        self.ctx.is_null()
+    }
+
     /// The decoder writes its output into pool frames itself.
     pub fn direct(&self) -> bool {
         self.dr1
@@ -804,7 +811,7 @@ impl FfDecoder {
                         "hardware decoder did not select its hardware pixel format",
                     ));
                 }
-                transfer_hardware_frame(owner)?
+                validate_hardware_download(transfer_hardware_frame(owner)?)?
             } else {
                 owner
             }
@@ -936,6 +943,27 @@ fn is_hardware_frame(fmt: ff::AVPixelFormat) -> bool {
     unsafe {
         let d = ff::av_pix_fmt_desc_get(fmt);
         !d.is_null() && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_HWACCEL != 0
+    }
+}
+
+/// Hardware decode is eligible only for opaque 8-bit 4:2:0 streams. An
+/// in-band sequence-parameter change (for example to 10-bit p010) must not
+/// be silently resampled: the hardware session fails and the decode service
+/// opens the stream's software backend instead.
+#[cfg(target_os = "linux")]
+fn validate_hardware_download(frame: FfFrame) -> Result<FfFrame> {
+    unsafe {
+        let fmt = (*frame.0).format;
+        if matches!(
+            fmt,
+            ff::AV_PIX_FMT_YUV420P | ff::AV_PIX_FMT_YUVJ420P | ff::AV_PIX_FMT_NV12
+        ) {
+            return Ok(frame);
+        }
+        let label = cstr(ff::av_get_pix_fmt_name(fmt)).unwrap_or_else(|| fmt.to_string());
+        Err(MediaError::decode(format!(
+            "hardware decoder downloaded unsupported pixel format {label}"
+        )))
     }
 }
 
@@ -1236,5 +1264,31 @@ unsafe fn convert_to_planar(
             })),
             color: None,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn bare_frame(fmt: ff::AVPixelFormat) -> FfFrame {
+        unsafe {
+            let frame = ff::av_frame_alloc();
+            assert!(!frame.is_null());
+            (*frame).format = fmt;
+            FfFrame(frame)
+        }
+    }
+
+    #[test]
+    fn hardware_download_accepts_only_8_bit_420() {
+        for fmt in [
+            ff::AV_PIX_FMT_YUV420P,
+            ff::AV_PIX_FMT_YUVJ420P,
+            ff::AV_PIX_FMT_NV12,
+        ] {
+            assert!(validate_hardware_download(bare_frame(fmt)).is_ok());
+        }
+        assert!(validate_hardware_download(bare_frame(ff::AV_PIX_FMT_P010LE)).is_err());
     }
 }

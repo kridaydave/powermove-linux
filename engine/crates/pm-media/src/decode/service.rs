@@ -520,7 +520,14 @@ impl SessionGuard<'_> {
                 continue;
             };
             fresh.replacement = true;
+            let hardware = super::uses_hardware_decode(fresh.decoder_info().backend);
             last = fresh.sample_with(sample, stop);
+            if last.is_err() && hardware {
+                // A failed hardware replacement releases its device before the
+                // software attempt opens; leaving it open can keep the only
+                // hardware encode/decode session or device handle occupied.
+                fresh.release_hardware();
+            }
             // The failed session closes here; the new one takes its place.
             self.session = Some(fresh);
             self.service.open_sessions.fetch_sub(1, Ordering::Relaxed);
@@ -618,6 +625,12 @@ impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
         if let Some(mut s) = self.session.take() {
             let svc = self.service;
+            if s.decoder_closed() {
+                drop(s);
+                svc.open_sessions.fetch_sub(1, Ordering::Relaxed);
+                super::diag::bump(&super::diag::SESSIONS_RELEASED, 1);
+                return;
+            }
             // Over the combined media allowance, return the window first,
             // then close if needed. A zero decoder share always closes it.
             // A session kept for a paused clip stays open under a zero

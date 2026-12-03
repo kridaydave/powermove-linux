@@ -232,6 +232,15 @@ impl Decoder {
         }
     }
 
+    /// Whether this decoder has already been closed and must not be reused.
+    pub fn closed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Decoder::Ff(d) = self {
+            return d.closed();
+        }
+        false
+    }
+
     /// Gives back a VideoToolbox decoder's hardware session permit (one
     /// that failed: its replacement may need it).
     pub fn release_hardware(&mut self) {
@@ -388,7 +397,10 @@ pub(crate) fn open_lazily<'i>(
     prefer: Option<Backend>,
 ) -> Result<(Decoder, Vec<String>)> {
     let mut order = backends(spec.info, spec.index);
+    #[cfg(target_os = "linux")]
     let mut prefer = prefer;
+    #[cfg(not(target_os = "linux"))]
+    let prefer = prefer;
     #[cfg(target_os = "linux")]
     if spec.info.codec == "hevc" && crate::vt::hevc_extradata_max_layers(spec.extradata) > 1 {
         order.retain(|b| *b != Backend::FfmpegHw);
