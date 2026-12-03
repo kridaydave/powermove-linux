@@ -125,6 +125,20 @@ POWERMOVE_LINUX_SIMPLE_EDITOR=1 "$CARGO_TARGET_DIR/debug/powermove-native"
 
 The `--workspace-preview` flag remains an alias for the dock workspace.
 
+## Project save safety
+
+Project saves use Linux `renameat2` where the volume supports it:
+`RENAME_EXCHANGE` replaces the project atomically and `RENAME_NOREPLACE`
+takes a new name without replacing a file that arrives first. Support is
+proven with one-byte files beside the project during every save, not inferred
+from the filesystem type; current ext4, btrfs, XFS, tmpfs and f2fs volumes
+generally support both operations. Where the probe fails, the save uses the
+existing hard-link or exclusive-copy route instead. Files and their parent
+directories are synced with `fsync` (Linux has no separate `F_FULLFSYNC`;
+`fsync` is the durable sync request). Linux `user.*` extended attributes mark
+incomplete copies and retained versions where the filesystem supports them;
+without them recovery conservatively leaves unidentified files in place.
+
 ## Linux packages
 
 `apps/native/packaging/linux/package.py` builds the release editor and shader

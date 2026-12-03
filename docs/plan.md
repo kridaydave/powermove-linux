@@ -177,6 +177,16 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 - Items: onboarding and account services, more of the macOS session command
   surface, project tabs and window geometry restoration.
 
+### A9. Project save safety
+
+- The kernel save path uses Linux `renameat2` atomic exchange and
+  no-replacement rename where a per-save probe proves the volume supports
+  them, with the existing link/copy fallback otherwise. File identity follows
+  open descriptors through `/proc/self/fd`, retained-version and copy markers
+  use Linux `user.*` xattrs, and folder sync errors use Linux errno values.
+- The save/crash recovery matrix in `pm-kernel`'s `slice2` integration tests
+  passes on Linux on tmpfs and ext4.
+
 ## Phase B: Platform services
 
 ### B1. Config, cache and credentials
