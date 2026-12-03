@@ -212,6 +212,25 @@ fn config_relative(home: &Path, relative: &str) -> PathBuf {
     home.join(relative)
 }
 
+#[cfg(target_os = "linux")]
+fn registration_executable(executable: PathBuf) -> PathBuf {
+    let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) else {
+        return executable;
+    };
+    if !appimage.is_file() {
+        return executable;
+    }
+    if appimage.is_absolute() {
+        appimage
+    } else {
+        appimage.canonicalize().unwrap_or(executable)
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn registration_executable(executable: PathBuf) -> PathBuf {
+    executable
+}
+
 impl Registration {
     pub fn new(
         home: PathBuf,
@@ -228,7 +247,7 @@ impl Registration {
         Ok(Self {
             home: home.canonicalize()?,
             profile: profile.canonicalize()?,
-            executable,
+            executable: registration_executable(executable),
             applications,
             claude_cli: None,
         })
@@ -819,4 +838,71 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_path_replaces_the_mounted_executable_for_registration_and_ownership() {
+        use serde_json::json;
+        use std::ffi::OsString;
+        struct Restore(Option<OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("APPIMAGE", value),
+                        None => std::env::remove_var("APPIMAGE"),
+                    }
+                }
+            }
+        }
+        let restore = Restore(std::env::var_os("APPIMAGE"));
+        let root = std::env::temp_dir().join(pm_kernel::new_id("registration-appimage"));
+        for d in ["home", "profile", "applications"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let image = root.join("Powermove.AppImage");
+        std::fs::write(&image, b"synthetic appimage").unwrap();
+        unsafe { std::env::set_var("APPIMAGE", &image) };
+        let service = super::Registration::new(
+            root.join("home"),
+            root.join("profile"),
+            root.join("mount/powermove-native"),
+            root.join("applications"),
+        )
+        .unwrap();
+        assert_eq!(service.inspect()["command"], json!(image));
+        service
+            .apply(service.prepare("cursor", super::Action::Connect).unwrap(), None)
+            .unwrap();
+        let written: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("home/.cursor/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["mcpServers"]["powermove"]["command"], json!(image));
+        let status = service.inspect()["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|client| client["id"] == "cursor")
+            .unwrap()
+            .clone();
+        assert_eq!(status["state"], "connected");
+        assert_eq!(status["custom"], false);
+        unsafe { std::env::set_var("APPIMAGE", root.join("missing.AppImage")) };
+        let mounted = super::Registration::new(
+            root.join("home"),
+            root.join("profile"),
+            root.join("mount/powermove-native"),
+            root.join("applications"),
+        )
+        .unwrap();
+        assert_eq!(
+            mounted.inspect()["command"],
+            json!(root.join("mount/powermove-native"))
+        );
+        drop(restore);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
 }
