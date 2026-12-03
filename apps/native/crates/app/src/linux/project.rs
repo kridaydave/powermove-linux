@@ -10,8 +10,9 @@ use pm_kernel::{
 };
 use pm_model::{Map, Value};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, OnceLock, atomic::AtomicBool},
 };
 
 pub fn profile() -> Result<PathBuf> {
@@ -23,21 +24,71 @@ pub fn profile() -> Result<PathBuf> {
     Ok(base.join("powermove/native"))
 }
 
-pub async fn attach(kernel: &KernelHandle, profile: PathBuf) -> Result<()> {
-    let response = shell(
-        kernel,
-        ShellCall::AttachLibrary {
+#[derive(Clone)]
+pub struct Attachment {
+    state: Arc<(Mutex<AttachmentState>, Condvar)>,
+}
+
+enum AttachmentState {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+impl Attachment {
+    fn start(kernel: KernelHandle, profile: PathBuf) -> Self {
+        let state = Arc::new((Mutex::new(AttachmentState::Pending), Condvar::new()));
+        let answer = kernel.shell(ShellCall::AttachLibrary {
             profile,
             format: DiskFormat::V1_3,
             electron_profile: None,
-        },
-    )
-    .await?;
-    ensure!(
-        matches!(response, ShellReply::Library(OpenDecision::Writable)),
-        "The profile is in use or read-only"
-    );
-    Ok(())
+        });
+        let shared = state.clone();
+        std::thread::Builder::new()
+            .name("powermove-library-attach".into())
+            .spawn(move || {
+                let result = match answer.wait() {
+                    Some(Ok(ShellReply::Library(OpenDecision::Writable))) => Ok(()),
+                    Some(Ok(_)) => Err("The profile is in use or read-only".to_owned()),
+                    Some(Err(error)) => Err(error.to_string()),
+                    None => Err("The project service stopped".to_owned()),
+                };
+                let (lock, ready) = &*shared;
+                *lock.lock().expect("attachment") = match result {
+                    Ok(()) => AttachmentState::Ready,
+                    Err(error) => AttachmentState::Failed(error),
+                };
+                ready.notify_all();
+            })
+            .expect("the library attachment thread starts");
+        Self { state }
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        let (lock, ready) = &*self.state;
+        let mut state = lock.lock().expect("attachment");
+        loop {
+            match &*state {
+                AttachmentState::Ready => return Ok(()),
+                AttachmentState::Failed(error) => anyhow::bail!("{error}"),
+                AttachmentState::Pending => {
+                    state = ready.wait(state).expect("attachment");
+                }
+            }
+        }
+    }
+}
+
+pub fn attachment(kernel: &KernelHandle, profile: &Path) -> Attachment {
+    static ATTACHMENTS: OnceLock<Mutex<HashMap<PathBuf, Attachment>>> = OnceLock::new();
+    let attachments = ATTACHMENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut attachments = attachments.lock().expect("attachments");
+    if let Some(attachment) = attachments.get(profile).cloned() {
+        return attachment;
+    }
+    let attachment = Attachment::start(kernel.clone(), profile.to_path_buf());
+    attachments.insert(profile.to_path_buf(), attachment.clone());
+    attachment
 }
 
 pub fn new_project() -> Value {
@@ -53,6 +104,40 @@ pub async fn shell(kernel: &KernelHandle, call: ShellCall) -> Result<ShellReply>
         .context("The project service stopped")??)
 }
 
+pub fn stable_file_id(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let canonical = canonicalish(&absolute);
+    let bytes = canonical.as_os_str().as_encoded_bytes();
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("P-file-{hash:016x}")
+}
+
+fn canonicalish(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for part in path.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                part => out.push(part.as_os_str()),
+            }
+        }
+        out
+    })
+}
+
 pub async fn open(
     kernel: &KernelHandle,
     source: SessionSource,
@@ -60,7 +145,10 @@ pub async fn open(
     match shell(
         kernel,
         ShellCall::Open {
-            id: pm_kernel::new_id("P"),
+            id: match &source {
+                SessionSource::File(path) => stable_file_id(path),
+                _ => pm_kernel::new_id("P"),
+            },
             source,
             electron_profile: None,
         },
@@ -83,6 +171,37 @@ pub async fn open(
         }
         _ => bail!("The project could not be opened"),
     }
+}
+
+pub async fn recent(kernel: &KernelHandle) -> Result<Vec<(String, String)>> {
+    match shell(kernel, ShellCall::Recent).await? {
+        ShellReply::Recent(rows) => Ok(rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.get("id")?.as_str()?.into(),
+                    row.get("name")
+                        .and_then(|name| name.as_str())
+                        .unwrap_or("Untitled")
+                        .into(),
+                ))
+            })
+            .collect()),
+        _ => bail!("Recent projects did not load"),
+    }
+}
+
+pub async fn close(kernel: &KernelHandle, session: SessionHandle, discard: bool) -> Result<()> {
+    let call = if discard {
+        ShellCall::DiscardClose(session)
+    } else {
+        ShellCall::Close(session)
+    };
+    ensure!(
+        matches!(shell(kernel, call).await?, ShellReply::Closed { .. }),
+        "The project did not close"
+    );
+    Ok(())
 }
 
 pub fn transaction(published: &Published, label: &str, commands: Vec<Command>) -> Request {
@@ -223,4 +342,106 @@ pub fn import(
     )
     .with_document(published.snapshot.doc_id);
     Ok((layer, request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_project_ids_are_stable_for_equivalent_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "pm-a8-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("project.pmv");
+        std::fs::write(&file, b"project").unwrap();
+        let direct = stable_file_id(&file);
+        let indirect = stable_file_id(
+            &base
+                .join("..")
+                .join(base.file_name().unwrap())
+                .join("project.pmv"),
+        );
+        assert_eq!(direct, indirect);
+        assert!(direct.starts_with("P-file-"));
+    }
+
+    fn attach(kernel: &KernelHandle, profile: &Path) {
+        kernel
+            .shell(ShellCall::AttachLibrary {
+                profile: profile.to_path_buf(),
+                format: DiskFormat::V1_3,
+                electron_profile: None,
+            })
+            .wait()
+            .expect("kernel answers")
+            .expect("library attaches");
+    }
+
+    fn save_new(kernel: &KernelHandle, id: &str) {
+        let opened = kernel
+            .shell(ShellCall::Open {
+                id: id.into(),
+                source: SessionSource::New(new_project()),
+                electron_profile: None,
+            })
+            .wait()
+            .expect("kernel answers")
+            .expect("project opens");
+        let ShellReply::Opened { session, .. } = opened else {
+            panic!("project opens");
+        };
+        let saved = kernel
+            .shell(ShellCall::Save(session))
+            .wait()
+            .expect("kernel answers")
+            .expect("project saves");
+        assert!(matches!(saved, ShellReply::Saved { .. }));
+    }
+
+    fn recent_ids(kernel: &KernelHandle) -> Vec<String> {
+        let recent = kernel
+            .shell(ShellCall::Recent)
+            .wait()
+            .expect("kernel answers")
+            .expect("recent rows load");
+        let ShellReply::Recent(rows) = recent else {
+            panic!("recent rows load");
+        };
+        rows.iter()
+            .filter_map(|row| row.get("id")?.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn recent_projects_persist_newest_first_across_library_opens() {
+        let base = std::env::temp_dir().join(format!(
+            "pm-a8-recent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        attach(&kernel, &base);
+        save_new(&kernel, "P-recent-a");
+        save_new(&kernel, "P-recent-b");
+        assert_eq!(recent_ids(&kernel)[..2], ["P-recent-b", "P-recent-a"]);
+        actor.shutdown();
+
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        attach(&kernel, &base);
+        assert_eq!(recent_ids(&kernel)[..2], ["P-recent-b", "P-recent-a"]);
+        actor.shutdown();
+    }
 }

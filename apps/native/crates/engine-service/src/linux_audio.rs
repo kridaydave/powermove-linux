@@ -12,6 +12,7 @@ use pm_protocol::{
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub struct Audio {
     commands: mpsc::Sender<Control>,
     clock: Arc<Mutex<OutputClock>>,
