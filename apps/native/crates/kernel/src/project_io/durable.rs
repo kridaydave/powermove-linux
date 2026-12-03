@@ -3480,9 +3480,20 @@ fn captured_backup(path: &Path) -> PathBuf {
 /// Moves a captured version back under its own name in the backups, never
 /// over a file that is there.
 fn rename_back(captured: &Path, own: &Path) -> bool {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         sys::renamex(captured, own, sys::RENAME_EXCL).is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match sys::renamex(captured, own, sys::RENAME_EXCL) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) if sys::unsupported(&e) => {
+                fs::hard_link(captured, own).is_ok() && fs::remove_file(captured).is_ok()
+            }
+            Err(_) => false,
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
