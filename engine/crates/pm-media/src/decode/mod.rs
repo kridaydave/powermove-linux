@@ -239,6 +239,10 @@ impl Decoder {
         if let Decoder::Vt { permit, .. } = self {
             *permit = None;
         }
+        #[cfg(target_os = "linux")]
+        if let Decoder::Ff(d) = self {
+            d.release_hardware();
+        }
     }
 
     /// Frames copied into GPU-shareable memory so far.

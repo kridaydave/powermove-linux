@@ -593,6 +593,31 @@ impl FfDecoder {
         self.hardware.as_ref().map(|h| h.api)
     }
 
+    /// Closes a failed Linux hardware decoder immediately. The codec context
+    /// owns the hardware frames context; both it and the device reference are
+    /// released before the decode service opens a replacement. The inert
+    /// decoder value remains only so the failed session can be dropped or
+    /// replaced by its owner.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn release_hardware(&mut self) {
+        if self.hardware.is_none() {
+            return;
+        }
+        unsafe {
+            if !self.ctx.is_null() {
+                let op = (*self.ctx).opaque as *mut Opaque;
+                ff::avcodec_free_context(&mut self.ctx);
+                drop(Box::from_raw(op));
+            }
+            ff::av_packet_free(&mut self.pkt);
+            ff::av_frame_free(&mut self.frame);
+            if let Some(mut hardware) = self.hardware.take() {
+                ff::av_buffer_unref(&mut hardware.device);
+            }
+        }
+        self.dr1 = false;
+    }
+
     /// The decoder writes its output into pool frames itself.
     pub fn direct(&self) -> bool {
         self.dr1
@@ -616,6 +641,9 @@ impl FfDecoder {
         p: Option<&Packet>,
         mut receive: impl FnMut(&mut Self, i64) -> Result<()>,
     ) -> Result<()> {
+        if self.ctx.is_null() {
+            return Err(MediaError::decode("decoder is closed"));
+        }
         unsafe {
             match p {
                 Some(p) => {
@@ -870,7 +898,9 @@ impl FfDecoder {
     /// Drops all decoder state so decoding can restart at any random-access
     /// point (a seek within one session).
     pub fn flush(&mut self) {
-        unsafe { ff::avcodec_flush_buffers(self.ctx) };
+        if !self.ctx.is_null() {
+            unsafe { ff::avcodec_flush_buffers(self.ctx) };
+        }
         self.draining = false;
     }
 }
@@ -878,9 +908,11 @@ impl FfDecoder {
 impl Drop for FfDecoder {
     fn drop(&mut self) {
         unsafe {
-            let op = (*self.ctx).opaque as *mut Opaque;
-            ff::avcodec_free_context(&mut self.ctx);
-            drop(Box::from_raw(op));
+            if !self.ctx.is_null() {
+                let op = (*self.ctx).opaque as *mut Opaque;
+                ff::avcodec_free_context(&mut self.ctx);
+                drop(Box::from_raw(op));
+            }
             ff::av_packet_free(&mut self.pkt);
             ff::av_frame_free(&mut self.frame);
             #[cfg(target_os = "linux")]
