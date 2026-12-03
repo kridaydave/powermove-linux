@@ -10,6 +10,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 pub(super) struct CanvasTextInput {
     state: Rc<RefCell<State>>,
     entity: Entity<CanvasText>,
+    window: AnyWindowHandle,
 }
 
 struct State {
@@ -23,6 +24,7 @@ struct State {
     wake: Option<Rc<dyn Fn()>>,
     focused: bool,
     focus_requested: bool,
+    active: bool,
 }
 
 pub(super) struct CanvasText {
@@ -43,6 +45,7 @@ impl CanvasTextInput {
             wake: None,
             focused: false,
             focus_requested: false,
+            active: true,
         }));
         let entity = cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -52,7 +55,11 @@ impl CanvasTextInput {
                 state: state.clone(),
             }
         });
-        Self { state, entity }
+        Self {
+            state,
+            entity,
+            window: window.window_handle(),
+        }
     }
 
     pub fn view(&self) -> AnyElement {
@@ -429,7 +436,7 @@ impl Render for CanvasText {
             let mut state = self.state.borrow_mut();
             let blurred = state.focused && !focused;
             state.focused = focused;
-            let refocus = state.focus_requested && !focused;
+            let refocus = state.active && state.focus_requested && !focused;
             if refocus {
                 state.focus_requested = false;
             }
@@ -500,11 +507,14 @@ impl TextInput for CanvasTextInput {
 
     fn focused(&self) -> bool {
         let state = self.state.borrow();
-        state.focused || state.focus_requested
+        state.active && (state.focused || state.focus_requested)
     }
 
     fn focus(&self) {
-        self.state.borrow_mut().focus_requested = true;
+        let mut state = self.state.borrow_mut();
+        if state.active {
+            state.focus_requested = true;
+        }
     }
 
     fn set_font(&self, _: &str, _: f64) {}
@@ -545,7 +555,25 @@ impl TextInput for CanvasTextInput {
 
     fn take_pending(&self) {}
 
+    fn release_focus(&self, cx: &mut App) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.active = false;
+            state.focus_requested = false;
+            state.focused = false;
+        }
+        let focus = self.entity.read(cx).focus.clone();
+        let window = self.window;
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                if focus.is_focused(window) {
+                    window.blur(cx);
+                }
+            });
+        });
+    }
+
     fn element(&self) -> Option<AnyElement> {
-        Some(self.view())
+        self.state.borrow().active.then(|| self.view())
     }
 }

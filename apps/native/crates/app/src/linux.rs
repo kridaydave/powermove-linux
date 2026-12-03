@@ -2478,6 +2478,20 @@ impl Editor {
             .refusal(published, &layers, self.time)
     }
 
+    fn selected_text_editable(&self) -> bool {
+        let Some(published) = &self.published else {
+            return false;
+        };
+        let [id] = published.selection.layers() else {
+            return false;
+        };
+        published.snapshot.root().is_some_and(|root| {
+            pm_kernel::model::list_layers(root, None)
+                .iter()
+                .any(|layer| &layer.id == id && layer.kind == "text" && !layer.effectively_locked)
+        })
+    }
+
     fn command_available(&self, command: &str, cx: &gpui::App) -> bool {
         if command == "addDefaultTransition" && self.transition_refusal().is_some() {
             return false;
@@ -2510,6 +2524,7 @@ impl Editor {
             "pasteLayers" | "contextPaste" => {
                 !self.busy && self.published.is_some() && paste_clipboard_available(cx)
             }
+            "text.editSelected" => self.selected_text_editable(),
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
             | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut" => {
@@ -2576,6 +2591,9 @@ impl Editor {
             "copyLayers" | "contextCopy" => self.copy_selection(false, cx),
             "cutLayers" | "contextCut" => self.copy_selection(true, cx),
             "pasteLayers" | "contextPaste" => self.paste_clipboard(cx),
+            "text.editSelected" => {
+                self.edit_selected_text(window, cx);
+            }
             "newSolid" => self.add("solid", cx),
             "newShape" => self.add("shape", cx),
             "play" => self.toggle_play(cx),

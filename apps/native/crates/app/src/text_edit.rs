@@ -77,6 +77,9 @@ pub trait TextInput {
     fn element(&self) -> Option<AnyElement> {
         None
     }
+    /// Stop the hidden input from reclaiming or holding the keyboard (Linux only).
+    #[cfg(target_os = "linux")]
+    fn release_focus(&self, _cx: &mut App) {}
 }
 
 /// A press this close to the frame (display points) still edits.
@@ -976,6 +979,8 @@ impl GizmoSurface {
             // Fast typing ended by Escape, Command-Return, a click or another
             // tool: the last keys may still be on their way. They count.
             input.take_pending();
+            #[cfg(target_os = "linux")]
+            input.release_focus(cx);
             let value = input.value().replace('\r', "");
             if value != s.written {
                 s.written = value.clone();

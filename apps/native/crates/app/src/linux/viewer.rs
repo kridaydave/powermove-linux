@@ -592,6 +592,14 @@ impl Editor {
         }
     }
 
+    pub(super) fn edit_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = &self.viewer.canvas else {
+            return false;
+        };
+        let gizmo = canvas.read(cx).gizmo.clone();
+        crate::gizmo::text::edit_selected_text_after(gizmo, window, cx)
+    }
+
     pub(super) fn refresh_gizmo(&self, cx: &mut Context<Self>) {
         let (Some(canvas), Some(model)) = (&self.viewer.canvas, &self.viewer.model) else {
             return;
