@@ -138,6 +138,8 @@ directories are synced with `fsync` (Linux has no separate `F_FULLFSYNC`;
 `fsync` is the durable sync request). Linux `user.*` extended attributes mark
 incomplete copies and retained versions where the filesystem supports them;
 without them recovery conservatively leaves unidentified files in place.
+Interrupted-save records use the machine ID and `/proc` process start times
+to tell a dead writer from a reused process number.
 
 ## Linux packages
 
