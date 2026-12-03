@@ -96,10 +96,25 @@ impl Status {
 struct Details {
     format: String,
     profile: Option<String>,
-    destination: String,
+    destination: PathBuf,
     progress: f64,
     error: String,
     cancel: bool,
+}
+
+fn input_path(input: &Value, text: &str, bytes: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    if let Some(bytes) = input[bytes].as_array() {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes: Option<Vec<u8>> = bytes
+            .iter()
+            .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+            .collect();
+        if let Some(bytes) = bytes {
+            return Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+        }
+    }
+    input[text].as_str().map(PathBuf::from)
 }
 
 impl Details {
@@ -110,7 +125,7 @@ impl Details {
                 .unwrap_or_default()
                 .into(),
             profile: input["options"]["profile"].as_str().map(str::to_owned),
-            destination: input["destination"].as_str().unwrap_or_default().into(),
+            destination: input_path(input, "destination", "destinationBytes").unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -468,9 +483,11 @@ impl Queue {
             .rows
             .iter()
             .find(|row| {
-                row.id == id && row.status == Status::Done && !row.details.destination.is_empty()
+                row.id == id
+                    && row.status == Status::Done
+                    && !row.details.destination.as_os_str().is_empty()
             })
-            .map(|row| PathBuf::from(&row.details.destination))
+            .map(|row| row.details.destination.clone())
     }
 
     pub fn projection(&self) -> Value {
@@ -478,7 +495,7 @@ impl Queue {
             json!({
                 "id": row.id, "name": row.name, "status": row.status, "finishedAt": row.finished_at,
                 "format": row.details.format, "profile": row.details.profile,
-                "path": row.details.destination, "error": row.details.error,
+                "path": row.details.destination.to_string_lossy(), "error": row.details.error,
                 "progress": if row.status == Status::Done { 1. } else { row.details.progress },
             })
         }).collect();
@@ -784,5 +801,29 @@ mod tests {
         assert!(q.add(json!({})).is_err());
         assert!(q.index.rows.is_empty());
         assert_eq!(std::fs::read(path).unwrap(), b"broken");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_path_preserves_non_utf8_destination_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = Queue::load(dir.path().join("queue.json"));
+        let destination = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(b"export-\xff.mp4".to_vec()));
+        let bytes: Vec<u8> = destination
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec();
+        let id = q
+            .add(json!({
+                "name":"Non UTF-8",
+                "destination": destination.to_string_lossy(),
+                "destinationBytes": bytes,
+            }))
+            .unwrap();
+        q.finish(id, "Done", String::new()).unwrap();
+        assert_eq!(q.completed_path(id), Some(destination));
     }
 }

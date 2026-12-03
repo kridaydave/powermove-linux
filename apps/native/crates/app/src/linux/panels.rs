@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -33,8 +33,26 @@ pub(super) struct Panels {
     project_grid: bool,
     settings_sidebar: Value,
     pub(super) export: Option<ActiveExport>,
+    pub(super) export_busy: bool,
     pub(super) export_destinations: BTreeMap<(u64, String), ExportDestination>,
     pub(super) export_retry: Option<FrozenExport>,
+    pub(super) queue_runtime: QueueRuntime,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct QueueRuntime(Arc<Mutex<Option<Arc<Builtins>>>>);
+
+impl QueueRuntime {
+    fn mount(&self, runtime: &Arc<Builtins>) {
+        *self.0.lock().unwrap() = Some(runtime.clone());
+    }
+
+    pub(super) fn publish(&self, queue: &crate::render_queue::Queue) {
+        let runtime = self.0.lock().unwrap().clone();
+        if let Some(runtime) = runtime {
+            let _ = runtime.observe_render_queue(queue.projection());
+        }
+    }
 }
 
 pub(super) struct Mounted {
@@ -134,6 +152,9 @@ impl Editor {
             }
         }
         let runtime = Arc::new(runtime);
+        if project {
+            self.panels.queue_runtime.mount(&runtime);
+        }
         let task = cx.spawn({
             let runtime = runtime.clone();
             async move |editor, cx| {
@@ -165,6 +186,7 @@ impl Editor {
             self.panels.export_destinations.clear();
             self.panels.project = Some(mounted);
             self.publish_panels();
+            self.publish_render_queue();
         } else {
             self.panels.application = Some(mounted);
         }
