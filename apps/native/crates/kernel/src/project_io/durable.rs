@@ -2413,6 +2413,23 @@ pub(super) fn copy_of(_: &Path, _: &Path) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn finish_backup_move(_: &Path, copy: &Path, folder: &Path, _: &Path) {
+    let _ = fs::remove_file(copy);
+    let _ = File::open(folder).and_then(|f| f.sync_all());
+}
+
+#[cfg(target_os = "linux")]
+fn finish_backup_move(displaced: &Path, copy: &Path, folder: &Path, to: &Path) {
+    let marked = File::open(to).and_then(|f| f.sync_all());
+    let backup_dir = File::open(folder).and_then(|f| f.sync_all());
+    let source = displaced.parent().unwrap_or(Path::new("."));
+    let source_dir = File::open(source).and_then(|f| f.sync_all());
+    if marked.is_ok() && backup_dir.is_ok() && source_dir.is_ok() {
+        let _ = fs::remove_file(copy);
+    }
+}
+
 /// Moves `displaced`, the version a save replaced, into the backups in
 /// place of `copy` (the copy of it that save made there before it began),
 /// if both are on one volume: an exclusive rename, the file itself, marked
@@ -2432,10 +2449,7 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
         let to = folder.join(format!("{stamp}.pmv-{collision}"));
         match sys::renamex(displaced, &to, sys::RENAME_EXCL) {
             Ok(()) => {
-                // The copy made before the save is the app's own, and the
-                // file it was a copy of is here now.
-                let _ = fs::remove_file(copy);
-                let _ = File::open(folder).and_then(|f| f.sync_all());
+                finish_backup_move(displaced, copy, folder, &to);
                 return Some(to);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
