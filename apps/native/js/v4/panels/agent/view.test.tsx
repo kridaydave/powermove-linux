@@ -334,6 +334,8 @@ test("the thread picker lists threads with their state, switches, and offers New
     "Make the headline · Working…",
     "Delete Thread…",
   ]);
+  expect(asked[0]!.search).toBe(true);
+  expect(asked[0]!.options[1]!.deleteValue).toBe("delete:thread");
   pick = "delete:thread";
   await root.drive(picker.id, "click");
   await Promise.resolve();

@@ -922,6 +922,7 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
         "{}",
         menu.input
     );
+    assert_eq!(menu.input["search"], true);
     let (agent_new, first_id) = (agent.clone(), first.clone());
     panel.pick(&menu, "new", move |_| thread_id(&agent_new) != first_id);
     let second = thread_id(&agent);
@@ -954,7 +955,7 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|o| o["value"] == json!(format!("delete:{first}"))),
+            .any(|o| o["deleteValue"] == json!(format!("delete:{first}"))),
         "each thread row carries a hover delete value: {:?}",
         menu.input["options"]
     );

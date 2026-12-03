@@ -405,11 +405,11 @@ fn write_tiled_exr(
             0
         );
         // Display window 4 pixels larger on every side.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         let point = |x, y| exr_attr_v2i_t {
             __bindgen_anon_1: exr_attr_v2i_t__bindgen_ty_1 { arr: [x, y] },
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "linux"))]
         let point = |x, y| exr_attr_v2i_t { x, y };
         let disp = exr_attr_box2i_t {
             min: point(-4, -4),

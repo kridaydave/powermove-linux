@@ -263,7 +263,8 @@ fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
 /// Whether libjpeg-turbo decodes this JPEG's colors here (CMYK and YCCK
 /// with a CMYK profile go to ImageIO, which converts them through it).
 pub fn handles(info: &JpegInfo) -> bool {
-    [tj::TJCS_RGB, tj::TJCS_YCbCr, tj::TJCS_GRAY].contains(&(info.colorspace as i32))
+    [tj::TJCS_RGB as u32, tj::TJCS_YCbCr as u32, tj::TJCS_GRAY as u32]
+        .contains(&info.colorspace)
 }
 
 /// A CMYK or YCCK JPEG without a CMYK profile has no colorimetry. Its

@@ -4395,7 +4395,13 @@ impl Properties {
             && result.is_ok()
             && let Some(layer) = model.primary()
         {
-            let focus_path = synthetic_channel.as_deref().unwrap_or(path);
+            let trim_channel = path
+                .strip_prefix("trim.")
+                .map(|rest| format!("g.{rest}"));
+            let focus_path = synthetic_channel
+                .as_deref()
+                .or(trim_channel.as_deref())
+                .unwrap_or(path);
             self.commands
                 .push(("timeline.focusGraph".into(), vec![json!(layer), json!(focus_path)]));
         }
