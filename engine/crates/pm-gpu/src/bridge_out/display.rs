@@ -170,7 +170,7 @@ impl DisplayTransform {
                     targets: &[Some(format.into())],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::for_device(&device).as_ref(),
             })
         };
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {

@@ -165,7 +165,7 @@ impl Deinterlacer {
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: crate::pipeline_cache::for_device(&device).as_ref(),
             });
             Variant {
                 pipeline,

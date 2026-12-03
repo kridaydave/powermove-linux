@@ -56,6 +56,7 @@ pub fn optional_features() -> wgpu::Features {
         | wgpu::Features::FLOAT32_BLENDABLE
         | passthrough
         | wgpu::Features::TIMESTAMP_QUERY
+        | wgpu::Features::PIPELINE_CACHE
 }
 
 /// Request the offscreen adapter used by the native engine.
@@ -175,6 +176,7 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| DeviceError::Device(e.to_string()))?;
+        crate::pipeline_cache::install(&device, &adapter.get_info());
         let registry_id = metal_registry_id(&device);
         let health = DeviceHealth::track(&device);
         Ok(Gpu {
