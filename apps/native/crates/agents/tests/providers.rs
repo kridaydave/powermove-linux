@@ -256,7 +256,7 @@ fn browser() -> Arc<pm_agents::account::Opener> {
                 },
             );
         });
-        Ok(())
+        Ok(pm_agents::account::BrowserLaunch::finished())
     })
 }
 fn wait(accounts: &Accounts, provider: Provider, state: State) {

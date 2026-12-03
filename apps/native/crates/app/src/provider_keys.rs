@@ -124,7 +124,7 @@ pub fn attach(environment: &mut pm_agents::launch::Environment) -> Arc<pm_agents
         Arc::new(|url: &str| {
             let url = url.to_owned();
             std::thread::spawn(move || follow_loopback(&url));
-            Ok(())
+            Ok(pm_agents::account::BrowserLaunch::finished())
         })
     } else {
         Arc::new(pm_agents::account::open_in_browser)

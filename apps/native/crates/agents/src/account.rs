@@ -78,9 +78,37 @@ struct Slot {
     next: Option<Job>,
     cancel: Arc<AtomicBool>,
 }
-pub type Opener = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+pub type Opener = dyn Fn(&str) -> Result<BrowserLaunch, String> + Send + Sync;
+/// A browser open whose helper may report success or failure after spawning.
+pub struct BrowserLaunch {
+    outcome: Option<Receiver<Result<(), String>>>,
+}
+impl BrowserLaunch {
+    pub fn finished() -> Self {
+        Self { outcome: None }
+    }
+    pub fn with_outcome(outcome: Receiver<Result<(), String>>) -> Self {
+        Self {
+            outcome: Some(outcome),
+        }
+    }
+    fn failed(&mut self) -> bool {
+        let outcome = self.outcome.as_ref().map(|outcome| outcome.try_recv());
+        match outcome {
+            Some(Ok(Err(_))) => {
+                self.outcome = None;
+                true
+            }
+            Some(Ok(Ok(()))) | Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.outcome = None;
+                false
+            }
+            _ => false,
+        }
+    }
+}
 /// The browser hop, a parameter because it is the one step a test must not take.
-pub fn open_in_browser(url: &str) -> Result<(), String> {
+pub fn open_in_browser(url: &str) -> Result<BrowserLaunch, String> {
     // A macOS development or lane build never opens the person's browser (a
     // provider's sign-in page included): it says what it would have opened.
     // Linux development builds do use xdg-open so the port's sign-in path can
@@ -88,7 +116,7 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
     let mac_lane = cfg!(debug_assertions) && cfg!(target_os = "macos");
     if mac_lane || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some() {
         eprintln!("Powermove (development build) would open: {url}");
-        return Ok(());
+        return Ok(BrowserLaunch::finished());
     }
     #[cfg(target_os = "macos")]
     let opener = "/usr/bin/open";
@@ -103,7 +131,7 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
             .status()
             .map_err(|e| e.to_string())?
             .success()
-            .then_some(())
+            .then(BrowserLaunch::finished)
             .ok_or_else(|| "The browser could not be opened.".to_owned())
     }
     #[cfg(target_os = "linux")]
@@ -115,10 +143,20 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
             .arg(url)
             .spawn()
             .map_err(|e| format!("The browser could not be opened: {e}"))?;
+        let (send, outcome) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let result = child
+                .wait()
+                .map_err(|error| error.to_string())
+                .and_then(|status| {
+                    status
+                        .success()
+                        .then_some(())
+                        .ok_or_else(|| format!("xdg-open exited with {status}"))
+                });
+            let _ = send.send(result);
         });
-        Ok(())
+        Ok(BrowserLaunch::with_outcome(outcome))
     }
 }
 pub struct Accounts {
@@ -560,7 +598,7 @@ impl Accounts {
                     && self.environment.vars.get("PM_AGENT_FAKE_BROWSER").is_some_and(|v| v == "1")
                     && url.starts_with("http://127.0.0.1:");
                 let url = if fake { url.to_owned() } else { trusted_auth_url(url)? };
-                (self.open)(&url)?;
+                let mut browser = (self.open)(&url)?;
                 self.publish(
                     Provider::Chatgpt,
                     Status::of(
@@ -568,7 +606,19 @@ impl Accounts {
                         Some("Finish signing in in your browser.".into()),
                     ),
                 );
-                if let Some(failure) = wait_for_login(&mut peer, login, cancel)? {
+                let manual = format!("Couldn't open a browser — open this URL manually: {url}");
+                if let Some(failure) = wait_for_login(
+                    &mut peer,
+                    login,
+                    cancel,
+                    &mut browser,
+                    || {
+                        self.publish(
+                            Provider::Chatgpt,
+                            Status::of(State::Connecting, Some(manual.clone())),
+                        );
+                    },
+                )? {
                     return Ok(Status::of(State::Disconnected, Some(failure)));
                 }
             }
@@ -780,9 +830,14 @@ fn wait_for_login(
     peer: &mut Peer,
     login: &str,
     cancel: &AtomicBool,
+    browser: &mut BrowserLaunch,
+    mut browser_failed: impl FnMut(),
 ) -> Result<Option<String>, String> {
     let deadline = Instant::now() + LOGIN;
     let outcome = loop {
+        if browser.failed() {
+            browser_failed();
+        }
         if cancel.load(Ordering::Acquire) {
             break Some("Sign-in was cancelled.".to_owned());
         }
@@ -1547,7 +1602,7 @@ for line in sys.stdin:
             environment,
             Arc::new(move |url: &str| {
                 record.lock().unwrap().push(url.to_owned());
-                Ok(())
+                Ok(BrowserLaunch::finished())
             }),
             Arc::new(|| {}),
         );
@@ -1569,6 +1624,59 @@ for line in sys.stdin:
         assert!(accounts.models(Provider::Chatgpt).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn a_browser_helper_failure_is_reported_while_login_keeps_polling() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pm-account-browser-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let codex = root.join("codex");
+        std::fs::write(&codex, SLOW_CODEX).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environment = Environment {
+            profile: root.join("profile"),
+            vars: BTreeMap::from([
+                ("HOME".into(), root.join("home").display().to_string()),
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("CODEX_BINARY".into(), codex.display().to_string()),
+            ]),
+            ..Default::default()
+        };
+        let source = Arc::new(Mutex::new(std::sync::Weak::<Accounts>::new()));
+        let read = source.clone();
+        let (send, changes) = mpsc::channel();
+        let accounts = Accounts::new(
+            environment,
+            Arc::new(move |_| {
+                let (send_exit, outcome) = mpsc::channel();
+                send_exit.send(Err("exit 1".to_owned())).unwrap();
+                Ok(BrowserLaunch::with_outcome(outcome))
+            }),
+            Arc::new(move || {
+                if let Some(accounts) = read.lock().unwrap().upgrade() {
+                    let _ = send.send(accounts.status(Provider::Chatgpt));
+                }
+            }),
+        );
+        *source.lock().unwrap() = Arc::downgrade(&accounts);
+        accounts.connect(Provider::Chatgpt);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut manual = false;
+        let mut connected = false;
+        while Instant::now() < deadline && !connected {
+            let status = changes.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(detail) = &status.detail {
+                if detail.contains("open this URL manually: https://chatgpt.com/auth") {
+                    assert_eq!(status.state, State::Connecting);
+                    manual = true;
+                }
+            }
+            connected = status.state == State::Connected;
+        }
+        assert!(manual, "the xdg-open failure was never published");
+        assert!(connected, "the sign-in did not keep polling to completion");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn codex_keeps_its_own_file_login_and_never_reads_the_persons() {
         use std::os::unix::fs::PermissionsExt as _;
