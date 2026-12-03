@@ -6,11 +6,15 @@
 //! Distribution must supply appropriately licensed software encoders. The
 //! app's LGPL FFmpeg build deliberately does not include libx264/libx265.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -63,13 +67,13 @@ impl Default for SoftwareTools {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HardwareApi {
     Nvenc,
     Vaapi,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct HardwareEncoder {
     api: HardwareApi,
     codec: &'static str,
@@ -180,8 +184,71 @@ fn hardware_encoder_candidates(spec: &ExportSpec) -> Vec<HardwareEncoder> {
     }
 }
 
+/// ffprobe's names for the CICP tags this exporter writes.
+fn cicp_names(cicp: (u16, u16, u16)) -> (&'static str, &'static str, &'static str) {
+    let (p, t, m) = cicp;
+    let primaries = if p == 9 { "bt2020" } else { "bt709" };
+    let transfer = match t {
+        16 => "smpte2084",
+        18 => "arib-std-b67",
+        13 => "iec61966-2-1",
+        _ => "bt709",
+    };
+    let matrix = if m == 9 { "bt2020nc" } else { "bt709" };
+    (primaries, transfer, matrix)
+}
+
+/// One uniform NV12 probe picture. Luma is away from black/white and the two
+/// chroma channels differ, so range compression/expansion or a U/V exchange
+/// cannot hide behind neutral chroma.
+#[cfg(target_os = "linux")]
+fn tagged_nv12_input(w: usize, h: usize) -> Vec<u8> {
+    let mut frame = vec![100u8; w * h];
+    for _ in 0..w.div_ceil(2) * h.div_ceil(2) {
+        frame.push(90);
+        frame.push(170);
+    }
+    frame
+}
+
+#[cfg(target_os = "linux")]
+fn channel_stats(bytes: impl IntoIterator<Item = u8>) -> (u8, u8, f64) {
+    let mut min = u8::MAX;
+    let mut max = 0u8;
+    let mut sum = 0u64;
+    let mut len = 0u64;
+    for b in bytes {
+        min = min.min(b);
+        max = max.max(b);
+        sum += u64::from(b);
+        len += 1;
+    }
+    (min, max, sum as f64 / len.max(1) as f64)
+}
+
+#[cfg(target_os = "linux")]
+fn channel_matches(stats: (u8, u8, f64), expected: u8) -> bool {
+    let (min, max, mean) = stats;
+    max - min <= 5 && (mean - f64::from(expected)).abs() <= 2.5
+}
+
+#[cfg(target_os = "linux")]
+fn tagged_nv12_frame(frame: &[u8], w: usize, h: usize) -> bool {
+    let ylen = w * h;
+    if frame.len() != ylen * 3 / 2 {
+        return false;
+    }
+    let chroma = &frame[ylen..];
+    channel_matches(channel_stats(frame[..ylen].iter().copied()), 100)
+        && channel_matches(channel_stats(chroma.iter().step_by(2).copied()), 90)
+        && channel_matches(
+            channel_stats(chroma.iter().skip(1).step_by(2).copied()),
+            170,
+        )
+}
+
 /// Probes the exact codec, dimensions, rate, bit rate and colour tags with a
-/// one-frame encode before committing the export to a hardware encoder.
+/// tagged raw frame before committing the export to a hardware encoder.
 #[cfg(target_os = "linux")]
 fn probe_hardware_encoder(
     tools: &SoftwareTools,
@@ -189,24 +256,40 @@ fn probe_hardware_encoder(
     encoder: &HardwareEncoder,
     scratch: &Path,
 ) -> bool {
+    let input = scratch.join("hardware-probe.nv12");
+    if fs::write(
+        &input,
+        tagged_nv12_input(spec.width as usize, spec.height as usize),
+    )
+    .is_err()
+    {
+        return false;
+    }
     let mut cmd = command(&tools.ffmpeg);
     if let (HardwareApi::Vaapi, Some(device)) = (encoder.api, &encoder.device) {
         cmd.arg("-vaapi_device").arg(device);
     }
+    let (p, t, m) = spec.tags.cicp();
     cmd.args([
         "-f",
-        "lavfi",
+        "rawvideo",
+        "-pixel_format",
+        "nv12",
+        "-video_size",
+        &format!("{}x{}", spec.width, spec.height),
+        "-framerate",
+        &format!("{}/{}", spec.rate.num(), spec.rate.den()),
+        "-color_primaries",
+        &p.to_string(),
+        "-color_trc",
+        &t.to_string(),
+        "-colorspace",
+        &m.to_string(),
+        "-color_range",
+        "tv",
         "-i",
-        &format!(
-            "color=black:size={}x{}:rate={}/{}",
-            spec.width,
-            spec.height,
-            spec.rate.num(),
-            spec.rate.den()
-        ),
-        "-frames:v",
-        "1",
     ]);
+    cmd.arg(&input).args(["-frames:v", "1"]);
     if encoder.api == HardwareApi::Vaapi {
         cmd.args(["-vf", "format=nv12,hwupload"]);
     }
@@ -219,16 +302,52 @@ fn probe_hardware_encoder(
     if run(cmd, &AtomicBool::new(false), scratch).is_err() {
         return false;
     }
-    // Opening the encoder is not enough: a hardware encoder can accept the
-    // stream and still produce a corrupt picture (as Mesa HEVC does on some
-    // Radeon parts). Black has no edges or motion, so a working encoder keeps
-    // it essentially uniform. Reject probes whose one frame is noisy or whose
-    // black/chroma levels moved.
-    validate_black_probe(tools, spec, &encoded)
+    validate_tagged_probe(tools, spec, &encoded, scratch)
 }
 
+/// Opening the encoder is not enough: it can accept the stream and still
+/// corrupt the picture, change range, exchange chroma channels, or drop the
+/// colour tags the output contract requires.
 #[cfg(target_os = "linux")]
-fn validate_black_probe(tools: &SoftwareTools, spec: &ExportSpec, encoded: &Path) -> bool {
+fn validate_tagged_probe(
+    tools: &SoftwareTools,
+    spec: &ExportSpec,
+    encoded: &Path,
+    scratch: &Path,
+) -> bool {
+    let mut cmd = Command::new(&tools.ffprobe);
+    cmd.args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(encoded);
+    let Ok(probe_bytes) = run(cmd, &AtomicBool::new(false), scratch) else {
+        return false;
+    };
+    let Ok(probe) = serde_json::from_slice::<Value>(&probe_bytes) else {
+        return false;
+    };
+    let Some(video) = probe["streams"]
+        .as_array()
+        .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
+    else {
+        return false;
+    };
+    let (primaries, transfer, matrix) = cicp_names(spec.tags.cicp());
+    let codec = match spec.codec {
+        Codec::H264 { .. } => "h264",
+        Codec::Hevc { .. } => "hevc",
+        _ => return false,
+    };
+    if video["codec_name"] != codec
+        || number(video, "width") != u64::from(spec.width)
+        || number(video, "height") != u64::from(spec.height)
+        || video["pix_fmt"] != "yuv420p"
+        || video["color_primaries"] != primaries
+        || video["color_transfer"] != transfer
+        || video["color_space"] != matrix
+        || video["color_range"] != "tv"
+    {
+        return false;
+    }
+
     let w = spec.width as usize;
     let h = spec.height as usize;
     let frame_bytes = w * h * 3 / 2;
@@ -238,37 +357,64 @@ fn validate_black_probe(tools: &SoftwareTools, spec: &ExportSpec, encoded: &Path
     cmd.arg("-i")
         .arg(encoded)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
-    decode_frames(cmd, frame_bytes, &AtomicBool::new(false), &mut |_, frame| {
-        frames += 1;
-        valid = black_nv12_frame(frame, w, h);
-    })
+    decode_frames(
+        cmd,
+        frame_bytes,
+        &AtomicBool::new(false),
+        &mut |_, frame| {
+            frames += 1;
+            valid = tagged_nv12_frame(frame, w, h);
+        },
+    )
     .is_ok()
         && frames == 1
         && valid
 }
 
 #[cfg(target_os = "linux")]
-fn black_nv12_frame(frame: &[u8], w: usize, h: usize) -> bool {
-    let ylen = w * h;
-    if frame.len() != ylen * 3 / 2 {
-        return false;
-    }
-    let stats = |bytes: &[u8]| {
-        let mut min = u8::MAX;
-        let mut max = 0u8;
-        let mut sum = 0u64;
-        for &b in bytes {
-            min = min.min(b);
-            max = max.max(b);
-            sum += u64::from(b);
-        }
-        (min, max, sum as f64 / bytes.len().max(1) as f64)
+#[derive(PartialEq, Eq, Hash)]
+struct HardwareProbeKey {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+    encoder: HardwareEncoder,
+    width: u32,
+    height: u32,
+    rate: (i64, i64),
+    codec: Codec,
+    container: Container,
+    tags: ColorTags,
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_probe_cache() -> &'static Mutex<HashMap<HardwareProbeKey, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<HardwareProbeKey, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_hardware_encoder_cached(
+    tools: &SoftwareTools,
+    spec: &ExportSpec,
+    encoder: &HardwareEncoder,
+    scratch: &Path,
+) -> bool {
+    let key = HardwareProbeKey {
+        ffmpeg: tools.ffmpeg.clone(),
+        ffprobe: tools.ffprobe.clone(),
+        encoder: encoder.clone(),
+        width: spec.width,
+        height: spec.height,
+        rate: (spec.rate.num(), spec.rate.den()),
+        codec: spec.codec,
+        container: spec.container,
+        tags: spec.tags,
     };
-    let (ymin, ymax, _) = stats(&frame[..ylen]);
-    let (cmin, cmax, cmean) = stats(&frame[ylen..]);
-    // Limited-range black is 16 (full-range black would be lower), and neutral
-    // chroma is 128. Allow only codec noise around those levels.
-    ymax <= 40 && ymax - ymin <= 4 && cmax - cmin <= 4 && (120.0..=136.0).contains(&cmean)
+    if let Some(&result) = hardware_probe_cache().lock().unwrap().get(&key) {
+        return result;
+    }
+    let result = probe_hardware_encoder(tools, spec, encoder, scratch);
+    hardware_probe_cache().lock().unwrap().insert(key, result);
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -279,7 +425,7 @@ fn select_hardware_encoder(
 ) -> Option<HardwareEncoder> {
     hardware_encoder_candidates(spec)
         .into_iter()
-        .find(|encoder| probe_hardware_encoder(tools, spec, encoder, scratch))
+        .find(|encoder| probe_hardware_encoder_cached(tools, spec, encoder, scratch))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -770,9 +916,7 @@ fn video_options(cmd: &mut Command, s: &ExportSpec, hardware: Option<&HardwareEn
         }
         Codec::Hevc { ten_bit, .. } => {
             if let Some(hw) = hardware {
-                cmd.args([
-                    "-c:v", hw.codec, "-profile:v", "main", "-tag:v", "hvc1",
-                ]);
+                cmd.args(["-c:v", hw.codec, "-profile:v", "main", "-tag:v", "hvc1"]);
             } else {
                 // Some FFmpeg builds do not forward chroma_sample_location to
                 // libx265. Set the HEVC VUI directly for non-default siting.
@@ -1073,15 +1217,7 @@ fn probe_and_verify(
     if pix != want_pix {
         problems.push(format!("pixel format {pix}, expected {want_pix}"));
     }
-    let (p, t, m) = spec.tags.cicp();
-    let primaries = if p == 9 { "bt2020" } else { "bt709" };
-    let transfer = match t {
-        16 => "smpte2084",
-        18 => "arib-std-b67",
-        13 => "iec61966-2-1",
-        _ => "bt709",
-    };
-    let matrix = if m == 9 { "bt2020nc" } else { "bt709" };
+    let (primaries, transfer, matrix) = cicp_names(spec.tags.cicp());
     if video["color_primaries"] != primaries
         || video["color_transfer"] != transfer
         || video["color_space"] != matrix
@@ -1356,14 +1492,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn black_probe_accepts_clean_black_and_rejects_noise() {
+    fn tagged_probe_detects_levels_and_chroma_order() {
         let (w, h) = (4, 4);
-        let clean = [vec![16; w * h], vec![128; w * h / 2]].concat();
-        assert!(black_nv12_frame(&clean, w, h));
-        let mut noisy = clean.clone();
-        noisy[0] = 0;
-        noisy[w * h - 1] = 255;
-        assert!(!black_nv12_frame(&noisy, w, h));
+        let clean = tagged_nv12_input(w, h);
+        assert!(tagged_nv12_frame(&clean, w, h));
+        let mut wrong_luma = clean.clone();
+        wrong_luma[0] = 0;
+        wrong_luma[w * h - 1] = 240;
+        assert!(!tagged_nv12_frame(&wrong_luma, w, h));
+        let mut swapped = clean.clone();
+        for uv in swapped[w * h..].chunks_exact_mut(2) {
+            uv.swap(0, 1);
+        }
+        assert!(!tagged_nv12_frame(&swapped, w, h));
     }
 
     #[test]
