@@ -29,6 +29,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { launchLegacyApp, type LegacyApp } from '../../../corpus/src/app';
 import { repoRoot } from '../../../corpus/src/catalog';
@@ -81,7 +82,16 @@ function wavPlain(rate: number, channels: Float32Array[]): Uint8Array {
 }
 
 /** Our FFmpeg build's CLI, for compressed mono media (absent: those are skipped). */
-const FFMPEG = process.env.PM_FFMPEG_DIR ? path.join(process.env.PM_FFMPEG_DIR, 'bin/ffmpeg') : (process.platform === 'linux' && !existsSync(engineCache('ffmpeg/out/bin/ffmpeg')) ? 'ffmpeg' : engineCache('ffmpeg/out/bin/ffmpeg'));
+const CUSTOM_FFMPEG = engineCache('ffmpeg/out/bin/ffmpeg');
+const LINUX_FFMPEG = existsSync(CUSTOM_FFMPEG) ? CUSTOM_FFMPEG : (Bun.which('ffmpeg') ?? CUSTOM_FFMPEG);
+const FFMPEG = process.platform === 'linux'
+  ? process.env.PM_FFMPEG_DIR === undefined
+    ? LINUX_FFMPEG
+    : path.join(process.env.PM_FFMPEG_DIR, 'bin/ffmpeg')
+  : path.join(
+      process.env.PM_FFMPEG_DIR ?? path.join(os.homedir(), 'Library/Caches/powermove-engine/ffmpeg/out'),
+      'bin/ffmpeg',
+    );
 
 /** Mono sources the mono project plays, in order, 0.5 s each. */
 const MONO_SOURCES = ['mono48-plain.wav', 'mono48-fc.wav', 'mono48-nomask.wav', 'mono22-fc.wav', 'mono-aac.m4a', 'mono-opus.ogg', 'mono-flac.flac'];

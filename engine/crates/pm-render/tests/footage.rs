@@ -36,6 +36,19 @@ use std::path::{Path, PathBuf};
 use support::doc::*;
 use support::ticks;
 
+
+fn reference_ffmpeg() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pm_paths::ffmpeg_binary()
+    }
+}
+
 fn formats(rel: &str) -> Option<PathBuf> {
     let base = std::env::var_os("PM_MEDIA_CORPUS")
         .map(std::path::PathBuf::from)
@@ -528,7 +541,7 @@ fn deinterlaces_like_bwdif(path: &Path, order: &str) {
     let input = tmp.join(format!("pm-render-bwdif-in-{id}.raw"));
     let raw = tmp.join(format!("pm-render-bwdif-{id}.raw"));
     std::fs::write(&input, &decoded).unwrap();
-    let ffmpeg = pm_paths::ffmpeg_binary();
+    let ffmpeg = reference_ffmpeg();
     let parity = if order == "topFirst" { "tff" } else { "bff" };
     let ok = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", pix_fmt])
@@ -622,7 +635,7 @@ fn rotations_and_clean_aperture_are_exact() {
     let plain = render(&mut r, &doc, (w as u32, h as u32), t, &res);
     // FFmpeg's autorotate defines the direction: the CLI's rotated luma
     // equals our mapping of the unrotated luma.
-    let ffmpeg = pm_paths::ffmpeg_binary();
+    let ffmpeg = reference_ffmpeg();
     let gray = |path: &Path, autorotate: bool| {
         let mut c = std::process::Command::new(&ffmpeg);
         c.args(["-v", "error"]);

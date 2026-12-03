@@ -2129,7 +2129,6 @@ dependencies = [
  "pm-gpu",
  "pm-media",
  "pm-model",
- "pm-paths",
  "pm-perf",
  "pm-protocol",
  "pm-reference",

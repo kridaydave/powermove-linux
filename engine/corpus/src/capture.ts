@@ -6,14 +6,15 @@
  *        [--real <file.pmv>] [--real-step <seconds>] [--no-eval] [--restart-every <n>]
  *        [--label <text>] [--text-only]
  *
- * Writes to <root>/<capture-id>/ (default root: ~/Library/Application Support/
- * Powermove Engine Corpus). Never writes inside the repository. See
+ * Writes to <root>/<capture-id>/ (default root: the platform engine-corpus
+ * root). Never writes inside the repository. See
  * docs/engine/corpus.md for the layout and formats.
  */
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { engineCorpus } from '../../crates/pm-paths/xdg';
 import { launchLegacyApp, type LegacyApp } from './app';
 import { desktopRoot, EXTENSION_EFFECTS, repoRoot, shaderPresets } from './catalog';
 import { generateCorpus, stableJson, type GeneratedProject } from './generate';
@@ -27,7 +28,7 @@ import { textOnly, textOnlyProjects } from './text-only';
 import { compareSubset, type Issue } from './validate';
 import { verifyCapture } from './verify';
 
-export const DEFAULT_ROOT = path.join(os.homedir(), 'Library/Application Support/Powermove Engine Corpus');
+export const DEFAULT_ROOT = engineCorpus();
 export const DEFAULT_REAL = path.join(os.homedir(), 'Documents/Powermove ad.pmv');
 
 interface Options {

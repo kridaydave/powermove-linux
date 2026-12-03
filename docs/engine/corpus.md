@@ -14,8 +14,8 @@ The tooling lives in `engine/corpus/`; captured data never enters the repository
   12 pixel-hash scenarios of `e2e/rendering-performance.spec.ts` and a large real project.
 - **Verify** (`src/verify.ts`): checks a capture against its manifest.
 
-Captures are written to `~/Library/Application Support/Powermove Engine Corpus/<capture-id>/`.
-The capture refuses to write inside the repository.
+Captures are written to the platform engine-corpus root: `~/Library/Application Support/Powermove Engine Corpus/<capture-id>/` on macOS and `${XDG_DATA_HOME:-$HOME/.local/share}/powermove/Powermove Engine Corpus/<capture-id>/` on Linux.
+The capture refuses to write inside the repository. Existing macOS captures are not moved automatically; copy or move them to the Linux root, or pass `--root`/set `PM_ENGINE_CORPUS_ROOT` for the readers that support it, to select another corpus root.
 
 ## Commands
 
@@ -38,7 +38,7 @@ Capture options:
 | Option | Meaning |
 |---|---|
 | `--id <id>` | Capture directory name (default `<label>-<UTC stamp>-<commit>`); an existing directory is never reused |
-| `--root <dir>` | Parent directory (default the Application Support path above) |
+| `--root <dir>` | Parent directory (default the platform path above) |
 | `--label <text>` | Recorded in the manifest and used in the default id (default `v0`; corpus v1 uses `--label v1`) |
 | `--only <prefix,...>` | Only synthetic projects whose id starts with a prefix |
 | `--skip-synthetic`, `--skip-scenarios`, `--skip-real` | Leave out a part |
