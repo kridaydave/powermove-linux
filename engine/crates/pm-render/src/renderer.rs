@@ -543,10 +543,22 @@ impl Renderer {
     /// `FLOAT32_FILTERABLE` and `FLOAT32_BLENDABLE` (`pm_gpu::Gpu` requests
     /// them when present).
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Renderer {
+        let trace = std::env::var_os("PM_RENDER_TRACE").is_some();
+        let started = std::time::Instant::now();
         let pipelines = Pipelines::new(&device);
+        let pipelines_ms = started.elapsed().as_secs_f64() * 1000.;
+        let started = std::time::Instant::now();
         let media = MediaCache::new(&device);
+        let media_ms = started.elapsed().as_secs_f64() * 1000.;
+        let started = std::time::Instant::now();
         let text_gpu = crate::text::gpu::TextGpu::new(&device);
+        let text_ms = started.elapsed().as_secs_f64() * 1000.;
         let effects = Effects::new(format!("{}; wgpu 30", std::env::consts::OS));
+        if trace {
+            eprintln!(
+                "PM_RENDER new pipelines_ms={pipelines_ms:.3} media_ms={media_ms:.3} text_ms={text_ms:.3}"
+            );
+        }
         Renderer {
             text: crate::text::TextContext::default(),
             text_gpu,
@@ -652,6 +664,35 @@ impl Renderer {
         self.evaluator.channel_memo_stats()
     }
 
+    fn spawn_pipeline_prewarm(&self, format: wgpu::TextureFormat, effects: bool, linear: bool) {
+        let warm_pipelines = self.pipelines.prewarm_variants(format);
+        let warm_ops = self.pipelines.ops.prewarm_format(format);
+        let warm_pixels = self
+            .effects
+            .prewarm_pixel_passes(&self.device, format, linear);
+        let device = self.device.clone();
+        let _ = std::thread::Builder::new()
+            .name("pm-frame-prewarm".into())
+            .spawn(move || {
+                warm_ops();
+                pm_gpu::pipeline_cache::save_for_device(&device);
+                warm_pipelines();
+                if effects {
+                    warm_pixels();
+                }
+                pm_gpu::pipeline_cache::save_for_device(&device);
+            });
+    }
+
+    /// Compiles the common compositing paths as soon as a renderer is made,
+    /// before a document's first frame asks for them.
+    pub fn prewarm_common(&mut self) {
+        let format = wgpu::TextureFormat::Rgba16Float;
+        if self.prewarmed_formats.insert((format, false, false)) {
+            self.spawn_pipeline_prewarm(format, false, false);
+        }
+    }
+
     /// Queues the document's native effect and custom shader-layer programs on
     /// background compiler workers. Host-provided effects retain their own
     /// lifecycle.
@@ -688,18 +729,7 @@ impl Renderer {
             queued += self.effects.prewarm(&self.device, format, &first);
         }
         if self.prewarmed_formats.insert((format, effects, linear)) {
-            let warm_pipelines = self.pipelines.prewarm_variants(format);
-            let warm_pixels = self
-                .effects
-                .prewarm_pixel_passes(&self.device, format, linear);
-            let _ = std::thread::Builder::new()
-                .name("pm-frame-prewarm".into())
-                .spawn(move || {
-                    warm_pipelines();
-                    if effects {
-                        warm_pixels();
-                    }
-                });
+            self.spawn_pipeline_prewarm(format, effects, linear);
         }
         queued += self.shaders.prewarm(
             &self.device,

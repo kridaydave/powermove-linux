@@ -74,7 +74,7 @@ impl Renderer {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pm_gpu::pipeline_cache::for_device(device).as_ref(),
         });
         Self {
             pipeline,

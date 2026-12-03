@@ -554,22 +554,32 @@ impl Editor {
             .unwrap_or_else(|| published.snapshot.clone());
         let trace = std::env::var_os("PM_LINUX_PREVIEW_TRACE").is_some();
         let work = cx.background_spawn(async move {
+            let phase = Instant::now();
             let mut engine = worker.lock().unwrap_or_else(|error| error.into_inner());
+            let mut new_ms = 0.;
             let engine = engine.get_or_insert_with(|| {
-                engine::Preview::new(gpu.device().clone(), gpu.queue().clone(), fonts)
+                let new_started = Instant::now();
+                let preview = engine::Preview::new(gpu.device().clone(), gpu.queue().clone(), fonts);
+                new_ms = new_started.elapsed().as_secs_f64() * 1000.;
+                preview
             });
+            let prewarm_started = Instant::now();
             engine.prewarm(&published.snapshot)?;
+            let prewarm_ms = prewarm_started.elapsed().as_secs_f64() * 1000.;
+            let media_started = Instant::now();
             let media = match media {
                 Some(media) => media,
                 None => Arc::new(engine::Media::resolve(&published.snapshot, table)?),
             };
+            let media_ms = media_started.elapsed().as_secs_f64() * 1000.;
             let started = Instant::now();
             let rendered = engine.frame(&snapshot, &media.paths, engine::ticks(time), playing);
             if trace {
                 eprintln!(
-                    "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={}",
+                    "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={} new_ms={new_ms:.3} prewarm_ms={prewarm_ms:.3} media_ms={media_ms:.3} total_ms={:.3}",
                     started.elapsed().as_secs_f64() * 1000.,
-                    rendered.is_ok()
+                    rendered.is_ok(),
+                    phase.elapsed().as_secs_f64() * 1000.
                 );
             }
             Ok::<_, anyhow::Error>((rendered, media))
@@ -641,6 +651,7 @@ impl Editor {
         else {
             return;
         };
+        pm_gpu::pipeline_cache::install(gpu.device(), gpu.adapter_info());
         if std::env::var_os("PM_LINUX_PREVIEW_TRACE").is_some() {
             let adapter = gpu.adapter_info();
             eprintln!(

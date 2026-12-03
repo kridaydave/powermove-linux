@@ -366,7 +366,7 @@ impl Orient {
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
             })
         };
         Orient {

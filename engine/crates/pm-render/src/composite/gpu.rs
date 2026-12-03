@@ -58,7 +58,7 @@ pub(crate) struct OpPipelines {
     pipelines: Vec<(
         Op,
         wgpu::TextureFormat,
-        crate::pipelines::LazyRenderPipeline,
+        std::sync::Arc<crate::pipelines::LazyRenderPipeline>,
     )>,
     /// Bound when a pass has no path mask coverage canvas.
     no_coverage: wgpu::TextureView,
@@ -190,10 +190,10 @@ impl OpPipelines {
                             })],
                         }),
                         multiview_mask: None,
-                        cache: None,
+                        cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
                     })
                 });
-                pipelines.push((op, format, p));
+                pipelines.push((op, format, std::sync::Arc::new(p)));
             }
         }
         let no_coverage = device
@@ -225,6 +225,20 @@ impl OpPipelines {
             coverage_sampler,
             path_masks: super::path_masks::PathMaskPipelines::new(device),
         }
+    }
+
+    /// Compiles this format's compositing passes off the frame thread.
+    pub(crate) fn prewarm_format(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> impl FnOnce() + Send + use<> {
+        let pipelines: Vec<_> = self
+            .pipelines
+            .iter()
+            .filter(|(_, f, _)| *f == format)
+            .map(|(_, _, pipeline)| pipeline.clone())
+            .collect();
+        move || crate::pipelines::warm_parallel(&pipelines)
     }
 
     pub fn get(&self, op: Op, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {

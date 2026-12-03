@@ -688,7 +688,7 @@ impl Paint {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
             })
         };
         Self {

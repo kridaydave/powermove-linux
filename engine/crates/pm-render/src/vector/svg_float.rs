@@ -553,7 +553,7 @@ pub(super) fn pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
     })
 }
 pub(super) fn float_target(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {

@@ -453,7 +453,7 @@ pub(crate) fn compute(
             module: &module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
         })
     })
 }
@@ -490,7 +490,7 @@ pub(crate) fn render(
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
         })
     })
 }

@@ -24,6 +24,8 @@ pub struct Preview {
 impl Preview {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, fonts: RenderFonts) -> Self {
         let mut renderer = Renderer::new(device, queue);
+        renderer.set_program_cache_dir(pm_gpu::pipeline_cache::shader_cache_dir());
+        renderer.prewarm_common();
         renderer.set_isolate_layers(true);
         renderer.set_draw_reuse(true);
         Self {
