@@ -38,6 +38,14 @@ A 2.0 s, 48 kHz, stereo, 16-bit PCM WAV is 384,000 bytes before its header and c
 
 `hap/hap1.mov`, `hap/hap5.mov` and `hap/hapy.mov` are HAP, HAP Alpha and HAP Q: 64×32, two frames of uncompressed texture sections with a different colour (and, for HAP Alpha, alpha) in every 4×4 block column, written by AVAssetWriter in pass-through. No FFmpeg build encodes HAP without Snappy, so `gen.sh` does not make them; `hap/make.swift` does (`swiftc -O make.swift -o /tmp/make-hap && /tmp/make-hap hap1 hap1.mov`). `pm-media`'s `tests/hap.rs` compares their decode with FFmpeg's.
 
+
+## Linux hardware decode regressions
+
+`linux/h264-crop-top.mp4` is 12 generated 320×240 H.264 frames whose SPS crops
+16 pixels from the top, for a 320×224 visible frame. `linux/hevc-alpha.ts` is
+an MPEG-TS remux of the generated `hevc-alpha.mov` video; its Annex B VPS
+signals the alpha layer. Both contain generated pixels only.
+
 ## Regeneration
 
 ```bash

@@ -2,10 +2,17 @@
 //! without a working CUDA/NVDEC or VA-API device.
 #![cfg(target_os = "linux")]
 
-use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::decode::Backend;
+use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::{DecodedFrame, Pixels};
 use pm_media::vt::DecodePurpose;
+use std::path::PathBuf;
+
+fn linux_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/linux")
+        .join(name)
+}
 
 fn hash_frame(f: &DecodedFrame) -> u64 {
     let Pixels::Pool(p) = &f.pixels;
@@ -28,12 +35,10 @@ fn hash_frame(f: &DecodedFrame) -> u64 {
     h
 }
 
-#[test]
-fn hardware_decode_matches_software_frame_hashes() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    let path = fixture.join("h264-aac.mov");
+fn compare_hardware_with_software(name: &str, frames: usize) {
+    let path = linux_fixture(name);
     if !path.exists() {
-        eprintln!("SKIP hardware decode: fixture is unavailable");
+        eprintln!("SKIP hardware decode: fixture {name} is unavailable");
         return;
     }
     let src = MediaSource::open(&path).unwrap();
@@ -43,8 +48,12 @@ fn hardware_decode_matches_software_frame_hashes() {
     });
     let mut hw = match svc.session_with(&src, 1, DecodePurpose::Display, Some(Backend::FfmpegHw)) {
         Ok(s) if s.info().backend == Backend::FfmpegHw => s,
-        _ => {
-            eprintln!("SKIP hardware decode: no probed CUDA/NVDEC or VA-API decoder");
+        Ok(_) => {
+            eprintln!("SKIP hardware decode: explicit hardware decode is not selected");
+            return;
+        }
+        Err(e) => {
+            eprintln!("SKIP hardware decode: no probed CUDA/NVDEC or VA-API decoder ({e})");
             return;
         }
     };
@@ -52,10 +61,55 @@ fn hardware_decode_matches_software_frame_hashes() {
         .session_with(&src, 2, DecodePurpose::Display, Some(Backend::Ffmpeg))
         .unwrap();
     assert!(hw.info().hardware);
-    for n in 0..5.min(src.index.frames.len()) {
+    for n in 0..frames.min(src.index.frames.len()) {
         let a = sw.frame(n).unwrap();
         let b = hw.frame(n).unwrap();
-        assert_eq!(a.format, b.format, "frame {n} format");
-        assert_eq!(hash_frame(&a), hash_frame(&b), "frame {n} pixels");
+        assert_eq!(a.format, b.format, "{name} frame {n} format");
+        assert_eq!(hash_frame(&a), hash_frame(&b), "{name} frame {n} pixels");
     }
+}
+
+#[test]
+fn hardware_decode_matches_software_frame_hashes() {
+    compare_hardware_with_software("../h264-aac.mov", 5);
+}
+
+#[test]
+fn cropped_h264_software_decode_has_visible_size() {
+    let src = MediaSource::open(&linux_fixture("h264-crop-top.mp4")).unwrap();
+    let svc = DecodeService::new(ServiceConfig {
+        cache_bytes: 0,
+        ..Default::default()
+    });
+    let mut sw = svc
+        .session_with(&src, 1, DecodePurpose::Display, Some(Backend::Ffmpeg))
+        .unwrap();
+    let f = sw.frame(0).unwrap();
+    assert_eq!((f.format.width, f.format.height), (320, 224));
+}
+
+#[test]
+fn cropped_h264_hardware_decode_matches_software() {
+    compare_hardware_with_software("h264-crop-top.mp4", 3);
+}
+
+#[test]
+fn annexb_layered_hevc_stays_off_hardware_decode() {
+    let src = MediaSource::open(&linux_fixture("hevc-alpha.ts")).unwrap();
+    assert!(
+        pm_media::vt::hevc_extradata_max_layers(&src.extradata) > 1,
+        "the MPEG-TS fixture must signal layered HEVC in its Annex B VPS"
+    );
+    let svc = DecodeService::new(ServiceConfig {
+        cache_bytes: 0,
+        ..Default::default()
+    });
+    let session = svc
+        .session_with(&src, 1, DecodePurpose::Display, Some(Backend::FfmpegHw))
+        .unwrap();
+    assert_ne!(
+        session.info().backend,
+        Backend::FfmpegHw,
+        "layered HEVC must decode in software to preserve alpha"
+    );
 }

@@ -959,6 +959,20 @@ fn transfer_hardware_frame(input: FfFrame) -> Result<FfFrame> {
         dst.chroma_location = src.chroma_location;
         dst.flags = src.flags;
         dst.decode_error_flags = src.decode_error_flags;
+        dst.crop_top = src.crop_top;
+        dst.crop_bottom = src.crop_bottom;
+        dst.crop_left = src.crop_left;
+        dst.crop_right = src.crop_right;
+        if dst.crop_top != 0 || dst.crop_bottom != 0 || dst.crop_left != 0 || dst.crop_right != 0 {
+            // The decoder applies only right/bottom cropping to opaque hardware
+            // frames. Now that the pixels are in an ordinary software format,
+            // the same libavcodec cropping step applies the full rectangle.
+            if let Err(e) = check(ff::av_frame_apply_cropping(sw, 0), "apply frame cropping") {
+                let mut failed = sw;
+                ff::av_frame_free(&mut failed);
+                return Err(e);
+            }
+        }
         Ok(FfFrame(sw))
     }
 }
