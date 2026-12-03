@@ -33,10 +33,33 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EditorAttachment {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+fn clear_failed_open(
+    attachment: &EditorAttachment,
+    queued_open: &mut Option<SessionSource>,
+    opening: &mut bool,
+    opening_project: &mut Option<project::ProjectIdentity>,
+) -> Option<String> {
+    let EditorAttachment::Failed(error) = attachment else {
+        return None;
+    };
+    *queued_open = None;
+    *opening = false;
+    *opening_project = None;
+    Some(error.clone())
+}
+
 struct Editor {
     kernel: KernelHandle,
     profile: PathBuf,
     ready: bool,
+    attachment: EditorAttachment,
     busy: bool,
     session: Option<SessionHandle>,
     published: Option<Arc<Published>>,
@@ -121,6 +144,7 @@ impl Editor {
             kernel,
             profile,
             ready: false,
+            attachment: EditorAttachment::Pending,
             busy: false,
             session: None,
             published: None,
@@ -191,6 +215,7 @@ impl Editor {
             let _ = this.update(cx, |editor, cx| match result {
                 Ok(()) => {
                     editor.ready = true;
+                    editor.attachment = EditorAttachment::Ready;
                     editor.status.clear();
                     editor.mount_panels(false, cx);
                     editor.load_recent(cx);
@@ -200,7 +225,14 @@ impl Editor {
                     }
                     cx.notify();
                 }
-                Err(error) => editor.message(error.to_string(), cx),
+                Err(error) => {
+                    let error = error.to_string();
+                    editor.attachment = EditorAttachment::Failed(error.clone());
+                    editor.queued_open = None;
+                    editor.opening = false;
+                    editor.opening_project = None;
+                    editor.message(error, cx);
+                }
             });
         })
         .detach();
@@ -427,6 +459,15 @@ impl Editor {
     }
 
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
+        if let Some(error) = clear_failed_open(
+            &self.attachment,
+            &mut self.queued_open,
+            &mut self.opening,
+            &mut self.opening_project,
+        ) {
+            self.message(error, cx);
+            return;
+        }
         if !self.ready {
             if self.queued_open.is_none() {
                 self.opening_project = project::source_identity(&source);
@@ -1467,6 +1508,30 @@ mod view;
 mod tests {
     use super::*;
     use pm_kernel::{KernelActor, KernelConfig};
+
+    #[test]
+    fn failed_attachment_clears_reservations_and_rejects_opens() {
+        let attachment = EditorAttachment::Failed("profile is unavailable".into());
+        let mut queued = Some(SessionSource::New(project::new_project()));
+        let mut opening = true;
+        let mut opening_project = Some(project::ProjectIdentity::Library("project".into()));
+        assert_eq!(
+            clear_failed_open(&attachment, &mut queued, &mut opening, &mut opening_project),
+            Some("profile is unavailable".into())
+        );
+        assert!(queued.is_none());
+        assert!(!opening);
+        assert!(opening_project.is_none());
+        assert_eq!(
+            clear_failed_open(
+                &EditorAttachment::Ready,
+                &mut queued,
+                &mut opening,
+                &mut opening_project,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn linux_project_edit_import_save_and_reopen() {

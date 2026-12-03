@@ -344,7 +344,10 @@ fn idle_ready(editor: &Editor) -> bool {
 }
 
 fn attaching_idle(editor: &Editor) -> bool {
-    !editor.ready && !editor.closing && !editor.opening && editor.queued_open.is_none()
+    editor.attachment == super::EditorAttachment::Pending
+        && !editor.closing
+        && !editor.opening
+        && editor.queued_open.is_none()
 }
 
 pub fn quitting(cx: &App) -> bool {
