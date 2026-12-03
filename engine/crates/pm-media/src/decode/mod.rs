@@ -40,6 +40,10 @@ use serde::Serialize;
 pub enum Backend {
     VideoToolbox,
     Ffmpeg,
+    /// FFmpeg decoding through VA-API or CUDA/NVDEC, then downloaded to
+    /// ordinary CPU pool frames (Linux only).
+    #[cfg(target_os = "linux")]
+    FfmpegHw,
     Dav1d,
     /// VP8 or VP9 with alpha: two paired FFmpeg native decoders.
     FfmpegAlphaPair,
@@ -84,13 +88,33 @@ impl Decoder {
                 zero_copy: true,
                 output: Some(cfg.pixel_format.clone()),
             },
-            Decoder::Ff(d) => DecoderInfo {
-                backend: Backend::Ffmpeg,
-                name: d.name().to_string(),
-                hardware: false,
-                zero_copy: d.direct(),
-                output: None,
-            },
+            Decoder::Ff(d) => {
+                #[cfg(target_os = "linux")]
+                let hw = d.hardware();
+                DecoderInfo {
+                    #[cfg(target_os = "linux")]
+                    backend: if hw.is_some() {
+                        Backend::FfmpegHw
+                    } else {
+                        Backend::Ffmpeg
+                    },
+                    #[cfg(not(target_os = "linux"))]
+                    backend: Backend::Ffmpeg,
+                    #[cfg(target_os = "linux")]
+                    name: match hw {
+                        Some(api) => format!("{} ({})", d.name(), api.label()),
+                        None => d.name().to_string(),
+                    },
+                    #[cfg(not(target_os = "linux"))]
+                    name: d.name().to_string(),
+                    #[cfg(target_os = "linux")]
+                    hardware: hw.is_some(),
+                    #[cfg(not(target_os = "linux"))]
+                    hardware: false,
+                    zero_copy: d.direct(),
+                    output: None,
+                }
+            }
             Decoder::Dav1d(_) => DecoderInfo {
                 backend: Backend::Dav1d,
                 name: "dav1d".into(),
@@ -266,7 +290,25 @@ pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn backends(info: &CodecInfo, _idx: &FrameIndex) -> Vec<Backend> {
+    match info.codec.as_str() {
+        "av1" => vec![Backend::Dav1d],
+        "vp8" | "vp9" if info.alpha_mode => vec![Backend::FfmpegAlphaPair],
+        "h264" | "hevc"
+            if (info.log2_chroma_w, info.log2_chroma_h) == (1, 1)
+                && !info.alpha_mode
+                && crate::ff::hw::mode() != crate::ff::hw::Mode::Off =>
+        {
+            vec![Backend::FfmpegHw, Backend::Ffmpeg]
+        }
+        // FFmpeg 8 has native software decoders for H.264, HEVC, ProRes,
+        // DNxHD/DNxHR, CineForm, MJPEG, DV, MPEG and the other codecs here.
+        _ => vec![Backend::Ffmpeg],
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn backends(info: &CodecInfo, _idx: &FrameIndex) -> Vec<Backend> {
     match info.codec.as_str() {
         "av1" => vec![Backend::Dav1d],
@@ -275,6 +317,14 @@ pub fn backends(info: &CodecInfo, _idx: &FrameIndex) -> Vec<Backend> {
         // DNxHD/DNxHR, CineForm, MJPEG, DV, MPEG and the other codecs here.
         _ => vec![Backend::Ffmpeg],
     }
+}
+
+pub(crate) fn uses_hardware_decode(backend: Backend) -> bool {
+    #[cfg(target_os = "linux")]
+    if backend == Backend::FfmpegHw {
+        return true;
+    }
+    backend == Backend::VideoToolbox
 }
 
 /// Everything needed to open decoders for one stream.
@@ -330,6 +380,10 @@ pub(crate) fn open_lazily<'i>(
     prefer: Option<Backend>,
 ) -> Result<(Decoder, Vec<String>)> {
     let mut order = backends(spec.info, spec.index);
+    #[cfg(target_os = "linux")]
+    if spec.info.codec == "hevc" && crate::vt::hevc_max_layers(spec.extradata) > 1 {
+        order.retain(|b| *b != Backend::FfmpegHw);
+    }
     if let Some(p) = prefer {
         if !order.contains(&p) {
             return Err(MediaError::unsupported(format!(
@@ -349,6 +403,11 @@ pub(crate) fn open_lazily<'i>(
             Backend::VideoToolbox => Err(MediaError::unsupported("VideoToolbox is macOS-only")),
             Backend::Ffmpeg => input().and_then(|input| {
                 FfDecoder::new_for_purpose(input, spec.stream, None, pool.clone(), threads, purpose)
+                    .map(Decoder::Ff)
+            }),
+            #[cfg(target_os = "linux")]
+            Backend::FfmpegHw => input().and_then(|input| {
+                FfDecoder::new_hardware_for_purpose(input, spec.stream, pool.clone(), threads, purpose)
                     .map(Decoder::Ff)
             }),
             Backend::Dav1d => Dav1dDecoder::new(pool.clone(), threads).map(Decoder::Dav1d),

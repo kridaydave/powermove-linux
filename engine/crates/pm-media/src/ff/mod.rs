@@ -4,6 +4,8 @@
 
 pub mod alpha;
 pub mod decoder;
+#[cfg(target_os = "linux")]
+pub(crate) mod hw;
 mod sps;
 
 use crate::error::{MediaError, Result};

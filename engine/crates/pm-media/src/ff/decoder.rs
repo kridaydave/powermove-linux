@@ -13,6 +13,8 @@
 //! into a pool frame once; such frames report `copied`.
 
 use super::{Input, Packet, check, cstr};
+#[cfg(target_os = "linux")]
+use super::hw::{Candidate as HwCandidate, HwApi};
 use crate::error::{MediaError, Result};
 use crate::frame::{
     DecodedFrame, Layout, PixelFormat, Pixels, PlaneDesc, PlaneFormat, PoolFrame, PoolPlane,
@@ -23,6 +25,8 @@ use pm_protocol::color::{Range, SampleAlignment};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 
 /// Planar layout of a pixel format the importer samples directly: every
 /// component on its own plane, LSB-aligned, little-endian, one depth.
@@ -175,6 +179,8 @@ impl PlanarLayout {
 
 struct Opaque {
     pool: FramePool,
+    #[cfg(target_os = "linux")]
+    hw_format: ff::AVPixelFormat,
 }
 
 unsafe extern "C" fn get_buffer2(
@@ -234,12 +240,29 @@ unsafe extern "C" fn release(opaque: *mut c_void, _data: *mut u8) {
     unsafe { drop(Box::from_raw(opaque as *mut SlotRef)) }
 }
 
-/// Picks the first software format the decoder offers.
+/// Picks the requested hardware format, or the first software format the
+/// decoder offers. Returning NONE for an unavailable hardware format makes the
+/// decode fail so the session can fall back to software.
 unsafe extern "C" fn get_format(
-    _ctx: *mut ff::AVCodecContext,
+    ctx: *mut ff::AVCodecContext,
     fmt: *const ff::AVPixelFormat,
 ) -> ff::AVPixelFormat {
     unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            let desired = (*((*ctx).opaque as *const Opaque)).hw_format;
+            if desired != ff::AV_PIX_FMT_NONE {
+                let mut p = fmt;
+                while *p != ff::AV_PIX_FMT_NONE {
+                    if *p == desired {
+                        return desired;
+                    }
+                    p = p.add(1);
+                }
+                return ff::AV_PIX_FMT_NONE;
+            }
+        }
+        let _ = ctx;
         let mut p = fmt;
         while *p != ff::AV_PIX_FMT_NONE {
             let d = ff::av_pix_fmt_desc_get(*p);
@@ -277,12 +300,26 @@ pub struct FieldFlags {
     pub top_field_first: bool,
 }
 
+#[cfg(target_os = "linux")]
+struct HardwareDecode {
+    api: HwApi,
+    device: *mut ff::AVBufferRef,
+}
+
+enum HardwareRequest {
+    None,
+    #[cfg(target_os = "linux")]
+    Linux(HwCandidate),
+}
+
 pub struct FfDecoder {
     ctx: *mut ff::AVCodecContext,
     pool: FramePool,
     pkt: *mut ff::AVPacket,
     frame: *mut ff::AVFrame,
     name: String,
+    #[cfg(target_os = "linux")]
+    hardware: Option<HardwareDecode>,
     dr1: bool,
     internal_copy: bool,
     draining: bool,
@@ -328,6 +365,62 @@ impl FfDecoder {
         threads: i32,
         purpose: crate::vt::DecodePurpose,
     ) -> Result<Self> {
+        Self::new_inner(
+            input,
+            stream,
+            name,
+            pool,
+            threads,
+            purpose,
+            HardwareRequest::None,
+        )
+    }
+
+    /// Opens a hardware-accelerated FFmpeg decoder on Linux. Candidates are
+    /// probed in preference order; every open failure is collected and the
+    /// caller falls back to the software backend.
+    #[cfg(target_os = "linux")]
+    pub fn new_hardware_for_purpose(
+        input: &Input,
+        stream: usize,
+        pool: FramePool,
+        threads: i32,
+        purpose: crate::vt::DecodePurpose,
+    ) -> Result<Self> {
+        let candidates = super::hw::candidates();
+        if candidates.is_empty() {
+            return Err(MediaError::unsupported("no hardware decode device"));
+        }
+        let mut failures = vec![];
+        for candidate in &candidates {
+            match Self::new_inner(
+                input,
+                stream,
+                None,
+                pool.clone(),
+                threads,
+                purpose,
+                HardwareRequest::Linux(candidate.clone()),
+            ) {
+                Ok(d) => return Ok(d),
+                Err(e) => failures.push(format!("{}: {e}", candidate.api.label())),
+            }
+        }
+        Err(MediaError::unsupported(format!(
+            "hardware decoder open failed ({})",
+            failures.join("; ")
+        )))
+    }
+
+    fn new_inner(
+        input: &Input,
+        stream: usize,
+        name: Option<&str>,
+        pool: FramePool,
+        threads: i32,
+        purpose: crate::vt::DecodePurpose,
+        hardware_request: HardwareRequest,
+    ) -> Result<Self> {
         unsafe {
             let par = input.par(stream);
             let codec = match name {
@@ -344,8 +437,71 @@ impl FfDecoder {
                     input.codec_name(stream)
                 )));
             }
+            #[cfg(target_os = "linux")]
+            let (hw_api, hw_pix_fmt, mut hw_device) = match hardware_request {
+                HardwareRequest::Linux(candidate) => {
+                    let mut pix_fmt = ff::AV_PIX_FMT_NONE;
+                    let mut index = 0;
+                    loop {
+                        let config = ff::avcodec_get_hw_config(codec, index);
+                        if config.is_null() {
+                            break;
+                        }
+                        if (*config).device_type == candidate.api.device_type()
+                            && (*config).methods
+                                & ff::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32
+                                != 0
+                        {
+                            pix_fmt = (*config).pix_fmt;
+                            break;
+                        }
+                        index += 1;
+                    }
+                    if pix_fmt == ff::AV_PIX_FMT_NONE {
+                        return Err(MediaError::unsupported(format!(
+                            "{} hwaccel is unavailable for {}",
+                            candidate.api.label(),
+                            input.codec_name(stream)
+                        )));
+                    }
+                    if candidate.api == HwApi::Cuda
+                        && (*par).codec_id == ff::AV_CODEC_ID_HEVC
+                        && ((*par).width < 144 || (*par).height < 144)
+                    {
+                        return Err(MediaError::unsupported(
+                            "CUDA/NVDEC HEVC requires at least 144x144",
+                        ));
+                    }
+                    let device_text = match &candidate.device {
+                        Some(path) => Some(
+                            CString::new(path.as_os_str().as_bytes())
+                                .map_err(|_| MediaError::invalid("device path contains NUL"))?,
+                        ),
+                        None => None,
+                    };
+                    let mut device = ptr::null_mut();
+                    check(
+                        ff::av_hwdevice_ctx_create(
+                            &mut device,
+                            candidate.api.device_type(),
+                            device_text.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                            ptr::null_mut(),
+                            0,
+                        ),
+                        "open hardware device",
+                    )?;
+                    (Some(candidate.api), pix_fmt, device)
+                }
+                HardwareRequest::None => (None, ff::AV_PIX_FMT_NONE, ptr::null_mut()),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let mut hw_device: *mut ff::AVBufferRef = ptr::null_mut();
             let mut ctx = ff::avcodec_alloc_context3(codec);
             if ctx.is_null() {
+                #[cfg(target_os = "linux")]
+                if !hw_device.is_null() {
+                    ff::av_buffer_unref(&mut hw_device);
+                }
                 return Err(MediaError::OutOfMemory(0));
             }
             if let Err(e) = check(
@@ -353,17 +509,38 @@ impl FfDecoder {
                 "codec parameters",
             ) {
                 ff::avcodec_free_context(&mut ctx);
+                #[cfg(target_os = "linux")]
+                if !hw_device.is_null() {
+                    ff::av_buffer_unref(&mut hw_device);
+                }
                 return Err(e);
             }
+            #[cfg(target_os = "linux")]
+            if hw_api.is_some() {
+                (*ctx).hw_device_ctx = ff::av_buffer_ref(hw_device);
+                if (*ctx).hw_device_ctx.is_null() {
+                    ff::avcodec_free_context(&mut ctx);
+                    ff::av_buffer_unref(&mut hw_device);
+                    return Err(MediaError::OutOfMemory(0));
+                }
+            }
             (*ctx).pkt_timebase = (*input.st(stream)).time_base;
-            (*ctx).thread_count = threads;
+            #[cfg(target_os = "linux")]
+            let thread_count = if hw_api.is_some() { 1 } else { threads };
+            #[cfg(not(target_os = "linux"))]
+            let thread_count = threads;
+            (*ctx).thread_count = thread_count;
             if purpose == crate::vt::DecodePurpose::Display
                 && (*par).codec_id == ff::AV_CODEC_ID_VP9
                 && crate::decode::diag::knob("PM_ABL_VP9_FRAME_THREADS") != Some(1)
             {
                 (*ctx).thread_type = ff::FF_THREAD_SLICE as i32;
             }
-            let op = Box::into_raw(Box::new(Opaque { pool: pool.clone() }));
+            let op = Box::into_raw(Box::new(Opaque {
+                pool: pool.clone(),
+                #[cfg(target_os = "linux")]
+                hw_format: hw_pix_fmt,
+            }));
             (*ctx).opaque = op as *mut c_void;
             (*ctx).get_format = Some(get_format);
             (*ctx).get_buffer2 = Some(get_buffer2);
@@ -373,17 +550,30 @@ impl FfDecoder {
             ) {
                 ff::avcodec_free_context(&mut ctx);
                 drop(Box::from_raw(op));
+                #[cfg(target_os = "linux")]
+                if !hw_device.is_null() {
+                    ff::av_buffer_unref(&mut hw_device);
+                }
                 return Err(e);
             }
             let name = cstr((*codec).name).unwrap_or_default();
             let internal_copy = INTERNAL_COPY.contains(&name.as_str());
-            let dr1 = (*codec).capabilities & ff::AV_CODEC_CAP_DR1 as c_int != 0 && !internal_copy;
+            #[cfg(target_os = "linux")]
+            let hardware = hw_api.map(|api| HardwareDecode {
+                api,
+                device: hw_device,
+            });
+            let dr1 = (*codec).capabilities & ff::AV_CODEC_CAP_DR1 as c_int != 0
+                && !internal_copy
+                && hw_device.is_null();
             Ok(FfDecoder {
                 ctx,
                 pool,
                 pkt: ff::av_packet_alloc(),
                 frame: ff::av_frame_alloc(),
                 name,
+                #[cfg(target_os = "linux")]
+                hardware,
                 dr1,
                 internal_copy,
                 draining: false,
@@ -396,6 +586,11 @@ impl FfDecoder {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hardware(&self) -> Option<HwApi> {
+        self.hardware.as_ref().map(|h| h.api)
     }
 
     /// The decoder writes its output into pool frames itself.
@@ -564,7 +759,27 @@ impl FfDecoder {
     /// Wraps a decoded frame. Frames already in pool slots are used as they
     /// are; others are copied into a pool frame once.
     fn adopt(&mut self, pts: i64, f: *mut ff::AVFrame) -> Result<DecodedFrame> {
+        #[cfg(target_os = "linux")]
+        let owner = {
+            let owner = FfFrame(f);
+            if self.hardware.is_some() {
+                if !is_hardware_frame(unsafe { (*owner.0).format }) {
+                    return Err(MediaError::decode(
+                        "hardware decoder did not select its hardware pixel format",
+                    ));
+                }
+                transfer_hardware_frame(owner)?
+            } else {
+                owner
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let owner = FfFrame(f);
+        self.adopt_cpu(pts, owner)
+    }
+
+    fn adopt_cpu(&mut self, pts: i64, owner: FfFrame) -> Result<DecodedFrame> {
+        let f = owner.0;
         unsafe {
             let fmt = (*f).format;
             let (w, h) = ((*f).width as usize, (*f).height as usize);
@@ -638,6 +853,14 @@ impl FfDecoder {
                     color: None,
                 });
             }
+            #[cfg(target_os = "linux")]
+            if let Some(converted) = convert_nv12_to_planar(&self.pool, f, range) {
+                self.copies += 1;
+                return Ok(DecodedFrame {
+                    pts,
+                    ..converted?
+                });
+            }
             let converted = convert_to_planar(&self.pool, f, range, label)?;
             self.copies += 1;
             Ok(DecodedFrame { pts, ..converted })
@@ -660,7 +883,135 @@ impl Drop for FfDecoder {
             drop(Box::from_raw(op));
             ff::av_packet_free(&mut self.pkt);
             ff::av_frame_free(&mut self.frame);
+            #[cfg(target_os = "linux")]
+            if let Some(mut hardware) = self.hardware.take() {
+                ff::av_buffer_unref(&mut hardware.device);
+            }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_hardware_frame(fmt: ff::AVPixelFormat) -> bool {
+    unsafe {
+        let d = ff::av_pix_fmt_desc_get(fmt);
+        !d.is_null() && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_HWACCEL != 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn transfer_hardware_frame(input: FfFrame) -> Result<FfFrame> {
+    unsafe {
+        let sw = ff::av_frame_alloc();
+        if sw.is_null() {
+            return Err(MediaError::OutOfMemory(0));
+        }
+        if let Err(e) = check(
+            ff::av_hwframe_transfer_data(sw, input.0, 0),
+            "transfer hardware frame",
+        ) {
+            let mut failed = sw;
+            ff::av_frame_free(&mut failed);
+            return Err(e);
+        }
+        let src = &*input.0;
+        let dst = &mut *sw;
+        dst.pts = src.pts;
+        dst.best_effort_timestamp = src.best_effort_timestamp;
+        dst.duration = src.duration;
+        dst.sample_aspect_ratio = src.sample_aspect_ratio;
+        dst.color_range = src.color_range;
+        dst.color_primaries = src.color_primaries;
+        dst.color_trc = src.color_trc;
+        dst.colorspace = src.colorspace;
+        dst.chroma_location = src.chroma_location;
+        dst.flags = src.flags;
+        dst.decode_error_flags = src.decode_error_flags;
+        Ok(FfFrame(sw))
+    }
+}
+
+/// Splits FFmpeg's 8-bit semi-planar NV12 into the planar yuv420p layout the
+/// software decoder produces. This is a repacking only; no chroma resampling
+/// or color conversion occurs.
+#[cfg(target_os = "linux")]
+unsafe fn convert_nv12_to_planar(
+    pool: &FramePool,
+    f: *const ff::AVFrame,
+    range: Range,
+) -> Option<Result<DecodedFrame>> {
+    unsafe {
+        if (*f).format != ff::AV_PIX_FMT_NV12 {
+            return None;
+        }
+        if (*f).data[0].is_null() || (*f).data[1].is_null() {
+            return Some(Err(MediaError::decode("NV12 frame is missing planes")));
+        }
+        let (w, h) = ((*f).width as usize, (*f).height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let plane = |width, height, log2_w, log2_h| PlanePlacement {
+            offset: 0,
+            stride: 0,
+            width,
+            height,
+            bytes_per_sample: 1,
+            log2_w,
+            log2_h,
+        };
+        let mut layout = PlanarLayout {
+            rgb: false,
+            depth: 8,
+            alpha: false,
+            log2_chroma_w: 1,
+            log2_chroma_h: 1,
+            planes: vec![
+                plane(w, h, 0, 0),
+                plane(cw, ch, 1, 1),
+                plane(cw, ch, 1, 1),
+            ],
+            total: 0,
+        };
+        layout.pad_to(w, h, &[0; 8]);
+        let slot = match pool.acquire(layout.total) {
+            Ok(slot) => slot,
+            Err(e) => return Some(Err(e)),
+        };
+        for y in 0..h {
+            ptr::copy_nonoverlapping(
+                (*f).data[0].offset(y as isize * (*f).linesize[0] as isize),
+                slot.ptr().add(layout.planes[0].offset + y * layout.planes[0].stride),
+                w,
+            );
+        }
+        for y in 0..ch {
+            let src = (*f).data[1].offset(y as isize * (*f).linesize[1] as isize);
+            let cb = slot.ptr().add(layout.planes[1].offset + y * layout.planes[1].stride);
+            let cr = slot.ptr().add(layout.planes[2].offset + y * layout.planes[2].stride);
+            for x in 0..cw {
+                *cb.add(x) = *src.add(2 * x);
+                *cr.add(x) = *src.add(2 * x + 1);
+            }
+        }
+        let planes = layout
+            .planes
+            .iter()
+            .map(|pl| PoolPlane {
+                slot: slot.clone(),
+                offset: pl.offset,
+                stride: pl.stride,
+                decoder_ptr: slot.ptr() as usize + pl.offset,
+            })
+            .collect();
+        Some(Ok(DecodedFrame {
+            pts: 0,
+            format: Arc::new(layout.pixel_format(w, h, range, "yuv420p".into())),
+            pixels: Pixels::Pool(Arc::new(PoolFrame {
+                planes,
+                owner: None,
+                copied: true,
+            })),
+            color: None,
+        }))
     }
 }
 

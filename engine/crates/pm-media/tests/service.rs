@@ -272,6 +272,11 @@ fn hardware_limits_fall_back_or_use_the_software_decoder() {
     let svc = DecodeService::with_arbiter(ServiceConfig::default(), none.clone());
     // H.264 without a hardware session: FFmpeg.
     let h264 = MediaSource::open(&fixtures_dir().join("h264-aac.mov")).unwrap();
+    #[cfg(target_os = "linux")]
+    let s = svc
+        .session_with(&h264, 1, DecodePurpose::Display, Some(Backend::Ffmpeg))
+        .unwrap();
+    #[cfg(not(target_os = "linux"))]
     let s = svc.session(&h264, 1, DecodePurpose::Display).unwrap();
     assert_eq!(s.info().backend, Backend::Ffmpeg);
     drop(s);

@@ -303,6 +303,8 @@ fn reference_for(src: &MediaSource, run: &BackendRun) -> Option<(String, usize, 
             },
         ]),
         Backend::Ffmpeg => {}
+        #[cfg(target_os = "linux")]
+        Backend::FfmpegHw => {}
     }
     if run.copied_frames > 0 && run.backend == Backend::Ffmpeg && run.name.contains("converted") {
         return None;
@@ -337,6 +339,13 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
     let idx = &source.index;
     let n = idx.frames.len();
     for b in backends(&source.info, idx) {
+        #[cfg(target_os = "linux")]
+        if b == Backend::FfmpegHw
+            && source.info.codec == "hevc"
+            && pm_media::vt::hevc_max_layers(&source.extradata) > 1
+        {
+            continue;
+        }
         if only.is_some_and(|o| !o.contains(&b)) {
             continue;
         }

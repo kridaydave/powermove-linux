@@ -482,14 +482,14 @@ impl SessionGuard<'_> {
         f
     }
 
-    /// A VideoToolbox session that failed is not asked again: once the
-    /// system invalidates it (a GPU reset, sleep and wake), every later
-    /// sample fails. The session gives back its hardware and a new one
-    /// opens, once; if the sample still fails and the stream has a software
-    /// backend, that decodes it. A sample that fails everywhere is damaged,
-    /// and a file no decoder opens any more is gone: the error stands, and
-    /// the session that tried last stays, marked, so neither reopens
-    /// decoders on every request.
+    /// A hardware session that failed is not asked again: once the system
+    /// invalidates it (a GPU reset, sleep and wake, or a Linux hardware
+    /// decode/transfer failure), every later sample may fail. The session
+    /// gives back its hardware and a new one opens, once; if the sample still
+    /// fails and the stream has a software backend, that decodes it. A sample
+    /// that fails everywhere is damaged, and a file no decoder opens any more
+    /// is gone: the error stands, and the session that tried last stays,
+    /// marked, so neither reopens decoders on every request.
     fn recover(
         &mut self,
         sample: usize,
@@ -497,7 +497,8 @@ impl SessionGuard<'_> {
         failed: Result<Option<DecodedFrame>>,
     ) -> Result<Option<DecodedFrame>> {
         let old = self.session.as_mut().unwrap();
-        if old.replacement || old.decoder_info().backend != Backend::VideoToolbox {
+        let backend = old.decoder_info().backend;
+        if old.replacement || !super::uses_hardware_decode(backend) {
             return failed;
         }
         // Its hardware session is the replacement's to take.
@@ -505,7 +506,7 @@ impl SessionGuard<'_> {
         old.replacement = true;
         let software = super::backends(&self.source.info, &self.source.index)
             .into_iter()
-            .find(|b| *b != Backend::VideoToolbox);
+            .find(|b| *b != backend);
         let mut last = failed;
         for prefer in [None, software] {
             if prefer.is_none() && last.is_ok() {
