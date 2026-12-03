@@ -63,9 +63,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # apps/native/rust-toolchain.toml pins the toolchain and components.
-          rustup toolchain install
-          rustup show active-toolchain
+          # The version apps/native/rust-toolchain.toml pins.
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup run 1.96.1 rustc --version
           test -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
       - uses: oven-sh/setup-bun@v2
         with:
