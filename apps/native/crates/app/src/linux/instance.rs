@@ -11,7 +11,7 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_MESSAGE: u32 = 1024 * 1024;
@@ -26,12 +26,39 @@ const CLAIM_WAIT: Duration = Duration::from_secs(4);
 #[cfg(test)]
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const CLAIM_RETRY: Duration = Duration::from_millis(20);
+const REQUEST_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub path: Option<PathBuf>,
     #[serde(default)]
     pub activation_token: Option<String>,
+    pub deadline_ms: u64,
+}
+
+impl Request {
+    fn new(path: Option<&Path>, activation_token: Option<&str>) -> Self {
+        Self {
+            path: path.map(Path::to_path_buf),
+            activation_token: activation_token.map(str::to_owned),
+            deadline_ms: unix_ms(SystemTime::now() + REQUEST_TTL),
+        }
+    }
+
+    pub fn expired(&self) -> bool {
+        self.expired_at(unix_ms(SystemTime::now()))
+    }
+
+    fn expired_at(&self, now_ms: u64) -> bool {
+        now_ms >= self.deadline_ms
+    }
+}
+
+fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 pub struct Primary {
@@ -123,10 +150,7 @@ fn send_open_within(
     let mut stream = connect_with_timeout(socket, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    let body = serde_json::to_vec(&Request {
-        path: path.map(Path::to_path_buf),
-        activation_token: activation_token.map(str::to_owned),
-    })?;
+    let body = serde_json::to_vec(&Request::new(path, activation_token))?;
     ensure_len(body.len())?;
     stream.write_all(&(body.len() as u32).to_le_bytes())?;
     stream.write_all(&body)?;
@@ -135,16 +159,39 @@ fn send_open_within(
     stream
         .read_exact(&mut ack)
         .context("The running Powermove instance did not acknowledge the launch")?;
+    if ack[0] == 1 {
+        return Ok(());
+    }
+    anyhow::ensure!(ack[0] == 0, "The running Powermove instance sent an invalid acknowledgement");
+    let mut length = [0u8; 4];
+    stream
+        .read_exact(&mut length)
+        .context("The running Powermove instance sent an incomplete error acknowledgement")?;
+    let length = u32::from_le_bytes(length);
     anyhow::ensure!(
-        ack[0] == 1,
-        "The running Powermove instance did not accept the launch"
+        length <= MAX_MESSAGE,
+        "The running Powermove instance sent an invalid error acknowledgement"
     );
-    Ok(())
+    let mut error = vec![0; length as usize];
+    stream
+        .read_exact(&mut error)
+        .context("The running Powermove instance sent an incomplete error acknowledgement")?;
+    let error = String::from_utf8_lossy(&error);
+    anyhow::bail!("The running Powermove instance rejected the launch: {error}")
 }
 
-pub fn write_ack(stream: &mut UnixStream, accepted: bool) -> Result<()> {
+pub fn write_ack(stream: &mut UnixStream, result: std::result::Result<(), String>) -> Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    stream.write_all(&[u8::from(accepted)])?;
+    match result {
+        Ok(()) => stream.write_all(&[1])?,
+        Err(error) => {
+            let error = error.into_bytes();
+            ensure_len(error.len())?;
+            stream.write_all(&[0])?;
+            stream.write_all(&(error.len() as u32).to_le_bytes())?;
+            stream.write_all(&error)?;
+        }
+    }
     stream.flush()?;
     Ok(())
 }
@@ -426,7 +473,7 @@ mod tests {
         let request = receive(&mut stream).unwrap();
         assert_eq!(request.path, Some(payload));
         assert_eq!(request.activation_token.as_deref(), Some(token));
-        write_ack(&mut stream, true).unwrap();
+        write_ack(&mut stream, Ok(())).unwrap();
         client.join().unwrap();
     }
 
@@ -478,7 +525,7 @@ mod tests {
                     std::thread::spawn(move || {
                         while let Ok((mut stream, _)) = listener.accept() {
                             if receive(&mut stream).is_ok() {
-                                let _ = write_ack(&mut stream, true);
+                                let _ = write_ack(&mut stream, Ok(()));
                             }
                         }
                     });
@@ -534,6 +581,28 @@ mod tests {
         let (elapsed, result) = client.join().unwrap();
         assert!(result.is_err());
         assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn failed_routing_is_returned_as_an_error_ack() {
+        let profile = tempdir("error-ack");
+        let socket = socket_path_with_runtime(&profile, None);
+        let listener = listen(&socket).unwrap();
+        let client_socket = socket.clone();
+        let client = std::thread::spawn(move || send_open(&client_socket, None, None));
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = receive(&mut stream).unwrap();
+        assert!(!request.expired());
+        write_ack(&mut stream, Err("Powermove is quitting".into())).unwrap();
+        let error = client.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("Powermove is quitting"));
+    }
+
+    #[test]
+    fn requests_expire_at_their_stamped_deadline() {
+        let request = Request::new(None, None);
+        assert!(!request.expired_at(request.deadline_ms - 1));
+        assert!(request.expired_at(request.deadline_ms));
     }
 
     #[test]

@@ -106,11 +106,16 @@ pub fn run() -> Result<()> {
                             }
                             let accepted = wait
                                 .recv_timeout(std::time::Duration::from_secs(4))
-                                .unwrap_or(false);
+                                .unwrap_or_else(|_| {
+                                    Err("The running Powermove instance timed out".into())
+                                });
                             let _ = instance::write_ack(&mut stream, accepted);
                         }
                         Err(_) => {
-                            let _ = instance::write_ack(&mut stream, false);
+                            let _ = instance::write_ack(
+                                &mut stream,
+                                Err("The launch request was not valid".into()),
+                            );
                         }
                     }
                 }
@@ -138,18 +143,23 @@ pub fn run() -> Result<()> {
                     .expect("shared workspace has an instance receiver");
                 cx.spawn(async move |cx| {
                     while let Ok((request, ack)) = instance_receive.recv().await {
-                        cx.update(|cx| match request.path {
-                            Some(path) => routing::open_external(
-                                path,
-                                request.activation_token.as_deref(),
-                                cx,
-                            ),
-                            None => routing::activate_any(
-                                request.activation_token.as_deref(),
-                                cx,
-                            ),
+                        let result = cx.update(|cx| {
+                            if request.expired() {
+                                return Err("The launch request expired before routing".into());
+                            }
+                            match request.path {
+                                Some(path) => routing::open_external(
+                                    path,
+                                    request.activation_token.as_deref(),
+                                    cx,
+                                ),
+                                None => routing::activate_any(
+                                    request.activation_token.as_deref(),
+                                    cx,
+                                ),
+                            }
                         });
-                        let _ = ack.send(true);
+                        let _ = ack.send(result);
                     }
                 })
                 .detach();

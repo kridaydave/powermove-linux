@@ -227,22 +227,27 @@ fn activate_entry(entry: &WindowEntry, token: Option<&str>, cx: &mut App) {
     activate_handle(&entry.handle, token, cx);
 }
 
-pub fn activate_any(token: Option<&str>, cx: &mut App) {
+pub fn activate_any(token: Option<&str>, cx: &mut App) -> Result<(), String> {
     if let Some(entry) = cx
         .try_global::<Router>()
         .and_then(|router| router.windows.first().cloned())
     {
         activate_entry(&entry, token, cx);
     }
+    Ok(())
 }
 
-pub fn open_external(path: PathBuf, activation_token: Option<&str>, cx: &mut App) {
+pub fn open_external(
+    path: PathBuf,
+    activation_token: Option<&str>,
+    cx: &mut App,
+) -> Result<(), String> {
     route_open(
         None,
         SessionSource::File(project::absolute_file_path(&path)),
         activation_token,
         cx,
-    );
+    )
 }
 
 pub fn open_from_editor(
@@ -255,7 +260,9 @@ pub fn open_from_editor(
         return;
     }
     let entity = cx.entity().downgrade();
-    cx.defer(move |cx| route_open(Some(entity), source, None, cx));
+    cx.defer(move |cx| {
+        let _ = route_open(Some(entity), source, None, cx);
+    });
 }
 
 fn published_identity(published: &pm_kernel::Published) -> Option<project::ProjectIdentity> {
@@ -340,17 +347,35 @@ fn attaching_idle(editor: &Editor) -> bool {
     !editor.ready && !editor.closing && !editor.opening && editor.queued_open.is_none()
 }
 
+pub fn quitting(cx: &App) -> bool {
+    cx.try_global::<Router>()
+        .is_some_and(|router| router.quit.is_some())
+}
+
+fn reject_open_while_quitting(cx: &App) -> Result<(), String> {
+    reject_open_if_quitting(quitting(cx))
+}
+
+fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
+    if quitting {
+        Err("Powermove is quitting".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn route_open(
     invoker: Option<WeakEntity<Editor>>,
     source: SessionSource,
     activation_token: Option<&str>,
     cx: &mut App,
-) {
+) -> Result<(), String> {
+    reject_open_while_quitting(cx)?;
     if cx.try_global::<Router>().is_none() {
         if let Some(invoker) = invoker.and_then(|entity| entity.upgrade()) {
             let _ = invoker.update(cx, |editor, cx| editor.open(source, cx));
         }
-        return;
+        return Ok(());
     }
     let identity = project::source_identity(&source);
     let entries = cx.global::<Router>().windows.clone();
@@ -361,7 +386,7 @@ fn route_open(
             };
             if editor_matches(editor.read(cx), identity) {
                 activate_entry(entry, activation_token, cx);
-                return;
+                return Ok(());
             }
         }
     }
@@ -394,16 +419,16 @@ fn route_open(
     }
 
     if let Some((entry, editor)) = chosen {
-        let _ = editor.update(cx, |editor, cx| editor.open(source, cx));
+        editor.update(cx, |editor, cx| editor.open(source, cx));
         if let Some(entry) = entry {
             activate_entry(&entry, activation_token, cx);
         }
-        return;
+        return Ok(());
     }
-    match open_window(Some(source), cx) {
-        Ok(handle) => activate_handle(&handle, activation_token, cx),
-        Err(error) => eprintln!("powermove: could not open project window: {error:#}"),
-    }
+    let handle = open_window(Some(source), cx)
+        .map_err(|error| format!("Could not open the project window: {error:#}"))?;
+    activate_handle(&handle, activation_token, cx);
+    Ok(())
 }
 
 pub fn install_close_interceptor(window: &mut Window, editor: WeakEntity<Editor>, cx: &App) {
@@ -425,6 +450,9 @@ pub fn open_window(
     source: Option<SessionSource>,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
+    if quitting(cx) {
+        return Err(anyhow::anyhow!("Powermove is quitting"));
+    }
     let (kernel, profile, fonts, audio) = {
         let router = cx.global::<Router>();
         (
@@ -1025,6 +1053,15 @@ mod tests {
         }));
         assert!(!tracker.revisions_hold(|_| Some(revision(1, 4))));
         assert!(!tracker.revisions_hold(|_| None));
+    }
+
+    #[test]
+    fn opening_is_rejected_once_quitting_starts() {
+        assert_eq!(
+            reject_open_if_quitting(true),
+            Err("Powermove is quitting".to_owned())
+        );
+        assert_eq!(reject_open_if_quitting(false), Ok(()));
     }
 
     #[test]
