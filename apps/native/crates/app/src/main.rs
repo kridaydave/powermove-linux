@@ -31,6 +31,8 @@ mod infinite_drag;
 #[cfg(target_os = "linux")]
 mod interaction_work;
 #[cfg(target_os = "linux")]
+mod media_thumbs;
+#[cfg(target_os = "linux")]
 mod text_host;
 mod timecode;
 #[cfg(target_os = "linux")]

@@ -30,7 +30,9 @@ use pm_kernel::{
 use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
 use pm_panel_timeline::TimelineModel;
 use std::{
+    cell::RefCell,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -97,6 +99,9 @@ struct Editor {
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
+    workspace_store: RefCell<
+        Option<(u64, Option<pm_model::Value>, Rc<pm_shell::workspace::Store>)>,
+    >,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +122,29 @@ enum Destination {
     Project,
     ProjectCopy,
     Export,
+}
+
+#[derive(Clone, Default)]
+enum LinuxClipboard {
+    #[default]
+    Empty,
+    Layers {
+        document: u64,
+        layers: Vec<pm_model::Value>,
+    },
+    Keys(Vec<pm_panel_timeline::ClipboardTrack>),
+}
+
+static CLIPBOARD: Mutex<LinuxClipboard> = Mutex::new(LinuxClipboard::Empty);
+
+fn clipboard() -> LinuxClipboard {
+    CLIPBOARD.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+fn set_clipboard(value: LinuxClipboard) {
+    if let Ok(mut clipboard) = CLIPBOARD.lock() {
+        *clipboard = value;
+    }
 }
 
 impl Editor {
@@ -183,6 +211,7 @@ impl Editor {
             menu_bar,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
+            workspace_store: RefCell::new(None),
         }
     }
 
@@ -802,6 +831,27 @@ impl Editor {
         }
     }
 
+    /// Files dropped away from a more specific target: a project opens;
+    /// otherwise the whole media batch imports at the playhead.
+    fn drop_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (projects, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pmv"))
+        });
+        if let Some(path) = projects.first() {
+            self.open(SessionSource::File(path.clone()), cx);
+        } else if !media.is_empty() {
+            self.import_files(
+                media,
+                Some((self.time, None)),
+                None,
+                false,
+                pm_builtins::media_import::SvgPlacement::default(),
+                cx,
+            );
+        }
+    }
+
     fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.import_at(path, self.time, None, cx);
     }
@@ -1373,6 +1423,99 @@ impl Editor {
         self.command_available(&item.command)
     }
 
+    /// Copy the timeline's selected keys when it has any, otherwise the
+    /// selected layers. The payload is application-wide (so another window can
+    /// paste it); the system clipboard receives a marker only, never project data.
+    fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        if let Some(timeline) = &self.timeline_surface {
+            let keys = timeline.read(cx).copied_keys();
+            if !keys.is_empty() {
+                set_clipboard(LinuxClipboard::Keys(keys));
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                    "Powermove keyframes".into(),
+                ));
+                self.message("Copied keyframes", cx);
+                return;
+            }
+        }
+        let selected: std::collections::BTreeSet<_> =
+            published.selection.layers().into_iter().collect();
+        if selected.is_empty() {
+            return;
+        }
+        let Some(root) = published.snapshot.root() else {
+            return;
+        };
+        let Some(comp) = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
+        else {
+            return;
+        };
+        let layers: Vec<_> = pm_kernel::model::layers_of(comp)
+            .filter(|layer| {
+                layer
+                    .get("id")
+                    .and_then(crate::node_string)
+                    .is_some_and(|id| selected.iter().any(|selected| selected.as_str() == id))
+            })
+            .map(|layer| layer.to_value())
+            .collect();
+        if layers.is_empty() {
+            return;
+        }
+        set_clipboard(LinuxClipboard::Layers {
+            document: published.snapshot.doc_id,
+            layers,
+        });
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            "Powermove layers".into(),
+        ));
+        self.message(if cut { "Cut layers" } else { "Copied layers" }, cx);
+        if cut {
+            self.delete_selected(cx);
+        }
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.published.is_none() {
+            return;
+        }
+        match clipboard() {
+            LinuxClipboard::Keys(tracks) => {
+                if let Some(timeline) = self.timeline_surface.clone() {
+                    let time = self.time;
+                    timeline.update(cx, |timeline, cx| timeline.paste_keys(tracks, time, cx));
+                }
+            }
+            LinuxClipboard::Layers { document, layers } => {
+                let Some(published) = self.published.clone() else {
+                    return;
+                };
+                let new_ids: Vec<String> = layers.iter().map(|_| pm_kernel::new_id("L")).collect();
+                let select = new_ids.first().cloned();
+                self.commands(
+                    "Paste",
+                    vec![
+                        pm_kernel::LayerCommand::Paste {
+                            comp: None,
+                            layers,
+                            new_ids,
+                            index: None,
+                            time: Some(self.time),
+                            foreign: document != published.snapshot.doc_id,
+                        }
+                        .into(),
+                    ],
+                    select,
+                    cx,
+                );
+            }
+            LinuxClipboard::Empty => {}
+        }
+    }
+
     fn command_available(&self, command: &str) -> bool {
         if command.starts_with("openRecentProject:") {
             return self.ready && !self.busy;
@@ -1391,7 +1534,12 @@ impl Editor {
             "closeTab" => self.session.is_some(),
             "openRecent" => self.ready && !self.recent.is_empty(),
             "newProject" | "open" => self.ready && !self.busy,
-            "delete" | "split" => !self.busy && !self.timeline.selection.layers().is_empty(),
+            "delete" | "split" | "copyLayers" | "cutLayers" | "contextCopy" | "contextCut" => {
+                !self.busy && !self.timeline.selection.layers().is_empty()
+            }
+            "pasteLayers" | "contextPaste" => {
+                !self.busy && self.published.is_some() && !matches!(clipboard(), LinuxClipboard::Empty)
+            }
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
             | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut" => {
@@ -1449,6 +1597,9 @@ impl Editor {
             "export" => self.choose_destination(Destination::Export, cx),
             "contextUndo" | "undo" => self.history(false, cx),
             "contextRedo" | "redo" => self.history(true, cx),
+            "copyLayers" | "contextCopy" => self.copy_selection(false, cx),
+            "cutLayers" | "contextCut" => self.copy_selection(true, cx),
+            "pasteLayers" | "contextPaste" => self.paste_clipboard(cx),
             "delete" => self.delete_selected(cx),
             "split" => self.split(cx),
             "newSolid" => self.add("solid", cx),

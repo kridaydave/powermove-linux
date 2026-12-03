@@ -665,7 +665,7 @@ mod tests {
 /// imports write it (`kind`) or as older projects have it (`type`), and a
 /// video's poster time from its length (`dur`): v1.2.0's, a tenth in, at
 /// most half a second.
-fn item_of(id: &str, record: &pm_model::doc::Node, path: PathBuf) -> Option<Item> {
+pub(crate) fn item_of(id: &str, record: &pm_model::doc::Node, path: PathBuf) -> Option<Item> {
     let text = |key: &str| {
         record
             .get(key)
@@ -706,6 +706,7 @@ mod item_tests {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl crate::session::Controller {
     /// The grid is shown (or the person chose it): make the open project's
     /// thumbnails from here on.

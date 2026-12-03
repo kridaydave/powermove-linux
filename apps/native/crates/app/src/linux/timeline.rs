@@ -55,6 +55,12 @@ impl Delegate for TimelineHost {
                     .0
                     .update(cx, |editor, cx| editor.open_composition(id, cx));
             }
+            HostEffect::CopyKeys(tracks) => {
+                super::set_clipboard(super::LinuxClipboard::Keys(tracks));
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                    "Powermove keyframes".into(),
+                ));
+            }
             _ => {}
         }
     }
@@ -73,16 +79,30 @@ impl Delegate for TimelineHost {
 
     fn drop_media(&self, drop: MediaDrop, cx: &mut App) {
         let _ = self.0.update(cx, |editor, cx| match drop.what {
-            Dropped::Files { paths, .. } => {
-                if let Some(path) = paths.into_iter().next() {
-                    if path
-                        .extension()
+            Dropped::Files { paths, alt } => {
+                let (projects, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
+                    path.extension()
                         .is_some_and(|value| value.eq_ignore_ascii_case("pmv"))
-                    {
-                        editor.drop_file(&path, cx);
-                    } else {
-                        editor.import_at(path, drop.at, drop.index, cx);
-                    }
+                });
+                if let Some(path) = projects.first() {
+                    editor.drop_file(path, cx);
+                } else {
+                    editor.import_files(
+                        media,
+                        Some((drop.at, drop.index)),
+                        None,
+                        alt,
+                        pm_builtins::media_import::SvgPlacement {
+                            mode: if alt {
+                                pm_builtins::svg_import::SvgMode::Image
+                            } else {
+                                pm_builtins::svg_import::SvgMode::Editable
+                            },
+                            center: None,
+                            at: Some(drop.at),
+                        },
+                        cx,
+                    );
                 }
             }
             Dropped::ProjectItems | Dropped::ProjectItemsAsImage => editor.place_project_drag(

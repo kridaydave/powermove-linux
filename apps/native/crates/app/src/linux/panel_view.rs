@@ -5,9 +5,16 @@ use crate::v4_compile::{Kit, Prepared, TokenTable};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
 use pm_design::Tokens;
-use pm_surface::{Id, events::EventDetail, kit::Component};
+use pm_surface::{
+    Id,
+    events::{DragData, DragEffect, EventDetail},
+    kit::Component,
+};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 pub(super) struct PanelView {
     runtime: Arc<Builtins>,
@@ -374,6 +381,23 @@ impl PanelView {
         if let Some(field) = field {
             return element.child(field).into_any_element();
         }
+        // A picture the host made (a Project panel thumbnail): it fills the
+        // node, cropped to its shape; until it exists the node shows its fill.
+        if let Some(path) = node
+            .resource
+            .as_ref()
+            .and_then(|key| crate::media_thumbs::resolve(key))
+        {
+            let mut picture = img(path).absolute().inset_0().size_full().object_fit(
+                if node.contain {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::Cover
+                },
+            );
+            picture.style().corner_radii = node.style.corner_radii.clone();
+            element = element.child(picture);
+        }
         if let Some(thumbnail) = node.vector_thumbnail {
             element = element.child(thumbnail.element(tokens));
         }
@@ -503,6 +527,46 @@ impl PanelView {
                 ),
             );
         }
+        // File-manager drops reach targets that take files; the window's own
+        // drop handler imports anything landing elsewhere. The panel's own
+        // item drags use the same target for moves (into a bin).
+        if !node.disabled && node.events.file_drop {
+            let target = rgb(self.table.tokens.colors.selected_fill);
+            let panel = self.publication.panel.clone();
+            let own = move |drag: &PanelDrag| drag.panel == panel;
+            let own_over = own.clone();
+            element = element
+                .on_drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(target))
+                .on_drop(cx.listener(move |view, paths: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    view.send(
+                        id,
+                        "drop",
+                        file_drop(paths.paths(), window.modifiers().alt),
+                        cx,
+                    );
+                }))
+                .on_drag_over::<PanelDrag>(move |style, drag, _, _| {
+                    if own_over(drag) {
+                        style.bg(target)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |view, drag: &PanelDrag, window, cx| {
+                    if !own(drag) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let detail = EventDetail {
+                        alt_key: Some(window.modifiers().alt),
+                        ..Default::default()
+                    };
+                    view.send(id, "dragover", detail.clone(), cx);
+                    view.send(id, "drop", detail, cx);
+                    view.end_drag(cx);
+                }));
+        }
         element
             .children(
                 node.children
@@ -617,6 +681,24 @@ impl Render for PanelView {
     }
 }
 
+/// A file drop as the panel's JS reads it (`public.file-url`, as on the web).
+fn file_drop(paths: &[std::path::PathBuf], alt: bool) -> EventDetail {
+    const FILES: &str = "public.file-url";
+    let files = paths
+        .iter()
+        .map(|path| json!(path.to_string_lossy()))
+        .collect();
+    EventDetail {
+        alt_key: Some(alt),
+        drag: Some(DragData {
+            types: vec![FILES.into()],
+            data: BTreeMap::from([(FILES.to_owned(), Value::Array(files))]),
+            effect: DragEffect::Copy,
+        }),
+        ..Default::default()
+    }
+}
+
 fn pointer(at: Point<Pixels>, modifiers: Modifiers) -> EventDetail {
     EventDetail {
         x: Some(f64::from(f32::from(at.x))),
@@ -693,4 +775,22 @@ async fn scrub(
         .await
         .ok_or_else(|| anyhow::anyhow!("The project closed"))??;
     result.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_drop;
+    use serde_json::json;
+
+    #[test]
+    fn a_file_drop_carries_paths_under_the_key_the_project_panel_reads() {
+        let detail = file_drop(&["/a b/clip.mov".into(), "/c.png".into()], true);
+        assert_eq!(detail.alt_key, Some(true));
+        let drag = detail.drag.unwrap();
+        assert_eq!(drag.types, ["public.file-url"]);
+        assert_eq!(
+            drag.data["public.file-url"],
+            json!(["/a b/clip.mov", "/c.png"])
+        );
+    }
 }

@@ -49,6 +49,8 @@ gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default
 tempfile = "3"
 zeroize = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+blake3 = "1"
+png = "0.18"
 pm-media = { path = "../../../../engine/crates/pm-media" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
 pm-panel-timeline = { path = "../panel-timeline" }
@@ -92,11 +94,9 @@ objc2-quartz-core = "0.3"
 objc2-core-graphics = "0.3"
 block2 = "0.6"
 libc = "0.2"
-blake3 = "1"
 sha2 = "0.10"
 base64 = "0.22"
 pm-agents = { path = "../agents" }
-png = "0.18"
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
 pm-compat-host = { path = "../compat-host" }
 pm-recorder = { path = "../recorder" }

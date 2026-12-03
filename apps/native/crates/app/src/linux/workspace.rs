@@ -76,6 +76,114 @@ pub(super) fn open(
     ))
 }
 
+fn workspace_json(v: &pm_model::Value) -> serde_json::Value {
+    serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or_default()
+}
+fn workspace_model(v: &serde_json::Value) -> Option<pm_model::Value> {
+    pm_model::json::parse(&v.to_string()).ok()
+}
+
+impl Editor {
+    /// The shell's workspace store is the kernel's, exactly as on macOS:
+    /// named workspaces and defaults are kernel settings, while the active
+    /// project's arrangement travels in its document (`ws`).
+    pub(super) fn workspace_store(&self) -> Rc<pm_shell::workspace::Store> {
+        let state = self.kernel.state();
+        let project = self.published.as_ref().map(|p| p.workspace.clone());
+        let mut cache = self.workspace_store.borrow_mut();
+        if let Some((revision, seen, store)) = &*cache
+            && *revision == state.revision
+            && *seen == project
+        {
+            return store.clone();
+        }
+        let setting = |key: &str| {
+            state
+                .settings
+                .get(key)
+                .and_then(pm_model::Value::as_str)
+                .map(str::to_owned)
+        };
+        let stored = state
+            .settings
+            .get("workspaces")
+            .map(workspace_json)
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let trashed = state
+            .settings
+            .get("workspaceTrash")
+            .map(workspace_json)
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|w| w["id"].as_str().map(str::to_owned))
+            .collect();
+        let store = Rc::new(pm_shell::workspace::Store {
+            trashed,
+            records: pm_shell::workspace::seeded(&stored),
+            current: setting("workspace"),
+            default: setting("defaultWorkspace"),
+            project: project.as_ref().map(workspace_json),
+            project_id: self.session.as_ref().map(|s| s.project.clone()),
+        });
+        *cache = Some((state.revision, project, store.clone()));
+        store
+    }
+
+    pub(super) fn write_workspace(&self, write: pm_shell::workspace::Write) {
+        use pm_kernel::{WorkspaceCall, state::{StateOp, StateTransaction}};
+        use pm_shell::workspace::Write;
+        let ops = match write {
+            Write::Active { before, after } => {
+                let (Some(expected), Some(next)) = (workspace_model(&before), workspace_model(&after))
+                else {
+                    return;
+                };
+                if let Some(session) = &self.session {
+                    drop(self.kernel.call(
+                        &session.project,
+                        pm_kernel::Request::new(
+                            pm_kernel::Caller::native(),
+                            WorkspaceCall::Replace { expected, next },
+                        ),
+                    ));
+                    return;
+                }
+                let id = after["id"].as_str().map(pm_model::Value::from);
+                vec![
+                    StateOp::Workspace {
+                        record: next,
+                        base: Some(expected),
+                    },
+                    StateOp::Setting {
+                        key: "workspace".into(),
+                        value: id,
+                    },
+                ]
+            }
+            Write::Upsert(record) => match workspace_model(&record) {
+                Some(record) => vec![StateOp::Workspace { record, base: None }],
+                None => return,
+            },
+            Write::Archive(id) => vec![StateOp::ArchiveWorkspace {
+                id,
+                deleted_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0., |d| d.as_millis() as f64),
+            }],
+            Write::Default(id) => vec![StateOp::Setting {
+                key: "defaultWorkspace".into(),
+                value: Some(id.as_str().into()),
+            }],
+        };
+        drop(self.kernel.state_transaction(StateTransaction {
+            expected_revision: None,
+            ops,
+        }));
+    }
+}
+
 struct Bridge(Entity<Editor>, Entity<pm_shell::welcome_view::WelcomeView>);
 
 impl Bridge {
@@ -249,6 +357,14 @@ impl Integration for Bridge {
             .unwrap_or_else(|| self.0.read(cx).recent.clone())
     }
 
+    fn workspaces(&self, cx: &App) -> Option<Rc<pm_shell::workspace::Store>> {
+        Some(self.0.read(cx).workspace_store())
+    }
+
+    fn write_workspace(&self, write: pm_shell::workspace::Write, cx: &mut App) {
+        self.0.read(cx).write_workspace(write);
+    }
+
     fn project_id(&self, cx: &App) -> Option<String> {
         self.published(cx).map(|p| p.project.clone())
     }
@@ -264,8 +380,6 @@ impl Integration for Bridge {
     }
 
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
-        if let Some(path) = paths.first() {
-            self.0.update(cx, |editor, cx| editor.drop_file(path, cx));
-        }
+        self.0.update(cx, |editor, cx| editor.drop_files(paths, cx));
     }
 }

@@ -74,6 +74,83 @@ struct PanelUpdate {
     frame_loading: bool,
     frame_failed: bool,
     media: Option<Arc<engine::Media>>,
+    profile: PathBuf,
+}
+
+struct DroppedImport {
+    kept: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    sequence: Option<Vec<PathBuf>>,
+}
+
+/// A small Linux version of the drop planner: folders keep their structure
+/// for Project-panel drops, their media expands for timeline/viewer drops,
+/// and a complete numbered image run becomes one sequence unless Option/Alt
+/// asks for the files to stay apart.
+fn plan_dropped_import(paths: Vec<PathBuf>, alt: bool) -> DroppedImport {
+    use pm_media::image::sequence::ImageSequence;
+    let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
+    let mut plan = DroppedImport {
+        kept: vec![],
+        files,
+        sequence: None,
+    };
+    for folder in folders {
+        let frames = pm_builtins::media_import::expand(vec![folder.clone()]);
+        let images: Vec<_> = frames
+            .iter()
+            .filter(|path| {
+                pm_builtins::media_import::classify(path).is_some_and(|(kind, _)| kind == "image")
+                    && !pm_builtins::media_import::is_svg_path(path)
+            })
+            .cloned()
+            .collect();
+        if !alt
+            && plan.sequence.is_none()
+            && images.len() >= 2
+            && ImageSequence::from_paths(&images).is_ok()
+        {
+            plan.sequence = Some(images);
+        } else {
+            plan.kept.push(folder);
+        }
+    }
+    let images: Vec<_> = plan
+        .files
+        .iter()
+        .filter(|path| {
+            pm_builtins::media_import::classify(path).is_some_and(|(kind, _)| kind == "image")
+                && !pm_builtins::media_import::is_svg_path(path)
+        })
+        .cloned()
+        .collect();
+    if !alt
+        && plan.sequence.is_none()
+        && images.len() >= 2
+        && let Ok(sequence) = ImageSequence::from_paths(&images)
+    {
+        plan.sequence = Some(sequence.frames.into_iter().map(|(_, path)| path).collect());
+        plan.files.retain(|path| !images.contains(path));
+    }
+    plan
+}
+
+fn linux_ffmpeg() -> Option<PathBuf> {
+    std::env::var_os("POWERMOVE_FFMPEG")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            std::env::var_os("PM_FFMPEG_DIR")
+                .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
+                .filter(|path| path.is_file())
+        })
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg")))
+                .filter(|path| path.is_file())
+        })
+        .or_else(|| PathBuf::from("/usr/bin/ffmpeg").is_file().then(|| PathBuf::from("/usr/bin/ffmpeg")))
 }
 
 async fn publish(runtime: Arc<Builtins>, requests: async_channel::Receiver<PanelUpdate>) {
@@ -86,6 +163,31 @@ async fn publish(runtime: Arc<Builtins>, requests: async_channel::Receiver<Panel
         }));
         if let Some(media) = update.media {
             let originals = &media.paths.paths;
+            let mut posters = Vec::new();
+            if let Some(assets) = update
+                .published
+                .snapshot
+                .root()
+                .and_then(|root| root.get("assets"))
+                .map(|assets| assets.kind())
+                && let pm_model::doc::NodeKind::Object(assets) = assets
+            {
+                let ffmpeg = linux_ffmpeg();
+                let thumbnails = update.profile.join("media-cache/media-thumbnails");
+                for (id, record) in assets.iter() {
+                    let Some(id) = id.as_str() else { continue };
+                    let Some(path) = originals.get(id).cloned() else {
+                        continue;
+                    };
+                    if let Some(item) = crate::media_thumbs::item_of(id, record, path)
+                        && let Some((key, file)) =
+                            crate::media_thumbs::make(&thumbnails, &item, ffmpeg.as_deref())
+                    {
+                        crate::media_thumbs::register(&key, file);
+                        posters.push((id.to_owned(), key));
+                    }
+                }
+            }
             let result = pm_builtins::delivery::observe_media(
                 &update.published.project,
                 &update.published.snapshot,
@@ -94,7 +196,17 @@ async fn publish(runtime: Arc<Builtins>, requests: async_channel::Receiver<Panel
                 &probes,
             );
             match result {
-                Ok(observed) => runtime.update_media(originals.clone(), observed),
+                Ok(observed) => runtime.update_media(
+                    originals.clone(),
+                    observed.with_posters(
+                        pm_panel_media::Stamp {
+                            project: update.published.project.clone(),
+                            document: update.published.snapshot.doc_id,
+                            revision: update.published.revision(),
+                        },
+                        posters,
+                    ),
+                ),
                 Err(error) => eprintln!("Project media: {error}"),
             }
         }
@@ -229,6 +341,7 @@ impl Editor {
                 .media
                 .clone()
                 .filter(|media| media.matches(&published.media)),
+            profile: self.profile.clone(),
         });
     }
 
@@ -566,6 +679,114 @@ impl Editor {
         .detach();
     }
 
+    /// Import dropped or chosen media through the same catalog importer the
+    /// panels use on macOS: several files together, SVG placement, recursive
+    /// folders and media already known to the project. The importer blocks,
+    /// so the whole batch runs on a worker.
+    pub(super) fn import_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        place: Option<(f64, Option<usize>)>,
+        folder: Option<String>,
+        alt: bool,
+        svg: pm_builtins::media_import::SvgPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(mounted), Some(published)) = (&self.panels.project, self.published.clone())
+        else {
+            self.message("Open a project before importing media", cx);
+            return;
+        };
+        if self.busy || paths.is_empty() {
+            return;
+        }
+        let runtime = mounted.runtime.clone();
+        self.pause();
+        self.busy = true;
+        self.message("Importing media…", cx);
+        let document = published.snapshot.doc_id;
+        let profile = self.profile.clone();
+        let originals = self
+            .media
+            .clone()
+            .filter(|media| media.matches(&published.media))
+            .map(|media| media.paths.paths.clone())
+            .unwrap_or_default();
+        let fps = published
+            .snapshot
+            .root()
+            .and_then(|root| root.get("fps"))
+            .and_then(|fps| fps.to_value().as_f64())
+            .filter(|fps| fps.is_finite() && *fps > 0.)
+            .unwrap_or(30.);
+        let cancel = Arc::new(AtomicBool::new(false));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let plan = plan_dropped_import(paths, alt);
+                    let mut requests = Vec::new();
+                    if !plan.kept.is_empty() {
+                        requests.push(pm_builtins::media_import::ImportRequest {
+                            paths: plan.kept,
+                            folder: folder.clone(),
+                            keep_folders: true,
+                            originals: originals.clone(),
+                            ..Default::default()
+                        });
+                    }
+                    if !plan.files.is_empty() {
+                        requests.push(pm_builtins::media_import::ImportRequest {
+                            paths: plan.files,
+                            folder: folder.clone(),
+                            place_at: place.map(|(at, _)| at),
+                            place_index: place.and_then(|(_, index)| index),
+                            originals: originals.clone(),
+                            svg,
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(frames) = plan.sequence {
+                        requests.push(pm_builtins::media_import::ImportRequest {
+                            paths: frames,
+                            folder,
+                            place_at: place.map(|(at, _)| at),
+                            place_index: place.and_then(|(_, index)| index),
+                            sequence: Some(pm_builtins::media_import::SequenceImport {
+                                fps,
+                                ..Default::default()
+                            }),
+                            originals,
+                            svg,
+                            ..Default::default()
+                        });
+                    }
+                    let mut summaries = Vec::new();
+                    for request in requests {
+                        match runtime.import_media(document, &profile, request, &cancel) {
+                            Ok(outcome) => {
+                                if !outcome.summary().is_empty() {
+                                    summaries.push(outcome.summary());
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(summaries.join(" · "))
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                match result {
+                    Ok(summary) => editor.message(summary, cx),
+                    Err(error) => editor.message(error, cx),
+                }
+                editor.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
     fn project_panel_effect(
         &mut self,
         value: &Value,
@@ -581,7 +802,24 @@ impl Editor {
             return Err("Project panel action belongs to an earlier publication".into());
         }
         match request.effect {
-            pm_panel_media::Effect::Import { .. } => self.pick(super::Pick::Media, cx),
+            pm_panel_media::Effect::Import {
+                files,
+                folder,
+                as_folder,
+            } => {
+                if files.is_empty() {
+                    self.pick(super::Pick::Media, cx)
+                } else {
+                    self.import_files(
+                        files.into_iter().map(PathBuf::from).collect(),
+                        None,
+                        folder,
+                        as_folder,
+                        pm_builtins::media_import::SvgPlacement::default(),
+                        cx,
+                    )
+                }
+            }
             pm_panel_media::Effect::Focus(_) | pm_panel_media::Effect::ClearPreview => {}
             _ => {
                 return Err(
