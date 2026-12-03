@@ -358,12 +358,17 @@ fn socket_path(profile: &Path) -> PathBuf {
     )
 }
 
-fn socket_path_with_runtime(profile: &Path, runtime: Option<PathBuf>) -> PathBuf {
-    let mut key = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    key.push(profile);
-    if let Ok(canonical) = key.canonicalize() {
-        key = canonical;
+fn canonical_profile_path(profile: &Path) -> PathBuf {
+    let absolute = super::project::absolute_file_path(profile);
+    if std::fs::create_dir_all(&absolute).is_ok() {
+        absolute.canonicalize().unwrap_or(absolute)
+    } else {
+        absolute
     }
+}
+
+fn socket_path_with_runtime(profile: &Path, runtime: Option<PathBuf>) -> PathBuf {
+    let key = canonical_profile_path(profile);
     let mut hash = 0xcbf29ce484222325u64;
     for byte in key.as_os_str().as_encoded_bytes() {
         hash ^= u64::from(*byte);
@@ -377,7 +382,7 @@ fn socket_path_with_runtime(profile: &Path, runtime: Option<PathBuf>) -> PathBuf
             return candidate;
         }
     } else {
-        let candidate = profile.join("instance.sock");
+        let candidate = key.join("instance.sock");
         if candidate.as_os_str().as_bytes().len() < SUN_PATH {
             return candidate;
         }
@@ -529,6 +534,23 @@ mod tests {
         let (elapsed, result) = client.join().unwrap();
         assert!(result.is_err());
         assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn symlinked_profile_aliases_share_one_socket_path() {
+        let base = tempdir("profile-alias");
+        let real = base.join("real-profile");
+        let alias = base.join("profile-alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert_eq!(
+            socket_path_with_runtime(&real, None),
+            socket_path_with_runtime(&alias, None)
+        );
+        assert_eq!(
+            socket_path_with_runtime(&real, Some(base.clone())),
+            socket_path_with_runtime(&alias, Some(base.clone()))
+        );
+        assert!(real.is_dir());
     }
 
     #[test]

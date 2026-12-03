@@ -127,19 +127,27 @@ pub fn stable_file_id(path: &Path) -> String {
 }
 
 fn canonicalish(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| {
-        let mut out = PathBuf::new();
-        for part in path.components() {
-            match part {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                part => out.push(part.as_os_str()),
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut ancestor = path.to_path_buf();
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let mut out = canonical;
+            for part in suffix.iter().rev() {
+                out.push(part);
             }
+            return out;
         }
-        out
-    })
+        let Some(part) = ancestor.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return path.to_path_buf();
+        };
+        suffix.push(part);
+        if !ancestor.pop() {
+            return path.to_path_buf();
+        }
+    }
 }
 
 pub async fn open(
@@ -356,6 +364,37 @@ pub fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_file_paths_resolve_symlinked_ancestors_without_collapsing_dotdot() {
+        let base = std::env::temp_dir().join(format!(
+            "pm-a8-canonicalish-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work = base.join("work");
+        let elsewhere = base.join("elsewhere");
+        let target = elsewhere.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let link = work.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let missing = work.join("link").join("..").join("missing.pmv");
+        assert_eq!(
+            absolute_file_path(&missing),
+            elsewhere.canonicalize().unwrap().join("missing.pmv")
+        );
+
+        std::fs::remove_dir_all(&target).unwrap();
+        let unresolved = absolute_file_path(&missing);
+        assert!(unresolved.ends_with(missing.strip_prefix(&base).unwrap()));
+        assert!(unresolved.to_string_lossy().contains("link/.."));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn file_project_ids_are_stable_for_equivalent_paths() {
