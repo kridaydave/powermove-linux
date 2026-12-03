@@ -114,6 +114,8 @@ pub struct FileLock {
     worker: Option<thread::JoinHandle<()>>,
     /// A local lock, held here (it has no heartbeat thread to hold it).
     _local: Option<LockedFile>,
+    /// During the Linux XDG lock-root transition, the legacy local lock too.
+    _transition: Option<LockedFile>,
 }
 /// Whether `path` still names the file open as `file`.
 fn names(path: &Path, file: &File) -> bool {
@@ -123,6 +125,39 @@ fn names(path: &Path, file: &File) -> bool {
         _ => false,
     }
 }
+fn local_locked_file(path: &Path) -> io::Result<LockedFile> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    for _ in 0..32 {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        // SAFETY: live file descriptor, non-blocking advisory exclusive lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut locked = LockedFile {
+            file,
+            owns_record: false,
+            record: None,
+            remove: None,
+        };
+        if names(path, &locked) {
+            locked.remove = Some(path.to_path_buf());
+            return Ok(locked);
+        }
+        // Its holder released and removed it between our open and our
+        // lock: this inode has no name. Take the name's current file.
+    }
+    Err(io::Error::other("lock file kept being replaced"))
+}
+
 impl FileLock {
     pub fn acquire(path: &Path) -> io::Result<Self> {
         Self::acquire_on(path, is_local_volume(path))
@@ -240,6 +275,7 @@ impl FileLock {
             stop,
             worker: Some(worker),
             _local: None,
+            _transition: None,
         })
     }
     /// A local lock: an flock on `path` and nothing else. No record (on a
@@ -248,41 +284,35 @@ impl FileLock {
     /// is safe because every taker checks that the name still leads to the
     /// file it locked and starts over when it does not.
     fn acquire_local(path: &Path) -> io::Result<Self> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        for _ in 0..32 {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)?;
-            // SAFETY: live file descriptor, non-blocking advisory exclusive lock.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(io::Error::last_os_error());
+        Ok(Self {
+            path: path.to_path_buf(),
+            stop: mpsc::channel().0,
+            worker: None,
+            _local: Some(local_locked_file(path)?),
+            _transition: None,
+        })
+    }
+
+    /// Take both Linux transition roots, in a fixed order. If the legacy
+    /// root is already held (perhaps by an older build), the error drops the
+    /// current lock again; a writable open requires both.
+    #[cfg(target_os = "linux")]
+    fn acquire_local_pair(current: &Path, legacy: &Path) -> io::Result<Self> {
+        let first = local_locked_file(current)?;
+        let second = match local_locked_file(legacy) {
+            Ok(second) => second,
+            Err(error) => {
+                drop(first);
+                return Err(error);
             }
-            let mut locked = LockedFile {
-                file,
-                owns_record: false,
-                record: None,
-                remove: None,
-            };
-            if names(path, &locked) {
-                locked.remove = Some(path.to_path_buf());
-                return Ok(Self {
-                    path: path.to_path_buf(),
-                    stop: mpsc::channel().0,
-                    worker: None,
-                    _local: Some(locked),
-                });
-            }
-            // Its holder released and removed it between our open and our
-            // lock: this inode has no name. Take the name's current file.
-        }
-        Err(io::Error::other("lock file kept being replaced"))
+        };
+        Ok(Self {
+            path: current.to_path_buf(),
+            stop: mpsc::channel().0,
+            worker: None,
+            _local: Some(first),
+            _transition: Some(second),
+        })
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -341,6 +371,49 @@ impl Drop for FileLock {
     }
 }
 
+fn passwd_home() -> Option<PathBuf> {
+    // SAFETY: getpwuid returns a pointer to static storage or null; the
+    // directory is copied out before anything else is called.
+    unsafe {
+        let entry = libc::getpwuid(libc::getuid());
+        (!entry.is_null() && !(*entry).pw_dir.is_null()).then(|| {
+            PathBuf::from(std::ffi::OsStr::from_bytes(
+                std::ffi::CStr::from_ptr((*entry).pw_dir).to_bytes(),
+            ))
+        })
+    }
+    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
+/// The pre-XDG Linux lock root: early Linux port builds always used the
+/// account home's `.local/share` spelling and did not consult XDG_DATA_HOME.
+#[cfg(target_os = "linux")]
+fn legacy_user_lock_root() -> PathBuf {
+    match passwd_home() {
+        Some(home) => home.join(".local/share/powermove/locks"),
+        None => std::env::temp_dir().join("com.powermove.locks"),
+    }
+}
+
+/// Compare lock paths by their canonical parent, since the lock file itself
+/// may not exist yet. Parents are created here exactly as acquisition would
+/// create them.
+fn same_lock_path(a: &Path, b: &Path) -> io::Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let canonical = |path: &Path| -> io::Result<PathBuf> {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "lock path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        Ok(fs::canonicalize(parent)?.join(path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "lock path has no file name")
+        })?))
+    };
+    Ok(canonical(a)? == canonical(b)?)
+}
+
 /// Where every build and every profile of the app that this user runs on
 /// this Mac keeps its local project locks: one folder per user, so the
 /// shipped app, a development build and a second profile exclude each other
@@ -352,17 +425,7 @@ pub fn user_lock_root() -> PathBuf {
     if let Some(root) = pm_paths::data_dir("powermove") {
         return root.join("locks");
     }
-    // SAFETY: getpwuid returns a pointer to static storage or null; the
-    // directory is copied out before anything else is called.
-    let home = unsafe {
-        let entry = libc::getpwuid(libc::getuid());
-        (!entry.is_null() && !(*entry).pw_dir.is_null()).then(|| {
-            PathBuf::from(std::ffi::OsStr::from_bytes(
-                std::ffi::CStr::from_ptr((*entry).pw_dir).to_bytes(),
-            ))
-        })
-    }
-    .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let home = passwd_home();
     #[cfg(target_os = "macos")]
     let directory = "Library/Application Support/Powermove Locks";
     #[cfg(not(target_os = "macos"))]
@@ -446,7 +509,22 @@ pub fn local_lock_path(root: &Path, project: &Path) -> io::Result<PathBuf> {
 /// the only thing every machine sees.
 pub fn lock_project(root: &Path, project: &Path) -> io::Result<FileLock> {
     if is_local_volume(project) {
-        FileLock::acquire_local(&local_lock_path(root, project)?)
+        let current = local_lock_path(root, project)?;
+        #[cfg(target_os = "linux")]
+        if root == user_lock_root() {
+            let legacy_root = legacy_user_lock_root();
+            if legacy_root != root {
+                let legacy = local_lock_path(&legacy_root, project)?;
+                if !same_lock_path(&current, &legacy)? {
+                    // Both roots must be excluded during the transition: an
+                    // older Linux build knows only the legacy one, while this
+                    // and later builds use the XDG one. Acquisition order is
+                    // fixed, so two new builds cannot deadlock each other.
+                    return FileLock::acquire_local_pair(&current, &legacy);
+                }
+            }
+        }
+        FileLock::acquire_local(&current)
     } else {
         FileLock::acquire(&project_lock_path(project))
     }
@@ -633,6 +711,27 @@ mod record_tests {
         });
         assert!(taken.load(Ordering::SeqCst) > 0);
         assert!(!path.exists(), "the last release removed it");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While Linux moves local project locks into the XDG data root, one
+    /// writable open holds both the new and pre-XDG paths. Either path alone
+    /// is therefore excluded for an older or newer build.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_transition_locks_exclude_both_roots() {
+        let dir = std::env::temp_dir().join(format!("pm-lock-transition-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("current.lock");
+        let legacy = dir.join("legacy.lock");
+        let pair = FileLock::acquire_local_pair(&current, &legacy).unwrap();
+        assert!(FileLock::acquire_local(&current).is_err());
+        assert!(FileLock::acquire_local(&legacy).is_err());
+        drop(pair);
+        let first = FileLock::acquire_local(&current).unwrap();
+        assert!(FileLock::acquire_local_pair(&current, &legacy).is_err());
+        drop(first);
         fs::remove_dir_all(&dir).unwrap();
     }
 

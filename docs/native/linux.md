@@ -62,11 +62,13 @@ in the profile's `windows.json`, and the next launch reopens those projects.
 Linux follows the XDG Base Directory Specification. Relative or empty
 `XDG_*_HOME` values are ignored in favor of the specification's defaults.
 
-- Configuration: `${XDG_CONFIG_HOME:-$HOME/.config}/powermove` (the shell's
-  `shell/layouts.json` and `shell/session.json`).
+- Configuration: `${XDG_CONFIG_HOME:-$HOME/.config}/powermove`.
 - Data: `${XDG_DATA_HOME:-$HOME/.local/share}/powermove` (the `native`
   profile, cross-profile project locks under `locks`, and the engine corpus
-  under `Powermove Engine Corpus`).
+  under `Powermove Engine Corpus`). During the lock-root transition a
+  writable open also takes the pre-XDG lock under the account home's
+  `.local/share/powermove/locks` when that is a different location, so an
+  older Linux build and this build cannot both write the same project.
 - Cache: `${XDG_CACHE_HOME:-$HOME/.cache}/powermove` (generated media and
   model corpora, custom FFmpeg tool builds, and other engine
   tool caches).
