@@ -35,20 +35,6 @@ pub type DeviceDescriptor<'a> = wgt::DeviceDescriptor<Label<'a>>;
 static_assertions::assert_impl_all!(DeviceDescriptor<'_>: Send, Sync);
 
 impl Device {
-    /// A process-unique key for this device object, stable across clones.
-    ///
-    /// Powermove uses this to attach one persistent pipeline cache to one
-    /// logical device. `Device`'s upstream `Hash` is the backend resource ID,
-    /// which can collide between independent wgpu instances in one process.
-    #[doc(hidden)]
-    pub fn powermove_device_key(&self) -> usize {
-        match &self.inner {
-            #[cfg(wgpu_core)]
-            dispatch::DispatchDevice::Core(device) => Arc::as_ptr(device) as usize,
-            _ => 0,
-        }
-    }
-
     #[cfg(custom)]
     /// Returns custom implementation of Device (if custom backend and is internally T)
     pub fn as_custom<T: custom::DeviceInterface>(&self) -> Option<&T> {

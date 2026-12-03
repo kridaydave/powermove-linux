@@ -176,13 +176,18 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| DeviceError::Device(e.to_string()))?;
-        crate::pipeline_cache::install(&device, &adapter.get_info());
+        let info = adapter.get_info();
+        crate::pipeline_cache::install_with_driver_version(
+            &device,
+            &info,
+            crate::pipeline_cache::vulkan_driver_version(adapter),
+        );
         let registry_id = metal_registry_id(&device);
         let health = DeviceHealth::track(&device);
         Ok(Gpu {
             device,
             queue,
-            info: adapter.get_info(),
+            info,
             registry_id,
             limits,
             health,

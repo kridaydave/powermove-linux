@@ -2,15 +2,19 @@
 //!
 //! wgpu's cache object is process-local; this module keeps one per device,
 //! loads its bytes from the XDG cache directory, and writes them back
-//! atomically. A damaged entry is only ever handed to wgpu with fallback
-//! enabled, so it becomes an empty cache instead of a failure.
+//! atomically. Cache files carry a checksum; a damaged or oversized entry is
+//! ignored, and wgpu's fallback validation turns an invalid payload into an
+//! empty cache instead of a failure.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_CACHE_BYTES: u64 = 512 << 20;
+const FILE_MAGIC: &[u8; 8] = b"PMPCCH01";
+const FILE_HEADER_BYTES: usize = FILE_MAGIC.len() + 32;
+const MAX_CACHE_FILE_BYTES: u64 = MAX_CACHE_BYTES + FILE_HEADER_BYTES as u64;
 const KEEP_DEVICES: usize = 8;
 
 /// Powermove's Linux cache root (`${XDG_CACHE_HOME:-$HOME/.cache}/powermove`).
@@ -41,7 +45,7 @@ fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
     hash
 }
 
-fn adapter_key(info: &wgpu::AdapterInfo) -> Option<String> {
+fn adapter_key(info: &wgpu::AdapterInfo, driver_version: Option<u32>) -> Option<String> {
     if info.backend != wgpu::Backend::Vulkan {
         return None;
     }
@@ -55,26 +59,71 @@ fn adapter_key(info: &wgpu::AdapterInfo) -> Option<String> {
         hash = fnv1a(part, hash);
         hash = fnv1a(&[0], hash);
     }
+    if let Some(version) = driver_version {
+        hash = fnv1a(&version.to_le_bytes(), hash);
+        hash = fnv1a(&[0], hash);
+    }
     hash = fnv1a(&info.vendor.to_le_bytes(), hash);
     hash = fnv1a(&info.device.to_le_bytes(), hash);
+    let version = driver_version.map_or_else(String::new, |version| format!("-{version:08x}"));
     Some(format!(
-        "vulkan-{:04x}-{:04x}-{hash:016x}.bin",
+        "vulkan-{:04x}-{:04x}{version}-{hash:016x}.bin",
         info.vendor, info.device
     ))
 }
 
-fn cache_path(root: &Path, info: &wgpu::AdapterInfo) -> Option<PathBuf> {
-    Some(root.join("pipeline-cache").join(adapter_key(info)?))
+fn cache_path(
+    root: &Path,
+    info: &wgpu::AdapterInfo,
+    driver_version: Option<u32>,
+) -> Option<PathBuf> {
+    Some(
+        root.join("pipeline-cache")
+            .join(adapter_key(info, driver_version)?),
+    )
 }
 
-fn device_key(device: &wgpu::Device) -> u64 {
-    device.powermove_device_key() as u64
+/// The Vulkan driver version reported through the adapter's HAL properties.
+#[cfg(target_os = "linux")]
+pub(crate) fn vulkan_driver_version(adapter: &wgpu::Adapter) -> Option<u32> {
+    // SAFETY: the HAL adapter is only inspected through its public properties;
+    // its raw handles are neither destroyed nor mutated.
+    unsafe {
+        adapter.as_hal::<wgpu_hal::api::Vulkan>().map(|hal| {
+            hal.physical_device_capabilities()
+                .properties()
+                .driver_version
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn vulkan_driver_version(_adapter: &wgpu::Adapter) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn device_key(device: &wgpu::Device) -> Option<u64> {
+    // SAFETY: only the address of the live HAL device is read. Every registry
+    // entry keeps a strong wgpu::Device, so that allocation cannot be freed and
+    // reused while it is a key.
+    unsafe {
+        device
+            .as_hal::<wgpu_hal::api::Vulkan>()
+            .map(|hal| std::ptr::from_ref(&*hal) as usize as u64)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn device_key(_device: &wgpu::Device) -> Option<u64> {
+    None
 }
 
 struct Entry {
     cache: wgpu::PipelineCache,
     path: PathBuf,
-    saved_bytes: AtomicUsize,
+    saved_hash: Mutex<Option<blake3::Hash>>,
+    _device: wgpu::Device,
 }
 
 struct Registry {
@@ -96,8 +145,8 @@ fn device_header_key(info: &wgpu::AdapterInfo) -> [u8; 15] {
     let vendor = info.vendor.to_be_bytes();
     let device = info.device.to_be_bytes();
     [
-        255, 255, 255, vendor[0], vendor[1], vendor[2], vendor[3], device[0], device[1],
-        device[2], device[3], 255, 255, 255, 255,
+        255, 255, 255, vendor[0], vendor[1], vendor[2], vendor[3], device[0], device[1], device[2],
+        device[3], 255, 255, 255, 255,
     ]
 }
 
@@ -105,8 +154,44 @@ fn has_avoidable_device_mismatch(data: &[u8], info: &wgpu::AdapterInfo) -> bool 
     // wgpu's header is big-endian: magic/version/abi, then one backend byte
     // and Vulkan's fifteen-byte vendor/device key. DeviceMismatch is the one
     // validation error wgpu treats as caller-avoidable even with fallback.
-    data.len() >= 32
-        && (data[16] != info.backend as u8 || data[17..32] != device_header_key(info))
+    data.len() >= 32 && (data[16] != info.backend as u8 || data[17..32] != device_header_key(info))
+}
+
+fn encode_cache_file(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(FILE_HEADER_BYTES + payload.len());
+    bytes.extend_from_slice(FILE_MAGIC);
+    bytes.extend_from_slice(blake3::hash(payload).as_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn decode_cache_file(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < FILE_HEADER_BYTES || !bytes.starts_with(FILE_MAGIC) {
+        return None;
+    }
+    let checksum = &bytes[FILE_MAGIC.len()..FILE_HEADER_BYTES];
+    let payload = &bytes[FILE_HEADER_BYTES..];
+    if payload.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    let expected = blake3::hash(payload);
+    if checksum != &expected.as_bytes()[..] {
+        return None;
+    }
+    Some(payload)
+}
+
+fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
+    decode_cache_file(&bytes)?;
+    Some(bytes)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -115,7 +200,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
         ".{}.{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("pipeline-cache"),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pipeline-cache"),
         std::process::id(),
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
@@ -128,22 +215,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn save_entry(entry: &Entry) -> bool {
+    let mut saved_hash = entry.saved_hash.lock().unwrap_or_else(|e| e.into_inner());
     let Some(data) = entry.cache.get_data() else {
         return false;
     };
-    if data.len() == entry.saved_bytes.load(Ordering::Relaxed) {
-        return true;
-    }
-    if write_atomic(&entry.path, &data).is_err() {
+    if data.len() as u64 > MAX_CACHE_BYTES {
         return false;
     }
-    entry.saved_bytes.store(data.len(), Ordering::Relaxed);
+    let hash = blake3::hash(&data);
+    if *saved_hash == Some(hash) {
+        return true;
+    }
+    if write_atomic(&entry.path, &encode_cache_file(&data)).is_err() {
+        return false;
+    }
+    *saved_hash = Some(hash);
     true
 }
 
 fn install_in(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
+    driver_version: Option<u32>,
     root: Option<&Path>,
 ) -> Option<Arc<Entry>> {
     if info.backend != wgpu::Backend::Vulkan
@@ -151,30 +244,33 @@ fn install_in(
     {
         return None;
     }
-    let path = cache_path(root?, info)?;
-    let key = device_key(device);
+    let path = cache_path(root?, info, driver_version)?;
+    let key = device_key(device)?;
     let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, entry)) = registry.entries.get(&key) {
         return Some(entry.clone());
     }
-    let data = std::fs::read(&path)
-        .ok()
-        .filter(|data| data.len() as u64 <= MAX_CACHE_BYTES)
+    let file = read_cache_file(&path);
+    let payload = file
+        .as_ref()
+        .map(|bytes| &bytes[FILE_HEADER_BYTES..])
         .filter(|data| !has_avoidable_device_mismatch(data, info));
-    // SAFETY: data read here is only ever bytes previously returned by
-    // PipelineCache::get_data for this adapter key. Corruption or a driver
-    // mismatch is handled by wgpu validation because fallback is true.
+    let initial_hash = payload.map(blake3::hash);
+    // SAFETY: data read here is a checksummed payload previously written from
+    // PipelineCache::get_data for this adapter key. wgpu validates its own
+    // header and driver key because fallback is true.
     let cache = unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
             label: Some("powermove persistent pipeline cache"),
-            data: data.as_deref(),
+            data: payload,
             fallback: true,
         })
     };
     let entry = Arc::new(Entry {
         cache,
         path,
-        saved_bytes: AtomicUsize::new(0),
+        saved_hash: Mutex::new(initial_hash),
+        _device: device.clone(),
     });
     registry.next += 1;
     let inserted = registry.next;
@@ -195,18 +291,28 @@ fn install_in(
 /// has `Features::PIPELINE_CACHE`. Unsupported backends and devices are a
 /// no-op, so macOS and uncached devices keep their existing behavior.
 pub fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> bool {
+    install_with_driver_version(device, info, None)
+}
+
+/// [`install`] with the adapter's numeric driver version in the key.
+pub(crate) fn install_with_driver_version(
+    device: &wgpu::Device,
+    info: &wgpu::AdapterInfo,
+    driver_version: Option<u32>,
+) -> bool {
     if std::env::var_os("PM_GPU_PIPELINE_CACHE").is_some_and(|v| v == "0") {
         return false;
     }
-    install_in(device, info, cache_root().as_deref()).is_some()
+    install_in(device, info, driver_version, cache_root().as_deref()).is_some()
 }
 
 fn entry_for(device: &wgpu::Device) -> Option<Arc<Entry>> {
+    let key = device_key(device)?;
     registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entries
-        .get(&device_key(device))
+        .get(&key)
         .map(|(_, entry)| entry.clone())
 }
 
@@ -262,16 +368,18 @@ mod tests {
     #[test]
     fn cache_key_changes_with_adapter_and_driver() {
         let base = info("driver 1");
-        assert_eq!(adapter_key(&base), adapter_key(&base));
+        assert_eq!(adapter_key(&base, None), adapter_key(&base, None));
         let mut device = base.clone();
         device.device += 1;
-        assert_ne!(adapter_key(&base), adapter_key(&device));
+        assert_ne!(adapter_key(&base, None), adapter_key(&device, None));
         let mut driver = base.clone();
         driver.driver_info = "driver 2".into();
-        assert_ne!(adapter_key(&base), adapter_key(&driver));
+        assert_ne!(adapter_key(&base, None), adapter_key(&driver, None));
+        assert_ne!(adapter_key(&base, None), adapter_key(&base, Some(1)));
+        assert_ne!(adapter_key(&base, Some(1)), adapter_key(&base, Some(2)));
         let mut backend = base.clone();
         backend.backend = wgpu::Backend::Metal;
-        assert_eq!(adapter_key(&backend), None);
+        assert_eq!(adapter_key(&backend, None), None);
     }
 
     #[test]
@@ -293,6 +401,24 @@ mod tests {
     }
 
     #[test]
+    fn one_corrupt_payload_byte_falls_back_to_a_cold_compile() {
+        let adapter = info("driver 1");
+        let mut payload = vec![0; 32];
+        payload[16] = wgpu::Backend::Vulkan as u8;
+        payload[17..32].copy_from_slice(&device_header_key(&adapter));
+        payload.extend_from_slice(b"pipeline data");
+        assert!(!has_avoidable_device_mismatch(&payload, &adapter));
+
+        let encoded = encode_cache_file(&payload);
+        assert_eq!(decode_cache_file(&encoded), Some(payload.as_slice()));
+        let mut corrupted = encoded;
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x80;
+        assert_eq!(decode_cache_file(&corrupted), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn corrupt_and_truncated_cache_data_fall_back_to_an_empty_cache() {
         let gpu = crate::Gpu::new("pipeline cache corruption test").unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -303,24 +429,24 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let path = cache_path(&root, &gpu.info).unwrap();
+        let path = cache_path(&root, &gpu.info, None).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"corrupt").unwrap();
-        let key = device_key(&gpu.device);
+        std::fs::write(&path, encode_cache_file(b"corrupt")).unwrap();
+        let key = device_key(&gpu.device).unwrap();
         registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .remove(&key);
-        assert!(install_in(&gpu.device, &gpu.info, Some(&root)).is_some());
+        assert!(install_in(&gpu.device, &gpu.info, None, Some(&root)).is_some());
         assert!(for_device(&gpu.device).is_some());
-        std::fs::write(&path, b"WGPUPLCH\x01").unwrap();
+        std::fs::write(&path, encode_cache_file(b"WGPUPLCH\x01")).unwrap();
         registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .remove(&key);
-        assert!(install_in(&gpu.device, &gpu.info, Some(&root)).is_some());
+        assert!(install_in(&gpu.device, &gpu.info, None, Some(&root)).is_some());
         let _ = std::fs::remove_dir_all(root);
     }
 }

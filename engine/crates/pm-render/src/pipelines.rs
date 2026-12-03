@@ -20,7 +20,14 @@ impl<P> LazyPipeline<P> {
         }
     }
 
-    pub(crate) fn get(&self) -> &P {
+    pub(crate) fn new_lazy_on_linux(create: impl FnOnce() -> P + Send + 'static) -> Self {
+        let pipeline = Self::new(create);
+        #[cfg(not(target_os = "linux"))]
+        pipeline.initialize_without_stall();
+        pipeline
+    }
+
+    fn initialize(&self, count_stall: bool) -> &P {
         self.pipeline.get_or_init(|| {
             // OnceLock admits one initializer. Take the factory before running
             // it so its captured device, module, and layout handles drop as
@@ -31,9 +38,20 @@ impl<P> LazyPipeline<P> {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .expect("a lazy pipeline initializes only once");
-            pm_perf::stall::stall(pm_perf::stall::Stage::Shader);
+            if count_stall {
+                pm_perf::stall::stall(pm_perf::stall::Stage::Shader);
+            }
             create()
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn initialize_without_stall(&self) {
+        self.initialize(false);
+    }
+
+    pub(crate) fn get(&self) -> &P {
+        self.initialize(true)
     }
 
     #[cfg(test)]
@@ -156,6 +174,12 @@ fn format_index(format: wgpu::TextureFormat) -> usize {
 }
 
 pub(crate) fn warm_parallel<P: Send + Sync>(pipelines: &[Arc<LazyPipeline<P>>]) {
+    if !cfg!(target_os = "linux") {
+        for pipeline in pipelines {
+            pipeline.get();
+        }
+        return;
+    }
     let workers = pipelines.len().min(4);
     if workers == 0 {
         return;
@@ -547,7 +571,7 @@ impl Pipelines {
         .map(|(_, name, bits, layout)| {
             let device = device.clone();
             let layout = layout.clone();
-            LazyComputePipeline::new(move || {
+            LazyComputePipeline::new_lazy_on_linux(move || {
                 let code = format!(
                     "{}\n{}\n{}\n{}\n{}",
                     pm_color::wgsl::COLOR,
@@ -562,11 +586,12 @@ impl Pipelines {
                     label: Some("pm-render source"),
                     source: wgpu::ShaderSource::Wgsl(code.into()),
                 });
-                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: None,
-                    bind_group_layouts: &[Some(&layout)],
-                    immediate_size: 0,
-                });
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: None,
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("pm-render source"),
                     layout: Some(&pipeline_layout),
@@ -599,7 +624,7 @@ impl Pipelines {
         let id_pipeline = |layout: wgpu::PipelineLayout, entry: &'static str| {
             let device = device.clone();
             let id_module = id_module.clone();
-            LazyRenderPipeline::new(move || {
+            LazyRenderPipeline::new_lazy_on_linux(move || {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&layout),
@@ -761,10 +786,19 @@ impl Pipelines {
     ) -> impl FnOnce() + Send + use<> {
         let i = format_index(format);
         let pipelines = [
-            &self.draw[i], &self.rect[i], &self.flip[i], &self.background[i],
-            &self.draw_bounded[i], &self.draw_add[i], &self.solid[i],
-            &self.solid_add[i], &self.rect_add[i], &self.scene[i], &self.scene_add[i],
-        ].map(Arc::clone);
+            &self.draw[i],
+            &self.rect[i],
+            &self.flip[i],
+            &self.background[i],
+            &self.draw_bounded[i],
+            &self.draw_add[i],
+            &self.solid[i],
+            &self.solid_add[i],
+            &self.rect_add[i],
+            &self.scene[i],
+            &self.scene_add[i],
+        ]
+        .map(Arc::clone);
         let source = self.source.clone();
         move || {
             warm_parallel(&pipelines);

@@ -8,10 +8,7 @@ wgpu source). Each workspace's `Cargo.lock` then lists `wgpu` 30.0.1 without a
 registry source or checksum and with `pm-perf` among its dependencies.
 `wgpu-core`, `wgpu-hal` and `wgpu-types` are unchanged from crates.io.
 
-The changes are deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`)
-and a hidden `Device::powermove_device_key` (a clone-stable core-device pointer key;
-upstream `Device` hashing is only its resource ID and can collide across independent
-wgpu instances in one process).
+The only change: deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`).
 
 - `src/pm_counters.rs` (new): re-exports `pm_perf`'s counters and computes a
   texture descriptor's bytes.

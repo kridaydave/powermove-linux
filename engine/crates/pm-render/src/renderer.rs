@@ -674,7 +674,9 @@ impl Renderer {
         let _ = std::thread::Builder::new()
             .name("pm-frame-prewarm".into())
             .spawn(move || {
-                warm_ops();
+                if cfg!(target_os = "linux") {
+                    warm_ops();
+                }
                 pm_gpu::pipeline_cache::save_for_device(&device);
                 warm_pipelines();
                 if effects {
