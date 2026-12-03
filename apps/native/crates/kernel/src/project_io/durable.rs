@@ -436,6 +436,7 @@ pub(crate) fn is_document_place(path: &Path) -> bool {
     if SYSTEM.iter().any(|folder| path.starts_with(folder)) {
         return false;
     }
+    #[cfg(target_os = "macos")]
     if let Some(library) = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library"))
         && path.starts_with(&library)
         && !path.starts_with(library.join("Mobile Documents"))
@@ -3574,6 +3575,7 @@ mod tests {
         ] {
             assert!(!is_document_place(Path::new(place)), "{place}");
         }
+        #[cfg(target_os = "macos")]
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             let library = home.join("Library");
             assert!(!is_document_place(&library.join("Caches/x/cut.pmv")));

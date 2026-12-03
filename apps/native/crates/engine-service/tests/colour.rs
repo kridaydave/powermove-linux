@@ -13,8 +13,7 @@ const W: u32 = 320;
 const H: u32 = 180;
 
 fn hdr_clip() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("HOME")?)
-        .join("Library/Caches/powermove-engine/media-corpus/formats/hdr/hdr10.mov");
+    let path = pm_paths::media_corpus_dir()?.join("formats/hdr/hdr10.mov");
     path.exists().then_some(path)
 }
 

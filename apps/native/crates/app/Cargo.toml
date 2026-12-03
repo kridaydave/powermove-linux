@@ -26,6 +26,7 @@ dev-cloud-origin = [
 ]
 
 [dependencies]
+pm-paths = { path = "../../../../engine/crates/pm-paths" }
 pm-surface = { path = "../surface" }
 pm-builtins = { path = "../builtins" }
 serde_json = "1"

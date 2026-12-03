@@ -15,13 +15,22 @@ use std::{
     sync::{Arc, Condvar, Mutex, OnceLock, atomic::AtomicBool},
 };
 
-pub fn profile() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .context("Set XDG_DATA_HOME or HOME to use the editor")?;
-    Ok(base.join("powermove/native"))
+pub fn resolve(override_profile: Option<PathBuf>) -> Result<PathBuf> {
+    match override_profile {
+        Some(profile) => Ok(profile),
+        None => Ok(pm_paths::data_dir("powermove")
+            .context("Set XDG_DATA_HOME or HOME to use the editor")?
+            .join("native")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_explicit_profile_override_wins_without_reading_xdg() {
+        let profile = std::path::PathBuf::from("/throwaway/powermove-profile");
+        assert_eq!(super::resolve(Some(profile.clone())).unwrap(), profile);
+    }
 }
 
 #[derive(Clone)]

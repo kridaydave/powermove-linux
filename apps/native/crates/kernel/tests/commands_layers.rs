@@ -1780,12 +1780,7 @@ fn split_and_trim_render_identical_frames_around_cut_headlessly() {
     let temp = tempfile::tempdir().unwrap();
     let video = temp.path().join("frames.mp4");
     let image = temp.path().join("still.png");
-    let ffmpeg = std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap_or_else(|| {
-        std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join("Library/Caches/powermove-engine/ffmpeg/out")
-            .into_os_string()
-    }))
-    .join("bin/ffmpeg");
+    let ffmpeg = pm_paths::ffmpeg_binary();
     for (path, args) in [
         (
             &video,

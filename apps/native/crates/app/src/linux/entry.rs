@@ -62,10 +62,7 @@ pub fn run() -> Result<()> {
             path = Some(launch_path(&arg)?);
         }
     }
-    let profile = match profile {
-        Some(profile) => profile,
-        None => project::profile()?,
-    };
+    let profile = project::resolve(profile)?;
     let path = path.as_deref().map(parse_project_argument).transpose()?;
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
         .ok()

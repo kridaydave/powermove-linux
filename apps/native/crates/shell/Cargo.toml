@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = false
 [dependencies]
+pm-paths = { path = "../../../../engine/crates/pm-paths" }
 pm-wave = { path = "../wave" }
 pm-design = { path = "../design" }
 pm-telemetry = { path = "../telemetry" }

@@ -35,7 +35,16 @@ pub struct Report {
 }
 
 pub fn reports_folder() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/DiagnosticReports"))
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/DiagnosticReports"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Linux crash artifacts are coredumpd/journald-owned, not the macOS
+        // DiagnosticReports folder; there is no Linux reader yet.
+        None
+    }
 }
 
 /// Report files worth reading, oldest first: `.ips`, from the last week, not

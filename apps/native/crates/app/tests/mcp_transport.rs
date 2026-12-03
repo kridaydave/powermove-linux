@@ -582,13 +582,7 @@ fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() 
 
     let exported = client.tool("export_video", json!({"audio":false}));
     let video = std::path::Path::new(exported["path"].as_str().unwrap());
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = pm_paths::ffmpeg_binary();
     let frame = root.path().join("frame.png");
     let status = Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -933,13 +927,7 @@ fn import_media_takes_dpx_tga_and_photoshop_documents() {
     let codes = [1000u16, 500, 100].map(|c| c << 6 | c >> 4);
     std::fs::write(&raw, codes.map(u16::to_le_bytes).concat().repeat(pixels)).unwrap();
     let scan = root.path().join("scan.dpx");
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = pm_paths::ffmpeg_binary();
     let status = Command::new(ffmpeg)
         .args([
             "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "640x360",

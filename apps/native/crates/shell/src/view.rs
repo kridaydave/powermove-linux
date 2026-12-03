@@ -263,10 +263,21 @@ pub fn session_path() -> Option<PathBuf> {
     let state = std::env::var_os("PM_NATIVE_SHELL_STATE")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME").map(|h| {
-                PathBuf::from(h)
-                    .join("Library/Application Support/Powermove Native/Shell/layouts.json")
-            })
+            #[cfg(target_os = "linux")]
+            {
+                pm_paths::config_dir("powermove").map(|path| path.join("shell/layouts.json"))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME").map(|h| {
+                    PathBuf::from(h)
+                        .join("Library/Application Support/Powermove Native/Shell/layouts.json")
+                })
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                None
+            }
         })?;
     Some(state.with_file_name("session.json"))
 }
