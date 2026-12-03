@@ -1579,6 +1579,7 @@ fn a_changed_file_that_cannot_be_kept_beside_the_project_is_still_told() {
         // Not seen yet: the next launch tells it again.
         k.shell(ShellCall::Close(session)).unwrap();
         drop(k);
+        wait_for_the_next_second();
         let mut k = kernel(&native);
         k.set_publish_hooks(child_disk("no-exclusive"));
         let (session, _) = open_file(&mut k, &file);
@@ -1710,6 +1711,7 @@ fn a_file_whose_fate_cannot_be_recorded_stays_where_the_record_finds_it() {
     );
     k.shell(ShellCall::Close(session)).unwrap();
     drop(k);
+    wait_for_the_next_second();
     let mut k = kernel(&native);
     k.set_publish_hooks(child_disk("no-exclusive"));
     let (session, _) = open_file(&mut k, &file);
@@ -2134,7 +2136,7 @@ fn a_folder_sync_that_fails_fails_the_save_and_keeps_the_old_version_and_the_jou
         // The folder synced as the save began, and then says it cannot.
         ("a folder that could be synced cannot", |call| match call {
             0 => (None, None),
-            _ => (Some(45), None),
+            _ => (Some(libc::ENOTSUP), None),
         }),
     ];
     let mut disks = vec![("an atomic exchange", Default::default())];
@@ -2204,7 +2206,7 @@ fn a_save_the_volume_cannot_prove_durable_keeps_a_local_copy_until_it_is_read_ba
         let share = || pm_kernel::project_io::PublishHooks {
             no_exchange: true,
             no_exclusive: true,
-            folder_sync: Some(std::sync::Arc::new(|| (Some(45), None))),
+            folder_sync: Some(std::sync::Arc::new(|| (Some(libc::ENOTSUP), None))),
             ..Default::default()
         };
         let mut k = kernel(&native);
@@ -2413,7 +2415,7 @@ fn an_unproven_save_keeps_its_local_copy_until_a_later_save_takes_its_place() {
     let share = || pm_kernel::project_io::PublishHooks {
         no_exchange: true,
         no_exclusive: true,
-        folder_sync: Some(std::sync::Arc::new(|| (Some(45), None))),
+        folder_sync: Some(std::sync::Arc::new(|| (Some(libc::ENOTSUP), None))),
         ..Default::default()
     };
     let mut k = kernel(&native);
@@ -4379,6 +4381,14 @@ fn a_version_kept_by_a_save_at_quit_or_close_is_told_at_the_next_open() {
         assert_eq!(kept_beside(&mut k, &session), []);
     }
 }
+fn wait_for_the_next_second() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(
+        (1000 - now.subsec_millis() as u64) + 20,
+    ));
+}
 /// The disk a child process pretends to save on (`PM_KERNEL_TEST_SAVE_DISK`).
 fn child_disk(disk: &str) -> pm_kernel::project_io::PublishHooks {
     use pm_kernel::project_io::PublishHooks;
@@ -6117,9 +6127,9 @@ fn a_file_restored_from_a_backup_is_offered_its_unsaved_work() {
     saved_file(&native, &file);
     let backup = fs::read(&file).unwrap();
     crash_with_edit(&native, "A", &file, 20.0);
-    fs::remove_file(&file).unwrap();
     let restored = dir.path("cut restored.pmv");
     fs::write(&restored, &backup).unwrap();
+    fs::remove_file(&file).unwrap();
     let journal = native.join("journals/A");
     let left = tree(&journal);
     let mut k = kernel(&native);
