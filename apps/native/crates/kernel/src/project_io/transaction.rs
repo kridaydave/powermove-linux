@@ -127,7 +127,19 @@ fn host_id() -> String {
         computer_name()
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn host_id() -> String {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(id) = fs::read_to_string(path) {
+            let id = id.trim();
+            if !id.is_empty() {
+                return id.to_owned();
+            }
+        }
+    }
+    computer_name()
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn host_id() -> String {
     computer_name()
 }
@@ -165,7 +177,31 @@ fn started_of(pid: u32) -> Option<u64> {
     };
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn started_of(pid: u32) -> Option<u64> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let ticks: u64 = stat[close + 2..]
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()?;
+    let boot = fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .parse::<u64>()
+        .ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    Some(boot * 1_000_000 + ticks * 1_000_000 / hz as u64)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn started_of(pid: u32) -> Option<u64> {
     crate::locks::pid_alive(pid).then_some(1)
 }
