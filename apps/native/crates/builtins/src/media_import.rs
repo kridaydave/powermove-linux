@@ -4092,7 +4092,10 @@ mod tests {
 
     fn ffmpeg() -> PathBuf {
         if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR") {
-            return PathBuf::from(dir).join("bin/ffmpeg");
+            let ffmpeg = PathBuf::from(dir).join("bin/ffmpeg");
+            if !cfg!(target_os = "linux") || ffmpeg.is_file() {
+                return ffmpeg;
+            }
         }
         #[cfg(target_os = "linux")]
         {

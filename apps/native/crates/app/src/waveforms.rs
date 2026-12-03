@@ -108,7 +108,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("two.mov");
         let ffmpeg = if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR") {
-            PathBuf::from(dir).join("bin/ffmpeg")
+            let ffmpeg = PathBuf::from(dir).join("bin/ffmpeg");
+            if cfg!(target_os = "linux") && !ffmpeg.is_file() {
+                PathBuf::from("ffmpeg")
+            } else {
+                ffmpeg
+            }
         } else if cfg!(target_os = "linux") {
             PathBuf::from("ffmpeg")
         } else {
