@@ -298,20 +298,23 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 
 ### C5. Hardware video decode and encode
 
-- Linux 4:2:0 H.264/HEVC decode probes CUDA/NVDEC and VA-API through FFmpeg
-  hwaccel, downloads to the existing planar pool-frame format, and falls back
-  to software on open or decode failure. Layered HEVC alpha is excluded from
-  hardware decode. Opaque 8-bit H.264/HEVC export probes `*_nvenc` and
-  `*_vaapi` with the exact output settings, decodes the probe frame and
-  rejects a noisy or wrong-colour result before falling back to
-  libx264/libx265; 10-bit HEVC, alpha and top-left chroma siting stay
-  software. `PM_HWACCEL=off|auto|vaapi|nvdec` is documented in
-  `docs/native/linux.md`.
+- Linux 4:2:0 H.264/HEVC decode is software in `auto`. Explicit
+  `PM_HWACCEL=vaapi|nvdec` probes VA-API or CUDA/NVDEC through FFmpeg
+  hwaccel, downloads to the existing planar pool-frame format while
+  preserving cropping, and falls back to software on open or decode failure.
+  Layered HEVC alpha is excluded from hardware decode, including Annex B
+  streams whose VPS signals multiple layers. Opaque 8-bit H.264/HEVC export
+  probes `*_nvenc` and `*_vaapi` with the exact output settings in `auto` as
+  well as the explicit modes; the probe uses tagged raw luma/asymmetric
+  chroma, decodes it, verifies sample values and colour tags, and caches the
+  result before falling back to libx264/libx265. 10-bit HEVC, alpha and
+  top-left chroma siting stay software. `PM_HWACCEL=off|auto|vaapi|nvdec` is
+  documented in `docs/native/linux.md`.
 - Measurements on the RTX 5050 / Radeon 860M test machine used 3840x2160 30
   fps 10 s clips through the decode service. H.264 software decode was 237.86
   fps at 337% CPU; NVDEC was 30.93 fps at 88% CPU and VA-API 38.08 fps at
   97% CPU. HEVC software decode was 203.52 fps at 358% CPU; NVDEC was 37.37
-  fps at 94% CPU and VA-API 38.20 fps at 96% CPU. Hardware decode is a
+  fps at 94% CPU and VA-API 38.20 fps at 96% CPU. Hardware decode is an explicit
   CPU-offload path, not a throughput improvement, because frames are
   downloaded and repacked in CPU pool memory. CUDA/NVDEC and VA-API frame
   hashes matched software exactly for 30 sampled frames of both codecs.

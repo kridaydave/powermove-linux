@@ -278,33 +278,39 @@ longest edge.
 
 ### Hardware video acceleration
 
-Linux decoding uses FFmpeg hardware acceleration for 4:2:0 H.264 and HEVC
-when available: CUDA/NVDEC on NVIDIA and VA-API on AMD or Intel. The decoded
-hardware frame is downloaded and repacked without chroma resampling, so the
-decoder still delivers the same planar CPU frame layout and colour metadata
-as the software decoder. Layered HEVC alpha stays on the software decoder
-because hardware decoding drops its alpha layer. If device creation, decoder
-opening, decoding, or frame download fails, the session retries once and then uses the software
-FFmpeg decoder for that stream. Hardware frames are therefore offloaded but
-not zero-copy.
+Linux decoding is software by default. It is measurably faster than the
+hardware download path at 4K on the validation hardware. Explicitly selecting
+`PM_HWACCEL=vaapi` or `PM_HWACCEL=nvdec` enables FFmpeg hardware decoding for
+opaque 8-bit 4:2:0 H.264 and HEVC: VA-API on AMD or Intel, or CUDA/NVDEC on
+NVIDIA. The decoded hardware frame is downloaded and repacked without chroma
+resampling, so the decoder still delivers the same planar CPU frame layout,
+cropping and colour metadata as the software decoder. Layered HEVC alpha
+stays on the software decoder because hardware decoding drops its alpha
+layer. If device creation, decoder opening, decoding, cropping, or frame
+download fails, the failed hardware decoder is closed and the session retries
+once before using the software FFmpeg decoder for that stream. Hardware frames
+are therefore a CPU-offload choice, not zero-copy and not a throughput choice.
 
 Linux export uses `h264_nvenc`/`hevc_nvenc` or `h264_vaapi`/`hevc_vaapi` for
 opaque 8-bit 4:2:0 H.264 and HEVC when a one-frame probe of the exact codec,
-size, rate, bit rate and colour tags succeeds. The probe is decoded again and
-must return a clean black frame: an encoder that opens but corrupts the
-picture is rejected. Failed probes and unsupported settings use
-`libx264`/`libx265`. Ten-bit HEVC, alpha, and top-left-sited 4:2:0 chroma
-(including HDR delivery) currently remain on the software encoders because
-these hardware encoder paths cannot preserve those output contracts.
+size, rate, bit rate and colour tags succeeds. The probe encodes a tagged raw
+NV12 frame with known luma and asymmetric chroma, decodes it again, checks
+those sample values, and requires matching colour tags. An encoder that opens
+but corrupts the picture, changes range, exchanges chroma channels, or loses
+tags is rejected; probe results are cached for the process. Failed probes and
+unsupported settings use `libx264`/`libx265`. Ten-bit HEVC, alpha, and
+top-left-sited 4:2:0 chroma (including HDR delivery) currently remain on the
+software encoders because these hardware encoder paths cannot preserve those
+output contracts.
 
-`PM_HWACCEL` controls both decode and encode:
+`PM_HWACCEL` controls decode and encode separately:
 
-- `auto` (default): probe CUDA/NVDEC and VA-API, using `PM_GPU_ADAPTER` as a
-  vendor hint for probe order where the adapter name identifies NVIDIA, AMD,
-  or Intel.
+- `auto` (default): software decode; probe NVENC and VA-API encode, using
+  `PM_GPU_ADAPTER` as a vendor hint for probe order where the adapter name
+  identifies NVIDIA, AMD, or Intel.
 - `off`: always use software decode and encode.
-- `vaapi`: probe VA-API only.
-- `nvdec`: probe CUDA/NVDEC and NVENC only.
+- `vaapi`: probe VA-API decode and encode only.
+- `nvdec`: probe CUDA/NVDEC decode and NVENC encode only.
 
 VA-API uses the `/dev/dri/renderD*` nodes; NVIDIA's hardware path uses the
 proprietary CUDA driver. Hardware support varies by GPU generation, driver,
@@ -321,7 +327,7 @@ On the RTX 5050 / Radeon 860M development machine, sequential 10 s
 | HEVC | 203.52 fps, 358% CPU | 37.37 fps, 94% CPU | 38.20 fps, 96% CPU |
 
 Hardware decode therefore has lower throughput but much lower CPU use; it is
-an offload path, not zero-copy throughput. Hardware frame hashes matched
+an explicit offload path, not zero-copy throughput. Hardware frame hashes matched
 software for the sampled frames. A 10 s 4K headless H.264 export measured
 54.03 s with NVENC and 53.35 s with VA-API, versus 93.17 s on NVIDIA and
 172.86 s on AMD with software encoding before the change. On this machine
