@@ -297,8 +297,12 @@ pub fn backends(info: &CodecInfo, _idx: &FrameIndex) -> Vec<Backend> {
         "vp8" | "vp9" if info.alpha_mode => vec![Backend::FfmpegAlphaPair],
         "h264" | "hevc"
             if (info.log2_chroma_w, info.log2_chroma_h) == (1, 1)
+                && info.bit_depth == 8
                 && !info.alpha_mode
-                && crate::ff::hw::mode() != crate::ff::hw::Mode::Off =>
+                && matches!(
+                    crate::ff::hw::mode(),
+                    crate::ff::hw::Mode::Vaapi | crate::ff::hw::Mode::Nvdec
+                ) =>
         {
             vec![Backend::FfmpegHw, Backend::Ffmpeg]
         }
