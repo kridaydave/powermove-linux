@@ -733,7 +733,7 @@ fn run_frozen_export(
 }
 
 impl Editor {
-    fn set_export_retry(&mut self, retry: Option<ExportRetry>) {
+    pub(super) fn set_export_retry(&mut self, retry: Option<ExportRetry>) {
         let old_pin = self
             .panels
             .export_retry

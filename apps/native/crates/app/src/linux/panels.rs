@@ -425,6 +425,7 @@ impl Editor {
                 Ok(Value::Null)
             }
             "export.dismiss" => {
+                self.set_export_retry(None);
                 if let Some(handle) = self.panels.windows.remove("export") {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
