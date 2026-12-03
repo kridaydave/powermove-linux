@@ -3,7 +3,24 @@ use super::{Editor, audio, engine, project, workspace};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use pm_kernel::{KernelActor, KernelConfig};
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf};
+
+fn launch_path(arg: &OsStr) -> Result<PathBuf> {
+    let Some(text) = arg.to_str() else {
+        return Ok(PathBuf::from(arg));
+    };
+    if text.contains("://") {
+        let url = url::Url::parse(text).context("Invalid project URI")?;
+        ensure!(
+            url.scheme() == "file",
+            "Open a local file path or file:// URI"
+        );
+        return url
+            .to_file_path()
+            .map_err(|_| anyhow::anyhow!("Invalid file:// URI"));
+    }
+    Ok(PathBuf::from(arg))
+}
 
 pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -42,7 +59,7 @@ pub fn run() -> Result<()> {
         } else if arg.as_encoded_bytes().starts_with(b"--") || path.is_some() {
             bail!("Use powermove-native --help for supported arguments");
         } else {
-            path = Some(PathBuf::from(arg));
+            path = Some(launch_path(&arg)?);
         }
     }
     let profile = match profile {
@@ -96,4 +113,27 @@ pub fn run() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launch_path;
+    use std::{ffi::OsStr, path::PathBuf};
+
+    #[test]
+    fn launch_paths_accept_paths_and_file_uris() {
+        assert_eq!(
+            launch_path(OsStr::new("/tmp/example.pmv")).unwrap(),
+            PathBuf::from("/tmp/example.pmv")
+        );
+        assert_eq!(
+            launch_path(OsStr::new("file:///tmp/example%20project.pmv")).unwrap(),
+            PathBuf::from("/tmp/example project.pmv")
+        );
+    }
+
+    #[test]
+    fn launch_paths_refuse_non_file_uris() {
+        assert!(launch_path(OsStr::new("https://example.com/example.pmv")).is_err());
+    }
 }

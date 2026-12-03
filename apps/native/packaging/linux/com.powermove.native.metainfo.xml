@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.powermove.native</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>Powermove</name>
+  <summary>Motion and video editor</summary>
+  <description>
+    <p>Powermove is a native motion and video editor with a shared timeline, canvas tools, effects, playback and export.</p>
+    <p>This Linux build uses Vulkan through wgpu and Wayland or X11 through GPUI.</p>
+  </description>
+  <launchable type="desktop-id">com.powermove.native.desktop</launchable>
+  <provides>
+    <binary>powermove-native</binary>
+    <mediatype>application/vnd.powermove.project</mediatype>
+  </provides>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Graphics</category>
+  </categories>
+  <url type="homepage">https://trypowermove.com</url>
+  <url type="bugtracker">https://github.com/mgamergo/powermove-linux/issues</url>
+  <developer id="com.zellzoi">
+    <name>Powermove contributors</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-03" type="development"/>
+  </releases>
+</component>

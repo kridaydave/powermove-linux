@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Powermove
+Comment=Motion and video editor
+Exec=powermove-native %U
+Icon=com.powermove.native
+Terminal=false
+Categories=AudioVideo;
+MimeType=application/vnd.powermove.project;
+Keywords=motion;video;editor;animation;
+StartupNotify=true
+StartupWMClass=com.powermove.native

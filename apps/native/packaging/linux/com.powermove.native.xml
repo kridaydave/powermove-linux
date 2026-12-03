@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.powermove.project">
+    <comment>Powermove project</comment>
+    <sub-class-of type="application/octet-stream"/>
+    <magic priority="60">
+      <match type="string" value="PMV4\n" offset="0"/>
+    </magic>
+    <glob pattern="*.pmv"/>
+    <icon name="com.powermove.native"/>
+  </mime-type>
+</mime-info>
