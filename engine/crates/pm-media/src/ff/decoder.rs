@@ -525,6 +525,14 @@ impl FfDecoder {
                 }
             }
             (*ctx).pkt_timebase = (*input.st(stream)).time_base;
+            // Linux uploads planes to wgpu itself, so cropped plane origins do
+            // not need the CPU/GPU linear-texture alignment VideoToolbox and
+            // Metal require. Let libavcodec apply the exact cropping rectangle;
+            // the hardware download below applies it with the same flag.
+            #[cfg(target_os = "linux")]
+            {
+                (*ctx).flags |= ff::AV_CODEC_FLAG_UNALIGNED as c_int;
+            }
             #[cfg(target_os = "linux")]
             let thread_count = if hw_api.is_some() { 1 } else { threads };
             #[cfg(not(target_os = "linux"))]
@@ -967,7 +975,10 @@ fn transfer_hardware_frame(input: FfFrame) -> Result<FfFrame> {
             // The decoder applies only right/bottom cropping to opaque hardware
             // frames. Now that the pixels are in an ordinary software format,
             // the same libavcodec cropping step applies the full rectangle.
-            if let Err(e) = check(ff::av_frame_apply_cropping(sw, 0), "apply frame cropping") {
+            if let Err(e) = check(
+                ff::av_frame_apply_cropping(sw, ff::AV_FRAME_CROP_UNALIGNED as c_int),
+                "apply frame cropping",
+            ) {
                 let mut failed = sw;
                 ff::av_frame_free(&mut failed);
                 return Err(e);

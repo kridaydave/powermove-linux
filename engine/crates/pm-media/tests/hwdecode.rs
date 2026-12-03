@@ -94,6 +94,25 @@ fn cropped_h264_hardware_decode_matches_software() {
 }
 
 #[test]
+fn left_cropped_h264_software_decode_has_visible_size() {
+    let src = MediaSource::open(&linux_fixture("h264-crop-left.mp4")).unwrap();
+    let svc = DecodeService::new(ServiceConfig {
+        cache_bytes: 0,
+        ..Default::default()
+    });
+    let mut sw = svc
+        .session_with(&src, 1, DecodePurpose::Display, Some(Backend::Ffmpeg))
+        .unwrap();
+    let f = sw.frame(0).unwrap();
+    assert_eq!((f.format.width, f.format.height), (320, 240));
+}
+
+#[test]
+fn left_cropped_h264_hardware_decode_matches_software() {
+    compare_hardware_with_software("h264-crop-left.mp4", 3);
+}
+
+#[test]
 fn annexb_layered_hevc_stays_off_hardware_decode() {
     let src = MediaSource::open(&linux_fixture("hevc-alpha.ts")).unwrap();
     assert!(
