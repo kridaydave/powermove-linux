@@ -110,16 +110,41 @@ def stage_payload(stage, binary_dir):
     )
     write_executable(
         stage / "install.sh",
-        '''#!/bin/sh
+        r'''#!/bin/sh
 set -eu
 prefix=${1:-"$HOME/.local"}
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p "$prefix"
-cp -R "$root/usr/." "$prefix/"
+prefix=$(CDPATH= cd -- "$prefix" && pwd)
+mkdir -p "$prefix/bin" "$prefix/lib/powermove" "$prefix/share"
+cp -R "$root/usr/share/." "$prefix/share/"
+cp "$root/usr/bin/powermove-native" \
+  "$root/usr/bin/pm-glsl-compiler" \
+  "$root/usr/bin/ffmpeg" \
+  "$root/usr/bin/ffprobe" \
+  "$prefix/lib/powermove/"
+cat > "$prefix/bin/powermove" <<'LAUNCHER'
+#!/bin/sh
+here=$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)
+exec "$here/../lib/powermove/powermove-native" "$@"
+LAUNCHER
+chmod 755 "$prefix/bin/powermove"
 desktop="$prefix/share/applications/com.powermove.native.desktop"
-exec_path=$(printf '%s' "$prefix/bin/powermove-native" | sed 's/[\\&|]/\\&/g')
+escape_exec() {
+  printf '%s' "$1" | sed \
+    -e 's/\\/\\\\/g' \
+    -e 's/"/\\"/g' \
+    -e 's/`/\\`/g' \
+    -e 's/\$/\\$/g' \
+    -e 's/%/%%/g' | sed 's/\\/\\\\/g'
+}
+escape_sed_replacement() {
+  printf '%s' "$1" | sed 's/[\\&|]/\\&/g'
+}
 if [ -f "$desktop" ]; then
-  sed -i "s|^Exec=powermove-native %U|Exec=$exec_path %U|" "$desktop"
+  quoted=\"$(escape_exec "$prefix/bin/powermove")\"
+  quoted=$(escape_sed_replacement "$quoted")
+  sed -i "s|^Exec=powermove-native %u$|Exec=$quoted %u|" "$desktop"
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$prefix/share/applications" 2>/dev/null || true
@@ -127,8 +152,8 @@ fi
 if command -v update-mime-database >/dev/null 2>&1; then
   update-mime-database "$prefix/share/mime" >/dev/null
 fi
-printf '%s\\n' "Powermove installed under $prefix"
-printf '%s\\n' "Run '$prefix/bin/powermove-native' or add '$prefix/bin' to PATH."
+printf '%s\n' "Powermove installed under $prefix"
+printf '%s\n' "Run '$prefix/bin/powermove' or add '$prefix/bin' to PATH."
 ''',
     )
 
@@ -172,11 +197,9 @@ def write_appdir(appdir, staged):
     )
 
 
-def build_appimage(staged, output, tool, runtime=None):
-    appdir = output.parent / (output.stem + ".AppDir")
-    if appdir.exists():
-        shutil.rmtree(appdir)
-    appdir.mkdir(parents=True)
+def build_appimage(staged, output, tool, work, runtime=None):
+    appdir = work / (output.stem + ".AppDir")
+    appdir.mkdir()
     write_appdir(appdir, staged)
     env = os.environ.copy()
     env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
@@ -195,7 +218,6 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "dist/linux", help="artifact output directory")
     parser.add_argument("--cargo-target-dir", type=Path, default=os.environ.get("CARGO_TARGET_DIR", ROOT / "target/linux-packaging"), help="Cargo target directory for the release build")
-    parser.add_argument("--cargo-profile", default="release", help="Cargo profile to build (default: release)")
     parser.add_argument("--skip-build", action="store_true", help="reuse binaries already in the Cargo target directory")
     parser.add_argument("--appimagetool", type=Path, default=os.environ.get("APPIMAGETOOL"), help="appimagetool executable; otherwise PATH is searched")
     parser.add_argument("--appimage-runtime", type=Path, default=os.environ.get("APPIMAGETOOL_RUNTIME_FILE"), help="type2-runtime file for appimagetool; otherwise it downloads its runtime")
@@ -210,8 +232,8 @@ def main():
     target_dir = Path(args.cargo_target_dir).resolve()
     output = args.output.resolve()
     if not args.skip_build:
-        cargo_build(target_dir, args.cargo_profile)
-    binary_dir = target_dir / args.cargo_profile
+        cargo_build(target_dir, "release")
+    binary_dir = target_dir / "release"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".powermove-package-", dir=output) as temporary:
         temporary = Path(temporary)
@@ -230,7 +252,7 @@ def main():
         else:
             appimage = output / APPIMAGE_NAME
             runtime = Path(args.appimage_runtime).resolve() if args.appimage_runtime else None
-            build_appimage(staged, appimage, Path(tool), runtime)
+            build_appimage(staged, appimage, Path(tool), temporary, runtime)
             print(f"wrote {appimage}")
 
 

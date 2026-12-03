@@ -28,11 +28,37 @@ pub struct SoftwareTools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
 }
+fn path_tools() -> SoftwareTools {
+    SoftwareTools {
+        ffmpeg: "ffmpeg".into(),
+        ffprobe: "ffprobe".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn software_tools_for_exe_dir(exe_dir: Option<&Path>) -> SoftwareTools {
+    if let Some(dir) = exe_dir {
+        let ffmpeg = dir.join("ffmpeg");
+        let ffprobe = dir.join("ffprobe");
+        if ffmpeg.is_file() && ffprobe.is_file() {
+            return SoftwareTools { ffmpeg, ffprobe };
+        }
+    }
+    path_tools()
+}
+
 impl Default for SoftwareTools {
     fn default() -> Self {
-        Self {
-            ffmpeg: "ffmpeg".into(),
-            ffprobe: "ffprobe".into(),
+        #[cfg(target_os = "linux")]
+        {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            software_tools_for_exe_dir(exe_dir.as_deref())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            path_tools()
         }
     }
 }
@@ -1027,6 +1053,41 @@ fn probe_and_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tools_use_a_complete_bundled_pair_before_path_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "pm-export-tools-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let _scratch = Scratch(root.clone());
+
+        let missing = software_tools_for_exe_dir(Some(&root));
+        assert_eq!(missing.ffmpeg, PathBuf::from("ffmpeg"));
+        assert_eq!(missing.ffprobe, PathBuf::from("ffprobe"));
+
+        fs::write(root.join("ffprobe"), b"").unwrap();
+        let incomplete = software_tools_for_exe_dir(Some(&root));
+        assert_eq!(incomplete.ffmpeg, PathBuf::from("ffmpeg"));
+        assert_eq!(incomplete.ffprobe, PathBuf::from("ffprobe"));
+
+        fs::write(root.join("ffmpeg"), b"").unwrap();
+        let bundled = software_tools_for_exe_dir(Some(&root));
+        assert_eq!(bundled.ffmpeg, root.join("ffmpeg"));
+        assert_eq!(bundled.ffprobe, root.join("ffprobe"));
+
+        fs::remove_file(root.join("ffprobe")).unwrap();
+        let removed = software_tools_for_exe_dir(Some(&root));
+        assert_eq!(removed.ffmpeg, PathBuf::from("ffmpeg"));
+        assert_eq!(removed.ffprobe, PathBuf::from("ffprobe"));
+    }
+
     #[test]
     fn pcm_dither_is_chunk_independent_and_24_bit_rounding_is_exact() {
         let spec = AudioSpec {

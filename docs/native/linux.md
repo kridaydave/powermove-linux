@@ -77,6 +77,12 @@ not vendored: the artifacts still require the distribution packages listed in
 [Dependencies](#dependencies), including the FFmpeg library sonames used at
 build time.
 
+The staged `ffmpeg` and `ffprobe` executables come from the build host. The
+reviewed host build is a GPL build (`--enable-gpl`); the exact binaries can
+differ by host. Before any distribution, verify those exact binaries'
+licences and supply the required notices and corresponding source. See
+[FFmpeg's legal page](https://ffmpeg.org/legal.html).
+
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="$PWD/target/native"
@@ -95,9 +101,11 @@ python3 apps/native/packaging/linux/package.py \
 ```
 
 The tarball can run in place or install into a prefix (`$HOME/.local` by
-default). The installer copies the binaries, desktop entry, icons, MIME type
-and AppStream metadata, refreshes the user caches when the tools are present,
-and rewrites the desktop entry to the installed executable.
+default). The installer copies the editor and its helper executables into
+`lib/powermove`, exposes only the `powermove` launcher in `bin`, copies the
+desktop entry, icons, MIME type and AppStream metadata, refreshes the user
+caches when the tools are present, and rewrites the desktop entry to the
+installed launcher.
 
 ```sh
 tar -xzf powermove-linux-x86_64.tar.gz
@@ -106,10 +114,12 @@ tar -xzf powermove-linux-x86_64.tar.gz
 xdg-mime default com.powermove.native.desktop application/vnd.powermove.project
 ```
 
-The desktop entry passes `%U`; the Linux launcher accepts a local path or a
+The desktop entry passes `%u`; the Linux launcher accepts a local path or a
 `file://` URI. Opening a `.pmv` while Powermove is already running currently
 starts another process because Linux does not yet have the macOS multiwindow
-activation/routing service. `xdg-open` and the OpenURI portal behavior for
+activation/routing service. That second process cannot take the profile lock,
+so close the running editor or open the project from within it until
+single-instance routing lands. `xdg-open` and the OpenURI portal behavior for
 links and revealing files come from GPUI's Linux platform layer.
 
 Sparkle is not built or enabled on Linux. These packages have no automatic

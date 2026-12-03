@@ -2,7 +2,7 @@
 Type=Application
 Name=Powermove
 Comment=Motion and video editor
-Exec=powermove-native %U
+Exec=powermove-native %u
 Icon=com.powermove.native
 Terminal=false
 Categories=AudioVideo;
