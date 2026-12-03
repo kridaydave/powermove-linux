@@ -12,7 +12,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 
 use crate::linux::{
     WaylandClientStatePtr,
-    platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout},
+    platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout_limit},
 };
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 
@@ -22,7 +22,11 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+/// Clipboard transfers larger than this are refused rather than buffered without bound.
+const CLIPBOARD_READ_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -89,7 +93,7 @@ impl<T: ReceiveData> DataOffer<T> {
 
         connection.flush().unwrap();
 
-        match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
+        match read_fd_with_timeout_limit(fd, PIPE_READ_TIMEOUT, CLIPBOARD_READ_LIMIT) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 log::error!("error reading clipboard pipe: {err:?}");
