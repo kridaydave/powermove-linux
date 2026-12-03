@@ -144,10 +144,7 @@ pub fn run() -> Result<()> {
                 cx.spawn(async move |cx| {
                     while let Ok((request, ack)) = instance_receive.recv().await {
                         let result = cx.update(|cx| {
-                            if request.expired() {
-                                return Err("The launch request expired before routing".into());
-                            }
-                            match request.path {
+                            route_forwarded(request, |request| match request.path {
                                 Some(path) => routing::open_external(
                                     path,
                                     request.activation_token.as_deref(),
@@ -157,7 +154,7 @@ pub fn run() -> Result<()> {
                                     request.activation_token.as_deref(),
                                     cx,
                                 ),
-                            }
+                            })
                         });
                         let _ = ack.send(result);
                     }
@@ -199,6 +196,16 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+fn route_forwarded(
+    request: instance::Request,
+    route: impl FnOnce(instance::Request) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    if request.expired() {
+        return Err("The launch request expired before routing".into());
+    }
+    route(request)
+}
+
 fn parse_project_argument(path: &std::path::Path) -> Result<PathBuf> {
     let text = path.to_string_lossy();
     let path = if text.starts_with("file://") {
@@ -214,6 +221,34 @@ fn parse_project_argument(path: &std::path::Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_forwarded_requests_are_dropped_before_routing() {
+        let expired = instance::Request {
+            path: None,
+            activation_token: None,
+            deadline_ms: 0,
+        };
+        let mut routed = false;
+        let result = route_forwarded(expired, |_| {
+            routed = true;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!routed);
+
+        let live = instance::Request {
+            path: None,
+            activation_token: None,
+            deadline_ms: u64::MAX,
+        };
+        let result = route_forwarded(live, |_| {
+            routed = true;
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        assert!(routed);
+    }
 
     #[test]
     fn relative_project_arguments_are_absolutized_before_use() {
