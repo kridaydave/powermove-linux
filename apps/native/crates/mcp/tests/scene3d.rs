@@ -104,6 +104,11 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 .strip_prefix(&format!("{note}\n\n")).unwrap();
             tool["description"] = json!(base);
         }
+        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
+            let base = tool["description"].as_str().unwrap()
+                .strip_suffix(suffix).unwrap();
+            tool["description"] = json!(base);
+        }
         if let Some(properties) = overlay["properties"].as_object() {
             let required = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
             for (key, schema) in properties {

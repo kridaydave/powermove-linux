@@ -451,12 +451,32 @@ const NATIVE_BINDINGS: &[(&str, &str, &str, &str)] = &[
         "studio.view",
         r#"["nav","zoom-out"]"#,
     ),
+    ("vector.morphMenu", "m", "vector.morphMenu", "[]"),
+    ("vector.addAnimator", "shift+a", "vector.addAnimator", "[]"),
+    ("vector.panelKeyPath", "k", "vector.panelKeyPath", "[]"),
+    ("vector.canvasMorphMenu", "m", "vector.canvasMorphMenu", "[]"),
+    ("vector.escape", "escape", "vector.escape", "[]"),
+    ("vector.enter", "enter", "vector.enter", "[]"),
+    ("vector.nextPoint", "tab", "vector.stepPoint", "[1]"),
+    ("vector.previousPoint", "shift+tab", "vector.stepPoint", "[-1]"),
+    ("vector.keyPath", "k", "vector.keyPath", "[]"),
+    ("vector.previousKey", "alt+left", "vector.jumpKey", "[-1]"),
+    ("vector.nextKey", "alt+right", "vector.jumpKey", "[1]"),
 ];
 #[test]
 fn every_shipped_binding_under_seven_routing_contexts() {
     let c = pm_acceptance::catalog::Catalog::embedded().unwrap();
     let shipped = keyboard::production::shipped();
-    assert_eq!(shipped.len(), 300);
+    assert_eq!(shipped.len(), 311);
+    let unpinned: Vec<_> = shipped
+        .iter()
+        .filter(|real| {
+            !c.bindings.iter().any(|b| b.id == real.id)
+                && !NATIVE_BINDINGS.iter().any(|n| n.0 == real.id)
+        })
+        .map(|real| real.id.as_str())
+        .collect();
+    assert!(unpinned.is_empty(), "unpinned bindings: {unpinned:?}");
     assert_eq!(c.bindings.len() + NATIVE_BINDINGS.len(), shipped.len());
     for real in &shipped {
         let binding = match c.bindings.iter().find(|b| b.id == real.id) {

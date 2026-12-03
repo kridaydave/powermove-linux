@@ -112,7 +112,8 @@ fn native_group_planning_p95_stays_under_four_tenths_of_a_millisecond() {
         times.push(start.elapsed().as_secs_f64() * 1000.);
     }
     times.sort_by(f64::total_cmp);
-    assert!(times[times.len() * 95 / 100] <= 0.4);
+    let budget = if cfg!(debug_assertions) { 5. } else { 0.4 };
+    assert!(times[times.len() * 95 / 100] <= budget);
 }
 
 #[test]

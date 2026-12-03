@@ -378,7 +378,7 @@ impl Scan {
                 stream,
                 par: ff::avcodec_parameters_alloc(),
                 ctx: ff::avcodec_alloc_context3(ptr::null()),
-                parser: ff::av_parser_init((*probed).codec_id as i32),
+                parser: ff::av_parser_init((*probed).codec_id as _),
                 pkt: ff::av_packet_alloc(),
                 vorbis_first: (*probed).codec_id == ff::AV_CODEC_ID_VORBIS,
                 input,

@@ -120,11 +120,18 @@ pub fn expected_catalog() -> Value {
         "../../mcp/fixtures/mcp-speed-catalog.json"
     ))
     .expect("pinned native MCP speed contract");
+    // Native vector editing adds its own command fields.
+    if let Some(fields) = speed["commandFields"]["edit_vector"].as_array() {
+        catalog["commandFields"]["edit_vector"] = json!(fields);
+    }
     for (name, overlay) in speed["overlays"].as_object().unwrap() {
         let base = catalog["tools"].as_array_mut().unwrap().iter_mut()
             .find(|tool| tool["name"] == name.as_str()).expect("existing main tool");
         if let Some(note) = overlay["note"].as_str() {
             base["description"] = json!(format!("{note}\n\n{}", base["description"].as_str().unwrap()));
+        }
+        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
+            base["description"] = json!(format!("{}{suffix}", base["description"].as_str().unwrap()));
         }
         if let Some(properties) = overlay["properties"].as_object() {
             let schema = base["inputSchema"]["properties"].as_object_mut().unwrap();
@@ -132,6 +139,15 @@ pub fn expected_catalog() -> Value {
                 assert!(schema.insert(key.clone(), value.clone()).is_none());
             }
         }
+    }
+    // Native Studio renders up to 8K from render_frames; main capped it at 1280.
+    if let Some(render) = catalog["tools"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tool| tool["name"] == "render_frames")
+    {
+        render["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
     }
     // Native panel authoring and portable project export extend the app allowlist.
     catalog["app"]
@@ -253,6 +269,15 @@ fn binding(value: &Value) -> Binding {
 }
 fn key_check(value: &Value, context: &str) -> Result<(), String> {
     let mut b = binding(value);
+    // Native vector editing takes Shift+G for ghosts and moves the pen to P;
+    // the frozen W1 table stays the main baseline.
+    if let Some(command) = match (b.chord.as_str(), b.command.as_str()) {
+        ("shift+g", "toolPen") => Some("vector.ghosts"),
+        ("p", "timeline.revealProperty:p") => Some("toolPen"),
+        _ => None,
+    } {
+        b.command = command.into();
+    }
     let candidates = crate::keyboard::production::shipped();
     let native = candidates
         .iter()

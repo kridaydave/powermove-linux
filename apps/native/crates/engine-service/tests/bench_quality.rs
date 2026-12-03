@@ -1,6 +1,7 @@
 //! The bench's scrub settle waits for the quality it was asked to run at.
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "bench needs the macOS export worker")]
 fn a_half_quality_bench_settles_at_half() {
     let report = tempfile::NamedTempFile::new().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_pm-engine-service"))

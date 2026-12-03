@@ -448,13 +448,19 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
             for field in ["required", "additionalProperties", "type"] {
                 assert_eq!(base[field], native[field]);
             }
-            let added: Vec<_> = native["properties"]
+            let mut added: Vec<_> = native["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
                 .filter(|k| base["properties"].get(k.as_str()).is_none())
                 .collect();
-            assert_eq!(added, ["sequence"]);
+            added.sort();
+            let expected_added: &[&str] = if tool["name"] == "import_media_to_timeline" {
+                &["sequence", "svgMode"]
+            } else {
+                &["sequence"]
+            };
+            assert_eq!(added, expected_added);
             assert_eq!(actual["description"], tool["description"]);
         } else if tool["name"] == "get_3d_scene" || tool["name"] == "open_project" {
             // Native Studio readback adds an optional pick point; the native
@@ -512,6 +518,12 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
             let viewer: serde_json::Value = serde_json::from_slice(viewer).unwrap();
             assert_eq!(actual, &viewer["tools"][0]);
             assert_eq!(tool["inputSchema"], actual["inputSchema"]);
+        } else if tool["name"] == "render_frames" {
+            // Native Studio renders up to 8K; main capped width at 1280.
+            let mut base = tool["inputSchema"].clone();
+            base["properties"]["width"]["maximum"] = serde_json::json!(8192);
+            assert_eq!(&base, &actual["inputSchema"]);
+            assert_eq!(actual["description"], tool["description"]);
         } else {
             assert_eq!(tool, actual);
         }

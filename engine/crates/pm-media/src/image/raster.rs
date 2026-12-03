@@ -129,7 +129,7 @@ pub(super) fn read_scaled(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish(
+pub(super) fn finish(
     path: &Path,
     mut img: DynamicImage,
     pool: &FramePool,

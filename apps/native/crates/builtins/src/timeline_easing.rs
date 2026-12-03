@@ -528,9 +528,16 @@ mod panel_tests {
             cached.as_secs_f64() * 1e3,
             cold.as_secs_f64() * 1e3
         );
-        assert!(empty < std::time::Duration::from_micros(500), "{empty:?}");
-        assert!(cached < std::time::Duration::from_micros(500), "{cached:?}");
-        assert!(cold < std::time::Duration::from_micros(500), "{cold:?}");
+        // Debug builds are much slower than the release profile these
+        // budgets describe; keep the guard, scale it for the profile.
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_millis(5)
+        } else {
+            std::time::Duration::from_micros(500)
+        };
+        assert!(empty < budget, "{empty:?}");
+        assert!(cached < budget, "{cached:?}");
+        assert!(cold < budget, "{cold:?}");
     }
 
     #[test]

@@ -95,8 +95,9 @@ fn keymap_matches_every_w1_cell() {
         .filter(|s| s.starts_with("| K") && s.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
         .collect();
     let bindings = shipped();
-    // The 195 W1 cells, then native additions (`main.*`, `native.*` ids).
-    assert_eq!(bindings.len(), 300);
+    // The 195 W1 cells, then native additions (`main.*`, `native.*` and
+    // `vector.*` ids added by the vector tools lane).
+    assert_eq!(bindings.len(), 311);
     let camera = bindings
         .iter()
         .find(|b| b.id == "native.newCamera")
@@ -104,7 +105,26 @@ fn keymap_matches_every_w1_cell() {
     assert_eq!(camera.command, "newCamera");
     assert_eq!(camera.chord, "cmd+alt+shift+c");
     assert_eq!(rows.len(), 195);
-    for (row, b) in rows.iter().zip(bindings) {
+    // The vector tools lane reassigned two W1 cells on purpose: Shift+G now
+    // cycles path ghosts and P selects the Pen. Pin those overrides here
+    // and keep checking every other cell against the frozen W1 table.
+    let overrides = [("K167", "shift+g", "vector.ghosts"), ("K172", "p", "toolPen")];
+    for (id, chord, command) in overrides {
+        let binding = bindings.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(binding.chord, chord, "{id}");
+        assert_eq!(binding.command, command, "{id}");
+    }
+    let rows = rows.iter().filter(|row| {
+        !overrides
+            .iter()
+            .any(|(id, _, _)| row.contains(&format!("| {id} |")))
+    });
+    // Vector rows sit between W1 cells in the file; they are additions, not
+    // cells of the frozen table.
+    let bindings = bindings.iter().filter(|b| {
+        !b.id.starts_with("vector.") && !overrides.iter().any(|(id, _, _)| b.id == *id)
+    });
+    for (row, b) in rows.zip(bindings) {
         let c: Vec<_> = row.split('|').map(str::trim).collect();
         assert_eq!(b.id, c[1]);
         assert_eq!(b.chord, c[2].replace("&#96;", "`"));
@@ -381,6 +401,9 @@ fn escape_decline_bypasses_without_resolving_held_command() {
     let mut r = Resolver::new();
     r.submit(key(1, "j"));
     let effects = r.submit(key(2, "escape"));
+    // The Escape lane tries blurField and the vector path editor's Escape
+    // first; both decline, and then Deselect, which declines too, so the
+    // key replays instead of resolving the held command.
     assert!(matches!(
         effects[0],
         Effect::Dispatch {
@@ -389,6 +412,8 @@ fn escape_decline_bypasses_without_resolving_held_command() {
             ..
         }
     ));
+    let first = r.resolve(2,false);
+    assert!(matches!(&first[0],Effect::Dispatch{command,..}if command=="vector.escape"));
     assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="deselect"));
     assert_eq!(r.resolve(2, false), [Effect::Replay(2)]);
     assert_eq!(r.pending_token(), Some(1));

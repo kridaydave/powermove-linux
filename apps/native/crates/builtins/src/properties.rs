@@ -611,7 +611,9 @@ impl Properties {
             if !content.is_empty() && !vector_shape {
                 sections.push(json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content}));
             }
-            if !trim_rows.is_empty() && !vector_shape {
+            // A pen path is a vector shape, but its Trim Paths still belong
+            // in Properties (they sit with the stroke, below the vector rows).
+            if !trim_rows.is_empty() {
                 sections.push(json!({"id":"trim","title":"Trim Paths","collapsed":self.collapsed.get("trim").copied().unwrap_or(false),"rows":trim_rows}));
             }
             // Time (`RetimingSection.svelte`): the three buttons, then the

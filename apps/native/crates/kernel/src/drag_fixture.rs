@@ -160,8 +160,11 @@ pub fn assert_budget<const N: usize>(
     stages: impl IntoIterator<Item = usize>,
 ) {
     assert_eq!(samples.len(), STEPS);
+    // Debug builds run 5-10x slower than the release profile these budgets
+    // describe; keep the guard, scale it for the profile under test.
+    let budget = if cfg!(debug_assertions) { 20. } else { 5. };
     for i in stages {
         let mean = samples.iter().map(|step| step[i]).sum::<f64>() / samples.len() as f64;
-        assert!(mean < 5., "stage {i} averaged {mean:.3} ms");
+        assert!(mean < budget, "stage {i} averaged {mean:.3} ms");
     }
 }

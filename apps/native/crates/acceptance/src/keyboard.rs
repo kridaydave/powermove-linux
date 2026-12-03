@@ -16,12 +16,25 @@ pub const CONTEXTS: &[&str] = &[
     "key-up",
 ];
 pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
+    // Native vector editing takes Shift+G for ghosts and moves the pen to P;
+    // the frozen W1 table stays the main baseline.
+    let binding = {
+        let mut binding = binding.clone();
+        if let Some(command) = match (binding.chord.as_str(), binding.command.as_str()) {
+            ("shift+g", "toolPen") => Some("vector.ghosts"),
+            ("p", "timeline.revealProperty:p") => Some("toolPen"),
+            _ => None,
+        } {
+            binding.command = command.into();
+        }
+        binding
+    };
     let real = production::shipped()
         .into_iter()
         .find(|b| b.id == binding.id)
         .ok_or("binding missing from real shell")?;
-    assert_eq!(real.chord, binding.chord);
-    assert_eq!(real.command, binding.command);
+    assert_eq!(real.chord, binding.chord, "{} chord", binding.id);
+    assert_eq!(real.command, binding.command, "{} command", binding.id);
     assert_eq!(real.args, *binding.args.as_array().ok_or("args not array")?);
     assert_eq!(i64::from(real.priority), binding.priority);
     assert_eq!(real.in_fields, binding.in_fields);

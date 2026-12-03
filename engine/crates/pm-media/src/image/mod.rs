@@ -23,7 +23,11 @@ pub mod imageio;
 pub mod imageio;
 pub mod jpeg;
 pub mod png_color;
+#[cfg(not(target_os = "macos"))]
+pub mod psd;
 pub mod raster;
+#[cfg(not(target_os = "macos"))]
+pub mod tga;
 pub mod sequence;
 pub mod svg;
 mod svg_broken;
@@ -341,7 +345,15 @@ fn read_native(
         ImageFormat::Svg => svg::read(path, pool),
         ImageFormat::Dpx => ffmpeg_still(path, pool),
         ImageFormat::Avif => avif::read(path, pool),
-        ImageFormat::Heif | ImageFormat::Tga | ImageFormat::Psd | ImageFormat::Other => {
+        #[cfg(not(target_os = "macos"))]
+        ImageFormat::Psd => psd::read(path, pool),
+        #[cfg(not(target_os = "macos"))]
+        ImageFormat::Tga => tga::read(path, pool),
+        #[cfg(target_os = "macos")]
+        ImageFormat::Psd => imageio::read_still(path, pool, format, hdr),
+        #[cfg(target_os = "macos")]
+        ImageFormat::Tga => imageio::read_still(path, pool, format, hdr),
+        ImageFormat::Heif | ImageFormat::Other => {
             imageio::read_still(path, pool, format, hdr)
         }
         // The `image` crate reads RGB and gray TIFFs only: it fails on

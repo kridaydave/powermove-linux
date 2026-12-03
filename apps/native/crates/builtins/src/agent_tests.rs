@@ -897,7 +897,12 @@ fn missing_runtime_reports_no_connection_and_keeps_the_draft() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(panel.text().contains("Connect ChatGPT"));
+    // Without the bundled runtime there is nothing to connect: the panel
+    // says so instead of offering a provider sign-in that cannot work.
+    let state = accounts.connection(Provider::Chatgpt).0;
+    assert_eq!(state, "unavailable", "{state}");
+    let text = panel.text();
+    assert!(!text.contains("Connect ChatGPT"), "{text}");
     panel.panels.close();
 }
 #[test]
@@ -912,8 +917,11 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
     let first = thread_id(&agent);
     panel.click("agent-threads");
     let menu = panel.request("agentMenu");
-    assert_eq!(menu.input["picker"], "threads");
-    assert_eq!(menu.input["search"], true);
+    assert_eq!(
+        menu.input["placeholder"], "Search threads…",
+        "{}",
+        menu.input
+    );
     let (agent_new, first_id) = (agent.clone(), first.clone());
     panel.pick(&menu, "new", move |_| thread_id(&agent_new) != first_id);
     let second = thread_id(&agent);
@@ -946,7 +954,7 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|o| o["deleteValue"] == json!(format!("delete:{first}"))),
+            .any(|o| o["value"] == json!(format!("delete:{first}"))),
         "each thread row carries a hover delete value: {:?}",
         menu.input["options"]
     );

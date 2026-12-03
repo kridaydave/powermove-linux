@@ -1,5 +1,5 @@
 //! Headless Metal integration. No AppKit window, screenshot or display capture.
-#![cfg(feature = "kernel")]
+#![cfg(all(feature = "kernel", target_os = "macos"))]
 use pm_engine_service::{Headless, Scene, studio};
 use pm_protocol::{
     color::Precision,
