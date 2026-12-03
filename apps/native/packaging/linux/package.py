@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Build Powermove's Linux release binaries and assemble a tarball/AppImage."""
+
+import argparse
+import gzip
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+NATIVE = HERE.parents[1]
+ROOT = NATIVE.parents[1]
+APP_ID = "com.powermove.native"
+APP_BINARY = "powermove-native"
+HELPERS = ("pm-glsl-compiler",)
+PACKAGE_BASENAME = "powermove-linux-x86_64"
+APPIMAGE_NAME = "Powermove-x86_64.AppImage"
+
+
+def run(args, cwd=None, env=None):
+    print("+", " ".join(str(arg) for arg in args), flush=True)
+    subprocess.run([str(arg) for arg in args], cwd=cwd, env=env, check=True)
+
+
+def cargo_build(target_dir, profile):
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    run(["bun", "install", "--frozen-lockfile"], cwd=ROOT / "apps/native/js/v4")
+    run(
+        [
+            "cargo",
+            "+1.96.1",
+            "build",
+            "--locked",
+            "--profile",
+            profile,
+            "--manifest-path",
+            ROOT / "apps/native/Cargo.toml",
+            "-p",
+            "pm-native-app",
+        ],
+        cwd=ROOT,
+        env=env,
+    )
+    run(
+        [
+            "cargo",
+            "+1.96.1",
+            "build",
+            "--locked",
+            "--profile",
+            profile,
+            "--manifest-path",
+            ROOT / "engine/Cargo.toml",
+            "-p",
+            "pm-glsl",
+            "--bin",
+            "pm-glsl-compiler",
+        ],
+        cwd=ROOT,
+        env=env,
+    )
+
+
+def copy_file(source, destination, executable=None):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    if executable is None:
+        executable = os.access(source, os.X_OK)
+    destination.chmod(0o755 if executable else 0o644)
+
+
+def copy_tree(source, destination):
+    for path in sorted(source.rglob("*")):
+        if path.is_file():
+            copy_file(path, destination / path.relative_to(source), path.stat().st_mode & 0o111 != 0)
+
+
+def write_executable(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def stage_payload(stage, binary_dir):
+    usr = stage / "usr"
+    binaries = [APP_BINARY, *HELPERS]
+    for name in binaries:
+        source = binary_dir / name
+        if not source.is_file() or not os.access(source, os.X_OK):
+            raise ValueError(f"missing built executable: {source}")
+        copy_file(source, usr / "bin" / name, True)
+    for name in ("ffmpeg", "ffprobe"):
+        source = shutil.which(name)
+        if source is None:
+            raise ValueError(f"{name} is required on PATH for media thumbnails and proxies")
+        copy_file(Path(source), usr / "bin" / name, True)
+    copy_file(HERE / f"{APP_ID}.desktop", usr / "share/applications" / f"{APP_ID}.desktop")
+    copy_file(HERE / f"{APP_ID}.metainfo.xml", usr / "share/metainfo" / f"{APP_ID}.metainfo.xml")
+    copy_file(HERE / f"{APP_ID}.xml", usr / "share/mime/packages" / f"{APP_ID}.xml")
+    copy_tree(HERE / "icons/hicolor", usr / "share/icons/hicolor")
+    copy_file(ROOT / "LICENSE", usr / "share/doc/powermove/copyright")
+    write_executable(
+        stage / "powermove",
+        '#!/bin/sh\nhere=$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)\nexec "$here/usr/bin/powermove-native" "$@"\n',
+    )
+    write_executable(
+        stage / "install.sh",
+        '''#!/bin/sh
+set -eu
+prefix=${1:-"$HOME/.local"}
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+mkdir -p "$prefix"
+cp -R "$root/usr/." "$prefix/"
+desktop="$prefix/share/applications/com.powermove.native.desktop"
+exec_path=$(printf '%s' "$prefix/bin/powermove-native" | sed 's/[\\&|]/\\&/g')
+if [ -f "$desktop" ]; then
+  sed -i "s|^Exec=powermove-native %U|Exec=$exec_path %U|" "$desktop"
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$prefix/share/applications" 2>/dev/null || true
+fi
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database "$prefix/share/mime" >/dev/null
+fi
+printf '%s\\n' "Powermove installed under $prefix"
+printf '%s\\n' "Run '$prefix/bin/powermove-native' or add '$prefix/bin' to PATH."
+''',
+    )
+
+
+def deterministic_tar(root, output):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    paths = [root, *sorted(root.rglob("*"))]
+    with output.open("wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                for path in paths:
+                    arcname = path.relative_to(root.parent)
+                    info = archive.gettarinfo(str(path), str(arcname))
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ""
+                    info.mtime = 0
+                    if path.is_dir():
+                        info.mode = 0o755
+                        archive.addfile(info)
+                    elif path.is_file():
+                        info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
+                        with path.open("rb") as data:
+                            archive.addfile(info, data)
+                    else:
+                        raise ValueError(f"unsupported package entry: {path}")
+
+
+def write_appdir(appdir, staged):
+    shutil.copytree(staged / "usr", appdir / "usr")
+    copy_file(staged / "usr/share/applications" / f"{APP_ID}.desktop", appdir / f"{APP_ID}.desktop")
+    copy_file(
+        staged / "usr/share/icons/hicolor/256x256/apps" / f"{APP_ID}.png",
+        appdir / f"{APP_ID}.png",
+    )
+    (appdir / "usr/share/metainfo" / f"{APP_ID}.appdata.xml").symlink_to(
+        f"{APP_ID}.metainfo.xml"
+    )
+    write_executable(
+        appdir / "AppRun",
+        '#!/bin/sh\nhere=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$here/usr/bin/powermove-native" "$@"\n',
+    )
+
+
+def build_appimage(staged, output, tool, runtime=None):
+    appdir = output.parent / (output.stem + ".AppDir")
+    if appdir.exists():
+        shutil.rmtree(appdir)
+    appdir.mkdir(parents=True)
+    write_appdir(appdir, staged)
+    env = os.environ.copy()
+    env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
+    env.setdefault("ARCH", "x86_64")
+    if runtime is not None:
+        env["APPIMAGETOOL_RUNTIME_FILE"] = str(runtime)
+    command = [tool]
+    if runtime is not None:
+        command.extend(["--runtime-file", runtime])
+    command.extend([appdir, output])
+    run(command, env=env)
+    shutil.rmtree(appdir)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "dist/linux", help="artifact output directory")
+    parser.add_argument("--cargo-target-dir", type=Path, default=os.environ.get("CARGO_TARGET_DIR", ROOT / "target/linux-packaging"), help="Cargo target directory for the release build")
+    parser.add_argument("--cargo-profile", default="release", help="Cargo profile to build (default: release)")
+    parser.add_argument("--skip-build", action="store_true", help="reuse binaries already in the Cargo target directory")
+    parser.add_argument("--appimagetool", type=Path, default=os.environ.get("APPIMAGETOOL"), help="appimagetool executable; otherwise PATH is searched")
+    parser.add_argument("--appimage-runtime", type=Path, default=os.environ.get("APPIMAGETOOL_RUNTIME_FILE"), help="type2-runtime file for appimagetool; otherwise it downloads its runtime")
+    parser.add_argument("--require-appimage", action="store_true", help="fail instead of only writing the tarball when appimagetool is unavailable")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if os.uname().machine != "x86_64":
+        raise ValueError("the Linux packaging layout is currently x86_64-only")
+    target_dir = Path(args.cargo_target_dir).resolve()
+    output = args.output.resolve()
+    if not args.skip_build:
+        cargo_build(target_dir, args.cargo_profile)
+    binary_dir = target_dir / args.cargo_profile
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".powermove-package-", dir=output) as temporary:
+        temporary = Path(temporary)
+        staged = temporary / PACKAGE_BASENAME
+        staged.mkdir()
+        stage_payload(staged, binary_dir)
+        tarball = output / f"{PACKAGE_BASENAME}.tar.gz"
+        deterministic_tar(staged, tarball)
+        print(f"wrote {tarball}")
+        tool = args.appimagetool or shutil.which("appimagetool")
+        if tool is None:
+            message = "appimagetool not found; wrote the tarball only (set APPIMAGETOOL or use --appimagetool)"
+            if args.require_appimage:
+                raise ValueError(message)
+            print(message)
+        else:
+            appimage = output / APPIMAGE_NAME
+            runtime = Path(args.appimage_runtime).resolve() if args.appimage_runtime else None
+            build_appimage(staged, appimage, Path(tool), runtime)
+            print(f"wrote {appimage}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"package.py: {error}", file=sys.stderr)
+        sys.exit(1)
