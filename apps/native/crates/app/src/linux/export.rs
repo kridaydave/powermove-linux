@@ -137,6 +137,7 @@ pub(super) struct ExportRequest {
     media_table: MediaTable,
     playhead: f64,
     name: String,
+    enqueue: bool,
 }
 
 impl ExportRequest {
@@ -147,6 +148,7 @@ impl ExportRequest {
             media_table: frozen.media_table.clone(),
             playhead: frozen.playhead,
             name: frozen.name.clone(),
+            enqueue: false,
         }
     }
 }
@@ -558,43 +560,8 @@ fn pin_frozen_media(
     Ok((pinned, directory))
 }
 
-fn replaced_holding_path(destination: &Path) -> PathBuf {
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    loop {
-        let mut name = OsString::from(".");
-        name.push(destination.file_name().unwrap_or_default());
-        name.push(".");
-        name.push(pm_kernel::new_id(""));
-        name.push(".replaced");
-        let path = parent.join(&name);
-        if std::fs::symlink_metadata(&path).is_err() {
-            return path;
-        }
-    }
-}
-
-fn restore_replaced(holding: &Path, destination: &Path) -> Result<(), String> {
-    if std::fs::symlink_metadata(destination).is_ok() {
-        return Err(format!(
-            "Could not restore the replaced export: another file appeared at {}. The original is held at {}.",
-            destination.display(),
-            holding.display()
-        ));
-    }
-    std::fs::rename(holding, destination).map_err(|error| {
-        format!(
-            "Could not restore the replaced export from {}: {error}",
-            holding.display()
-        )
-    })
-}
-
-/// Publish a portable project. Archiving a large replaced file is slow, so it
-/// happens outside the atomic commit and cancellation is checked both after it
-/// and again immediately before the temporary output is published.
+/// Publish a portable project. A replaced original stays at the destination
+/// while it is archived; the temporary output then replaces it with one rename.
 fn commit_portable_output(
     output: AtomicOutput,
     destination: &Path,
@@ -607,46 +574,20 @@ fn commit_portable_output(
     if !replace {
         return output.commit().map_err(|error| error.to_string());
     }
-    let mut holding = None;
-    if std::fs::symlink_metadata(destination).is_ok() {
-        pm_export::atomic::archive_existing(destination).map_err(|error| error.to_string())?;
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".into());
-        }
-        let path = replaced_holding_path(destination);
-        std::fs::rename(destination, &path).map_err(|error| error.to_string())?;
-        holding = Some(path);
-    }
+    pm_export::atomic::archive_existing(destination).map_err(|error| error.to_string())?;
     if cancel.load(Ordering::Acquire) {
-        if let Some(path) = &holding {
-            restore_replaced(path, destination)?;
-        }
         return Err("cancelled".into());
     }
-    // The next operation publishes. Check again after hiding the replaced
-    // original; nothing expensive or cancellable runs between this and commit.
-    if cancel.load(Ordering::Acquire) {
-        if let Some(path) = &holding {
-            restore_replaced(path, destination)?;
-        }
-        return Err("cancelled".into());
+    let temporary = output.temp_path().to_path_buf();
+    let metadata = std::fs::metadata(&temporary)
+        .map_err(|error| format!("{}: {error}", temporary.display()))?;
+    if metadata.len() == 0 {
+        return Err("the export wrote an empty file".into());
     }
-    match output.commit().map_err(|error| error.to_string()) {
-        Ok(path) => {
-            if let Some(replaced) = holding
-                && let Err(error) = std::fs::remove_file(&replaced)
-            {
-                eprintln!("Could not remove the replaced export's holding copy: {error}");
-            }
-            Ok(path)
-        }
-        Err(error) => {
-            if let Some(path) = &holding {
-                restore_replaced(path, destination)?;
-            }
-            Err(error)
-        }
-    }
+    std::fs::rename(&temporary, destination)
+        .map_err(|error| format!("moving into {}: {error}", destination.display()))?;
+    drop(output);
+    Ok(destination.to_path_buf())
 }
 
 /// Stage a portable project through the export's atomic temporary. The final
@@ -978,12 +919,14 @@ impl Editor {
                         media_table: published.media.clone(),
                         playhead: self.time,
                         name: project_name(&published),
+                        enqueue,
                     },
                     None,
                     false,
                 )
             }
         };
+        let enqueue = request.enqueue;
         let format = request.options.format;
         let document = request.publication.snapshot.doc_id;
         let chosen = if let Some(frozen) = &saved_frozen {
