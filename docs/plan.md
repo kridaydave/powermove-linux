@@ -138,20 +138,30 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
   - Done: typing at 8 ms per key in a panel field kept every character.
     Wayland input-method preedit and commit work in panel fields. Dragging a
     Project item onto the timeline works.
+  - Linux file drops now carry the Project panel's `public.file-url` payload
+    and media batches use the shared importer (multi-file, folders, image
+    sequences and SVG placement); pointer-driven file-manager drops still need
+    a manual automation pass. Copy/paste of layers works on the timeline, and
+    keyframe clipboard plumbing is implemented. Project thumbnails generate and
+    draw for imported external media.
   - Check IME with real fcitx5 and ibus, on X11, and in canvas text layers.
-  - Check drag-and-drop from the file manager onto Project, the timeline and
-    the viewer, including multi-file and SVG drops (`svg_drop.rs`).
-  - Check clipboard copy and paste of layers and keyframes between windows.
+  - Check pointer-driven drag-and-drop from the file manager onto Project, the
+    timeline and the viewer, including multi-file and SVG drops (`svg_drop.rs`).
+  - Check clipboard copy and paste of keyframes between windows.
   - The Linux timeline uses the shared native outline fallback. Compare it with
     the macOS timeline rendering.
 - Done: a written manual test matrix with results, and fixes for any failures.
+  Matrix: `docs/native/linux-test-matrix.md`.
 
 ### A6. Panel layout issues
 
 - The Properties panel now scrolls to its lower rows, and number scrubbing
-  with undo works. Check it at small window sizes.
-- Check docking, undocking, resizing and saving and restoring the workspace
-  layout across restarts.
+  with undo works. At 1024×640 the docked panels remain reachable; at 800×600
+  the Viewer panel's transport controls crowd or clip, which belongs to the
+  viewer-tools lane rather than dock layout.
+- Linux now connects the shell to the kernel workspace store for reads and
+  writes, matching the macOS persistence path. Docking, undocking, resizing
+  and restart restoration still need a pointer-driven manual pass.
 
 ### A7. Export flow
 

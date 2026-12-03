@@ -107,9 +107,20 @@ The dock hosts the shared native timeline and canvas tools, plus the
 authored Viewer, Project, Properties, Effect Controls, Effects, Settings,
 Agent and Export panels. Ctrl is the primary menu shortcut modifier.
 New Project creates a composition. Import Media retains the original and
-places a layer. You can also drag an asset from Project to the timeline.
-Drag the ruler to scrub, select a layer to edit it on canvas, and press
-Space to play or pause. Save writes a portable `.pmv` project.
+places a layer. File drops use the shared import pipeline for batches,
+folders, image sequences and SVGs; a drop away from a more specific target
+places media at the playhead. You can also drag an asset from Project to the
+timeline. Project grid thumbnails are generated under the profile's media
+cache and drawn for image, video and audio assets. Ctrl+C/Ctrl+V copy and
+paste selected layers or keyframes inside the application; panel text fields
+use the system clipboard. Workspace arrangements are read from and written
+to the kernel workspace store, so a project's saved layout and named
+workspace settings follow the same model as macOS. Drag the ruler to scrub,
+select a layer to edit it on canvas, and press Space to play or pause. Save
+writes a portable `.pmv` project.
+
+See [linux-test-matrix.md](linux-test-matrix.md) for the current manual
+input and layout matrix.
 
 Settings, Agent and Export open in auxiliary GPUI windows. Ctrl+E opens
 Export. Destination pickers use the desktop portal. The Export panel renders
