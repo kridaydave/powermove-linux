@@ -72,6 +72,11 @@ pub trait TextInput {
     /// in the window, or held while it took the keyboard) reach it now, in
     /// order: read before the edit ends, its value holds every key typed.
     fn take_pending(&self);
+    /// The hidden GPUI input, while a session is active (Linux only).
+    #[cfg(target_os = "linux")]
+    fn element(&self) -> Option<AnyElement> {
+        None
+    }
 }
 
 /// A press this close to the frame (display points) still edits.
@@ -571,6 +576,10 @@ pub struct TextSession {
     reading: u64,
 }
 impl TextSession {
+    #[cfg(target_os = "linux")]
+    pub fn input_element(&self) -> Option<AnyElement> {
+        self.input.as_ref().and_then(|input| input.element())
+    }
     pub fn active(&self) -> bool {
         !self.finishing
     }

@@ -1,6 +1,7 @@
 #[cfg(debug_assertions)]
 mod acceptance;
 mod agents;
+mod canvas_text;
 mod key_prompt;
 mod engine;
 mod export;

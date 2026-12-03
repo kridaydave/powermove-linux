@@ -4296,7 +4296,7 @@ impl Render for GizmoSurface {
             window,
             cx,
         );
-        div()
+        let root = div()
             .id("viewer-gizmos")
             .size_full()
             .track_focus(&focus)
@@ -4505,7 +4505,14 @@ impl Render for GizmoSurface {
                 .size_full(),
             )
             .children(self.vector_chips(cx))
-            .children(self.effects_picker_element(cx))
+            .children(self.effects_picker_element(cx));
+        #[cfg(target_os = "linux")]
+        let root = root.children(
+            self.text
+                .as_ref()
+                .and_then(|session| session.input_element()),
+        );
+        root
     }
 }
 

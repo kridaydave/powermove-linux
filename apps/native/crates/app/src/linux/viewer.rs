@@ -414,7 +414,16 @@ impl Host for GizmoHost {
         let editor = self.owner.upgrade()?;
         editor.read(cx).effect_visible(layer, effect)
     }
-
+    fn text_input(
+        &self,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Rc<dyn crate::gizmo::text::TextInput>> {
+        Some(Rc::new(crate::linux::canvas_text::CanvasTextInput::new(
+            initial, window, cx,
+        )))
+    }
 }
 
 fn tool(id: &str) -> Option<Tool> {
@@ -429,6 +438,7 @@ fn tool(id: &str) -> Option<Tool> {
         "toolEditPoints" => Tool::EditPoints,
         "toolBend" => Tool::Bend,
         "toolCut" => Tool::Cut,
+        "toolText" => Tool::Text,
         _ => return None,
     })
 }
