@@ -53,9 +53,10 @@ Drag the ruler to scrub, select a layer to edit it on canvas, and press
 Space to play or pause. Save writes a portable `.pmv` project.
 
 Settings, Agent and Export open in auxiliary GPUI windows. Ctrl+E opens
-Export. The destination picker uses the desktop portal, and the immediate
-render uses the sheet's delivery options. The render queue and PNG
-sequence destination flow are pending.
+Export. Destination pickers use the desktop portal. The Export panel renders
+MP4/H.264, QuickTime/ProRes, WebM/VP9, PNG sequences, still PNGs and portable
+`.pmv` projects; it also supports overwrite confirmation with archiving,
+progress/cancel, queueing and queued rendering.
 
 The simple editor can still be launched through the environment.
 

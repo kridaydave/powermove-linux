@@ -151,10 +151,12 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A7. Export flow
 
 - Goal: the full Export panel works, not only immediate render.
-- Pending: the render queue, PNG sequence destination, the overwrite
-  confirmation, and progress/cancel in the auxiliary window.
-- Done: each export format produces a file that `ffprobe` validates, and
-  cancel leaves no partial output.
+- Current: the render queue, PNG sequence destination, overwrite confirmation
+  with archiving, and progress/cancel run in the auxiliary window. MP4/H.264,
+  QuickTime/ProRes, WebM/VP9, PNG sequences, still PNGs, and portable `.pmv`
+  exports have Linux coverage.
+- Done: each export format produces output that `ffprobe` or image/project
+  decoding validates, and cancel leaves no partial output.
 
 ### A8. Multi-window and project routing
 
