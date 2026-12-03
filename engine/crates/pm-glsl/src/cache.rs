@@ -117,11 +117,29 @@ impl Cache {
     /// in the next process).
     pub fn prepare(&self, fragment: &str, line_offset: u32) -> Entry {
         let key = self.key(fragment, line_offset);
+        let trace = std::env::var_os("POWERMOVE_GLSL_TRACE").is_some();
         self.prepare_key(key, || {
             if let Some(prepared) = self.disk_get(key) {
+                if trace {
+                    eprintln!(
+                        "PM_GLSL prepare key={} source_bytes={} disk_hit=true",
+                        key.hex(),
+                        fragment.len()
+                    );
+                }
                 return Ok(prepared);
             }
+            let started = std::time::Instant::now();
             let result = prepare_isolated(fragment, line_offset, self.deadline);
+            if trace {
+                eprintln!(
+                    "PM_GLSL prepare key={} source_bytes={} disk_hit=false ms={:.3} ok={}",
+                    key.hex(),
+                    fragment.len(),
+                    started.elapsed().as_secs_f64() * 1000.,
+                    result.is_ok()
+                );
+            }
             if let Ok(prepared) = &result {
                 self.disk_put(key, prepared);
             }

@@ -171,6 +171,7 @@ pub(super) fn render_delivery(
     let gpu =
         pm_gpu::Gpu::new("Powermove Linux export").context("Initialize the Vulkan renderer")?;
     let mut renderer = Renderer::new(gpu.device, gpu.queue);
+    renderer.set_program_cache_dir(pm_gpu::pipeline_cache::shader_cache_dir());
     renderer
         .set_main_effects_for_document(&snapshot.document)
         .map_err(anyhow::Error::msg)
