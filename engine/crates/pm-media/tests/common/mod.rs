@@ -341,9 +341,13 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
     for b in backends(&source.info, idx) {
         #[cfg(target_os = "linux")]
         if b == Backend::FfmpegHw
-            && source.info.codec == "hevc"
-            && pm_media::vt::hevc_extradata_max_layers(&source.extradata) > 1
+            && (only.is_none()
+                || (source.info.codec == "hevc"
+                    && pm_media::vt::hevc_extradata_max_layers(&source.extradata) > 1))
         {
+            // An unrestricted fixture run is the software baseline. Hardware
+            // conformance is explicit (tests/hwdecode.rs), so CUDA/VA-API
+            // availability or a slow device cannot make the baseline flaky.
             continue;
         }
         if only.is_some_and(|o| !o.contains(&b)) {
