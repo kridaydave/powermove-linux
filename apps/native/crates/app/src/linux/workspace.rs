@@ -4,7 +4,7 @@ use gpui::{
     AnyElement, App, AppContext, Entity, IntoElement, ParentElement, Styled, Window, WindowOptions,
     div, px,
 };
-use pm_kernel::KernelHandle;
+use pm_kernel::{KernelHandle, session::SessionSource};
 use pm_shell::{Command, integration::Integration, layout::Rect};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -14,7 +14,7 @@ pub(super) fn open(
     profile: PathBuf,
     fonts: pm_render::text::host::RenderFonts,
     audio: audio::Audio,
-    path: Option<PathBuf>,
+    source: Option<SessionSource>,
     cx: &mut App,
 ) -> anyhow::Result<(gpui::WindowHandle<pm_shell::view::Editor>, Entity<Editor>)> {
     let controller = Rc::new(RefCell::new(None));
@@ -26,7 +26,7 @@ pub(super) fn open(
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
                 editor.panels.host = Some(host);
-                editor.attach(path, cx);
+                editor.attach(source, cx);
                 editor
             });
             *installed.borrow_mut() = Some(editor.clone());
@@ -35,7 +35,8 @@ pub(super) fn open(
                 use pm_shell::welcome::{Button, Frame};
                 let actions = Rc::new(move |action: &str, cx: &mut App| {
                     let _ = owner.update(cx, |editor, cx| match action {
-                        "new" => editor.open(
+                        "new" => super::routing::open_from_editor(
+                            editor,
                             pm_kernel::session::SessionSource::New(super::project::new_project()),
                             cx,
                         ),
@@ -102,6 +103,18 @@ impl Integration for Bridge {
                 return true;
             }
             match command.name.as_str() {
+                "quit" | pm_shell::menu::QUIT_ACTION => {
+                    cx.defer(super::routing::request_quit);
+                    return true;
+                }
+                "closeWindow" => {
+                    editor.request_close(super::CloseIntent::Window, window, cx);
+                    return true;
+                }
+                "closeTab" => {
+                    editor.request_close(super::CloseIntent::Project, window, cx);
+                    return true;
+                }
                 "settings" if editor.panels.application.is_some() => {
                     editor.open_panel_window("settings", Some(window), cx);
                     return true;
@@ -213,6 +226,10 @@ impl Integration for Bridge {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn recent(&self, cx: &App) -> Vec<(String, String)> {
+        self.0.read(cx).recent.clone()
     }
 
     fn project_id(&self, cx: &App) -> Option<String> {

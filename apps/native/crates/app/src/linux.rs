@@ -3,10 +3,13 @@ mod acceptance;
 mod engine;
 mod export;
 pub(crate) mod entry;
+mod instance;
 mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
 mod project;
+mod routing;
+mod session_store;
 pub(crate) mod timeline;
 mod viewer;
 mod workspace;
@@ -37,6 +40,11 @@ struct Editor {
     busy: bool,
     session: Option<SessionHandle>,
     published: Option<Arc<Published>>,
+    recent: Vec<(String, String)>,
+    closing: bool,
+    opening: bool,
+    opening_project: Option<String>,
+    close_after_save: Option<(CloseIntent, gpui::AnyWindowHandle)>,
     timeline: TimelineModel,
     timeline_surface: Option<Entity<crate::timeline_surface::TimelineSurface>>,
     timeline_menu: Option<crate::timeline_surface::Choose>,
@@ -62,6 +70,13 @@ struct Editor {
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseIntent {
+    Window,
+    Project,
+    Quit,
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +123,11 @@ impl Editor {
             busy: false,
             session: None,
             published: None,
+            recent: Vec::new(),
+            closing: false,
+            opening: false,
+            opening_project: None,
+            close_after_save: None,
             timeline: TimelineModel::default(),
             timeline_surface: None,
             timeline_menu: None,
@@ -136,7 +156,8 @@ impl Editor {
         }
     }
 
-    fn attach(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn attach(&mut self, source: Option<SessionSource>, cx: &mut Context<Self>) {
+        self.opening = source.is_some();
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         if self.panels.host.is_some() {
@@ -158,15 +179,18 @@ impl Editor {
             })
             .detach();
         }
+        let attachment = project::attachment(&kernel, &profile);
+        let waiting = cx.background_spawn(async move { attachment.wait() });
         cx.spawn(async move |this, cx| {
-            let result = project::attach(&kernel, profile).await;
+            let result = waiting.await;
             let _ = this.update(cx, |editor, cx| match result {
                 Ok(()) => {
                     editor.ready = true;
                     editor.status.clear();
                     editor.mount_panels(false, cx);
-                    if let Some(path) = path {
-                        editor.open(SessionSource::File(path), cx);
+                    editor.load_recent(cx);
+                    if let Some(source) = source {
+                        editor.open(source, cx);
                     }
                     cx.notify();
                 }
@@ -181,12 +205,184 @@ impl Editor {
         cx.notify();
     }
 
+    fn load_recent(&mut self, cx: &mut Context<Self>) {
+        let kernel = self.kernel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = project::recent(&kernel).await;
+            let _ = this.update(cx, |editor, cx| {
+                if let Ok(recent) = result {
+                    editor.recent = recent;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn stored_project(&self) -> Option<session_store::StoredWindow> {
+        let published = self.published.as_ref()?;
+        let project = if let Some(path) = published.path.clone() {
+            session_store::StoredProject::File { path }
+        } else {
+            session_store::StoredProject::Library {
+                id: published.project.clone(),
+            }
+        };
+        Some(session_store::StoredWindow { project })
+    }
+
+    fn request_close(&mut self, intent: CloseIntent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        if self.session.is_none() {
+            if intent != CloseIntent::Project {
+                window.remove_window();
+            }
+            return;
+        }
+        if self.busy {
+            self.message("Finish the current operation before closing", cx);
+            routing::close_aborted(intent, cx);
+            return;
+        }
+        self.pause();
+        self.closing = true;
+        let dirty = self
+            .published
+            .as_ref()
+            .is_some_and(|published| published.dirty);
+        if !dirty {
+            self.close_session(intent, false, window, cx);
+            return;
+        }
+        let name = self
+            .published
+            .as_ref()
+            .and_then(|published| published.snapshot.root())
+            .and_then(|root| root.get("name"))
+            .and_then(|name| name.to_value().as_str().map(str::to_owned))
+            .unwrap_or_else(|| "this project".into());
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("Save changes to “{name}” before closing?"),
+            Some("If you don't save, your changes will be discarded."),
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await.ok();
+            let _ = handle.update(cx, |_, window, cx| {
+                this.update(cx, |editor, cx| {
+                    editor.close_answered(answer, intent, window, cx)
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn close_answered(
+        &mut self,
+        answer: Option<usize>,
+        intent: CloseIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match answer {
+            Some(0) => {
+                self.close_after_save = Some((intent, window.window_handle()));
+                self.save(None, cx);
+            }
+            Some(1) => self.close_session(intent, true, window, cx),
+            _ => {
+                self.closing = false;
+                routing::close_aborted(intent, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn close_session(
+        &mut self,
+        intent: CloseIntent,
+        discard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            self.closing = false;
+            if intent != CloseIntent::Project {
+                window.remove_window();
+            }
+            return;
+        };
+        self.busy = true;
+        self.closing = true;
+        self.message("Closing project…", cx);
+        let kernel = self.kernel.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let result = project::close(&kernel, session, discard).await;
+            let _ = handle.update(cx, |_, window, cx| {
+                this.update(cx, |editor, cx| {
+                    editor.busy = false;
+                    match result {
+                        Ok(()) => {
+                            cx.defer(routing::persist_windows);
+                            if intent == CloseIntent::Project {
+                                editor.closing = false;
+                                editor.clear_project(cx);
+                            } else {
+                                window.remove_window();
+                            }
+                        }
+                        Err(error) => {
+                            editor.closing = false;
+                            editor.message(format!("The project could not close: {error:#}"), cx);
+                            routing::close_aborted(intent, cx);
+                        }
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn clear_project(&mut self, cx: &mut Context<Self>) {
+        self.session = None;
+        self.published = None;
+        self.timeline = TimelineModel::default();
+        self.timeline_surface = None;
+        self.timeline_menu = None;
+        self.gesture_snapshot = None;
+        self.viewer = viewer::Viewer::default();
+        self.inspector = None;
+        self.picture = None;
+        self.preview_error = None;
+        self.media = None;
+        self.time = 0.;
+        self.playing = None;
+        self.status.clear();
+        if let Some(host) = &self.panels.host {
+            host.borrow()
+                .set_document_metadata("Powermove", "", false, None);
+        }
+        cx.notify();
+    }
+
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
         if !self.ready || self.busy {
             return;
         }
         self.pause();
         self.busy = true;
+        self.opening = true;
+        self.opening_project = match &source {
+            SessionSource::File(path) => Some(project::stable_file_id(path)),
+            SessionSource::Library { project, .. } => Some(project.clone()),
+            SessionSource::New(_) => None,
+        };
         self.message("Opening project…", cx);
         let kernel = self.kernel.clone();
         let previous = self.session.clone();
@@ -206,6 +402,8 @@ impl Editor {
             };
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
+                editor.opening = false;
+                editor.opening_project = None;
                 match result {
                     Ok((session, published, notice)) => {
                         editor.session = Some(session);
@@ -223,6 +421,8 @@ impl Editor {
                         viewer::mount(editor, cx);
                         editor.mount_panels(true, cx);
                         editor.message(notice.unwrap_or_default(), cx);
+                        editor.load_recent(cx);
+                        cx.defer(routing::persist_windows);
                     }
                     Err(error) => editor.message(error.to_string(), cx),
                 }
@@ -257,7 +457,7 @@ impl Editor {
                 cx.notify();
                 match result {
                     Ok(Some(path)) => match pick {
-                        Pick::Project => editor.open(SessionSource::File(path), cx),
+                        Pick::Project => cx.defer(move |cx| routing::open_external(path, cx)),
                         Pick::Media => editor.import(path, cx),
                     },
                     Ok(None) => {}
@@ -354,8 +554,26 @@ impl Editor {
                             editor.adopt(published, cx);
                         }
                         editor.message("Project saved", cx);
+                        editor.load_recent(cx);
+                        cx.defer(routing::persist_windows);
+                        if let Some((intent, handle)) = editor.close_after_save.take() {
+                            let entity = cx.entity().downgrade();
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    entity.update(cx, |editor, cx| {
+                                        editor.close_session(intent, false, window, cx)
+                                    })
+                                });
+                            });
+                        }
                     }
-                    Err(error) => editor.message(error.to_string(), cx),
+                    Err(error) => {
+                        if let Some((intent, _)) = editor.close_after_save.take() {
+                            editor.closing = false;
+                            routing::close_aborted(intent, cx);
+                        }
+                        editor.message(error.to_string(), cx);
+                    }
                 }
             });
         })
@@ -404,7 +622,8 @@ impl Editor {
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pmv"))
         {
-            self.open(SessionSource::File(path.to_owned()), cx);
+            let path = path.to_owned();
+            cx.defer(move |cx| routing::open_external(path, cx));
         } else {
             self.import(path.to_owned(), cx);
         }
@@ -977,11 +1196,23 @@ impl Editor {
     }
 
     fn command_available(&self, command: &str) -> bool {
+        if command.starts_with("openRecentProject:") {
+            return self.ready && !self.busy;
+        }
         if self.viewer_available(command) || self.timeline_available(command) {
             return true;
         }
         match command {
-            "performMiniaturize:" | "performZoom:" | "toggleFullScreen:" => true,
+            "performMiniaturize:"
+            | "performZoom:"
+            | "toggleFullScreen:"
+            | "newWindow"
+            | "newTab"
+            | "quit"
+            | pm_shell::menu::QUIT_ACTION
+            | "closeWindow" => true,
+            "closeTab" => self.session.is_some(),
+            "openRecent" => self.ready && !self.recent.is_empty(),
             "newProject" | "open" => self.ready && !self.busy,
             "delete" | "split" => !self.busy && !self.timeline.selection.layers().is_empty(),
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
@@ -1007,10 +1238,31 @@ impl Editor {
     }
 
     fn edit_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = command.strip_prefix("openRecentProject:") {
+            routing::open_from_editor(
+                self,
+                SessionSource::Library {
+                    profile: self.profile.clone(),
+                    project: id.to_owned(),
+                },
+                cx,
+            );
+            return;
+        }
         let frame = 1. / self.timeline.index.fps.max(1.);
         match command {
-            "newProject" => self.open(SessionSource::New(project::new_project()), cx),
+            "newProject" => {
+                routing::open_from_editor(self, SessionSource::New(project::new_project()), cx)
+            }
             "open" => self.pick(Pick::Project, cx),
+            "newWindow" | "newTab" => {
+                if let Err(error) = routing::open_window(None, cx) {
+                    self.message(format!("Could not open a window: {error:#}"), cx);
+                }
+            }
+            "quit" | pm_shell::menu::QUIT_ACTION => routing::request_quit(cx),
+            "closeWindow" => self.request_close(CloseIntent::Window, window, cx),
+            "closeTab" => self.request_close(CloseIntent::Project, window, cx),
             "save" => self.choose_destination(Destination::Project, cx),
             "saveAs" => self.choose_destination(Destination::ProjectCopy, cx),
             "import" => self.pick(Pick::Media, cx),
@@ -1095,7 +1347,7 @@ mod tests {
                 ..Default::default()
             });
             let kernel = actor.handle();
-            project::attach(&kernel, profile.clone()).await.unwrap();
+            project::attachment(&kernel, &profile).wait().unwrap();
             let (session, opened, _) =
                 project::open(&kernel, SessionSource::New(project::new_project()))
                     .await

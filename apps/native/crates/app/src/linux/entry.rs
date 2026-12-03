@@ -1,5 +1,5 @@
 //! Linux desktop entry points and profile bootstrap.
-use super::{Editor, audio, engine, project, workspace};
+use super::{Editor, audio, engine, instance, project, routing};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use pm_kernel::{KernelActor, KernelConfig};
@@ -66,6 +66,11 @@ pub fn run() -> Result<()> {
         Some(profile) => profile,
         None => project::profile()?,
     };
+    let path = path.as_deref().map(parse_project_argument).transpose()?;
+    let primary = match instance::claim_or_forward(&profile, path.as_deref())? {
+        instance::Claim::Primary(primary) => primary,
+        instance::Claim::Secondary => return Ok(()),
+    };
     let fonts = engine::Fonts::start()?;
     let actor = KernelActor::spawn(KernelConfig {
         journal_root: Some(profile.join("journals")),
@@ -75,12 +80,46 @@ pub fn run() -> Result<()> {
     });
     let kernel = actor.handle();
     let audio = audio::Audio::new()?;
+    let (instance_send, instance_receive) = async_channel::unbounded();
+    let listener = primary.receiver();
+    std::thread::Builder::new()
+        .name("powermove-instance".into())
+        .spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if let Ok(path) = instance::receive(&mut stream)
+                    && instance_send.send_blocking(path).is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .context("Could not start the instance listener")?;
     let window_error = std::rc::Rc::new(std::cell::RefCell::new(None));
     let launch = pm_shell::linux::run({
         let fonts = fonts.render();
         let error_out = window_error.clone();
         move |cx: &mut App| {
             cx.set_gpu_requirements(Box::new(engine::preview_device_requirements()));
+            if shared_workspace {
+                cx.set_global(routing::Router::new(
+                    kernel.clone(),
+                    profile.clone(),
+                    fonts.clone(),
+                    audio.clone(),
+                ));
+                cx.on_window_closed(|cx, id| routing::window_closed(id, cx))
+                    .detach();
+                let instance_receive = instance_receive.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(path) = instance_receive.recv().await {
+                        let _ = cx.update(|cx| match path {
+                            Some(path) => routing::open_external(path, cx),
+                            None => routing::activate_any(cx),
+                        });
+                    }
+                })
+                .detach();
+            }
             let bounds = Bounds::centered(None, size(px(1190.), px(770.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -88,14 +127,15 @@ pub fn run() -> Result<()> {
                 ..Default::default()
             };
             let opened = if shared_workspace {
-                workspace::open(options, kernel, profile, fonts, audio, path, cx).map(|_| ())
+                routing::open_initial(path, cx)
             } else {
                 cx.open_window(options, |window, cx| {
                     window.set_window_title("Powermove");
                     cx.new(|cx| {
                         let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
                         window.focus(&editor.focus, cx);
-                        editor.attach(path, cx);
+                        routing::install_close_interceptor(window, cx.entity().downgrade(), cx);
+                        editor.attach(path.map(pm_kernel::session::SessionSource::File), cx);
                         editor
                     })
                 })
@@ -113,6 +153,16 @@ pub fn run() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+fn parse_project_argument(path: &std::path::Path) -> Result<PathBuf> {
+    let text = path.to_string_lossy();
+    if !text.starts_with("file://") {
+        return Ok(PathBuf::from(path));
+    }
+    let url = url::Url::parse(&text).context("The file URI is not valid")?;
+    url.to_file_path()
+        .map_err(|_| anyhow::anyhow!("The file URI is not a local path"))
 }
 
 #[cfg(test)]
