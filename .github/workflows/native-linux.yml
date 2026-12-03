@@ -37,10 +37,9 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
       # Software Vulkan (lavapipe from mesa-vulkan-drivers). Nothing in this
       # job has a GPU: the window and viewer tests that need one are gated in
-      # code, not skipped here.
+      # code, not skipped here. The lavapipe ICD's exact file name is
+      # discovered below, because the runner image and mesa's packaging decide it.
       WGPU_BACKEND: vulkan
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
       LIBGL_ALWAYS_SOFTWARE: '1'
       # The builtins media tests spawn `$PM_FFMPEG_DIR/bin/ffmpeg`; the distro
       # FFmpeg is a system prefix, so /usr resolves it to /usr/bin/ffmpeg, and
@@ -70,7 +69,19 @@ jobs:
           # The version apps/native/rust-toolchain.toml pins.
           rustup toolchain install 1.96.1 --profile minimal
           rustup run 1.96.1 rustc --version
-          test -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      - name: Software Vulkan ICD
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls /usr/share/vulkan/icd.d/
+          # lavapipe is the only ICD on the runner: name it for the loader so
+          # every wgpu call resolves to software Vulkan whatever mesa calls the
+          # file on this image.
+          icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          test -n "$icd"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          vulkaninfo --summary | head -40
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
