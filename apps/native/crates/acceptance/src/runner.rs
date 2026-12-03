@@ -290,8 +290,6 @@ pub fn run_with_runtime(
     corpus: &[PathBuf],
     runtime: Option<&dyn crate::runtime::RuntimeHook>,
 ) -> Result<Report, String> {
-    static INVENTORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _inventory = INVENTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     catalog.validate()?;
     if backings().len() != catalog.workflows.len()
         || catalog

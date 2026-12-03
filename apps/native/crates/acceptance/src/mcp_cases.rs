@@ -178,6 +178,8 @@ pub fn manage() -> Check {
 
 /// Effect admission compiles the shader without registering it or editing the project.
 pub fn validate_effect() -> Check {
+    static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = Fixture::new()?;
     let before = f.document()?;
     let revision = f.revision();
