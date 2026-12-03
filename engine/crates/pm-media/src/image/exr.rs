@@ -48,21 +48,18 @@ fn slot(name: &str, gray: bool) -> Option<&'static [usize]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+// OpenEXR's headers spell the pair as plain `int32_t x, y` fields and
+// bindgen's anonymous-struct handling differs between header and bindgen
+// versions (nested `__bindgen_anon_*` on some Linux distributions). Both
+// layouts hold x then y as two int32s, so read them by offset instead of
+// naming a generated field.
 fn v2x(v: exr_attr_v2i_t) -> i32 {
-    unsafe { v.__bindgen_anon_1.__bindgen_anon_1.x }
+    debug_assert_eq!(std::mem::size_of::<exr_attr_v2i_t>(), 8);
+    unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(v).cast::<i32>()) }
 }
-#[cfg(target_os = "linux")]
 fn v2y(v: exr_attr_v2i_t) -> i32 {
-    unsafe { v.__bindgen_anon_1.__bindgen_anon_1.y }
-}
-#[cfg(not(target_os = "linux"))]
-fn v2x(v: exr_attr_v2i_t) -> i32 {
-    v.x
-}
-#[cfg(not(target_os = "linux"))]
-fn v2y(v: exr_attr_v2i_t) -> i32 {
-    v.y
+    debug_assert_eq!(std::mem::size_of::<exr_attr_v2i_t>(), 8);
+    unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(v).cast::<i32>().add(1)) }
 }
 
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {

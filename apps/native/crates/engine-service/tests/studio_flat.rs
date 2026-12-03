@@ -236,6 +236,7 @@ fn pixel(p: [f64; 3], size: u32) -> (u32, u32) {
 /// turned away from the key light still reads (the scene's default ambient
 /// fills it), and stays darker than the face the key lights.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "Studio3D rendering is still macOS-only")]
 fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
     const FRAME: u32 = 128;
     let actor = KernelActor::spawn(KernelConfig::default());

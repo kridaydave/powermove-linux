@@ -967,6 +967,7 @@ export interface MenuOption {
   icon?: string;
   /** Shown greyed, never chosen. */
   disabled?: boolean;
+  deleteValue?: string;
 }
 /** Opens the field menu at `anchor` (a node id); answers the chosen
  * value, or null when it closed unchosen. */
@@ -977,7 +978,7 @@ export type Menu = (request: {
   /** Composer pop-ups track their button rather than the legacy field menu.
    * `chooser`: one of the pill's own menus (the model picker, or with
    * `menu: "effort"` the reasoning menu). */
-  picker?: "model" | "access" | "add" | "chooser";
+  picker?: "model" | "access" | "add" | "chooser" | "threads";
   /** Which of the pill's menus a `chooser` request opens. */
   menu?: "effort";
   /** The model picker's usage monitor (Aero's credits, plan, reset day). */
@@ -1251,6 +1252,8 @@ function Header({
           void menu?.({
             anchor,
             placeholder: "Search threads…",
+            picker: "threads",
+            search: true,
             options: [
               ...(blocked ? [] : [{ label: "New Thread", value: "new" }]),
               ...nestedThreads(threads).map(({ thread: t, depth }) => ({
@@ -1258,6 +1261,7 @@ function Header({
                 value: `thread:${t.id}`,
                 checked: t.id === s.threadId,
                 category: "Threads",
+                deleteValue: `delete:${t.id}`,
               })),
               // Apart from the list, last: the one destructive row.
               ...(current

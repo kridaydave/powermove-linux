@@ -88,12 +88,6 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 .unwrap_or_default();
             assert!(!required.contains(&Value::from("compositionId")), "{name}");
         }
-        if name == "apply_commands" {
-            let base = tool["description"].as_str().unwrap()
-                .strip_suffix(" Use add_marker only when requested or when a few sparse structural cues would help.")
-                .expect("native marker guidance");
-            tool["description"] = json!(base);
-        }
         if name == "render_frames" {
             assert_eq!(tool["inputSchema"]["properties"]["width"]["maximum"], json!(8192));
             tool["inputSchema"]["properties"]["width"]["maximum"] = json!(1280);
@@ -102,6 +96,11 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
         if let Some(note) = overlay["note"].as_str() {
             let base = tool["description"].as_str().unwrap()
                 .strip_prefix(&format!("{note}\n\n")).unwrap();
+            tool["description"] = json!(base);
+        }
+        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
+            let base = tool["description"].as_str().unwrap()
+                .strip_suffix(suffix).unwrap();
             tool["description"] = json!(base);
         }
         if let Some(properties) = overlay["properties"].as_object() {

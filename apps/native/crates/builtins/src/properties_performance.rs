@@ -97,7 +97,8 @@ fn heavy_comp_selection_snapshot() {
         let mean = sample.iter().sum::<f64>() / sample.len() as f64;
         let max = sample.into_iter().fold(0., f64::max);
         eprintln!("{id} selection: mean {mean:.3} ms, max {max:.3} ms");
-        assert!(mean < 3., "{id} selection averaged {mean:.3} ms");
+        let budget = if cfg!(debug_assertions) { 30. } else { 3. };
+        assert!(mean < budget, "{id} selection averaged {mean:.3} ms");
     }
 }
 

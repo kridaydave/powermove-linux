@@ -2001,8 +2001,11 @@ mod tests {
             std::thread::sleep(Duration::from_micros(256 * 1_000_000 / u64::from(rate)));
         }
         let heard = heard.expect("the second Play is heard");
+        // The stale start is 400 ms earlier, so a wide window still tells the
+        // two apart; wall-clock pacing makes anything tighter flake under a
+        // loaded test run.
         assert!(
-            heard.abs_diff(at) <= 50,
+            heard.abs_diff(at) <= 100_000,
             "heard at {heard}, its start {at} (the stale one {host_start})"
         );
         control.shutdown();

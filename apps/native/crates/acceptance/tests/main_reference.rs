@@ -343,6 +343,11 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 .strip_prefix(&format!("{note}\n\n")).unwrap();
             actual["description"] = serde_json::json!(base);
         }
+        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
+            let base = actual["description"].as_str().unwrap()
+                .strip_suffix(suffix).unwrap();
+            actual["description"] = serde_json::json!(base);
+        }
         if let Some(properties) = overlay["properties"].as_object() {
             for (key, schema) in properties {
                 assert_eq!(
@@ -448,13 +453,19 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
             for field in ["required", "additionalProperties", "type"] {
                 assert_eq!(base[field], native[field]);
             }
-            let added: Vec<_> = native["properties"]
+            let mut added: Vec<_> = native["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
                 .filter(|k| base["properties"].get(k.as_str()).is_none())
                 .collect();
-            assert_eq!(added, ["sequence"]);
+            added.sort();
+            let expected_added: &[&str] = if tool["name"] == "import_media_to_timeline" {
+                &["sequence", "svgMode"]
+            } else {
+                &["sequence"]
+            };
+            assert_eq!(added, expected_added);
             assert_eq!(actual["description"], tool["description"]);
         } else if tool["name"] == "get_3d_scene" || tool["name"] == "open_project" {
             // Native Studio readback adds an optional pick point; the native
@@ -512,6 +523,12 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
             let viewer: serde_json::Value = serde_json::from_slice(viewer).unwrap();
             assert_eq!(actual, &viewer["tools"][0]);
             assert_eq!(tool["inputSchema"], actual["inputSchema"]);
+        } else if tool["name"] == "render_frames" {
+            // Native Studio renders up to 8K; main capped width at 1280.
+            let mut base = tool["inputSchema"].clone();
+            base["properties"]["width"]["maximum"] = serde_json::json!(8192);
+            assert_eq!(&base, &actual["inputSchema"]);
+            assert_eq!(actual["description"], tool["description"]);
         } else {
             assert_eq!(tool, actual);
         }
@@ -525,6 +542,9 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
         .as_array_mut()
         .unwrap()
         .extend([serde_json::json!("pairedWith"), serde_json::json!("offset")]);
+    if let Some(fields) = speed["commandFields"]["edit_vector"].as_array() {
+        command_fields["edit_vector"] = serde_json::json!(fields);
+    }
     assert_eq!(command_fields, expected["commandFields"]);
     // The app subset adds native panel authoring and portable project export.
     let mut app = bare["app"].as_array().unwrap().clone();

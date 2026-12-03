@@ -1623,17 +1623,18 @@ fn properties_independent_corners_seed_from_uniform_radius_in_one_actor_edit() {
         );
     }
     let publication = presenter.snapshot(&mut model, 0., false).unwrap();
-    assert_eq!(
-        publication["sections"][0]["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["id"]
+    let radius_rows = publication["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["rows"].as_array().unwrap())
+        .filter(|r| {
+            r["id"]
                 .as_str()
-                .is_some_and(|s| s.starts_with("content.radius")))
-            .count(),
-        4
-    );
+                .is_some_and(|s| s.starts_with("content.radius"))
+        })
+        .count();
+    assert_eq!(radius_rows, 4, "{publication}");
     kernel
         .call(
             "synthetic",
@@ -4279,6 +4280,13 @@ fn a_contributed_layer_types_parameters_are_properties_rows() {
     panels.close();
 }
 
+// The families this test names (Skia, Helvetica, SF Pro Display) are macOS
+// system fonts; fontconfig on Linux usually has none of them, so the test
+// cannot observe variation axes here.
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "macOS system font families are not installed"
+)]
 #[test]
 fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
     let actor = KernelActor::spawn(KernelConfig::default());
@@ -6972,7 +6980,16 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .unwrap(),
         );
     };
+    // The editor's republish is queued behind the event worker.
+    let flush = |panels: &Builtins| {
+        for (_, ticket) in panels.publish() {
+            if let Ok(ticket) = ticket {
+                finish(ticket);
+            }
+        }
+    };
     fire(&publication, "easing:save-preset", "click", Default::default());
+    flush(&panels);
     let editor = panels.take_publications().pop().unwrap();
     fire(
         &editor,
@@ -6983,8 +7000,10 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
             ..Default::default()
         },
     );
-    let edited = panels.take_publications().pop().unwrap();
-    fire(&edited, "easing:save", "click", Default::default());
+    // The field's text lands on the tree in place (the renderer observes it),
+    // so the editor itself is already the surface Save acts on.
+    fire(&editor, "easing:save", "click", Default::default());
+    flush(&panels);
     let stored = data::wire(&kernel.state().settings[crate::timeline_easing::STORAGE]);
     let library = &stored[pm_services::surfaces::easing::STORAGE_KEY];
     assert_eq!(library["groups"][0]["presets"][0]["name"], "Test preset");

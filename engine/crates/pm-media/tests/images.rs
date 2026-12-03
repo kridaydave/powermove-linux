@@ -621,7 +621,6 @@ fn psd16(v: u8, x: usize, y: usize) -> u16 {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO TGA and PSD decoding")]
 fn tga_and_psd_are_recognized_and_read_exactly() {
     let dir = tempfile::Builder::new()
         .prefix("pm-media-images-")

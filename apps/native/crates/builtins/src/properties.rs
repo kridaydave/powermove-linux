@@ -611,7 +611,9 @@ impl Properties {
             if !content.is_empty() && !vector_shape {
                 sections.push(json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content}));
             }
-            if !trim_rows.is_empty() && !vector_shape {
+            // A pen path is a vector shape, but its Trim Paths still belong
+            // in Properties (they sit with the stroke, below the vector rows).
+            if !trim_rows.is_empty() {
                 sections.push(json!({"id":"trim","title":"Trim Paths","collapsed":self.collapsed.get("trim").copied().unwrap_or(false),"rows":trim_rows}));
             }
             // Time (`RetimingSection.svelte`): the three buttons, then the
@@ -4393,7 +4395,13 @@ impl Properties {
             && result.is_ok()
             && let Some(layer) = model.primary()
         {
-            let focus_path = synthetic_channel.as_deref().unwrap_or(path);
+            let trim_channel = path
+                .strip_prefix("trim.")
+                .map(|rest| format!("g.{rest}"));
+            let focus_path = synthetic_channel
+                .as_deref()
+                .or(trim_channel.as_deref())
+                .unwrap_or(path);
             self.commands
                 .push(("timeline.focusGraph".into(), vec![json!(layer), json!(focus_path)]));
         }

@@ -71,5 +71,20 @@ fn a_pen_path_lists_its_trim_paths_in_properties() {
             .all(|r| r["animation"] == "static"),
         "keyable"
     );
+    backend.native.platform.clear();
+    backend
+        .native_command(
+            "panel.inspector",
+            &json!({"type":"key","row":"trim.p1.trimStart","removeAnimation":false}),
+        )
+        .unwrap();
+    let sent = std::mem::take(&mut backend.native.platform);
+    assert!(
+        sent.contains(&(
+            "command".to_owned(),
+            json!({"name":"timeline.focusGraph","args":["a","g.p1.trimStart"]})
+        )),
+        "{sent:?}"
+    );
     actor.shutdown();
 }

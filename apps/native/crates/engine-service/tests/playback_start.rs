@@ -1,14 +1,18 @@
 //! The first pictures of a looping text-and-audio composition. CoreText
 //! answers on the main run loop, as in the app; no native window opens.
+#[cfg(target_os = "macos")]
 use pm_engine_service::{
     FrameSpec, Headless, Output, Scene, clock::TransportClock, policy::Moment,
 };
+#[cfg(target_os = "macos")]
 use pm_protocol::{
     clock::{ClockSample, TransportCommand, TransportState},
     common::{HostMicros, PlaybackRate, Seq, TICKS_PER_SECOND, TickRange, Ticks},
 };
+#[cfg(target_os = "macos")]
 use std::{sync::Arc, time::Duration};
 
+#[cfg(target_os = "macos")]
 fn main() {
     let broker = pm_text::host::FontBroker::new();
     broker.set_wake(Arc::new(|| {}));
@@ -33,6 +37,7 @@ fn main() {
     println!("test first_pictures_keep_the_text ... ok");
 }
 
+#[cfg(target_os = "macos")]
 fn scene() -> Scene {
     let value = pm_model::json::parse(
         r##"{
@@ -64,6 +69,7 @@ fn scene() -> Scene {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn first_pictures_keep_the_text(broker: pm_text::host::FontBroker) {
     let scene = scene();
     let output = Output {
@@ -125,6 +131,7 @@ fn first_pictures_keep_the_text(broker: pm_text::host::FontBroker) {
 // Fractional Fit sizes change CoreText hinting when playback and pause
 // choose different raster grids. Compare the actual shown RGB pixels,
 // including the immediate paused picture, its settled picture and capture.
+#[cfg(target_os = "macos")]
 fn static_text_matches_across_stop(broker: pm_text::host::FontBroker) {
     let scene = scene();
     let mut host = Headless::with_fonts(pm_render::text::host::RenderFonts::new(broker)).unwrap();
@@ -179,6 +186,7 @@ fn static_text_matches_across_stop(broker: pm_text::host::FontBroker) {
 
 // Layer spans are [in, out): a paused picture at exactly zero must draw
 // the title, as must its last content frame; the exact out point must not.
+#[cfg(target_os = "macos")]
 fn paused_text_includes_zero_and_excludes_its_out_point(broker: pm_text::host::FontBroker) {
     let scene = scene();
     let mut host = Headless::with_fonts(pm_render::text::host::RenderFonts::new(broker)).unwrap();
@@ -213,3 +221,6 @@ fn paused_text_includes_zero_and_excludes_its_out_point(broker: pm_text::host::F
     }
     println!("test paused_text_includes_zero_and_excludes_its_out_point ... ok");
 }
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}

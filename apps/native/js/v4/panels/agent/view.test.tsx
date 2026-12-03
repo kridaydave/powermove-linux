@@ -291,7 +291,7 @@ test("an empty thread offers the original's suggestions; one fills the composer"
 });
 /** The window's field menu, answering with `answer` and keeping requests. */
 function fieldMenu(answer: (options: MenuOption[]) => unknown) {
-  const asked: { placeholder: string; options: MenuOption[] }[] = [];
+  const asked: Parameters<Menu>[0][] = [];
   const menu: Menu = async (request) => {
     asked.push(request);
     return answer(request.options);
@@ -334,6 +334,8 @@ test("the thread picker lists threads with their state, switches, and offers New
     "Make the headline · Working…",
     "Delete Thread…",
   ]);
+  expect(asked[0]!.search).toBe(true);
+  expect(asked[0]!.options[1]!.deleteValue).toBe("delete:thread");
   pick = "delete:thread";
   await root.drive(picker.id, "click");
   await Promise.resolve();

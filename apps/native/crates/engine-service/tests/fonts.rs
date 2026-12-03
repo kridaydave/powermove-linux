@@ -7,16 +7,24 @@
 //! registered for this process only (nothing is installed) and unregistered
 //! again.
 
+#[cfg(target_os = "macos")]
 use pm_engine_service::*;
+#[cfg(target_os = "macos")]
 use pm_promedia::cache::BarState;
+#[cfg(target_os = "macos")]
 use pm_protocol::common::TICKS_PER_SECOND;
+#[cfg(target_os = "macos")]
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 /// The fixture's family: no Mac has it installed.
+#[cfg(target_os = "macos")]
 const FAMILY: &str = "Recorder Test";
 
+#[cfg(target_os = "macos")]
 fn main() {
     let broker = pm_text::host::FontBroker::new();
     // The loop below answers asks every few milliseconds.
@@ -46,6 +54,7 @@ fn main() {
 }
 
 /// One line of text in a family this Mac lacks, so it falls back.
+#[cfg(target_os = "macos")]
 fn snapshot() -> Snapshot {
     let mut project: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/shapes.json")).unwrap();
@@ -74,6 +83,7 @@ fn snapshot() -> Snapshot {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -83,6 +93,7 @@ fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// The paused picture, captured once the viewer has settled on it.
+#[cfg(target_os = "macos")]
 fn picture(viewer: &Viewer) -> Vec<[f64; 3]> {
     viewer.capture_next().unwrap();
     let mut pixels = None;
@@ -105,6 +116,7 @@ fn picture(viewer: &Viewer) -> Vec<[f64; 3]> {
 /// The viewer paused at `ticks` and settled on its composition-size picture
 /// (drawn and refined, or the frame on disk): the frame's report and the
 /// scope's reading of the picture left on screen.
+#[cfg(target_os = "macos")]
 fn settled(
     viewer: &Viewer,
     scope: &async_channel::Receiver<ScopeResult>,
@@ -135,6 +147,7 @@ fn settled(
 
 /// The first frame of the composition exported now (a PNG's bytes), or
 /// why the export failed. `fonts` changes the request the app would send.
+#[cfg(target_os = "macos")]
 fn exported(
     to: &Path,
     fonts: impl FnOnce(&mut pm_text::system_fonts::Inventory),
@@ -159,6 +172,7 @@ fn exported(
 }
 
 /// The app's request for the composition's first frame as a PNG in `to`.
+#[cfg(target_os = "macos")]
 fn export_request(to: &Path) -> jobs::ExportRequest {
     use pm_protocol::{
         color::{OutputColor, Precision},
@@ -203,6 +217,7 @@ fn export_request(to: &Path) -> jobs::ExportRequest {
 /// time put back: nothing a list of names, lengths and times shows, and no
 /// registration changes. Another version of the file all the same (what a
 /// font tool saving in place does, whatever it writes).
+#[cfg(target_os = "macos")]
 fn rewritten_in_place(font: &Path) {
     let bytes = std::fs::read(font).unwrap();
     let modified = std::fs::metadata(font).unwrap().modified().unwrap();
@@ -223,6 +238,7 @@ fn rewritten_in_place(font: &Path) {
 /// render bar shows them unrendered at once) and the paused picture is drawn
 /// again with the installed font. Removing the font brings the first state
 /// back: its frames are rendered again and its picture is the first one.
+#[cfg(target_os = "macos")]
 fn a_font_installed_while_a_project_is_open_retires_its_rendered_frames(
     broker: pm_text::host::FontBroker,
 ) {
@@ -517,3 +533,6 @@ fn a_font_installed_while_a_project_is_open_retires_its_rendered_frames(
     );
     viewer.retire();
 }
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
