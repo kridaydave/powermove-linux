@@ -29,6 +29,7 @@ dev-cloud-origin = [
 pm-surface = { path = "../surface" }
 pm-builtins = { path = "../builtins" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 async-channel = "2"
 url = "2.5"
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
@@ -57,7 +58,7 @@ pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-scene3d = { path = "../scene3d" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-serde = { version = "1", features = ["derive"] }
+libc = "0.2"
 pm-mcp = { path = "../mcp" }
 pm-services = { path = "../services" }
 pm-panel-media = { path = "../panel-media" }
@@ -88,7 +89,6 @@ objc2-quartz-core = "0.3"
 objc2-core-graphics = "0.3"
 block2 = "0.6"
 libc = "0.2"
-serde = { version = "1", features = ["derive"] }
 blake3 = "1"
 sha2 = "0.10"
 base64 = "0.22"
