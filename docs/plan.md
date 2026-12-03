@@ -323,7 +323,7 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
   with VA-API. Outputs kept frame dimensions, frame count, 30 fps timing,
   yuv420p format, BT.709 CICP tags and left chroma siting;
   `PM_HWACCEL=off` produced the x264 encoder. On this machine
-  `hevc_vaapi` failed the decoded-black-frame probe (its output was noisy),
+  `hevc_vaapi` failed the decoded tagged-frame probe (its output was noisy),
   so HEVC exports through VA-API correctly remained on libx265; NVENC HEVC
   and VA-API H.264 passed.
 

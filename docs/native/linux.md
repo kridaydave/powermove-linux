@@ -331,7 +331,7 @@ an explicit offload path, not zero-copy throughput. Hardware frame hashes matche
 software for the sampled frames. A 10 s 4K headless H.264 export measured
 54.03 s with NVENC and 53.35 s with VA-API, versus 93.17 s on NVIDIA and
 172.86 s on AMD with software encoding before the change. On this machine
-`hevc_vaapi` failed the decoded black-frame probe (the decoded picture was
+`hevc_vaapi` failed the decoded tagged-frame probe (the decoded picture was
 noisy), so HEVC through VA-API fell back to libx265; `h264_vaapi` and both
 NVENC codecs passed their probes.
 
