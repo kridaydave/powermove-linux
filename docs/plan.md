@@ -180,14 +180,23 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 
 ### B1. Config, cache and credentials
 
-- Store config under `$XDG_CONFIG_HOME`, cache under `$XDG_CACHE_HOME`, and
-  data under `$XDG_DATA_HOME`. This includes the disk render cache and the
-  shader caches.
-- Store credentials in the Secret Service (libsecret, through the `keyring`
-  crate or the D-Bus API) instead of the macOS Keychain. Never write tokens to
-  plain files.
-- Sign-in for the Agent panel (ChatGPT/OpenAI connect) through the desktop's
-  default browser and a loopback redirect.
+- Linux per-user locations are resolved by `engine/crates/pm-paths`: config
+  under `$XDG_CONFIG_HOME/powermove`, cache under `$XDG_CACHE_HOME/powermove`,
+  and data under `$XDG_DATA_HOME/powermove`. This covers the native profile,
+  shell session/layout state, cross-profile locks, engine corpus locations,
+  generated media/model corpora, and FFmpeg/tool cache lookup. Explicit
+  profile and corpus/toolchain overrides still win. The Linux viewer does not
+  yet wire the disk render or translated-shader caches; shader/pipeline cache
+  placement remains the C3 lane's work.
+- Powermove-managed credentials use the freedesktop Secret Service through
+  `keyring`'s synchronous D-Bus backend. There is no plain-file fallback; if
+  no provider is available or unlocked, the operation fails with a user-facing
+  error. Development fake/refused keychain lanes are preserved.
+- Agent-panel ChatGPT sign-in opens the provider's validated HTTPS URL with
+  `xdg-open`; Codex owns the OAuth redirect/login completion inside its
+  runtime, and Claude's runtime owns its own browser sign-in command. Managed
+  runtime pins remain macOS-only, so Linux sign-in currently needs a
+  `CODEX_BINARY`/`CLAUDE_BINARY` override until runtime packaging is ported.
 
 ### B2. Desktop integration
 

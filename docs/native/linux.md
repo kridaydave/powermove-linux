@@ -16,7 +16,8 @@ sudo apt install build-essential pkg-config clang libclang-dev cmake \
   libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
   libasound2-dev fontconfig fonts-dejavu-core \
   libwayland-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  libvulkan1 mesa-vulkan-drivers xdg-desktop-portal xdg-desktop-portal-gtk
+  libvulkan1 mesa-vulkan-drivers xdg-desktop-portal xdg-desktop-portal-gtk \
+  libdbus-1-dev xdg-utils
 ```
 
 Use the Vulkan driver for your GPU. FFmpeg must include `libx264` for H.264
@@ -55,6 +56,50 @@ the current window when it is empty and otherwise open a window. Each window's
 menus and shortcuts act on that window. Closing or quitting a dirty project
 asks whether to save, discard or cancel. Quitting keeps the open project list
 in the profile's `windows.json`, and the next launch reopens those projects.
+
+### Per-user locations
+
+Linux follows the XDG Base Directory Specification. Relative or empty
+`XDG_*_HOME` values are ignored in favor of the specification's defaults.
+
+- Configuration: `${XDG_CONFIG_HOME:-$HOME/.config}/powermove` (the shell's
+  `shell/layouts.json` and `shell/session.json`).
+- Data: `${XDG_DATA_HOME:-$HOME/.local/share}/powermove` (the `native`
+  profile, cross-profile project locks under `locks`, and the engine corpus
+  under `Powermove Engine Corpus`).
+- Cache: `${XDG_CACHE_HOME:-$HOME/.cache}/powermove` (generated media and
+  model corpora, custom FFmpeg tool builds, and other engine
+  tool caches).
+
+A `--profile` override still wins over the default data location. Engine
+corpus and media-corpus environment overrides (`PM_CORPUS_ROOT`,
+`PM_ENGINE_CORPUS_ROOT`, `PM_MEDIA_CORPUS`, `PM_MODEL_CORPUS` and
+`PM_FFMPEG_DIR`) keep their existing meanings. On Linux the FFmpeg test and
+media tools use `$XDG_CACHE_HOME/powermove/ffmpeg/out/bin` when that custom
+toolchain exists and the system `ffmpeg`/`ffprobe` otherwise.
+
+### Credentials and provider sign-in
+
+Powermove-managed provider credentials use the desktop Secret Service through
+the `keyring` crate's synchronous D-Bus backend (GNOME Keyring, KWallet, or
+another `org.freedesktop.secrets` provider). There is no plain-file fallback:
+when the session bus or Secret Service is unavailable or locked, the operation
+fails with an error asking the person to start or unlock that provider. The
+development-only fake/refused keychain lanes are unchanged.
+
+ChatGPT sign-in validates OpenAI's returned HTTPS sign-in URL and opens it with
+`xdg-open`. The OAuth redirect and login completion remain owned by the Codex
+runtime, as on macOS; Powermove polls Codex's `account/login/*` state and does
+not implement a second loopback listener. Claude sign-in is likewise owned by
+the Claude runtime's `auth login` command. Runtime credential stores stay in
+their isolated profile homes; Powermove does not copy them into its own Secret
+Service items. The macOS Powermove-account and extension secret stores are not
+wired yet because those desktop modules are still macOS-only.
+
+The managed Codex/Claude runtime installer still has reviewed npm pins only for
+macOS binaries, so a default Linux install cannot yet download those runtimes.
+`CODEX_BINARY` and `CLAUDE_BINARY` overrides are honored first; with a Linux
+binary supplied there, the browser sign-in flow above is the intended path.
 
 The dock hosts the shared native timeline and canvas tools, plus the
 authored Viewer, Project, Properties, Effect Controls, Effects, Settings,
