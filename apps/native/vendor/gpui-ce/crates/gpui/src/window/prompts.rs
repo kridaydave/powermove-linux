@@ -3,7 +3,7 @@ use std::ops::Deref;
 use futures::channel::oneshot;
 
 use crate::{
-    AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
     StatefulInteractiveElement, Styled, div, opaque_grey, white,
 };
@@ -83,6 +83,10 @@ pub fn fallback_prompt_renderer(
         _level: level,
         message: message.to_string(),
         detail: detail.map(ToString::to_string),
+        action_focus: actions
+            .iter()
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect(),
         actions: actions.to_vec(),
         focus: cx.focus_handle(),
     });
@@ -96,14 +100,43 @@ pub struct FallbackPromptRenderer {
     message: String,
     detail: Option<String>,
     actions: Vec<PromptButton>,
+    action_focus: Vec<FocusHandle>,
     focus: FocusHandle,
 }
 
 impl Render for FallbackPromptRenderer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let prompt = div()
+            .id("fallback-prompt")
             .cursor_default()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "tab" => {
+                        if event.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        cx.emit(PromptResponse(0));
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        if let Some(ix) = this
+                            .actions
+                            .iter()
+                            .position(|action| action.is_cancel())
+                        {
+                            cx.emit(PromptResponse(ix));
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
             .w_72()
             .bg(white())
             .rounded_lg()
@@ -140,6 +173,15 @@ impl Render for FallbackPromptRenderer {
                     .text_sm()
                     .child(action.label().clone())
                     .id(ix)
+                    .track_focus(&self.action_focus[ix])
+                    .focusable()
+                    .tab_stop(true)
+                    .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.emit(PromptResponse(ix));
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(PromptResponse(ix));
                         cx.stop_propagation();
