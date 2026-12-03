@@ -31,10 +31,38 @@ pub(super) enum DecisionProgress {
     Ready,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CoveredRevision {
+    document: u64,
+    revision: u64,
+}
+
+impl CoveredRevision {
+    pub(super) fn of(published: &pm_kernel::Published) -> Self {
+        Self {
+            document: published.snapshot.doc_id,
+            revision: published.revision(),
+        }
+    }
+
+    pub(super) fn unknown() -> Self {
+        Self {
+            document: 0,
+            revision: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoveredDecision {
+    decision: QuitDecision,
+    revision: CoveredRevision,
+}
+
 #[derive(Debug)]
 struct QuitDecisionTracker {
     pending: VecDeque<u64>,
-    decisions: HashMap<u64, QuitDecision>,
+    decisions: HashMap<u64, CoveredDecision>,
 }
 
 impl QuitDecisionTracker {
@@ -45,9 +73,14 @@ impl QuitDecisionTracker {
         }
     }
 
-    fn decide(&mut self, key: u64, decision: QuitDecision) -> DecisionProgress {
+    fn decide(
+        &mut self,
+        key: u64,
+        decision: QuitDecision,
+        revision: CoveredRevision,
+    ) -> DecisionProgress {
         if decision == QuitDecision::Cancel {
-            self.decisions.insert(key, decision);
+            self.decisions.insert(key, CoveredDecision { decision, revision });
             return DecisionProgress::Cancelled;
         }
         if self.pending.front().copied() == Some(key) {
@@ -61,12 +94,41 @@ impl QuitDecisionTracker {
         } else {
             self.pending.retain(|pending| *pending != key);
         }
-        self.decisions.insert(key, decision);
+        self.decisions.insert(key, CoveredDecision { decision, revision });
         if self.pending.is_empty() {
             DecisionProgress::Ready
         } else {
             DecisionProgress::Waiting
         }
+    }
+
+    fn invalidate(&mut self, key: u64) -> Option<DecisionProgress> {
+        let mut found = self.decisions.remove(&key).is_some();
+        if self.pending.front().copied() == Some(key) {
+            self.pending.pop_front();
+            found = true;
+        } else {
+            let before = self.pending.len();
+            self.pending.retain(|pending| *pending != key);
+            found |= self.pending.len() != before;
+        }
+        if !found {
+            return None;
+        }
+        Some(if self.pending.is_empty() {
+            DecisionProgress::Ready
+        } else {
+            DecisionProgress::Waiting
+        })
+    }
+
+    fn revisions_hold(
+        &self,
+        mut current: impl FnMut(u64) -> Option<CoveredRevision>,
+    ) -> bool {
+        self.decisions
+            .iter()
+            .all(|(key, decision)| current(*key) == Some(decision.revision))
     }
 }
 
@@ -399,33 +461,77 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
     if cx.try_global::<Router>().is_none() {
         return;
     }
-    let (quitting, closing, empty) = {
+    let (quitting, stage, empty, key) = {
         let router = cx.global_mut::<Router>();
-        if let Some(index) = router
+        let key = router
             .windows
             .iter()
             .position(|entry| entry.handle.window_id() == id)
-        {
-            router.windows.remove(index);
-        }
+            .map(|index| router.windows.remove(index).key);
         (
             router.quit.is_some(),
-            router
-                .quit
-                .as_ref()
-                .is_some_and(|quit| quit.stage == QuitStage::Closing),
+            router.quit.as_ref().map(|quit| quit.stage),
             router.windows.is_empty(),
+            key,
         )
     };
     if !quitting {
         persist_windows(cx);
-    } else if closing {
-        if empty {
-            cx.quit();
-        }
-    } else {
-        abort_quit(cx);
+        return;
     }
+    match stage {
+        Some(QuitStage::Closing) => {
+            if empty {
+                cx.quit();
+            }
+        }
+        Some(QuitStage::Saving) => abort_quit(cx),
+        Some(QuitStage::Collecting) => {
+            if key
+                .and_then(|key| invalidate_quit_window(key, cx))
+                .is_none()
+            {
+                abort_quit(cx);
+            }
+        }
+        None => {}
+    }
+}
+
+fn invalidate_quit_window(key: u64, cx: &mut App) -> Option<()> {
+    let progress = {
+        let router = cx.global_mut::<Router>();
+        router
+            .quit
+            .as_mut()
+            .filter(|quit| quit.stage == QuitStage::Collecting)
+            .and_then(|quit| quit.tracker.invalidate(key))
+    }?;
+    match progress {
+        DecisionProgress::Cancelled => {}
+        DecisionProgress::Waiting => ask_next_quit_decision(cx),
+        DecisionProgress::Ready => begin_quit_saves(cx),
+    }
+    Some(())
+}
+
+pub fn refuse_individual_close(cx: &mut App) -> bool {
+    let active = cx.try_global::<Router>().and_then(|router| {
+        let key = router
+            .quit
+            .as_ref()
+            .and_then(|quit| quit.tracker.pending.front().copied())?;
+        router
+            .windows
+            .iter()
+            .find(|entry| entry.key == key)
+            .cloned()
+    });
+    if let Some(entry) = active {
+        activate_entry(&entry, None, cx);
+    }
+    cx.try_global::<Router>()
+        .is_some_and(|router| router.quit.is_some())
 }
 
 pub fn request_quit(cx: &mut App) {
@@ -503,22 +609,28 @@ fn ask_next_quit_decision(cx: &mut App) {
         return;
     };
     let Some(entry) = entries.iter().find(|entry| entry.key == key).cloned() else {
-        quit_decision(key, QuitDecision::DontSave, cx);
+        invalidate_quit_window(key, cx);
         return;
     };
     let Some(editor) = entry.editor.upgrade() else {
-        quit_decision(key, QuitDecision::DontSave, cx);
+        invalidate_quit_window(key, cx);
         return;
     };
+    activate_entry(&entry, None, cx);
     let asked = entry.handle.update(cx, |_, window, cx| {
         editor.update(cx, |editor, cx| editor.ask_quit_decision(key, window, cx))
     });
     if asked.is_err() {
-        quit_decision(key, QuitDecision::Cancel, cx);
+        invalidate_quit_window(key, cx);
     }
 }
 
-pub(super) fn quit_decision(key: u64, decision: QuitDecision, cx: &mut App) {
+pub(super) fn quit_decision(
+    key: u64,
+    decision: QuitDecision,
+    revision: CoveredRevision,
+    cx: &mut App,
+) {
     let progress = {
         let router = cx.global_mut::<Router>();
         let Some(quit) = router.quit.as_mut() else {
@@ -527,7 +639,7 @@ pub(super) fn quit_decision(key: u64, decision: QuitDecision, cx: &mut App) {
         if quit.stage != QuitStage::Collecting {
             return;
         }
-        quit.tracker.decide(key, decision)
+        quit.tracker.decide(key, decision, revision)
     };
     match progress {
         DecisionProgress::Cancelled => abort_quit(cx),
@@ -536,7 +648,51 @@ pub(super) fn quit_decision(key: u64, decision: QuitDecision, cx: &mut App) {
     }
 }
 
+fn current_revision(editor: &Editor) -> Option<CoveredRevision> {
+    editor.published.as_deref().map(CoveredRevision::of)
+}
+
+fn quit_decisions_hold(cx: &App) -> bool {
+    let Some((entries, decisions)) = cx.try_global::<Router>().map(|router| {
+        (
+            router.windows.clone(),
+            router
+                .quit
+                .as_ref()
+                .map(|quit| {
+                    quit.tracker
+                        .decisions
+                        .iter()
+                        .map(|(key, decision)| (*key, *decision))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        )
+    }) else {
+        return false;
+    };
+    decisions.iter().all(|(key, decision)| {
+        entries
+            .iter()
+            .find(|entry| entry.key == *key)
+            .and_then(|entry| entry.editor.upgrade())
+            .and_then(|editor| current_revision(editor.read(cx)))
+            == Some(decision.revision)
+    })
+}
+
+fn abort_unless_quit_decisions_hold(cx: &mut App) -> bool {
+    if quit_decisions_hold(cx) {
+        return true;
+    }
+    abort_quit(cx);
+    false
+}
+
 fn begin_quit_saves(cx: &mut App) {
+    if !abort_unless_quit_decisions_hold(cx) {
+        return;
+    }
     let (entries, saves) = {
         let router = cx.global_mut::<Router>();
         let Some(quit) = router.quit.as_mut() else {
@@ -549,7 +705,9 @@ fn begin_quit_saves(cx: &mut App) {
         let saves = entries
             .iter()
             .filter_map(|entry| {
-                (quit.tracker.decisions.get(&entry.key) == Some(&QuitDecision::Save))
+                (quit.tracker.decisions.get(&entry.key).is_some_and(|decision| {
+                    decision.decision == QuitDecision::Save
+                }))
                     .then_some(entry.key)
             })
             .collect::<VecDeque<_>>();
@@ -562,6 +720,9 @@ fn begin_quit_saves(cx: &mut App) {
 }
 
 fn start_next_quit_save(cx: &mut App) {
+    if !abort_unless_quit_decisions_hold(cx) {
+        return;
+    }
     let next = {
         let router = cx.global_mut::<Router>();
         let Some(quit) = router.quit.as_mut() else {
@@ -620,6 +781,9 @@ pub(super) fn quit_save_finished(key: u64, result: Result<(), String>, cx: &mut 
 }
 
 fn finish_quit_saves(cx: &mut App) {
+    if !abort_unless_quit_decisions_hold(cx) {
+        return;
+    }
     persist_windows_for_quit(cx);
     let entries = {
         let router = cx.global_mut::<Router>();
@@ -642,8 +806,8 @@ fn finish_quit_saves(cx: &mut App) {
             .global::<Router>()
             .quit
             .as_ref()
-            .and_then(|quit| quit.tracker.decisions.get(&entry.key).copied())
-            == Some(QuitDecision::DontSave);
+            .and_then(|quit| quit.tracker.decisions.get(&entry.key))
+            .is_some_and(|decision| decision.decision == QuitDecision::DontSave);
         let closed = entry.handle.update(cx, |_, window, cx| {
             editor.update(cx, |editor, cx| {
                 editor.close_session(super::CloseIntent::Quit, discard, window, cx)
@@ -814,33 +978,72 @@ mod tests {
         assert!(file_session_matches(&session, None, &wanted));
     }
 
+    fn revision(document: u64, revision: u64) -> CoveredRevision {
+        CoveredRevision { document, revision }
+    }
+
     #[test]
     fn quit_decisions_are_collected_before_the_quit_is_ready() {
         let mut tracker = QuitDecisionTracker::start([10, 20]);
         assert_eq!(
-            tracker.decide(10, QuitDecision::Save),
+            tracker.decide(10, QuitDecision::Save, revision(1, 3)),
             DecisionProgress::Waiting
         );
         assert!(!tracker.pending.is_empty());
         assert_eq!(
-            tracker.decide(20, QuitDecision::DontSave),
+            tracker.decide(20, QuitDecision::DontSave, revision(2, 4)),
             DecisionProgress::Ready
         );
-        assert_eq!(tracker.decisions[&10], QuitDecision::Save);
-        assert_eq!(tracker.decisions[&20], QuitDecision::DontSave);
+        assert_eq!(tracker.decisions[&10].decision, QuitDecision::Save);
+        assert_eq!(tracker.decisions[&20].decision, QuitDecision::DontSave);
     }
 
     #[test]
     fn a_cancel_after_another_decision_aborts_before_any_save() {
         let mut tracker = QuitDecisionTracker::start([10, 20]);
         assert_eq!(
-            tracker.decide(10, QuitDecision::Save),
+            tracker.decide(10, QuitDecision::Save, revision(1, 3)),
             DecisionProgress::Waiting
         );
         assert_eq!(
-            tracker.decide(20, QuitDecision::Cancel),
+            tracker.decide(20, QuitDecision::Cancel, revision(2, 4)),
             DecisionProgress::Cancelled
         );
         assert!(!tracker.pending.is_empty());
+    }
+
+    #[test]
+    fn a_changed_revision_invalidates_a_covered_quit_decision() {
+        let mut tracker = QuitDecisionTracker::start([10]);
+        assert_eq!(
+            tracker.decide(10, QuitDecision::DontSave, revision(1, 3)),
+            DecisionProgress::Ready
+        );
+        assert!(tracker.revisions_hold(|key| {
+            assert_eq!(key, 10);
+            Some(revision(1, 3))
+        }));
+        assert!(!tracker.revisions_hold(|_| Some(revision(1, 4))));
+        assert!(!tracker.revisions_hold(|_| None));
+    }
+
+    #[test]
+    fn invalidating_a_window_removes_its_outstanding_quit_decision() {
+        let mut tracker = QuitDecisionTracker::start([10, 20]);
+        assert_eq!(tracker.invalidate(30), None);
+        assert_eq!(tracker.invalidate(10), Some(DecisionProgress::Waiting));
+        assert_eq!(tracker.pending.front().copied(), Some(20));
+        assert_eq!(
+            tracker.decide(20, QuitDecision::DontSave, revision(2, 4)),
+            DecisionProgress::Ready
+        );
+
+        let mut tracker = QuitDecisionTracker::start([10]);
+        assert_eq!(
+            tracker.decide(10, QuitDecision::DontSave, revision(1, 3)),
+            DecisionProgress::Ready
+        );
+        assert_eq!(tracker.invalidate(10), Some(DecisionProgress::Ready));
+        assert!(tracker.decisions.is_empty());
     }
 }

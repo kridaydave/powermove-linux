@@ -245,6 +245,9 @@ impl Editor {
             routing::request_quit(cx);
             return;
         }
+        if routing::refuse_individual_close(cx) {
+            return;
+        }
         if self.closing {
             return;
         }
@@ -301,6 +304,11 @@ impl Editor {
         }
         self.pause();
         self.closing = true;
+        let revision = self
+            .published
+            .as_ref()
+            .map(|published| routing::CoveredRevision::of(published))
+            .unwrap_or_else(routing::CoveredRevision::unknown);
         let name = self
             .published
             .as_ref()
@@ -323,7 +331,7 @@ impl Editor {
                     Some(1) => routing::QuitDecision::DontSave,
                     _ => routing::QuitDecision::Cancel,
                 };
-                cx.defer(move |cx| routing::quit_decision(key, decision, cx));
+                cx.defer(move |cx| routing::quit_decision(key, decision, revision, cx));
             });
         })
         .detach();
