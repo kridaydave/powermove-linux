@@ -440,6 +440,7 @@ fn unix_bridge_serves_the_stock_proxy_and_removes_its_socket() {
 /// it (`--listen`, working directory the profile, under a Seatbelt profile
 /// that allows writes and Unix sockets only inside the run folder), answers
 /// the runner on stdio, and the stock proxy reaches its bridge.
+#[cfg_attr(not(target_os = "macos"), ignore = "uses macOS sandbox-exec Seatbelt")]
 #[test]
 fn the_eval_host_and_proxy_work_under_the_runners_long_run_path() {
     use std::io::{BufRead, BufReader, Write};

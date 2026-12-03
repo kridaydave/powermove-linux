@@ -199,6 +199,10 @@ fn scripted(f: impl Fn(usize, &[u8]) -> Reply + Send + Sync + 'static) -> Model 
     Model::fake(move |input| f(next.fetch_add(1, Ordering::Relaxed), input))
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn fake_model_cuts_through_the_real_kernel_and_reports_usage() {
     let fixture = Fixture::new();
@@ -237,6 +241,10 @@ fn fake_model_cuts_through_the_real_kernel_and_reports_usage() {
 /// A model that narrates before each tool call (as real models do) ends with
 /// its last answer, not every step's text run together: the Agent panel
 /// showed "Reading the layer first.Renaming it…" after the reply (2026-11-25).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_turn_that_narrates_before_its_tool_calls_ends_with_its_last_answer_alone() {
     let fixture = Fixture::new();
@@ -270,6 +278,10 @@ fn a_turn_that_narrates_before_its_tool_calls_ends_with_its_last_answer_alone() 
 /// with words a person understands: the panel said "IncompleteStream" (the
 /// core's error code), and a stalled stream kept the turn working for an
 /// hour (2026-11-25, emulate's disconnect and stall faults).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
     use pm_agents::edge::{Chunk, Idle, Net, NetRequest};
@@ -339,6 +351,10 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
 /// some text, reaches the person only in Aero's words: never the backend's
 /// message, a session token it echoes, or its JSON, in the panel's result,
 /// the trace, the run's reports or the session's files (PM-746, Sol P1-1).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
     use pm_agents::edge::{Chunk, Net, NetRequest};
@@ -493,6 +509,10 @@ fn stale_revisions_and_read_access_leave_the_project_untouched() {
     );
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_regressed_plan_check_continues_the_fake_model_turn() {
     let fixture = Fixture::new();
@@ -567,6 +587,10 @@ impl aero::Session for Held {
     }
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn stop_retires_a_turn_while_an_in_flight_tool_holds_its_lease() {
     let fixture = Fixture::new();
@@ -758,6 +782,10 @@ impl Wire {
     }
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
     let fixture = Fixture::new();
@@ -821,6 +849,10 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
     wire.close();
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn aero_cancel_answers_the_pending_run_while_the_model_is_streaming() {
     let fixture = Fixture::new();
@@ -958,6 +990,10 @@ impl aero::Session for Counted {
     }
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
     if let Ok(dir) = std::env::var(KILL_CHILD) {
@@ -1188,6 +1224,10 @@ impl aero::Session for Gated {
 
 /// P1-1: an edit dispatched to the tool worker when Stop lands never starts,
 /// and Stop does not count as complete until the dispatched call settled.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn stop_during_a_dispatched_edit_settles_first_and_never_edits() {
     let fixture = Fixture::new();
@@ -1241,6 +1281,10 @@ fn stop_during_a_dispatched_edit_settles_first_and_never_edits() {
 
 /// P1-1: Send right after Stop runs the new prompt; the stopped turn is
 /// never resumed.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn stop_then_immediate_send_runs_the_new_prompt_and_never_resumes() {
     let fixture = Fixture::new();
@@ -1286,6 +1330,10 @@ fn stop_then_immediate_send_runs_the_new_prompt_and_never_resumes() {
 
 /// P1-1: Stop while a tool runs, then reopen the thread: the reopened run
 /// never resumes the stopped turn and never re-runs its tool.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn stop_then_reopen_never_resumes_the_stopped_turn() {
     let fixture = Fixture::new();
@@ -1336,6 +1384,10 @@ fn stop_then_reopen_never_resumes_the_stopped_turn() {
 }
 
 /// P1-2: a draft that failed to compile survives Stop and the next Send.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_draft_survives_stop_after_a_compile_error_and_the_next_send() {
     let fixture = Fixture::new().with_extensions();
@@ -1410,6 +1462,10 @@ fn a_draft_survives_a_killed_host_and_reopen() {
 
 /// P1-2: a turn that ends with its gate exhausted by unpublished staging
 /// leaves the drafts for the next Send.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_draft_survives_an_exhausted_gate_and_the_next_send() {
     let fixture = Fixture::new().with_extensions();
@@ -1655,6 +1711,10 @@ fn steer_order(bodies: &[String], steers: &[&str]) -> Vec<String> {
 
 /// P1-6: steers accepted while the turn is finishing all come back and run,
 /// in order (none lost to a single slot or a stale request).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn steers_accepted_at_the_end_of_a_turn_all_run_in_order() {
     let fixture = Fixture::new();
@@ -1700,6 +1760,10 @@ fn steers_accepted_at_the_end_of_a_turn_all_run_in_order() {
 
 /// P1-6: steers accepted before Stop are kept and run first, in order, when
 /// the thread is sent to again.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn steers_kept_across_stop_run_in_order_on_the_next_send() {
     let fixture = Fixture::new();
@@ -1751,6 +1815,10 @@ fn steers_kept_across_stop_run_in_order_on_the_next_send() {
 /// is not FX_OK (FX_STALE, or an error: here the turn's steer queue is full)
 /// comes back and runs as a prompt. Every steer the panel was told was
 /// accepted reaches the model.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_steer_answered_not_ok_comes_back_and_reaches_the_model() {
     let fixture = Fixture::new();
@@ -1866,6 +1934,10 @@ fn recorded(
 
 /// PM-730: on a real project the gate sent the project's own hidden layers
 /// to the model as problems to fix, three rounds, then failed the turn.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_rename_on_a_project_with_hidden_layers_passes_the_gate_in_one_round() {
     let fixture = with_hidden_layers(Fixture::new());
@@ -1918,6 +1990,10 @@ fn a_rename_on_a_project_with_hidden_layers_passes_the_gate_in_one_round() {
 
 /// PM-730: a problem the turn adds still fails the gate, and the repair
 /// prompt names that one problem, not the project's older findings.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_problem_the_turn_adds_is_the_only_one_the_gate_names() {
     let fixture = with_hidden_layers(Fixture::new());
@@ -1973,6 +2049,10 @@ fn a_problem_the_turn_adds_is_the_only_one_the_gate_names() {
 /// PM-730: a gate still failing after its last round ends the turn in one
 /// plain sentence (the panel showed "couldn't finish" and Details the raw
 /// JSON list).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn an_exhausted_gate_ends_the_turn_in_plain_words() {
     let fixture = with_hidden_layers(Fixture::new());
@@ -2042,6 +2122,10 @@ fn layer_value(fixture: &Fixture, id: &str, path: &str) -> Value {
 
 /// PM-730 P1-6: the turn's final words are a fixed sentence with counts.
 /// A plan item's wording (here JSON and a credential) never reaches them.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn an_exhausted_gate_never_quotes_a_plan_or_the_project() {
     const SECRET: &str = "sk-live-PM730-never-shown";
@@ -2097,6 +2181,10 @@ fn an_exhausted_gate_never_quotes_a_plan_or_the_project() {
 
 /// PM-730 P1-2: a layer the person hides while the turn runs is their
 /// choice: no tool result and no gate round asks the model to change it.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_layer_the_person_hides_mid_turn_is_never_the_models_to_fix() {
     let fixture = Arc::new(Fixture::new());
@@ -2180,6 +2268,10 @@ impl aero::Session for FirstGateHeld {
 /// again; the person then hides it and asks for a rename: no repair round.
 /// (The core joins a steer sent at the gate into the running turn; a fresh
 /// prompt's reset is a_fresh_prompt_forgets_what_the_last_turn_introduced.)
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_request_sent_as_the_turn_ends_owes_nothing_the_turn_fixed() {
     let fixture = Arc::new(Fixture::new());
@@ -2312,6 +2404,10 @@ fn comp_layers(fixture: &Fixture, comp: &str) -> Vec<Value> {
 /// the kernel can't take back (one aimed at a composition by id, PM-734) is
 /// never refused: it is applied, the model is told what it broke, and one
 /// Undo takes it back. The project and the undo history agree.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn an_edit_in_a_closed_composition_is_kept_and_warned_never_refused_half_applied() {
     let fixture = with_composition(
@@ -2364,6 +2460,10 @@ fn an_edit_in_a_closed_composition_is_kept_and_warned_never_refused_half_applied
 
 /// PM-730 P1-1: the person opening another composition mid-turn shows the
 /// model none of that composition's older findings.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn opening_another_composition_mid_turn_surfaces_nothing_from_it() {
     let fixture = Arc::new(with_composition(
@@ -2498,6 +2598,10 @@ fn strip_edit(command: Value) -> (Fixture, String) {
 
 /// PM-730 P1-4: closing the first blank range is no failure, though the
 /// project's 41st blank range then moves into the first forty.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn closing_a_gap_never_surfaces_the_projects_forty_first() {
     let (fixture, edit) =
@@ -2511,6 +2615,10 @@ fn closing_a_gap_never_surfaces_the_projects_forty_first() {
 }
 
 /// PM-730 P1-4: a new blank range past the first forty is still caught.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_new_gap_past_the_first_forty_is_caught() {
     let (fixture, edit) = strip_edit(json!({"type":"delete_layers","targets":["s47"]}));
@@ -2562,6 +2670,10 @@ impl pm_mcp::media::MediaRegistry for Library {
 
 /// PM-730: switching a layer to media that is offline is the edit's doing:
 /// it is caught, though media that goes offline on its own never is.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn switching_a_track_to_offline_media_is_caught() {
     let fixture = Fixture::new();
@@ -3007,6 +3119,10 @@ mod routes {
 /// providers' launch brief or the whole layer catalogue, and a summary that
 /// is a paged index, not every layer's properties (w119: a first call was
 /// ~100 KB on an 80-layer project, its follow-up ~143 KB).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
+)]
 #[test]
 fn a_turn_on_a_working_project_sends_a_lean_request() {
     use pm_agents::edge::{Chunk, Net, NetRequest};
