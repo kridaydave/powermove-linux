@@ -898,7 +898,8 @@ mod sys {
         // SAFETY: both pointers are valid NUL-terminated strings for the
         // duration of the call; the function does not retain them.
         let rc = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 from.as_ptr(),
                 libc::AT_FDCWD,
