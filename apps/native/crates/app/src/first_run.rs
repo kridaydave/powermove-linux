@@ -2614,7 +2614,7 @@ mod step_frame_tests {
         let environment = pm_agents::launch::Environment::current(dir, vec![], vec![]);
         let accounts = pm_agents::account::Accounts::new(
             environment,
-            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
             Arc::new(|| {}),
         );
         // Fresh `Accounts::new` starts both slots in `State::Checking`.

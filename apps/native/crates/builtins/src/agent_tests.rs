@@ -79,7 +79,7 @@ impl Agent {
             environment,
             std::sync::Arc::new(move |url| {
                 opened.lock().unwrap().push(url.to_owned());
-                Ok(())
+                Ok(pm_agents::account::BrowserLaunch::finished())
             }),
         );
         // Text-only peers never edit a project. Supply the new host seam as
@@ -117,7 +117,10 @@ impl Agent {
         carry: Option<AgentCarry>,
     ) -> Self {
         let panels = Builtins::application(actor.handle(), || {}, carry).unwrap();
-        panels.set_agent_environment(environment, std::sync::Arc::new(|_| Ok(())));
+        panels.set_agent_environment(
+            environment,
+            std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+        );
         let mut panels = panels;
         // Text-only peers never edit a project. Supply the new host seam as
         // a fake too; completion-specific tests replace it with their checks.

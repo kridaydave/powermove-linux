@@ -1656,7 +1656,7 @@ mod tests {
                 vars: [("PM_AERO_FAKE_MODEL".to_owned(), "1".to_owned())].into(),
                 ..Default::default()
             },
-            std::sync::Arc::new(|_| Ok(())),
+            std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
         );
         let settings = |model: &str| pm_panel_agentpanel::model::Settings {
             provider: Provider::Aero,

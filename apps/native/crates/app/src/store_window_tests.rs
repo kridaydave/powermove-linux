@@ -1963,7 +1963,7 @@ fn capture_store_redesign() {
             net: None,
             keychain_prefix: String::new(),
         },
-        Arc::new(|_| Ok(())),
+        Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
     );
     let wait_eval = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);

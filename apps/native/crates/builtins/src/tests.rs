@@ -4882,7 +4882,7 @@ fn a_rejected_powermove_session_offers_sign_in_in_providers() {
             }))),
             ..Default::default()
         },
-        std::sync::Arc::new(|_| Ok(())),
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
     );
     let accounts = backend.native.agent_link.accounts().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -4938,7 +4938,7 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
             powermove: Some(std::sync::Arc::new(SignedIn)),
             ..Default::default()
         },
-        std::sync::Arc::new(|_| Ok(())),
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
     );
     let rows = backend.account_rows();
     let providers: Vec<_> = rows
