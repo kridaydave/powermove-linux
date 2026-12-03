@@ -57,8 +57,9 @@ impl Delegate for TimelineHost {
             }
             HostEffect::CopyKeys(tracks) => {
                 super::set_clipboard(super::LinuxClipboard::Keys(tracks));
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                cx.write_to_clipboard(super::powermove_clipboard_item(
                     "Powermove keyframes".into(),
+                    super::KEYS_CLIPBOARD_METADATA,
                 ));
             }
             _ => {}

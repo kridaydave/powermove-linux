@@ -3,6 +3,29 @@ use pm_kernel::{Published, model::LayerInfo};
 use pm_model::Value;
 use std::collections::{HashMap, HashSet};
 
+/// The selection with everything inside its groups (`PM.expandGroups`).
+pub(crate) fn expanded_layer_selection<'a>(
+    layers: &'a [LayerInfo],
+    selected: impl IntoIterator<Item = &'a str>,
+) -> HashSet<&'a str> {
+    let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
+    for layer in layers {
+        if let Some(group) = layer.group.as_deref() {
+            members.entry(group).or_default().push(&layer.id);
+        }
+    }
+    let mut pending: Vec<&str> = selected.into_iter().collect();
+    let mut ids = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if ids.insert(id)
+            && let Some(children) = members.get(id)
+        {
+            pending.extend(children);
+        }
+    }
+    ids
+}
+
 /// Where a layer made in the viewer goes while the timeline shows tracks,
 /// over `time` for `duration` (the kernel's default when unset): the lowest
 /// track above every clip it overlaps, and the stack place directly above

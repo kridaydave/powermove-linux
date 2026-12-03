@@ -135,6 +135,9 @@ enum LinuxClipboard {
     Keys(Vec<pm_panel_timeline::ClipboardTrack>),
 }
 
+const LAYERS_CLIPBOARD_METADATA: &str = "powermove-linux/layers-v1";
+const KEYS_CLIPBOARD_METADATA: &str = "powermove-linux/keyframes-v1";
+
 static CLIPBOARD: Mutex<LinuxClipboard> = Mutex::new(LinuxClipboard::Empty);
 
 fn clipboard() -> LinuxClipboard {
@@ -144,6 +147,36 @@ fn clipboard() -> LinuxClipboard {
 fn set_clipboard(value: LinuxClipboard) {
     if let Ok(mut clipboard) = CLIPBOARD.lock() {
         *clipboard = value;
+    }
+}
+
+fn powermove_clipboard_item(text: String, metadata: &str) -> gpui::ClipboardItem {
+    gpui::ClipboardItem::new_string_with_metadata(text, metadata.into())
+}
+
+fn clipboard_has_metadata(item: Option<&gpui::ClipboardItem>, metadata: &str) -> bool {
+    item.and_then(gpui::ClipboardItem::metadata)
+        .is_some_and(|found| found == metadata)
+}
+
+/// The in-memory payload only while the system clipboard still carries the
+/// typed copy that put it there. Text copied elsewhere replaces it.
+fn current_clipboard_payload(
+    stored: LinuxClipboard,
+    system: Option<&gpui::ClipboardItem>,
+) -> LinuxClipboard {
+    match stored {
+        LinuxClipboard::Layers { document, layers }
+            if clipboard_has_metadata(system, LAYERS_CLIPBOARD_METADATA) =>
+        {
+            LinuxClipboard::Layers { document, layers }
+        }
+        LinuxClipboard::Keys(keys)
+            if clipboard_has_metadata(system, KEYS_CLIPBOARD_METADATA) =>
+        {
+            LinuxClipboard::Keys(keys)
+        }
+        _ => LinuxClipboard::Empty,
     }
 }
 
@@ -1433,7 +1466,7 @@ impl Editor {
 
     /// Copy the timeline's selected keys when it has any, otherwise the
     /// selected layers. The payload is application-wide (so another window can
-    /// paste it); the system clipboard receives a marker only, never project data.
+    /// paste it); the system clipboard carries only typed metadata and plain text.
     fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
         let Some(published) = self.published.clone().filter(|_| !self.busy) else {
             return;
@@ -1442,21 +1475,30 @@ impl Editor {
             let keys = timeline.read(cx).copied_keys();
             if !keys.is_empty() {
                 set_clipboard(LinuxClipboard::Keys(keys));
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                cx.write_to_clipboard(powermove_clipboard_item(
                     "Powermove keyframes".into(),
+                    KEYS_CLIPBOARD_METADATA,
                 ));
                 self.message("Copied keyframes", cx);
                 return;
             }
         }
-        let selected: std::collections::BTreeSet<_> =
-            published.selection.layers().into_iter().collect();
-        if selected.is_empty() {
-            return;
-        }
         let Some(root) = published.snapshot.root() else {
             return;
         };
+        let layer_infos = pm_kernel::model::list_layers(root, None);
+        let expanded = crate::layer_placement::expanded_layer_selection(
+            &layer_infos,
+            published.selection.layers().iter().map(String::as_str),
+        );
+        if expanded.is_empty()
+            || cut
+                && layer_infos.iter().any(|layer| {
+                    expanded.contains(layer.id.as_str()) && layer.effectively_locked
+                })
+        {
+            return;
+        }
         let Some(comp) = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
         else {
             return;
@@ -1466,23 +1508,42 @@ impl Editor {
                 layer
                     .get("id")
                     .and_then(crate::node_string)
-                    .is_some_and(|id| selected.iter().any(|selected| selected.as_str() == id))
+                    .is_some_and(|id| expanded.contains(id))
             })
             .map(|layer| layer.to_value())
             .collect();
         if layers.is_empty() {
             return;
         }
+        let captured_ids: Vec<String> = layers
+            .iter()
+            .filter_map(|layer| {
+                layer
+                    .get("id")
+                    .and_then(pm_model::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        let text = layers
+            .iter()
+            .filter_map(|layer| layer.get("name").and_then(pm_model::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
         set_clipboard(LinuxClipboard::Layers {
             document: published.snapshot.doc_id,
             layers,
         });
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-            "Powermove layers".into(),
+        cx.write_to_clipboard(powermove_clipboard_item(
+            text,
+            LAYERS_CLIPBOARD_METADATA,
         ));
         self.message(if cut { "Cut layers" } else { "Copied layers" }, cx);
-        if cut {
-            self.delete_selected(cx);
+        if cut && !captured_ids.is_empty() {
+            let command = pm_kernel::LayerCommand::DeleteAt {
+                layer_ids: captured_ids,
+                time: self.time,
+            };
+            self.commands("Cut", vec![command.into()], None, cx);
         }
     }
 
@@ -1490,7 +1551,8 @@ impl Editor {
         if self.busy || self.published.is_none() {
             return;
         }
-        match clipboard() {
+        let system = cx.read_from_clipboard();
+        match current_clipboard_payload(clipboard(), system.as_ref()) {
             LinuxClipboard::Keys(tracks) => {
                 if let Some(timeline) = self.timeline_surface.clone() {
                     let time = self.time;
@@ -1696,6 +1758,61 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn external_text_replaces_the_stored_layer_payload() {
+        let stored = LinuxClipboard::Layers {
+            document: 1,
+            layers: vec![pm_model::json::parse(r#"{"id":"L1","name":"Layer"}"#).unwrap()],
+        };
+        let own = gpui::ClipboardItem::new_string_with_metadata(
+            "Layer".into(),
+            LAYERS_CLIPBOARD_METADATA.into(),
+        );
+        assert!(matches!(
+            current_clipboard_payload(stored.clone(), Some(&own)),
+            LinuxClipboard::Layers { .. }
+        ));
+
+        let external = gpui::ClipboardItem::new_string("hello".into());
+        assert!(matches!(
+            current_clipboard_payload(stored, Some(&external)),
+            LinuxClipboard::Empty
+        ));
+    }
+
+    #[test]
+    fn group_selection_expands_to_nested_descendants() {
+        fn info(id: &str, group: Option<&str>) -> pm_kernel::model::LayerInfo {
+            pm_kernel::model::LayerInfo {
+                id: id.into(),
+                name: id.into(),
+                kind: if group.is_none() { "group" } else { "solid" }.into(),
+                parent: None,
+                group: group.map(str::to_owned),
+                in_time: 0.,
+                out_time: 1.,
+                locked: false,
+                effectively_locked: false,
+                visible: true,
+                solo: false,
+                shy: false,
+                index: 0,
+            }
+        }
+        let layers = vec![
+            info("group", None),
+            info("child", Some("group")),
+            info("inner", Some("child")),
+            info("grandchild", Some("inner")),
+            info("outside", None),
+        ];
+        let expanded = crate::layer_placement::expanded_layer_selection(&layers, ["group"]);
+        for id in ["group", "child", "inner", "grandchild"] {
+            assert!(expanded.contains(id), "missing {id}");
+        }
+        assert!(!expanded.contains("outside"));
     }
 
     #[test]

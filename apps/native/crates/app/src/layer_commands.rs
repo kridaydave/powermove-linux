@@ -1,6 +1,6 @@
 //! Menu commands over the selected layers: plain plans over a publication, so
 //! they run and test without a window. The kernel validates at execution.
-pub(crate) use crate::layer_placement::{comp_number, place_on_top, shows_tracks, text_layer_duration, transform_roots};
+pub(crate) use crate::layer_placement::{comp_number, expanded_layer_selection, place_on_top, shows_tracks, text_layer_duration, transform_roots};
 use crate::dialogs::PrecomposeDraft;
 use pm_kernel::commands::comps::PrecomposeMode;
 use pm_kernel::commands::content::ContentCommand;
@@ -681,22 +681,10 @@ impl Facts {
     }
     /// The selection with everything inside its groups (`PM.expandGroups`).
     fn expanded(&self) -> HashSet<&str> {
-        let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
-        for layer in &self.layers {
-            if let Some(group) = layer.group.as_deref() {
-                members.entry(group).or_default().push(&layer.id);
-            }
-        }
-        let mut pending: Vec<&str> = self.selected.iter().map(|l| l.id.as_str()).collect();
-        let mut ids = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if ids.insert(id)
-                && let Some(children) = members.get(id)
-            {
-                pending.extend(children);
-            }
-        }
-        ids
+        expanded_layer_selection(
+            &self.layers,
+            self.selected.iter().map(|layer| layer.id.as_str()),
+        )
     }
     /// Unlocked groups the selection could move into.
     fn groups(&self) -> Vec<&LayerInfo> {
