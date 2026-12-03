@@ -15,31 +15,74 @@ pub(super) struct KeyPrompt {
     accounts: Arc<Accounts>,
     field: Entity<Field>,
     error: Option<String>,
+    saving: bool,
+    window: AnyWindowHandle,
     tokens: pm_design::Tokens,
 }
 
 impl KeyPrompt {
     fn save(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit(window, cx);
+    }
+
+    fn cancel(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(window, cx);
+    }
+
+    fn wipe_field(&mut self, cx: &mut Context<Self>) {
+        self.field.update(cx, |field, _| field.wipe());
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wipe_field(cx);
+        window.remove_window();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let key = self.field.read(cx).text.trim().to_owned();
         match self.kind {
             Kind::OpenAi => {
                 // Codex saves the key in its own operating-system credential
                 // store on the account worker.
                 self.accounts.connect_openai_key(key);
+                self.wipe_field(cx);
                 window.remove_window();
             }
-            Kind::Anthropic => match self.accounts.set_anthropic_key(key) {
-                Ok(()) => window.remove_window(),
-                Err(error) => {
-                    self.error = Some(error);
-                    cx.notify();
-                }
-            },
+            Kind::Anthropic => {
+                self.saving = true;
+                self.error = None;
+                cx.notify();
+                let accounts = self.accounts.clone();
+                let write = cx
+                    .background_executor()
+                    .spawn(async move { accounts.set_anthropic_key(key) });
+                let handle = self.window;
+                cx.spawn(async move |this, cx| {
+                    let result = write.await;
+                    let close = this
+                        .update(cx, |prompt, cx| {
+                            prompt.saving = false;
+                            prompt.wipe_field(cx);
+                            match result {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    prompt.error = Some(error);
+                                    cx.notify();
+                                    false
+                                }
+                            }
+                        })
+                        .unwrap_or(false);
+                    if close {
+                        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+                    }
+                })
+                .detach();
+            }
         }
-    }
-
-    fn cancel(&mut self, _: &ClickEvent, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
     }
 }
 
@@ -139,7 +182,14 @@ impl Render for KeyPrompt {
                             .justify_end()
                             .gap(px(tokens.space.sm))
                             .child(button("cancel", "Cancel", true, tokens, cx, KeyPrompt::cancel))
-                            .child(button("save", "Save", true, tokens, cx, KeyPrompt::save)),
+                            .child(button(
+                                "save",
+                                if self.saving { "Saving…" } else { "Save" },
+                                !self.saving,
+                                tokens,
+                                cx,
+                                KeyPrompt::save,
+                            )),
                     ),
             )
     }
@@ -184,6 +234,8 @@ pub(super) fn open(
                     accounts,
                     field,
                     error: None,
+                    saving: false,
+                    window: window.window_handle(),
                     tokens,
                 }
             })
@@ -197,5 +249,104 @@ fn placeholder(kind: Kind) -> &'static str {
     match kind {
         Kind::OpenAi => "sk-…",
         Kind::Anthropic => "sk-ant-…",
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_agents::{edge::{MemorySecrets, Secrets}, launch::Environment};
+    use std::{cell::RefCell, rc::Rc};
+    use zeroize::Zeroizing;
+
+    fn accounts() -> (Arc<Accounts>, Arc<MemorySecrets>) {
+        let secrets = Arc::new(MemorySecrets::default());
+        let accounts = Accounts::new(
+            Environment {
+                secrets: Some(secrets.clone()),
+                ..Default::default()
+            },
+            Arc::new(|_| panic!("the key prompt test never opens a browser")),
+            Arc::new(|| {}),
+        );
+        (accounts, secrets)
+    }
+
+    fn open_prompt(
+        app: &mut TestAppContext,
+        kind: Kind,
+        accounts: Arc<Accounts>,
+    ) -> (WindowHandle<KeyPrompt>, Entity<Field>) {
+        let out = Rc::new(RefCell::new(None));
+        let install = out.clone();
+        let tokens = pm_shell::scale().clone();
+        let window = app.add_window(|window, cx| {
+            let field = cx.new(|cx| {
+                let mut field = Field::new(String::new(), tokens.clone(), cx);
+                field.secure = true;
+                field
+            });
+            *install.borrow_mut() = Some(field.clone());
+            KeyPrompt {
+                kind,
+                accounts,
+                field,
+                error: None,
+                saving: false,
+                window: window.window_handle(),
+                tokens,
+            }
+        });
+        (window, out.borrow_mut().take().unwrap())
+    }
+
+    fn put(field: &Entity<Field>, window: &WindowHandle<KeyPrompt>, app: &mut TestAppContext, key: &str) {
+        window
+            .update(app, |prompt, _, cx| {
+                assert!(prompt.field == *field);
+                prompt.field.update(cx, |field, _| {
+                    field.text = Zeroizing::new(key.to_owned());
+                });
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn cancel_wipes_the_key_buffer() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::Anthropic, accounts);
+        put(&field, &window, &mut app, "sk-ant-cancel-test");
+        window
+            .update(&mut app, |prompt, window, cx| prompt.dismiss(window, cx))
+            .unwrap();
+        assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_writes_off_the_ui_thread_and_wipes_the_key_buffer() {
+        let mut app = TestAppContext::single();
+        let (accounts, secrets) = accounts();
+        let environment = Environment {
+            secrets: Some(secrets.clone()),
+            ..Default::default()
+        };
+        let service = pm_agents::keys::anthropic_service(&environment);
+        let (window, field) = open_prompt(&mut app, Kind::Anthropic, accounts);
+        put(&field, &window, &mut app, "sk-ant-save-test");
+        window
+            .update(&mut app, |prompt, window, cx| {
+                prompt.submit(window, cx);
+                assert!(prompt.saving);
+                assert_eq!(prompt.field.read(cx).text.as_str(), "sk-ant-save-test");
+            })
+            .unwrap();
+        app.run_until_parked();
+        assert!(app.read(|cx| field.read(cx).text.is_empty()));
+        assert_eq!(
+            secrets.read(&service, "api-key").unwrap(),
+            Some(b"sk-ant-save-test".to_vec())
+        );
     }
 }

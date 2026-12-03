@@ -7112,6 +7112,7 @@ dependencies = [
  "tar",
  "tempfile",
  "url",
+ "zeroize",
 ]
 
 [[package]]

@@ -47,6 +47,7 @@ pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture", "headless-support"] }
 tempfile = "3"
+zeroize = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }

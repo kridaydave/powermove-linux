@@ -3,6 +3,7 @@ use crate::v4_compile::NumberFacts;
 use gpui::{prelude::*, *};
 use pm_surface::kit::NumericMotion;
 use std::{cell::RefCell, ops::Range, rc::Rc};
+use zeroize::{Zeroize, Zeroizing};
 
 pub(super) enum Edit {
     Input(String),
@@ -21,7 +22,7 @@ struct NumberDrag {
 
 pub(super) struct Field {
     pub focus: FocusHandle,
-    pub text: String,
+    pub text: Zeroizing<String>,
     pub placeholder: String,
     pub disabled: bool,
     /// Show a mask instead of the secret being edited.
@@ -29,7 +30,7 @@ pub(super) struct Field {
     pub number: Option<NumberFacts>,
     drag: Option<NumberDrag>,
     pub tokens: pm_design::Tokens,
-    saved: String,
+    saved: Zeroizing<String>,
     anchor: usize,
     cursor: usize,
     marked: Option<Range<usize>>,
@@ -43,8 +44,8 @@ impl Field {
         let len = text.len();
         Self {
             focus: cx.focus_handle().tab_stop(true),
-            saved: text.clone(),
-            text,
+            saved: Zeroizing::new(text.clone()),
+            text: Zeroizing::new(text),
             placeholder: String::new(),
             disabled: false,
             secure: false,
@@ -59,13 +60,17 @@ impl Field {
     }
 
     pub fn sync(&mut self, published: String, focused: bool) {
-        if self.saved != published && !focused && self.drag.is_none() {
+        if self.saved.as_str() != published.as_str() && !focused && self.drag.is_none() {
             self.set(published.clone());
         }
-        self.saved = published;
+        self.saved = Zeroizing::new(published);
     }
 
     fn set(&mut self, text: String) {
+        self.set_zeroizing(Zeroizing::new(text));
+    }
+
+    fn set_zeroizing(&mut self, text: Zeroizing<String>) {
         self.text = text;
         self.anchor = self.text.len();
         self.cursor = self.anchor;
@@ -96,12 +101,30 @@ impl Field {
     pub fn commit(&mut self, cx: &mut Context<Self>) {
         if self.text != self.saved && self.marked.is_none() {
             self.saved = self.text.clone();
-            cx.emit(Edit::Commit(self.text.clone()));
+            cx.emit(Edit::Commit(self.public_text()));
         }
     }
 
+    fn public_text(&self) -> String {
+        if self.secure {
+            "*".repeat(self.text.len())
+        } else {
+            self.text.as_str().to_owned()
+        }
+    }
+
+    pub fn wipe(&mut self) {
+        self.text.zeroize();
+        self.text.clear();
+        self.saved.zeroize();
+        self.saved.clear();
+        self.anchor = 0;
+        self.cursor = 0;
+        self.marked = None;
+    }
+
     fn edited(&self, cx: &mut Context<Self>) {
-        cx.emit(Edit::Input(self.text.clone()));
+        cx.emit(Edit::Input(self.public_text()));
         cx.notify();
     }
 
@@ -153,14 +176,16 @@ impl Field {
                     self.cursor = self.text.len();
                 }
                 "c" | "x" => {
-                    let selected = self.selection();
-                    if !selected.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.text[selected.clone()].to_owned(),
-                        ));
-                        if stroke.key == "x" {
-                            self.replace(selected, "");
-                            self.edited(cx);
+                    if !self.secure {
+                        let selected = self.selection();
+                        if !selected.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.text[selected.clone()].to_owned(),
+                            ));
+                            if stroke.key == "x" {
+                                self.replace(selected, "");
+                                self.edited(cx);
+                            }
                         }
                     }
                 }
@@ -218,7 +243,7 @@ impl Field {
                     cx.emit(Edit::Enter);
                 }
                 "escape" => {
-                    self.set(self.saved.clone());
+                    self.set_zeroizing(self.saved.clone());
                     cx.emit(Edit::Cancel);
                 }
                 _ => return,
@@ -241,6 +266,9 @@ impl EntityInputHandler for Field {
     ) -> Option<String> {
         let bytes = self.from_utf16(range);
         *adjusted = Some(self.to_utf16(bytes.clone()));
+        if self.secure {
+            return None;
+        }
         self.text.get(bytes).map(str::to_owned)
     }
 
@@ -403,7 +431,7 @@ impl Render for Field {
             .id("panel-field")
             .role(Role::TextInput)
             .track_focus(&self.focus)
-            .aria_value(if self.secure { "*".repeat(self.text.len()) } else { self.text.clone() })
+            .aria_value(self.public_text())
             .aria_disabled(self.disabled)
             .w_full()
             .h(px(tokens.metrics.field))
@@ -538,15 +566,115 @@ mod tests {
                 field.replace_and_mark_text_in_range(Some(1..3), "k", Some(1..1), window, cx);
                 field.replace_and_mark_text_in_range(None, "かな", Some(2..2), window, cx);
                 assert_eq!(field.marked_text_range(window, cx), Some(1..3));
-                assert_eq!(field.text, "AかなZ");
+                assert_eq!(field.text.as_str(), "AかなZ");
                 field.replace_text_in_range(None, "仮名", window, cx);
                 assert_eq!(field.marked_text_range(window, cx), None);
-                assert_eq!(field.text, "A仮名Z");
+                assert_eq!(field.text.as_str(), "A仮名Z");
                 for character in ["r", "a", "p", "i", "d"] {
                     field.replace_text_in_range(None, character, window, cx);
                 }
-                assert_eq!(field.text, "A仮名rapidZ");
+                assert_eq!(field.text.as_str(), "A仮名rapidZ");
             })
             .unwrap();
     }
+
+    fn ctrl(key: &str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn secure_copy_and_cut_are_refused_but_paste_is_accepted() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field = Field::new("sk-test-secret".to_owned(), pm_shell::scale().clone(), cx);
+            field.secure = true;
+            field
+        });
+        app.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+        field
+            .update(&mut app, |field, window, cx| {
+                field.key(&ctrl("a"), window, cx);
+                field.key(&ctrl("c"), window, cx);
+                assert_eq!(field.text.as_str(), "sk-test-secret");
+                field.key(&ctrl("x"), window, cx);
+                assert_eq!(field.text.as_str(), "sk-test-secret");
+            })
+            .unwrap();
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some("sentinel".into())
+        );
+        app.write_to_clipboard(ClipboardItem::new_string("pasted-key".into()));
+        field
+            .update(&mut app, |field, window, cx| {
+                field.key(&ctrl("v"), window, cx);
+                assert_eq!(field.text.as_str(), "pasted-key");
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn secure_text_queries_do_not_reveal_the_secret() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field = Field::new("sk-test-secret".to_owned(), pm_shell::scale().clone(), cx);
+            field.secure = true;
+            field
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                let mut adjusted = None;
+                assert_eq!(field.text_for_range(0..14, &mut adjusted, window, cx), None);
+                assert_eq!(adjusted, Some(0..14));
+                field.secure = false;
+                assert_eq!(
+                    field.text_for_range(0..14, &mut adjusted, window, cx),
+                    Some("sk-test-secret".into())
+                );
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn wipe_clears_the_committed_copy_as_well_as_the_edit() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field = Field::new("sk-test-secret".to_owned(), pm_shell::scale().clone(), cx);
+            field.secure = true;
+            field
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.commit(cx);
+                field.wipe();
+                assert_eq!(field.text.as_str(), "");
+                field.key(
+                    &KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: "escape".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(field.text.as_str(), "");
+            })
+            .unwrap();
+    }
+
 }
