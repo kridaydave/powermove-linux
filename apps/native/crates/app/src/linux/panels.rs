@@ -207,7 +207,7 @@ fn poster_workers(events: async_channel::Sender<PanelEvent>) -> async_channel::S
                 while let Ok(job) = pending.recv_blocking() {
                     let made = crate::media_thumbs::make(&job.dir, &job.item, job.ffmpeg.as_deref());
                     if events
-                        .send_blocking(PanelEvent::Poster(PosterDone {
+                        .force_send(PanelEvent::Poster(PosterDone {
                             generation: job.generation,
                             asset: job.item.asset,
                             made,
