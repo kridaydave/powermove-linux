@@ -422,17 +422,18 @@ fn source_sha256(source: &MediaSource) -> Option<String> {
 }
 
 /// Copy one asset into the pin directory. An image sequence manifest is
-/// small, but its frames are the media: copy them beside it and rewrite the
-/// pinned manifest so rendering never returns to the source folder.
+/// small, but its frames are the media: copy them beside it and rewrite a
+/// rendering manifest so rendering never returns to the source folder. The
+/// unmodified copy stays beside it: a portable project export embeds that
+/// manifest, never the pin folder's temporary layout.
 fn pin_media_entry(
     entry: &MediaEntry,
     directory: &Path,
     index: usize,
 ) -> Result<MediaSource, String> {
     let copy = directory.join(index.to_string());
-    if let MediaSource::File { path, .. } = &entry.source
-        && let Ok(Some(sequence)) = pm_media::image::sequence::Manifest::read(path)
-    {
+    entry.copy_to(&copy).map_err(|error| error.to_string())?;
+    if let Ok(Some(sequence)) = pm_media::image::sequence::Manifest::read(&copy) {
         let frames = directory.join(format!("{index}-frames"));
         std::fs::create_dir_all(&frames).map_err(|error| error.to_string())?;
         let never = AtomicBool::new(false);
@@ -453,23 +454,49 @@ fn pin_media_entry(
         }
         let mut pinned_sequence = sequence;
         pinned_sequence.dir = frames;
-        std::fs::write(&copy, pinned_sequence.to_bytes()).map_err(|error| error.to_string())?;
+        let pinned = directory.join(format!("{index}-pinned"));
+        std::fs::write(&pinned, pinned_sequence.to_bytes()).map_err(|error| error.to_string())?;
         return Ok(MediaSource::File {
-            length: std::fs::metadata(&copy)
+            length: std::fs::metadata(&pinned)
                 .map_err(|error| error.to_string())?
                 .len(),
             sha256: Some(
-                pm_kernel::project_io::hash_file(&copy).map_err(|error| error.to_string())?,
+                pm_kernel::project_io::hash_file(&pinned).map_err(|error| error.to_string())?,
             ),
-            path: copy,
+            path: pinned,
         });
     }
-    entry.copy_to(&copy).map_err(|error| error.to_string())?;
     Ok(MediaSource::File {
         path: copy,
         length: entry.length(),
         sha256: source_sha256(&entry.source),
     })
+}
+
+/// The immutable sequence manifest a portable export embeds when `path` is
+/// the rendering manifest written by [`pin_media_entry`].
+fn portable_sequence_manifest(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let index = name.strip_suffix("-pinned")?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let original = path.with_file_name(index);
+    original.is_file().then_some(original)
+}
+
+fn portable_originals(
+    originals: &std::collections::BTreeMap<String, PathBuf>,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    originals
+        .iter()
+        .map(|(id, path)| {
+            (
+                id.clone(),
+                portable_sequence_manifest(path).unwrap_or_else(|| path.clone()),
+            )
+        })
+        .collect()
 }
 
 /// Copy every asset the frozen document references into the queue's frozen
@@ -734,7 +761,7 @@ fn run_frozen_export(
     if frozen.options.format == Format::Json {
         return portable_staged(
             &frozen.publication.snapshot,
-            &media.paths.paths,
+            &portable_originals(&media.paths.paths),
             &frozen.destination,
             frozen.replace,
             cancel,
@@ -1629,8 +1656,8 @@ mod tests {
             media_type: "video/mp4".into(),
             revision: "revision".into(),
             source: MediaSource::File {
+                length: std::fs::metadata(&original_manifest).unwrap().len(),
                 path: original_manifest,
-                length: 0,
                 sha256: None,
             },
         });
@@ -1663,6 +1690,67 @@ mod tests {
             std::fs::read(pinned_sequence.file(2)).unwrap(),
             b"second original"
         );
+    }
+
+    #[test]
+    fn queued_memory_image_sequence_pins_frames_and_keeps_the_original_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let frames = dir.path().join("frames");
+        std::fs::create_dir(&frames).unwrap();
+        std::fs::write(frames.join("frame_0001.png"), b"first original").unwrap();
+        std::fs::write(frames.join("frame_0002.png"), b"second original").unwrap();
+        let sequence = pm_media::image::sequence::Manifest {
+            powermove_image_sequence: 1,
+            dir: frames.clone(),
+            prefix: "frame_".into(),
+            suffix: ".png".into(),
+            padding: 4,
+            first: 1,
+            last: 2,
+            rate: [24, 1],
+        };
+        let mut table = MediaTable::default();
+        table.insert(MediaEntry {
+            id: "sequence".into(),
+            media_type: "video/mp4".into(),
+            revision: "revision".into(),
+            source: MediaSource::Memory(Arc::from(sequence.to_bytes().into_boxed_slice())),
+        });
+        let document = pm_model::Document::new(
+            Some(
+                pm_model::json::parse(
+                    r#"{"assets":{"sequence":{}},"layers":[],"w":1,"h":1}"#,
+                )
+                .unwrap(),
+            ),
+            0,
+        );
+        let (pinned, pin_directory) = pin_media_entries(&table, &document, profile.path()).unwrap();
+        std::fs::remove_dir_all(&frames).unwrap();
+
+        let pin_directory = pin_directory.expect("sequence pin directory");
+        let MediaSource::File { path, .. } = &pinned.get("sequence").unwrap().source else {
+            panic!("sequence manifest was not pinned as a file");
+        };
+        let pinned_sequence = pm_media::image::sequence::Manifest::read(path)
+            .unwrap()
+            .expect("pinned sequence manifest");
+        assert!(pinned_sequence.dir.starts_with(&pin_directory));
+        assert_eq!(
+            std::fs::read(pinned_sequence.file(1)).unwrap(),
+            b"first original"
+        );
+
+        let portable = portable_originals(&std::collections::BTreeMap::from([(
+            "sequence".to_owned(),
+            path.clone(),
+        )]));
+        let packaged = pm_media::image::sequence::Manifest::read(&portable["sequence"])
+            .unwrap()
+            .expect("portable sequence manifest");
+        assert_eq!(packaged.dir, frames);
+        assert!(!packaged.dir.starts_with(&pin_directory));
     }
 
     #[test]
