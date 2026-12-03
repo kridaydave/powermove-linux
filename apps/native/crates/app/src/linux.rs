@@ -551,8 +551,8 @@ impl Editor {
     fn open_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if cx.try_global::<routing::Router>().is_some() {
             cx.defer(move |cx| {
-            let _ = routing::open_external(path, None, cx);
-        });
+                let _ = routing::open_external(path, None, cx);
+            });
         } else {
             self.open(SessionSource::File(project::absolute_file_path(&path)), cx);
         }

@@ -59,7 +59,7 @@ struct CoveredDecision {
     revision: CoveredRevision,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct QuitDecisionTracker {
     pending: VecDeque<u64>,
     decisions: HashMap<u64, CoveredDecision>,
@@ -438,7 +438,9 @@ pub fn install_close_interceptor(window: &mut Window, editor: WeakEntity<Editor>
     window.on_window_should_close(cx, move |window, cx| {
         editor
             .update(cx, |editor, cx| {
-                if editor.session.is_none() {
+                if refuse_individual_close(cx) {
+                    false
+                } else if editor.session.is_none() {
                     true
                 } else {
                     editor.request_close(super::CloseIntent::Window, window, cx);
@@ -684,31 +686,20 @@ fn current_revision(editor: &Editor) -> Option<CoveredRevision> {
 }
 
 fn quit_decisions_hold(cx: &App) -> bool {
-    let Some((entries, decisions)) = cx.try_global::<Router>().map(|router| {
-        (
-            router.windows.clone(),
-            router
-                .quit
-                .as_ref()
-                .map(|quit| {
-                    quit.tracker
-                        .decisions
-                        .iter()
-                        .map(|(key, decision)| (*key, *decision))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        )
+    let Some((entries, tracker)) = cx.try_global::<Router>().and_then(|router| {
+        router
+            .quit
+            .as_ref()
+            .map(|quit| (router.windows.clone(), quit.tracker.clone()))
     }) else {
         return false;
     };
-    decisions.iter().all(|(key, decision)| {
+    tracker.revisions_hold(|key| {
         entries
             .iter()
-            .find(|entry| entry.key == *key)
+            .find(|entry| entry.key == key)
             .and_then(|entry| entry.editor.upgrade())
             .and_then(|editor| current_revision(editor.read(cx)))
-            == Some(decision.revision)
     })
 }
 
