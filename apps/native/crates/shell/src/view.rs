@@ -1508,6 +1508,10 @@ impl Editor {
             self.command(Command { token: None, name: name.into(), args: vec![] }, window, cx);
             return true;
         }
+        if let Some(item) = host.borrow().window_menu_shortcut(event, cx) {
+            self.command(Command { token: None, name: item.command, args: item.args }, window, cx);
+            return true;
+        }
         let Some(key) = host.borrow_mut().submit_key(event, window.has_focused_text_input()) else {
             return false;
         };

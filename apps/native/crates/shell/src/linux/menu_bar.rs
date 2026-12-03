@@ -6,12 +6,14 @@ use std::rc::Rc;
 
 type Available = dyn Fn(&menu::Item, &App) -> bool;
 type Dispatch = dyn Fn(&menu::Item, &mut Window, &mut App);
+type Recent = dyn Fn(&App) -> Vec<(String, String)>;
 
 pub struct MenuBar {
     menus: Vec<(&'static str, Vec<menu::Item>)>,
     open: Option<usize>,
     available: Rc<Available>,
     dispatch: Rc<Dispatch>,
+    recent: Rc<Recent>,
 }
 
 impl MenuBar {
@@ -19,11 +21,20 @@ impl MenuBar {
         available: impl Fn(&menu::Item, &App) -> bool + 'static,
         dispatch: impl Fn(&menu::Item, &mut Window, &mut App) + 'static,
     ) -> Self {
+        Self::with_recent(available, dispatch, |_| Vec::new())
+    }
+
+    pub fn with_recent(
+        available: impl Fn(&menu::Item, &App) -> bool + 'static,
+        dispatch: impl Fn(&menu::Item, &mut Window, &mut App) + 'static,
+        recent: impl Fn(&App) -> Vec<(String, String)> + 'static,
+    ) -> Self {
         Self {
             menus: menu::menus(),
             open: None,
             available: Rc::new(available),
             dispatch: Rc::new(dispatch),
+            recent: Rc::new(recent),
         }
     }
 
@@ -77,6 +88,19 @@ impl MenuBar {
         let inset = t.space.xs;
         let radius = t.radius.lg;
         let dispatch = &self.dispatch;
+        let mut rows = Vec::new();
+        for item in items {
+            rows.push(item.clone());
+            if item.command == "openRecent" {
+                rows.extend((self.recent)(cx).into_iter().map(|(id, name)| menu::Item {
+                    label: format!("  {name}"),
+                    command: format!("openRecentProject:{id}"),
+                    chord: String::new(),
+                    role: None,
+                    args: Vec::new(),
+                }));
+            }
+        }
         div()
             .id("desktop-menu")
             .role(Role::Menu)
@@ -91,7 +115,7 @@ impl MenuBar {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.dismiss(cx);
             }))
-            .children(items.iter().enumerate().map(|(index, item)| {
+            .children(rows.iter().enumerate().map(|(index, item)| {
                 if item.label.is_empty() {
                     return div()
                         .h(px(1.))

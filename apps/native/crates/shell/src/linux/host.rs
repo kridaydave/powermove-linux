@@ -51,10 +51,13 @@ impl Host {
             let state = menu_state.clone();
             let sender = commands.clone();
             move |_| {
-                crate::linux::MenuBar::new(
-                    move |item, _| {
-                        !state.borrow().disabled.contains(&item.command)
-                            && item.command != "checkForUpdates"
+                crate::linux::MenuBar::with_recent(
+                    {
+                        let state = state.clone();
+                        move |item, _| {
+                            !state.borrow().disabled.contains(&item.command)
+                                && item.command != "checkForUpdates"
+                        }
                     },
                     move |item, _, _| {
                         let _ = sender.try_send(Command {
@@ -62,6 +65,10 @@ impl Host {
                             args: item.args.clone(),
                             token: None,
                         });
+                    },
+                    {
+                        let state = state.clone();
+                        move |_| state.borrow().recent.clone()
                     },
                 )
             }
@@ -224,6 +231,19 @@ impl Host {
         self.menu.update(cx, |menu, cx| menu.dismiss(cx)) || open
     }
 
+    pub(crate) fn window_menu_shortcut(
+        &self,
+        event: &KeyDownEvent,
+        cx: &App,
+    ) -> Option<crate::menu::Item> {
+        self.menu.read(cx).shortcut(event, |item| {
+            matches!(
+                item.command.as_str(),
+                "quit" | crate::menu::QUIT_ACTION | "newWindow" | "closeWindow" | "closeTab"
+            ) && !self.menu_state.borrow().disabled.contains(&item.command)
+        })
+    }
+
     pub(crate) fn submit_key(
         &mut self,
         event: &KeyDownEvent,
@@ -318,7 +338,16 @@ impl Host {
                             control(t, name, glyph).on_click(move |_, window, _| action(window))
                         }),
                     )
-                    .child(control(t, "Close", "×").on_click(|_, window, _| window.remove_window()))
+                    .child(control(t, "Close", "×").on_click({
+                        let commands = self.commands.clone();
+                        move |_, _, _| {
+                            let _ = commands.try_send(Command {
+                                name: "closeWindow".into(),
+                                args: Vec::new(),
+                                token: None,
+                            });
+                        }
+                    }))
                 });
         let overlay = self.popup.borrow();
         let Some(popup) = overlay.as_ref() else {
