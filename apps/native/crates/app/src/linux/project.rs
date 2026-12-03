@@ -25,7 +25,7 @@ pub fn resolve(override_profile: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+mod resolve_tests {
     #[test]
     fn an_explicit_profile_override_wins_without_reading_xdg() {
         let profile = std::path::PathBuf::from("/throwaway/powermove-profile");
