@@ -40,13 +40,7 @@ fn level(i: usize) -> f64 {
 }
 
 fn ffmpeg() -> std::path::PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
+    pm_paths::ffmpeg_binary()
 }
 
 /// A 20-frame 64 × 64 clip, frame `i` at [`level`], muxed as `path`'s

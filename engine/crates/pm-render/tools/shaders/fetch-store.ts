@@ -8,20 +8,20 @@
  * their registrations statically).
  *
  * Usage: bun engine/crates/pm-render/tools/shaders/fetch-store.ts [--origin https://cloud.trypowermove.com] [--out <dir>]
- * Default output: ~/Library/Application Support/Powermove Engine Corpus/store-<UTC stamp>/
+ * Default output: the platform engine-corpus directory/store-<UTC stamp>/
  */
 import { mkdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
 import { REPO } from '../effects/preambles';
+import { engineCorpus } from '../../../pm-paths/xdg';
 
 const args = process.argv.slice(2);
 const origin = args.includes('--origin') ? args[args.indexOf('--origin') + 1]! : 'https://cloud.trypowermove.com';
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
 const root = args.includes('--out')
   ? resolve(args[args.indexOf('--out') + 1]!)
-  : join(homedir(), 'Library', 'Application Support', 'Powermove Engine Corpus', `store-${stamp}`);
+  : engineCorpus(`store-${stamp}`);
 if (root.startsWith(resolve(REPO) + sep)) throw new Error('Store sources are never written inside the repository');
 
 async function json<T>(path: string): Promise<T> {

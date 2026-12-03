@@ -378,10 +378,9 @@ fn probe(path: &Path) -> (u32, u32, f64) {
 /// The corpus's generated H.264 sources (`motion-*` captures), which the
 /// Chromium comparison of `retime/speed` and `space25d/precomps` decodes.
 fn corpus_sources() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(base) = pm_paths::engine_corpus_dir() else {
         return vec![];
     };
-    let base = PathBuf::from(home).join("Library/Application Support/Powermove Engine Corpus");
     let mut captures: Vec<PathBuf> = std::fs::read_dir(&base)
         .into_iter()
         .flatten()

@@ -12,15 +12,15 @@
  *   <out>/<case>/<k>.json           program sources and every draw's uniforms
  *
  * Starts Chromium: run under the machine-wide lock.
- *   ~/Library/Caches/powermove-engine/bin/pm-electron-lock bun engine/crates/pm-render/tools/three-ref/run-scenes.ts [--out <dir>] [--only <prefix>]
+ *   <platform engine cache>/bin/pm-electron-lock bun engine/crates/pm-render/tools/three-ref/run-scenes.ts [--out <dir>] [--only <prefix>]
  */
 import { execSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { registerV1Resolve, v1Resolve } from './v1-resolve';
 import { readFileSync } from 'node:fs';
+import { engineCorpus } from '../../../pm-paths/xdg';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const crate = path.join(here, '../..');
@@ -31,7 +31,7 @@ const args = process.argv.slice(2);
 const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
 const commit = execSync('git rev-parse --short=8 HEAD', { cwd: repo }).toString().trim();
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-const out = path.resolve(flag('--out') || path.join(homedir(), 'Library/Application Support/Powermove Engine Corpus', `scene3d-${stamp}-${commit}`));
+const out = path.resolve(flag('--out') || engineCorpus(`scene3d-${stamp}-${commit}`));
 if (out.startsWith(path.resolve(repo) + path.sep)) throw new Error('references never go inside the repository');
 const all = cases();
 const meshes = meshCases();

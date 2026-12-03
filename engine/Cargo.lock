@@ -2016,6 +2016,7 @@ dependencies = [
  "pm-eval",
  "pm-media",
  "pm-model",
+ "pm-paths",
  "pm-protocol",
  "pm-stretch",
  "pm-time",
@@ -2050,6 +2051,7 @@ dependencies = [
  "pm-export",
  "pm-media",
  "pm-model",
+ "pm-paths",
  "pm-protocol",
  "pm-render",
  "pm-text",
@@ -2093,6 +2095,7 @@ dependencies = [
  "pm-expr",
  "pm-geom3d",
  "pm-model",
+ "pm-paths",
  "pm-text",
  "pm-time",
  "pm-vector",
@@ -2126,6 +2129,7 @@ dependencies = [
  "pm-gpu",
  "pm-media",
  "pm-model",
+ "pm-paths",
  "pm-perf",
  "pm-protocol",
  "pm-reference",
@@ -2163,6 +2167,7 @@ dependencies = [
  "image",
  "libm",
  "pm-model",
+ "pm-paths",
  "serde_json",
  "sha2",
 ]
@@ -2202,6 +2207,7 @@ dependencies = [
  "objc2-quartz-core",
  "pm-color",
  "pm-media",
+ "pm-paths",
  "pm-perf",
  "pm-protocol",
  "pollster",
@@ -2233,6 +2239,7 @@ dependencies = [
  "md-5",
  "moxcms",
  "pm-color",
+ "pm-paths",
  "pm-perf",
  "pm-protocol",
  "pm-time",
@@ -2262,6 +2269,10 @@ dependencies = [
  "ryu-js",
  "sha2",
 ]
+
+[[package]]
+name = "pm-paths"
+version = "0.1.0"
 
 [[package]]
 name = "pm-perf"
@@ -2325,6 +2336,7 @@ dependencies = [
  "pm-gpu",
  "pm-media",
  "pm-model",
+ "pm-paths",
  "pm-perf",
  "pm-protocol",
  "pm-proxy",

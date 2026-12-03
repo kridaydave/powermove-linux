@@ -17,17 +17,18 @@
  *   <out>/<case>/picks.json         three.js raycasts on a ray grid
  *
  * Starts Chromium: run under the machine-wide lock.
- *   FFMPEG=<ffmpeg> ~/Library/Caches/powermove-engine/bin/pm-electron-lock bun engine/crates/pm-render/tools/three-ref/run-gltf.ts [--out <dir>] [--only <prefix>]
+ *   FFMPEG=<ffmpeg> <platform engine cache>/bin/pm-electron-lock bun engine/crates/pm-render/tools/three-ref/run-gltf.ts [--out <dir>] [--only <prefix>]
  */
 import { execFileSync, execSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { registerV1Resolve } from './v1-resolve';
 import { deflateSync } from 'node:zlib';
 import * as models from './gltf/models';
 import { encodePng } from './gltf/png';
 import * as tex from './gltf/textures';
+import { engineCorpus } from '../../../pm-paths/xdg';
 registerV1Resolve();
 const { cases } = await import('./gltf-cases');
 
@@ -40,7 +41,7 @@ const args = process.argv.slice(2);
 const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
 const commit = execSync('git rev-parse --short=8 HEAD', { cwd: repo }).toString().trim();
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-const corpus = path.join(homedir(), 'Library/Application Support/Powermove Engine Corpus');
+const corpus = engineCorpus();
 const out = path.resolve(flag('--out') || path.join(corpus, `gltf-scene3d-${stamp}-${commit}`));
 if (out.startsWith(path.resolve(repo) + path.sep)) throw new Error('references never go inside the repository');
 const dir = path.join(out, 'models');

@@ -1767,11 +1767,7 @@ mod tests {
         let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
             .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
             .unwrap_or_else(|| {
-                #[cfg(target_os = "macos")]
-                return PathBuf::from(std::env::var_os("HOME").unwrap())
-                    .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
-                #[cfg(not(target_os = "macos"))]
-                PathBuf::from("ffmpeg")
+                pm_paths::ffmpeg_binary()
             });
         let source = format!(
             "aevalsrc=exprs='0.3*sin(2*PI*440*t)+0.2*sin(2*PI*3001*t)':s=48000:d={seconds}"

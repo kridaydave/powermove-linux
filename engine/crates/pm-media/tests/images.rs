@@ -826,11 +826,10 @@ fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
 /// reading's light).
 #[test]
 fn avif_nclx_pq_and_hlg_read_as_hdr() {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(root) = pm_paths::media_corpus_dir() else {
         return;
     };
-    let source = PathBuf::from(home)
-        .join("Library/Caches/powermove-engine/media-corpus/formats/image/avif-10bit.avif");
+    let source = root.join("formats/image/avif-10bit.avif");
     let Ok(bytes) = std::fs::read(&source) else {
         eprintln!("avif-10bit.avif missing: run the format corpus (skipped)");
         return;

@@ -5,8 +5,9 @@
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import { engineCorpus } from '../../../pm-paths/xdg';
 const REPO = process.env['PM_SHADER_GATE_REPO'] ?? resolve(import.meta.dirname, '../../../../..');
 // The self-rebuilt tool sits inside the Electron app's tree so its external
 // apps/desktop imports resolve; that app ships from main. Point PM_V1_REF at a
@@ -28,7 +29,7 @@ if (process.versions.bun) {
 
 const args = process.argv.slice(2);
 const flag = (key: string) => args.includes(key) ? args[args.indexOf(key) + 1] : undefined;
-const root = resolve(flag('--root') ?? join(homedir(), 'Library/Application Support/Powermove Engine Corpus/user-setups'));
+const root = resolve(flag('--root') ?? engineCorpus('user-setups'));
 const out = resolve(flag('--out') ?? join(root, 'shader-loader.json'));
 if (out.startsWith(resolve(REPO) + sep)) throw new Error('private loader capture must stay outside the repository');
 const captures: any[] = [];

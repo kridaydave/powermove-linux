@@ -1,3 +1,4 @@
+import { engineCorpus } from '../../../pm-paths/xdg';
 /*
  * WebGL2 references for the shader parity corpus (`collect.ts`), from spike
  * S3's runner: every case replayed in headless Chromium (Playwright) exactly
@@ -6,7 +7,7 @@
  * the recorded uniform calls and texture units), read back as RGBA16F.
  *
  * Usage (under the machine-wide Electron lock):
- *   ~/Library/Caches/powermove-engine/bin/pm-electron-lock \
+ *   <platform engine cache>/bin/pm-electron-lock \
  *     bun engine/crates/pm-render/tools/effects/webgl.ts [--corpus <dir>] [--angle metal|swiftshader] [--filter <s>] [--perturb [k]] [--perturb-input] [--perturb-geometry] [--perturb-storage]
  * Default corpus: the newest glsl-* capture in the engine corpus folder.
  * Output: <corpus>/webgl-<angle>[-perturbed<k>]/<case>/<variant>.f16 and status.json
@@ -34,7 +35,6 @@
  * The browser is headless; nothing is shown on screen.
  */
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { REPO } from './preambles';
@@ -50,7 +50,7 @@ const perturbK = perturbArg !== undefined && /^-?\d+(\.\d+)?$/.test(perturbArg) 
 const perturbInput = args.includes('--perturb-input');
 const perturbGeometry = args.includes('--perturb-geometry');
 const perturbStorage = args.includes('--perturb-storage');
-const ROOT = join(homedir(), 'Library', 'Application Support', 'Powermove Engine Corpus');
+const ROOT = engineCorpus();
 const corpusDir = args.includes('--corpus')
   ? resolve(args[args.indexOf('--corpus') + 1]!)
   : join(ROOT, (await readdir(ROOT)).filter((d) => d.startsWith('glsl-')).sort().at(-1) ?? 'missing');

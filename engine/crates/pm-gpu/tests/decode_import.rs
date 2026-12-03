@@ -162,11 +162,8 @@ fn fixtures() -> PathBuf {
 
 fn corpus() -> PathBuf {
     let d = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"));
     assert!(
         d.is_dir(),
         "run engine/crates/pm-media/tests/corpus/gen.sh first"
@@ -270,11 +267,7 @@ fn planar_rgb_dpx() {
     let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
         .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
         .unwrap_or_else(|| {
-            #[cfg(target_os = "macos")]
-            return PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
-            #[cfg(not(target_os = "macos"))]
-            PathBuf::from("ffmpeg")
+            pm_paths::ffmpeg_binary()
         });
     let ok = std::process::Command::new(ffmpeg)
         .args([

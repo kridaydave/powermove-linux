@@ -29,12 +29,12 @@
  * (`../effects/collect.ts`) and are not repeated here.
  *
  * Usage: bun engine/crates/pm-render/tools/shaders/collect.ts [--store <dir>] [--no-store] [--local <path>]... [--out <dir>]
- * Default output: ~/Library/Application Support/Powermove Engine Corpus/shaders-<UTC stamp>/
+ * Default output: the platform engine-corpus directory/shaders-<UTC stamp>/
  */
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { engineCache, engineCorpus } from '../../../pm-paths/xdg';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import vm from 'node:vm';
 
@@ -47,7 +47,7 @@ import { BUILTIN_LAYERS, SHADER_HEADER, SHADER_PRESETS, SHADER_TEMPLATE, extensi
 const v1Root = process.env.PM_V1_REF ?? '/tmp/pm-ref-v1.2.0';
 const APP = join(v1Root, 'apps', 'desktop');
 const RENDERER = join(APP, 'src', 'renderer', 'src');
-const CORPUS_ROOT = join(homedir(), 'Library', 'Application Support', 'Powermove Engine Corpus');
+const CORPUS_ROOT = engineCorpus();
 const args = process.argv.slice(2);
 const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
@@ -509,7 +509,7 @@ if (!existsSync(userRoot) && !flag('--user-loader')) {
   notes.push('SKIP user-setups: private corpus directory is absent');
 } else {
   if (!flag('--user-loader')) {
-    const child = Bun.spawn([join(homedir(), 'Library/Caches/powermove-engine/bin/pm-electron-lock'), process.execPath, join(import.meta.dir, 'user-setups.ts'), '--out', userLoader], { stdout: 'inherit', stderr: 'inherit' });
+    const child = Bun.spawn([engineCache('bin/pm-electron-lock'), process.execPath, join(import.meta.dir, 'user-setups.ts'), '--out', userLoader], { stdout: 'inherit', stderr: 'inherit' });
     if (await child.exited !== 0) throw new Error('real user-setup loader capture failed');
   }
   const loader = JSON.parse(await readFile(userLoader, 'utf8'));

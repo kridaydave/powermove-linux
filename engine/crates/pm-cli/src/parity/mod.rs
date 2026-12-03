@@ -178,7 +178,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
     let capture = match &opts.capture {
         Some(c) => c.clone(),
         None => corpus::default_capture().ok_or(
-            "no parity corpus capture found under ~/Library/Application Support/Powermove Engine Corpus; pass --corpus",
+            "no parity corpus capture found in the platform engine-corpus directory; pass --corpus",
         )?,
     };
     if !capture.join("projects").is_dir() {

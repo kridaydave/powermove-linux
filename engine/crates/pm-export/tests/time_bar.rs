@@ -50,13 +50,12 @@ const RATES: &[(u32, u32)] = &[
     (240000, 1001),
 ];
 
-fn ffmpeg_dir() -> PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
+fn ffmpeg() -> PathBuf {
+    pm_paths::ffmpeg_binary()
+}
+
+fn ffprobe() -> PathBuf {
+    pm_paths::ffprobe_binary()
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -152,8 +151,7 @@ fn export_window(dir: &Path, num: u32, den: u32, first: u64, count: u64) -> (Vec
     )
     .unwrap_or_else(|e| panic!("{num}/{den} at {first}: {e}"));
     assert_eq!(delivered.report.frames, count, "{num}/{den} at {first}");
-    let bin = ffmpeg_dir().join("bin");
-    let raw = Command::new(bin.join("ffmpeg"))
+    let raw = Command::new(ffmpeg())
         .args(["-v", "error", "-i"])
         .arg(&delivered.path)
         .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
@@ -186,7 +184,7 @@ fn export_window(dir: &Path, num: u32, den: u32, first: u64, count: u64) -> (Vec
             })
         })
         .collect();
-    let probe = Command::new(bin.join("ffprobe"))
+    let probe = Command::new(ffprobe())
         .args([
             "-v",
             "error",

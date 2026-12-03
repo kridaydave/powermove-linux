@@ -3,7 +3,7 @@
 //!
 //! The corpus lives outside the repository. The test reads the capture named
 //! by `PM_ENGINE_CORPUS` (a capture directory), or the newest `v0-*` capture
-//! under `~/Library/Application Support/Powermove Engine Corpus/`. Missing
+//! under the platform engine-corpus directory. Missing
 //! captures fail explicitly instead of reporting unavailable proof as success.
 //! `PM_CORPUS_ONLY=<prefix>` limits it to projects whose `<group>/<name>` starts with the prefix; `PM_CORPUS_VERBOSE=1`
 //! prints every mismatch; `PM_CORPUS_FRESH_FONT_CACHE=1` measures text as a
@@ -42,8 +42,7 @@ fn corpus_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("PM_ENGINE_CORPUS") {
         return Some(PathBuf::from(dir));
     }
-    let home = std::env::var("HOME").ok()?;
-    let root = Path::new(&home).join("Library/Application Support/Powermove Engine Corpus");
+    let root = pm_paths::engine_corpus_dir()?;
     let mut captures: Vec<PathBuf> = std::fs::read_dir(&root)
         .ok()?
         .filter_map(|e| e.ok())

@@ -124,7 +124,7 @@ pub fn gate_captures(gate: &str, captures: Vec<PathBuf>) -> Option<Vec<PathBuf>>
 pub fn corpus_root() -> Option<PathBuf> {
     std::env::var_os("PM_ENGINE_CORPUS_ROOT")
         .map(PathBuf::from)
-        .or_else(|| Some(dirs_home()?.join("Library/Application Support/Powermove Engine Corpus")))
+        .or_else(pm_paths::engine_corpus_dir)
         .filter(|p| p.is_dir())
 }
 

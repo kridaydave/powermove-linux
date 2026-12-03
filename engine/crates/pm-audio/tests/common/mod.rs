@@ -44,11 +44,7 @@ pub fn ffmpeg() -> PathBuf {
     if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR") {
         return PathBuf::from(dir).join("bin/ffmpeg");
     }
-    #[cfg(target_os = "macos")]
-    return PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
-    #[cfg(not(target_os = "macos"))]
-    PathBuf::from("ffmpeg")
+    pm_paths::ffmpeg_binary()
 }
 
 /// Encodes a `lavfi` source (`aevalsrc=…`) into `path` with `args`, unless

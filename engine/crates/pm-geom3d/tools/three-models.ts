@@ -15,7 +15,7 @@
  * tests/fixtures/three-obj.json (outputs as SHA-256 of the Float32 buffers).
  *
  * `--corpus` writes the model corpus into DIR (default
- * ~/Library/Caches/powermove-engine/model-corpus, outside the repository):
+ * the platform model-corpus cache, outside the repository):
  * the parity corpus's GLBs (engine/corpus/src/glb.ts) and synthetic edge
  * cases (strips and fans, matrix nodes, shared and mirrored meshes, sparse
  * quantized attributes, a skin with 8-bit weights, a node with a mesh, a
@@ -28,6 +28,7 @@
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { engineCache } from '../../pm-paths/xdg';
 // The Electron app ships from main, not this branch; point PM_V1_REF at a v1 checkout (default /tmp/pm-ref-v1.2.0).
 const v1Root = process.env.PM_V1_REF ?? '/tmp/pm-ref-v1.2.0';
 
@@ -277,7 +278,7 @@ let files: string[] = args;
 let referencePath: string | null = null;
 if (args[0] === '--corpus') {
   const { mkdirSync, writeFileSync } = await import('node:fs');
-  const dir = args[1] ?? path.join(process.env.HOME!, 'Library/Caches/powermove-engine/model-corpus');
+  const dir = args[1] ?? engineCache('model-corpus');
   mkdirSync(dir, { recursive: true });
   const { corpusGlb, corpusMaterialsGlb, corpusObj } = await import(path.join(root, 'engine/corpus/src/glb.ts'));
   writeFileSync(path.join(dir, 'corpus-model.glb'), corpusGlb());

@@ -22,5 +22,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 import = ["dep:image"]
 
 [dev-dependencies]
+pm-paths = { path = "../pm-paths" }
 sha2 = { workspace = true, features = ["std"] }
 serde_json.workspace = true

@@ -37,8 +37,7 @@ time and compares every dumped value with section 25's tolerances.
 
 options:
   --corpus <dir>          capture directory (default: the newest v1-* capture,
-                          else v0-*, under ~/Library/Application Support/
-                          Powermove Engine Corpus)
+                          else v0-*, under the platform engine-corpus directory)
   --only <prefix,...>     only projects whose <group>/<name> starts with a prefix
   --exclude <prefix,...>  leave projects out
   --fresh-font-cache      measure text as a fresh renderer instead of the

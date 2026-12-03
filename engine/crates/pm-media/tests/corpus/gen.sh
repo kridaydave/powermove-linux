@@ -9,7 +9,7 @@
 # Every video frame is unique (testsrc2 animates a counter and moving shapes),
 # so a random access that lands one frame off can never hash equal to the
 # right frame. Output (synthetic media only, outside the repository) defaults
-# to ~/Library/Caches/powermove-engine/media-corpus; tests read it from
+# to the platform media-corpus cache; tests read it from
 # PM_MEDIA_CORPUS or that default.
 #
 # Encoders: Homebrew FFmpeg (libx264, libx265, libvpx, SVT-AV1, VideoToolbox,
@@ -18,8 +18,19 @@
 # -threads 4.
 set -euo pipefail
 
-OUT="${1:-${PM_MEDIA_CORPUS:-$HOME/Library/Caches/powermove-engine/media-corpus}}"
-FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  CACHE_HOME="$HOME/Library/Caches"
+  CACHE_APP="powermove-engine"
+else
+  case "${XDG_CACHE_HOME-}" in /*) CACHE_HOME="$XDG_CACHE_HOME" ;; *) CACHE_HOME="$HOME/.cache" ;; esac
+  CACHE_APP="powermove"
+fi
+OUT="${1:-${PM_MEDIA_CORPUS:-$CACHE_HOME/$CACHE_APP/media-corpus}}"
+if [[ -z "${FFMPEG:-}" && "$(uname -s)" != "Darwin" ]] && command -v ffmpeg >/dev/null 2>&1; then
+  FFMPEG="$(command -v ffmpeg)"
+else
+  FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
+fi
 [[ -x "$FFMPEG" ]] || { echo "error: needs Homebrew FFmpeg at $FFMPEG (brew install ffmpeg)" >&2; exit 1; }
 mkdir -p "$OUT.partial"
 cd "$OUT.partial"

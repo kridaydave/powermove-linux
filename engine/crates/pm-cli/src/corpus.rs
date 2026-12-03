@@ -1,5 +1,5 @@
 //! The parity corpus as `pm-cli parity` reads it (docs/engine/corpus.md):
-//! captures under `~/Library/Application Support/Powermove Engine Corpus/`,
+//! captures under the platform engine-corpus directory,
 //! each project's loaded document, samples, and media checked by SHA-256.
 
 use std::path::{Path, PathBuf};
@@ -10,9 +10,7 @@ use sha2::{Digest, Sha256};
 
 /// Where captures live.
 pub fn corpus_root() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join("Library/Application Support/Powermove Engine Corpus"))
+    pm_paths::engine_corpus_dir()
 }
 
 /// The newest capture whose id starts with `prefix`.

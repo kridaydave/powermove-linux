@@ -108,13 +108,7 @@ fn restored_sources_decode_lazily_and_count_length_on_first_read() {
 /// differs) in `dir`, encoded by our FFmpeg.
 fn long_aac(dir: &std::path::Path, seconds: u32, name: &str) -> std::path::PathBuf {
     let file = dir.join(name);
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = pm_paths::ffmpeg_binary();
     let status = std::process::Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
         .arg(format!(

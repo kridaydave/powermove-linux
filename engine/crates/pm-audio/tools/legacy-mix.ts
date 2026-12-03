@@ -9,7 +9,7 @@
  * Run it through the machine-wide Electron lock
  * (`pm-electron-lock bun engine/crates/pm-audio/tools/legacy-mix.ts`).
  * Writes `<root>/audio-<stamp>-<commit>/` (default root: the corpus root,
- * ~/Library/Application Support/Powermove Engine Corpus), never inside the
+ * the platform engine corpus root), never inside the
  * repository:
  *
  *   manifest.json                    projects, media, the app's decode rate
@@ -29,7 +29,6 @@
  */
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { launchLegacyApp, type LegacyApp } from '../../../corpus/src/app';
 import { repoRoot } from '../../../corpus/src/catalog';
@@ -37,8 +36,9 @@ import { newProject, type Builder, type Doc } from '../../../corpus/src/doc';
 import { resolveMedia, ref } from '../../../corpus/src/media';
 import { installCorpusPage } from '../../../corpus/src/page';
 import { allProjects } from '../../../corpus/src/projects';
+import { engineCache, engineCorpus } from '../../pm-paths/xdg';
 
-const DEFAULT_ROOT = path.join(os.homedir(), 'Library/Application Support/Powermove Engine Corpus');
+const DEFAULT_ROOT = engineCorpus();
 
 interface AudioProject { name: string; doc: Doc; notes: string; after?: string; clicks?: Array<{ media: string; frames: number[]; fps: [number, number]; from: number; trim: number; rate: number }> }
 
@@ -81,7 +81,7 @@ function wavPlain(rate: number, channels: Float32Array[]): Uint8Array {
 }
 
 /** Our FFmpeg build's CLI, for compressed mono media (absent: those are skipped). */
-const FFMPEG = path.join(process.env.PM_FFMPEG_DIR ?? path.join(os.homedir(), 'Library/Caches/powermove-engine/ffmpeg/out'), 'bin/ffmpeg');
+const FFMPEG = process.env.PM_FFMPEG_DIR ? path.join(process.env.PM_FFMPEG_DIR, 'bin/ffmpeg') : (process.platform === 'linux' && !existsSync(engineCache('ffmpeg/out/bin/ffmpeg')) ? 'ffmpeg' : engineCache('ffmpeg/out/bin/ffmpeg'));
 
 /** Mono sources the mono project plays, in order, 0.5 s each. */
 const MONO_SOURCES = ['mono48-plain.wav', 'mono48-fc.wav', 'mono48-nomask.wav', 'mono22-fc.wav', 'mono-aac.m4a', 'mono-opus.ogg', 'mono-flac.flac'];

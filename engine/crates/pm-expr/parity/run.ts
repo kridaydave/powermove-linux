@@ -10,12 +10,13 @@
 //
 // --write-fixture regenerates tests/fixtures/parity-{cases,expected}.jsonl from
 // public cases only (never corpus data). Private corpus cases are read from
-// ~/Library/Application Support/Powermove Engine Corpus/<newest> by default.
+// the platform engine corpus root by default.
 
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { engineCorpus } from '../../pm-paths/xdg';
 
 import { CONTEXTS, EDGE_CASES, fuzzCases, harvestCorpus, harvestRepository, matrixCases, type Case, type ContextSpec } from './cases';
 
@@ -85,7 +86,7 @@ fuzzCases(fuzzCount, seed + 1).forEach((s, i) => allCases.push({ source: s, ctx:
 
 let corpusDir = option('--corpus', '');
 if (!corpusDir && !flag('--no-corpus')) {
-  const base = join(homedir(), 'Library/Application Support/Powermove Engine Corpus');
+  const base = engineCorpus();
   if (existsSync(base)) {
     const versions = readdirSync(base).filter((n) => !n.startsWith('.')).sort();
     if (versions.length) corpusDir = join(base, versions[versions.length - 1]!);

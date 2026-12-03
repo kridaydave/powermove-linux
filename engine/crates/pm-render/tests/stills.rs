@@ -80,13 +80,7 @@ fn dir() -> PathBuf {
 }
 
 fn ffmpeg(out: &Path, args: &[&str]) {
-    let bin = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let bin = pm_paths::ffmpeg_binary();
     let ok = Command::new(bin)
         .args([
             "-v",

@@ -12,7 +12,7 @@
 # so pm-media cannot call it there and builds the same pinned dav1d itself.
 #
 # Output (outside the repository):
-#   $PM_MEDIA_NATIVE_DIR (default ~/Library/Caches/powermove-engine/media-native/out)
+#   $PM_MEDIA_NATIVE_DIR (default <platform cache>/<powermove-engine or powermove>/media-native/out)
 #     lib/libdav1d.a, lib/libOpenEXRCore*.a (plus OpenEXR's vendored deflate,
 #     zstd, and OpenJPH objects), lib/libturbojpeg.a, include/, stamp (the
 #     sources.lock checksum)
@@ -23,7 +23,16 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCK="$HERE/sources.lock"
-CACHE="$HOME/Library/Caches/powermove-engine/media-native"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  CACHE_HOME="$HOME/Library/Caches"
+else
+  case "${XDG_CACHE_HOME-}" in /*) CACHE_HOME="$XDG_CACHE_HOME" ;; *) CACHE_HOME="$HOME/.cache" ;; esac
+fi
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  CACHE="$CACHE_HOME/powermove-engine/media-native"
+else
+  CACHE="$CACHE_HOME/powermove/media-native"
+fi
 OUT="${PM_MEDIA_NATIVE_DIR:-$CACHE/out}"
 WORK="${PM_MEDIA_NATIVE_WORK:-$CACHE/work}"
 DOWNLOADS="${PM_MEDIA_NATIVE_DOWNLOADS:-$CACHE/downloads}"

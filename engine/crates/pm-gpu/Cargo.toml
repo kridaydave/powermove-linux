@@ -40,6 +40,9 @@ objc2-core-foundation = "0.3.2"
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 wgpu-hal = { version = "30", default-features = false, features = ["vulkan"] }
 
+[dev-dependencies]
+pm-paths = { path = "../pm-paths" }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # The refresh-rate probe's display link (examples/refresh_probe.rs).
 objc2-foundation = "0.3.2"

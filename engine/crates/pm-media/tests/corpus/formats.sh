@@ -6,7 +6,7 @@
 #   engine/crates/pm-media/tests/corpus/formats.sh [out-dir]
 #
 # Output (synthetic media only, outside the repository) defaults to
-# $PM_MEDIA_CORPUS/formats, else ~/Library/Caches/powermove-engine/media-corpus/formats.
+# $PM_MEDIA_CORPUS/formats, else the platform media-corpus cache.
 #
 # Where our build has no encoder, a named tool writes the file and the
 # reason is given next to it:
@@ -28,11 +28,28 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BASE="${PM_MEDIA_CORPUS:-$HOME/Library/Caches/powermove-engine/media-corpus}"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  CACHE_HOME="$HOME/Library/Caches"
+  CACHE_APP="powermove-engine"
+else
+  case "${XDG_CACHE_HOME-}" in /*) CACHE_HOME="$XDG_CACHE_HOME" ;; *) CACHE_HOME="$HOME/.cache" ;; esac
+  CACHE_APP="powermove"
+fi
+BASE="${PM_MEDIA_CORPUS:-$CACHE_HOME/$CACHE_APP/media-corpus}"
 OUT="${1:-$BASE/formats}"
-FFDIR="${PM_FFMPEG_DIR:-$HOME/Library/Caches/powermove-engine/ffmpeg/out}"
-FFMPEG="$FFDIR/bin/ffmpeg"
-BREW_FFMPEG="${BREW_FFMPEG:-/opt/homebrew/bin/ffmpeg}"
+FFDIR="${PM_FFMPEG_DIR:-$CACHE_HOME/$CACHE_APP/ffmpeg/out}"
+if [[ -n "${PM_FFMPEG_DIR:-}" || -x "$FFDIR/bin/ffmpeg" || "$(uname -s)" == "Darwin" ]]; then
+  FFMPEG="$FFDIR/bin/ffmpeg"
+elif command -v ffmpeg >/dev/null 2>&1; then
+  FFMPEG="$(command -v ffmpeg)"
+else
+  FFMPEG="$FFDIR/bin/ffmpeg"
+fi
+if [[ -z "${BREW_FFMPEG:-}" && "$(uname -s)" != "Darwin" ]] && command -v ffmpeg >/dev/null 2>&1; then
+  BREW_FFMPEG="$(command -v ffmpeg)"
+else
+  BREW_FFMPEG="${BREW_FFMPEG:-/opt/homebrew/bin/ffmpeg}"
+fi
 TOOLS=(python3 -I "$HERE/formats_tools.py")
 [[ -x "$FFMPEG" ]] || { echo "error: our FFmpeg build is missing at $FFMPEG (engine/third_party/ffmpeg/build.sh)" >&2; exit 1; }
 

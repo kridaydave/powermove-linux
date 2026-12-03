@@ -12,22 +12,23 @@
  * `tests/effects_webgl.rs`'s `fallback_effects_match_webgl`).
  *
  * Usage (under the machine-wide Electron lock):
- *   ~/Library/Caches/powermove-engine/bin/pm-electron-lock \
+ *   <platform engine cache>/bin/pm-electron-lock \
  *     bun engine/crates/pm-render/tools/shaders/fallback-runner.ts [--corpus <dir> | --fallback <dir>]
  * The browser is headless; nothing is shown on screen.
  */
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { REPO } from '../effects/preambles';
+import { engineCorpus } from '../../../pm-paths/xdg';
 
 // The Electron app ships from main; its tree lives in a v1 checkout at PM_V1_REF (default /tmp/pm-ref-v1.2.0).
 const v1Root = process.env.PM_V1_REF ?? '/tmp/pm-ref-v1.2.0';
 const { chromium } = await import(join(v1Root, 'apps', 'desktop', 'node_modules', 'playwright', 'index.mjs'));
 const args = process.argv.slice(2);
-const ROOT = join(homedir(), 'Library', 'Application Support', 'Powermove Engine Corpus');
+const ROOT = engineCorpus();
 const flag = (name: string) => (args.includes(name) ? resolve(args[args.indexOf(name) + 1]!) : null);
 const base = flag('--fallback') ?? join(
   flag('--corpus') ?? join(ROOT, (await readdir(ROOT)).filter((d) => d.startsWith('shaders-')).sort().at(-1) ?? 'missing'),

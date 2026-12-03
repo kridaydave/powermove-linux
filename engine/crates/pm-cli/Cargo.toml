@@ -15,6 +15,7 @@ path = "src/main.rs"
 test = true
 
 [dependencies]
+pm-paths = { path = "../pm-paths" }
 pm-audio = { path = "../pm-audio" }
 pm-export = { path = "../pm-export" }
 pm-render = { path = "../pm-render" }

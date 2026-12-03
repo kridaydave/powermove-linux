@@ -58,8 +58,7 @@ fn corpus_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PM_SHADER_GATE_CORPUS") {
         return Some(PathBuf::from(p));
     }
-    let base = PathBuf::from(std::env::var_os("HOME")?)
-        .join("Library/Application Support/Powermove Engine Corpus");
+    let base = pm_paths::engine_corpus_dir()?;
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -445,9 +444,7 @@ fn every_shader_matches_webgl() {
     // Every definition under a unique id (Store releases of one extension
     // share theirs), with the built-ins.
     let cases = corpus["cases"].as_array().unwrap();
-    let user_setups = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join("Library/Application Support/Powermove Engine Corpus/user-setups"));
+    let user_setups = pm_paths::engine_corpus_dir().map(|root| root.join("user-setups"));
     let present = user_setups
         .as_ref()
         .and_then(|root| std::fs::read_dir(root).ok())

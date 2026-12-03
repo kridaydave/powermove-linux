@@ -122,8 +122,7 @@ fn capture_dir(ids: &[String]) -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("PM_MASK_REF") {
         return Some(PathBuf::from(dir));
     }
-    let root = Path::new(&std::env::var("HOME").ok()?)
-        .join("Library/Application Support/Powermove Engine Corpus");
+    let root = pm_paths::engine_corpus_dir()?;
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
         .ok()?
         .filter_map(|e| Some(e.ok()?.path()))

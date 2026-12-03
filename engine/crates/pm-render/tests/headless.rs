@@ -1120,13 +1120,7 @@ fn exec_time_unsupported_media_leaves_the_target_untouched() {
 
 /// A two-second 160 × 90 H.264 clip of one color, tagged BT.709.
 fn solid_clip(path: &std::path::Path, color: &str) {
-    let bin = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let bin = pm_paths::ffmpeg_binary();
     let source = format!("color=c={color}:size=160x90:rate=30:duration=2");
     let encoder = if cfg!(target_os = "macos") {
         "h264_videotoolbox"

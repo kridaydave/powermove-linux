@@ -427,8 +427,9 @@ fn persisted_rendition(name: &str) -> std::path::PathBuf {
     let base = std::env::var_os("PM_MEDIA_RENDITIONS")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Application Support/Powermove Engine Corpus/animation-renditions")
+            pm_paths::engine_corpus_dir()
+                .expect("PM_MEDIA_RENDITIONS or an XDG data home")
+                .join("animation-renditions")
         });
     let path = base.join(name).join("native-source.webm");
     assert!(

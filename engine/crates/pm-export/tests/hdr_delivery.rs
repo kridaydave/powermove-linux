@@ -29,11 +29,8 @@ const DUR: f64 = 0.4;
 
 fn source() -> Option<PathBuf> {
     let path = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        })
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"))
         .join("formats/hdr/hdr10.mov");
     path.exists().then_some(path)
 }

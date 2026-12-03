@@ -20,13 +20,18 @@
    does no work in the module, so its memory is not measured. */
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../../..');
 const modulePath = join(repo, 'engine/target/pm-wasm/pm_wasm.wasm');
-const root = join(homedir(), 'Library/Application Support/Powermove Engine Corpus');
+const dataHome = process.platform === 'darwin'
+  ? join(homedir(), 'Library/Application Support')
+  : (process.env.XDG_DATA_HOME && isAbsolute(process.env.XDG_DATA_HOME) ? process.env.XDG_DATA_HOME : join(homedir(), '.local/share'));
+const root = process.platform === 'darwin'
+  ? join(dataHome, 'Powermove Engine Corpus')
+  : join(dataHome, 'powermove', 'Powermove Engine Corpus');
 const capture = process.argv[2] ?? join(root, readdirSync(root).filter((d) => d.startsWith('v1-')).sort().pop());
 const OPS = ['active', 'localMatrix', 'worldMatrix', 'transformParentMatrix', 'worldOpacity', 'resolveContent', 'local3D', 'parent3D'];
 const LIVE_BUDGET = 8e6;

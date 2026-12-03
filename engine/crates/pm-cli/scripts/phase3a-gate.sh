@@ -26,7 +26,13 @@ mkdir -p "$out"
 # shellcheck disable=SC1091
 source "$engine/env.sh"
 cd "$engine" || exit 70
-corpus="${PM_CORPUS_ROOT:-$HOME/Library/Application Support/Powermove Engine Corpus}"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  corpus_default="$HOME/Library/Application Support/Powermove Engine Corpus"
+else
+  case "${XDG_DATA_HOME-}" in /*) data_home="$XDG_DATA_HOME" ;; *) data_home="$HOME/.local/share" ;; esac
+  corpus_default="$data_home/powermove/Powermove Engine Corpus"
+fi
+corpus="${PM_CORPUS_ROOT:-$corpus_default}"
 newest() { find "$corpus" -maxdepth 1 -type d -name "$1*" | sort | tail -1; }
 
 wanted() {

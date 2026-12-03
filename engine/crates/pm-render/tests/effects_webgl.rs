@@ -31,8 +31,7 @@ fn corpus_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PM_SHADER_CORPUS") {
         return Some(PathBuf::from(p));
     }
-    let base = PathBuf::from(std::env::var_os("HOME")?)
-        .join("Library/Application Support/Powermove Engine Corpus");
+    let base = pm_paths::engine_corpus_dir()?;
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))

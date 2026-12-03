@@ -1,14 +1,12 @@
 //! The parity corpus on disk (`docs/engine/corpus.md`). Captures live outside
-//! the repository, under `~/Library/Application Support/Powermove Engine
-//! Corpus/<capture-id>/`.
+//! the repository, under the platform engine-corpus directory.
 
 use std::path::{Path, PathBuf};
 
 use pm_model::json::{Value, parse};
 
 pub fn root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join("Library/Application Support/Powermove Engine Corpus"))
+    pm_paths::engine_corpus_dir()
 }
 
 /// The newest capture labelled `label` (`v1`, `v0`) under the root.

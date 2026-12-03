@@ -35,6 +35,7 @@ moxcms = { version = "0.8", default-features = false, features = ["extended_rang
 tiff = "0.11"
 
 [dev-dependencies]
+pm-paths = { path = "../pm-paths" }
 tempfile = "3.27"
 
 [build-dependencies]

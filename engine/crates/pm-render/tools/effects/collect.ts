@@ -15,16 +15,16 @@
  *   which `webgl.ts` replays in WebGL2.
  *
  * Usage: bun engine/crates/pm-render/tools/effects/collect.ts [--out <dir>]
- * Default output: ~/Library/Application Support/Powermove Engine Corpus/glsl-<UTC stamp>/
+ * Default output: the platform engine-corpus directory/glsl-<UTC stamp>/
  * (corpus.json, images/*.f16). Nothing is written inside the repository.
  */
 import { mkdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { HEIGHT, WIDTH, makeImages } from './images';
 import { BUILTIN_EFFECTS, BUILTIN_TRANSITION_DEFS, PREAMBLES, REPO, VERTEX, snapshots } from './preambles';
 import { probes, program } from './probes';
+import { engineCorpus } from '../../../pm-paths/xdg';
 
 const { GENERATED } = await import(join(REPO, 'engine', 'crates', 'pm-render', 'tools', 'agent-shaders', 'index.ts'));
 
@@ -32,7 +32,7 @@ const args = process.argv.slice(2);
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
 const OUT = args.includes('--out')
   ? resolve(args[args.indexOf('--out') + 1]!)
-  : join(homedir(), 'Library', 'Application Support', 'Powermove Engine Corpus', `glsl-${stamp}`);
+  : engineCorpus(`glsl-${stamp}`);
 if (resolve(OUT).startsWith(resolve(REPO) + '/')) throw new Error('the shader corpus is never written inside the repository');
 
 /* legacy/core/util.ts PM.hex2rgb, verbatim (its install needs a DOM). */

@@ -12,11 +12,8 @@ use std::path::PathBuf;
 
 fn corpus() -> PathBuf {
     let d = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"));
     assert!(
         d.is_dir(),
         "run engine/crates/pm-media/tests/corpus/gen.sh first"
@@ -25,13 +22,7 @@ fn corpus() -> PathBuf {
 }
 
 fn ffmpeg() -> PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
+    pm_paths::ffmpeg_binary()
 }
 
 fn device() -> (wgpu::Device, wgpu::Queue) {

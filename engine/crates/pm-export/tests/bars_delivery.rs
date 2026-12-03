@@ -61,13 +61,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn ffmpeg() -> PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
+    pm_paths::ffmpeg_binary()
 }
 
 fn settings(

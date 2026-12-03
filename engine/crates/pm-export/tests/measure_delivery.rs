@@ -43,11 +43,8 @@ use support::doc::*;
 
 fn corpus(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"));
     let p = dir.join(name);
     p.exists().then_some(p)
 }

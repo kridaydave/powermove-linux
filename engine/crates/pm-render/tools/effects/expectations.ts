@@ -14,14 +14,14 @@
  */
 import { createHash } from 'node:crypto';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { REPO } from './preambles';
 import { PRELUDE, SHOW, probes, program } from './probes';
+import { engineCorpus } from '../../../pm-paths/xdg';
 
 const args = process.argv.slice(2);
-const ROOT = join(homedir(), 'Library', 'Application Support', 'Powermove Engine Corpus');
+const ROOT = engineCorpus();
 const corpusDir = args.includes('--corpus')
   ? resolve(args[args.indexOf('--corpus') + 1]!)
   : join(ROOT, (await readdir(ROOT)).filter((d) => d.startsWith('glsl-')).sort().at(-1) ?? 'missing');
