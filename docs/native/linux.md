@@ -65,6 +65,58 @@ POWERMOVE_LINUX_SIMPLE_EDITOR=1 "$CARGO_TARGET_DIR/debug/powermove-native"
 
 The `--workspace-preview` flag remains an alias for the dock workspace.
 
+## Linux packages
+
+`apps/native/packaging/linux/package.py` builds the release editor and shader
+compiler, then writes a tarball and, when appimagetool is available, an
+AppImage. The package script copies the host's `ffmpeg` and `ffprobe` tools
+because media workers resolve them next to the editor executable. GUI panel
+JavaScript and built-in WGSL shaders are compiled into the editor; the GLSL
+compiler is an external helper copied next to it. Other shared libraries are
+not vendored: the artifacts still require the distribution packages listed in
+[Dependencies](#dependencies), including the FFmpeg library sonames used at
+build time.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="$PWD/target/native"
+(cd apps/native/js/v4 && bun install --frozen-lockfile)
+python3 apps/native/packaging/linux/package.py --output dist/linux
+```
+
+If appimagetool is not on `PATH`, pass it explicitly. On x86_64 the outputs
+are `powermove-linux-x86_64.tar.gz` and `Powermove-x86_64.AppImage`:
+
+```sh
+python3 apps/native/packaging/linux/package.py \
+  --output dist/linux \
+  --appimagetool /path/to/appimagetool-x86_64.AppImage \
+  --require-appimage
+```
+
+The tarball can run in place or install into a prefix (`$HOME/.local` by
+default). The installer copies the binaries, desktop entry, icons, MIME type
+and AppStream metadata, refreshes the user caches when the tools are present,
+and rewrites the desktop entry to the installed executable.
+
+```sh
+tar -xzf powermove-linux-x86_64.tar.gz
+./powermove-linux-x86_64/powermove
+./powermove-linux-x86_64/install.sh
+xdg-mime default com.powermove.native.desktop application/vnd.powermove.project
+```
+
+The desktop entry passes `%U`; the Linux launcher accepts a local path or a
+`file://` URI. Opening a `.pmv` while Powermove is already running currently
+starts another process because Linux does not yet have the macOS multiwindow
+activation/routing service. `xdg-open` and the OpenURI portal behavior for
+links and revealing files come from GPUI's Linux platform layer.
+
+Sparkle is not built or enabled on Linux. These packages have no automatic
+updater; replace the tarball/AppImage with a newer artifact or use a future
+distribution package. Flatpak packaging and publish/update automation remain
+out of scope.
+
 ### GPU and playback diagnostics
 
 The window and preview share a device and queue. On a hybrid system, GPUI

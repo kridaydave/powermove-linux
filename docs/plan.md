@@ -182,18 +182,37 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 
 ### B2. Desktop integration
 
-- Add a `.desktop` file, icons in the hicolor sizes, a MIME type for `.pmv`
-  with an "open with" association, and AppStream metadata.
-- Use `xdg-open` and the OpenURI portal for "Reveal in Files" and links.
+- Added `com.powermove.native` desktop, AppStream and shared-mime-info files
+  plus generated hicolor icons under `apps/native/packaging/linux`.
+  `desktop-file-validate` and `appstreamcli validate` pass. In an isolated
+  `XDG_DATA_HOME`, a `.pmv` sample is detected as
+  `application/vnd.powermove.project` and defaults to the desktop entry.
+- The Linux launcher accepts a project path or `file://` URI for the desktop
+  entry's `%U`. GPUI's Linux platform already uses `xdg-open` and the OpenURI
+  portal for links and revealing files.
+- Remaining: opening a second `.pmv` starts another Linux process. Routing it
+  into an existing instance waits on the multiwindow/session work in A8.
 
 ### B3. Updates and packaging
 
-- Package as an AppImage and/or Flatpak. A Flatpak needs portal-only file
-  access, which the app already uses for dialogs.
-- Linux CI: a GitHub Actions job on Ubuntu with lavapipe for software Vulkan,
-  so GPU tests run headless. Don't add any release or publish workflow without
-  the maintainer's approval.
-- Updates: rely on the package manager or Flatpak. Sparkle stays macOS-only.
+- Added `apps/native/packaging/linux/package.py`. It builds the release editor
+  and GLSL compiler and writes a tarball plus an AppImage when appimagetool
+  is supplied. The package contains the desktop/MIME/AppStream files, icons,
+  the compiler helper and the host `ffmpeg`/`ffprobe` tools. GUI JavaScript
+  and built-in WGSL shaders are compile-time embedded.
+- The tarball is byte-reproducible when its inputs are unchanged. Its wrapper
+  and the AppImage resolve runtime helpers relative to the executable. The
+  artifacts do not vendor system shared libraries, so the distribution
+  dependencies in `docs/native/linux.md` remain required.
+- Validated on a live Wayland session from throwaway profiles: both the
+  AppImage and extracted tarball opened their windows, and the AppImage
+  opened a `.pmv` through a percent-encoded `file://` URI.
+- Flatpak packaging remains open. Linux CI: a GitHub Actions job on Ubuntu
+  with lavapipe for software Vulkan, so GPU tests run headless. Don't add any
+  release or publish workflow without the maintainer's approval.
+- Updates: rely on the package manager, Flatpak or manually replacing the
+  tarball/AppImage. Sparkle stays macOS-only and no updater is enabled in the
+  Linux packages.
 
 ### B4. Screen recording (optional)
 
