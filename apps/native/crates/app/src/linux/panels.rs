@@ -1,5 +1,5 @@
 //! Mount the authored panel bundles in the shared dock host.
-use super::{Editor, engine, export::{ActiveExport, ExportDestination, FrozenExport}, panel_view::PanelView};
+use super::{Editor, engine, export::{ActiveExport, ExportDestination, ExportRetry}, panel_view::PanelView};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, PlatformRequest};
 use pm_design::Tokens;
@@ -34,8 +34,10 @@ pub(super) struct Panels {
     settings_sidebar: Value,
     pub(super) export: Option<ActiveExport>,
     pub(super) export_busy: bool,
+    pub(super) export_starting: bool,
     pub(super) export_destinations: BTreeMap<(u64, String), ExportDestination>,
-    pub(super) export_retry: Option<FrozenExport>,
+    pub(super) export_retry: Option<ExportRetry>,
+    pub(super) export_completed: Option<PathBuf>,
     pub(super) queue_runtime: QueueRuntime,
 }
 
@@ -417,8 +419,8 @@ impl Editor {
                 Ok(Value::Null)
             }
             "export.showInFinder" => {
-                if let Some(path) = request.input["path"].as_str() {
-                    cx.reveal_path(Path::new(path));
+                if let Some(path) = self.panels.export_completed.clone() {
+                    cx.reveal_path(&path);
                 }
                 Ok(Value::Null)
             }

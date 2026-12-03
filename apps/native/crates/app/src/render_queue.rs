@@ -90,6 +90,13 @@ impl Status {
     fn has_snapshot(self) -> bool {
         matches!(self, Self::Pending | Self::Rendering | Self::Interrupted)
     }
+
+    fn retains_pin(self) -> bool {
+        matches!(
+            self,
+            Self::Pending | Self::Rendering | Self::Interrupted | Self::Failed
+        )
+    }
 }
 
 #[derive(Clone, Default)]
@@ -131,6 +138,35 @@ impl Details {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PinDirectory {
+    display: String,
+    #[serde(default)]
+    bytes: Vec<u8>,
+}
+
+impl PinDirectory {
+    fn new(path: &Path) -> Self {
+        Self {
+            display: path.to_string_lossy().into_owned(),
+            bytes: path.as_os_str().as_encoded_bytes().to_vec(),
+        }
+    }
+
+    fn from_input(input: &Value) -> Option<Self> {
+        input_path(input, "pinDirectory", "pinDirectoryBytes").map(|path| Self::new(&path))
+    }
+
+    fn path(&self) -> PathBuf {
+        #[cfg(unix)]
+        if !self.bytes.is_empty() {
+            use std::os::unix::ffi::OsStringExt;
+            return PathBuf::from(std::ffi::OsString::from_vec(self.bytes.clone()));
+        }
+        PathBuf::from(&self.display)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Row {
     id: u64,
@@ -140,6 +176,8 @@ struct Row {
     finished_at: u64,
     #[serde(skip)]
     details: Details,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_directory: Option<PinDirectory>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -155,6 +193,7 @@ impl Row {
             status,
             finished_at: 0,
             details: Details::from_input(input),
+            pin_directory: PinDirectory::from_input(input),
         }
     }
 
@@ -216,6 +255,7 @@ impl Queue {
             queue.load_error = Some(format!("Could not read render queue: {error}"));
         } else {
             queue.remove_orphaned_snapshots();
+            queue.remove_orphaned_pin_directories();
         }
         queue
     }
@@ -246,6 +286,13 @@ impl Queue {
                 if row.status.has_snapshot() {
                     row.status = Status::Interrupted;
                 }
+            }
+        }
+        // A panel Try Again for a failed export belongs to the process that
+        // showed it. After a restart only interrupted queue rows can retry.
+        for row in &mut self.index.rows {
+            if row.status == Status::Failed {
+                row.pin_directory = None;
             }
         }
         Ok(())
@@ -299,6 +346,55 @@ impl Queue {
         }
     }
 
+    fn owns_pin_directory(&self, path: &Path) -> bool {
+        let directory = self.snapshot_dir();
+        path.parent() == Some(directory.as_path())
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("export-media-"))
+    }
+
+    fn live_pin_directories(&self) -> HashSet<PathBuf> {
+        self.index
+            .rows
+            .iter()
+            .filter(|row| row.status.retains_pin())
+            .filter_map(|row| row.pin_directory.as_ref().map(PinDirectory::path))
+            .filter(|path| self.owns_pin_directory(path))
+            .collect()
+    }
+
+    fn remove_pin_directory(&self, path: &Path) {
+        if !self.owns_pin_directory(path) {
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("Could not remove pinned export media: {error}");
+        }
+    }
+
+    fn remove_orphaned_pin_directories(&self) {
+        let Ok(entries) = fs::read_dir(self.snapshot_dir()) else {
+            return;
+        };
+        let live = self.live_pin_directories();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("export-media-"))
+                && !live.contains(&path)
+            {
+                self.remove_pin_directory(&path);
+            }
+        }
+    }
+
     fn save(&self) -> Result<(), String> {
         if let Some(error) = &self.load_error {
             return Err(error.clone());
@@ -319,6 +415,7 @@ impl Queue {
         let result = f(&mut self.index).and_then(|value| {
             self.index.prune_history();
             self.save()?;
+            self.remove_orphaned_pin_directories();
             Ok(value)
         });
         if result.is_err() {
@@ -353,6 +450,12 @@ impl Queue {
         });
         if result.is_err() {
             self.remove_snapshot(id);
+            if let Some(pin) = PinDirectory::from_input(&input) {
+                let path = pin.path();
+                if !self.live_pin_directories().contains(&path) {
+                    self.remove_pin_directory(&path);
+                }
+            }
         }
         result
     }
@@ -403,13 +506,29 @@ impl Queue {
             "Cancelled" => Status::Cancelled,
             _ => return Err("Invalid export outcome".into()),
         };
-        let row = find_row(&mut self.index.rows, id)?;
-        row.settle(status, error);
+        let finished_pin = {
+            let row = find_row(&mut self.index.rows, id)?;
+            row.settle(status, error);
+            row.pin_directory.clone()
+        };
+        if matches!(status, Status::Done | Status::Cancelled)
+            && let Some(pin) = finished_pin
+        {
+            // A panel retry reuses the failed row's pins. Once that retry
+            // settles, the failure it answered no longer owns them.
+            for row in &mut self.index.rows {
+                if row.status == Status::Failed && row.pin_directory.as_ref() == Some(&pin) {
+                    row.pin_directory = None;
+                }
+            }
+        }
         self.index.prune_history();
         // The worker has already finished. Release the in-memory reservation
         // even if saving fails. Keep its snapshot until a new index is saved.
-        self.save()?;
+        let saved = self.save();
         self.remove_orphaned_snapshots();
+        self.remove_orphaned_pin_directories();
+        saved?;
         Ok(())
     }
 
@@ -463,6 +582,22 @@ impl Queue {
         })?;
         self.remove_orphaned_snapshots();
         Ok(())
+    }
+
+    /// A failed row's pinned media backs the export panel's in-memory Try
+    /// Again. When that retry is superseded, succeeds or is cancelled, the
+    /// host releases the row's ownership; active retry rows that share the
+    /// directory still keep it alive through their own references.
+    pub fn release_failed_pin(&mut self, path: &Path) -> Result<(), String> {
+        let pin = PinDirectory::new(path);
+        self.change(|index| {
+            for row in &mut index.rows {
+                if row.status == Status::Failed && row.pin_directory.as_ref() == Some(&pin) {
+                    row.pin_directory = None;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn cancelled(&self, id: u64) -> bool {
@@ -801,6 +936,89 @@ mod tests {
         assert!(q.add(json!({})).is_err());
         assert!(q.index.rows.is_empty());
         assert_eq!(std::fs::read(path).unwrap(), b"broken");
+    }
+
+    fn pinned_input(pin: &Path) -> Value {
+        json!({
+            "name": "Pinned export",
+            "document": "frozen",
+            "pinDirectory": pin.to_string_lossy(),
+        })
+    }
+
+    fn plant_pin(root: &Path, name: &str) -> PathBuf {
+        let pin = root.join("render-jobs").join(format!("export-media-{name}"));
+        fs::create_dir_all(&pin).unwrap();
+        fs::write(pin.join("media"), b"frozen media").unwrap();
+        pin
+    }
+
+    #[test]
+    fn completing_a_job_removes_its_pinned_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::load(dir.path().join("queue.json"));
+        let pin = plant_pin(dir.path(), "complete");
+        let id = queue.add(pinned_input(&pin)).unwrap();
+        queue.finish(id, "Done", String::new()).unwrap();
+        assert!(!pin.exists());
+    }
+
+    #[test]
+    fn cancelling_a_job_removes_its_pinned_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::load(dir.path().join("queue.json"));
+        let pending_pin = plant_pin(dir.path(), "pending-cancel");
+        let pending = queue.add(pinned_input(&pending_pin)).unwrap();
+        queue.action(pending, "cancel").unwrap();
+        assert!(!pending_pin.exists());
+
+        let running_pin = plant_pin(dir.path(), "running-cancel");
+        let running = queue.add(pinned_input(&running_pin)).unwrap();
+        queue.take_pending().unwrap();
+        queue.action(running, "cancel").unwrap();
+        assert!(running_pin.exists(), "a running render still owns its pins");
+        queue.finish(running, "Cancelled", String::new()).unwrap();
+        assert!(!running_pin.exists());
+    }
+
+    #[test]
+    fn removing_a_failed_row_removes_its_pinned_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::load(dir.path().join("queue.json"));
+        let pin = plant_pin(dir.path(), "failed");
+        let id = queue.add(pinned_input(&pin)).unwrap();
+        queue.finish(id, "Failed", "encoder stopped".into()).unwrap();
+        assert!(pin.exists(), "a failed export's Try Again keeps its pins");
+        queue.action(id, "remove").unwrap();
+        assert!(!pin.exists());
+    }
+
+    #[test]
+    fn a_successful_retry_releases_the_failed_row_pins_it_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::load(dir.path().join("queue.json"));
+        let pin = plant_pin(dir.path(), "retried");
+        let failed = queue.add(pinned_input(&pin)).unwrap();
+        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        let retry = queue.add_rendering(pinned_input(&pin)).unwrap();
+        queue.finish(retry, "Done", String::new()).unwrap();
+        assert!(!pin.exists());
+    }
+
+    #[test]
+    fn restarting_without_a_panel_retry_sweeps_failed_and_orphaned_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::load(path.clone());
+        let failed_pin = plant_pin(dir.path(), "failed-before-restart");
+        let failed = queue.add(pinned_input(&failed_pin)).unwrap();
+        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        assert!(failed_pin.exists());
+        drop(queue);
+        let orphan = plant_pin(dir.path(), "orphaned");
+        let _queue = Queue::load(path);
+        assert!(!failed_pin.exists());
+        assert!(!orphan.exists());
     }
 
     #[cfg(unix)]

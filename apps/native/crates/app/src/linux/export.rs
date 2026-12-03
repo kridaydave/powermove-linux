@@ -62,6 +62,7 @@ pub(super) struct FrozenExport {
     destination: PathBuf,
     replace: bool,
     name: String,
+    pin_directory: Option<PathBuf>,
 }
 
 impl FrozenExport {
@@ -71,7 +72,7 @@ impl FrozenExport {
             .snapshot
             .root()
             .ok_or("Missing queued composition")?;
-        Ok(json!({
+        let mut record = json!({
             "name": self.name,
             "project": self.publication.project,
             "document": pm_model::json::to_canonical_string(root),
@@ -81,7 +82,12 @@ impl FrozenExport {
             "destination": self.destination.to_string_lossy(),
             "destinationBytes": path_bytes_value(&self.destination),
             "replace": self.replace,
-        }))
+        });
+        if let Some(directory) = &self.pin_directory {
+            record["pinDirectory"] = json!(directory.to_string_lossy());
+            record["pinDirectoryBytes"] = path_bytes_value(directory);
+        }
+        Ok(record)
     }
 
     fn restore(record: &Value, template: &Published, id: u64) -> Result<Self, String> {
@@ -99,6 +105,16 @@ impl FrozenExport {
         publication.snapshot.revision = 0;
         publication.project = record["project"].as_str().unwrap_or_default().into();
         let name = record["name"].as_str().unwrap_or("Untitled").to_owned();
+        let pin_directory = if record.get("pinDirectory").is_some()
+            || record.get("pinDirectoryBytes").is_some()
+        {
+            Some(path_from_bytes(
+                &record["pinDirectoryBytes"],
+                &record["pinDirectory"],
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             publication: Arc::new(publication),
             queue: Some(id),
@@ -109,7 +125,44 @@ impl FrozenExport {
             destination: path_from_bytes(&record["destinationBytes"], &record["destination"])?,
             replace: record["replace"] == true,
             name,
+            pin_directory,
         })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ExportRequest {
+    publication: Arc<Published>,
+    options: Options,
+    media_table: MediaTable,
+    playhead: f64,
+    name: String,
+}
+
+impl ExportRequest {
+    fn retry(frozen: &FrozenExport) -> Self {
+        Self {
+            publication: frozen.publication.clone(),
+            options: frozen.options.clone(),
+            media_table: frozen.media_table.clone(),
+            playhead: frozen.playhead,
+            name: frozen.name.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum ExportRetry {
+    Request(ExportRequest),
+    Frozen(FrozenExport),
+}
+
+impl ExportRetry {
+    fn pin_directory(&self) -> Option<&Path> {
+        match self {
+            Self::Frozen(frozen) => frozen.pin_directory.as_deref(),
+            Self::Request(_) => None,
+        }
     }
 }
 
@@ -368,6 +421,57 @@ fn source_sha256(source: &MediaSource) -> Option<String> {
     }
 }
 
+/// Copy one asset into the pin directory. An image sequence manifest is
+/// small, but its frames are the media: copy them beside it and rewrite the
+/// pinned manifest so rendering never returns to the source folder.
+fn pin_media_entry(
+    entry: &MediaEntry,
+    directory: &Path,
+    index: usize,
+) -> Result<MediaSource, String> {
+    let copy = directory.join(index.to_string());
+    if let MediaSource::File { path, .. } = &entry.source
+        && let Ok(Some(sequence)) = pm_media::image::sequence::Manifest::read(path)
+    {
+        let frames = directory.join(format!("{index}-frames"));
+        std::fs::create_dir_all(&frames).map_err(|error| error.to_string())?;
+        let never = AtomicBool::new(false);
+        let numbers = sequence
+            .present_numbers(&never)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        for number in numbers {
+            let source = sequence.file(number);
+            let target = frames.join(
+                source
+                    .file_name()
+                    .ok_or("Image sequence frame has no file name")?,
+            );
+            std::fs::copy(&source, &target).map_err(|error| {
+                format!("Could not pin image sequence frame {}: {error}", source.display())
+            })?;
+        }
+        let mut pinned_sequence = sequence;
+        pinned_sequence.dir = frames;
+        std::fs::write(&copy, pinned_sequence.to_bytes()).map_err(|error| error.to_string())?;
+        return Ok(MediaSource::File {
+            length: std::fs::metadata(&copy)
+                .map_err(|error| error.to_string())?
+                .len(),
+            sha256: Some(
+                pm_kernel::project_io::hash_file(&copy).map_err(|error| error.to_string())?,
+            ),
+            path: copy,
+        });
+    }
+    entry.copy_to(&copy).map_err(|error| error.to_string())?;
+    Ok(MediaSource::File {
+        path: copy,
+        length: entry.length(),
+        sha256: source_sha256(&entry.source),
+    })
+}
+
 /// Copy every asset the frozen document references into the queue's frozen
 /// job folder. The render later uses those immutable copies, so saving,
 /// moving or replacing the source project cannot change the queued job.
@@ -393,17 +497,12 @@ fn pin_media_entries(
                 std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
                 created = true;
             }
-            let copy = directory.join(pinned.len().to_string());
-            entry.copy_to(&copy).map_err(|error| error.to_string())?;
+            let source = pin_media_entry(entry, &directory, pinned.len())?;
             pinned.insert(MediaEntry {
                 id: entry.id.clone(),
                 media_type: entry.media_type.clone(),
                 revision: entry.revision.clone(),
-                source: MediaSource::File {
-                    path: copy,
-                    length: entry.length(),
-                    sha256: source_sha256(&entry.source),
-                },
+                source,
             });
         }
         Ok::<(), String>(())
@@ -428,7 +527,99 @@ fn pin_frozen_media(
     )?;
     let mut pinned = frozen.clone();
     pinned.media_table = media_table;
+    pinned.pin_directory = directory.clone();
     Ok((pinned, directory))
+}
+
+fn replaced_holding_path(destination: &Path) -> PathBuf {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    loop {
+        let mut name = OsString::from(".");
+        name.push(destination.file_name().unwrap_or_default());
+        name.push(".");
+        name.push(pm_kernel::new_id(""));
+        name.push(".replaced");
+        let path = parent.join(&name);
+        if std::fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+    }
+}
+
+fn restore_replaced(holding: &Path, destination: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(destination).is_ok() {
+        return Err(format!(
+            "Could not restore the replaced export: another file appeared at {}. The original is held at {}.",
+            destination.display(),
+            holding.display()
+        ));
+    }
+    std::fs::rename(holding, destination).map_err(|error| {
+        format!(
+            "Could not restore the replaced export from {}: {error}",
+            holding.display()
+        )
+    })
+}
+
+/// Publish a portable project. Archiving a large replaced file is slow, so it
+/// happens outside the atomic commit and cancellation is checked both after it
+/// and again immediately before the temporary output is published.
+fn commit_portable_output(
+    output: AtomicOutput,
+    destination: &Path,
+    replace: bool,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
+    if !replace {
+        return output.commit().map_err(|error| error.to_string());
+    }
+    let mut holding = None;
+    if std::fs::symlink_metadata(destination).is_ok() {
+        pm_export::atomic::archive_existing(destination).map_err(|error| error.to_string())?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let path = replaced_holding_path(destination);
+        std::fs::rename(destination, &path).map_err(|error| error.to_string())?;
+        holding = Some(path);
+    }
+    if cancel.load(Ordering::Acquire) {
+        if let Some(path) = &holding {
+            restore_replaced(path, destination)?;
+        }
+        return Err("cancelled".into());
+    }
+    // The next operation publishes. Check again after hiding the replaced
+    // original; nothing expensive or cancellable runs between this and commit.
+    if cancel.load(Ordering::Acquire) {
+        if let Some(path) = &holding {
+            restore_replaced(path, destination)?;
+        }
+        return Err("cancelled".into());
+    }
+    match output.commit().map_err(|error| error.to_string()) {
+        Ok(path) => {
+            if let Some(replaced) = holding
+                && let Err(error) = std::fs::remove_file(&replaced)
+            {
+                eprintln!("Could not remove the replaced export's holding copy: {error}");
+            }
+            Ok(path)
+        }
+        Err(error) => {
+            if let Some(path) = &holding {
+                restore_replaced(path, destination)?;
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Stage a portable project through the export's atomic temporary. The final
@@ -509,7 +700,7 @@ fn portable_staged_with_options(
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".into());
     }
-    output.commit().map_err(|error| error.to_string())
+    commit_portable_output(output, destination, replace, cancel)
 }
 
 fn portable_staged(
@@ -574,6 +765,27 @@ fn run_frozen_export(
 }
 
 impl Editor {
+    fn set_export_retry(&mut self, retry: Option<ExportRetry>) {
+        let old_pin = self
+            .panels
+            .export_retry
+            .as_ref()
+            .and_then(ExportRetry::pin_directory)
+            .map(Path::to_path_buf);
+        let new_pin = retry
+            .as_ref()
+            .and_then(ExportRetry::pin_directory)
+            .map(Path::to_path_buf);
+        self.panels.export_retry = retry;
+        if old_pin != new_pin
+            && let Some(path) = old_pin
+        {
+            crate::render_queue::store(&self.profile).submit(move |queue| {
+                queue.release_failed_pin(&path)
+            });
+        }
+    }
+
     fn active_export_is(&self, active: &ActiveExport) -> bool {
         self.panels
             .export
@@ -602,6 +814,7 @@ impl Editor {
     fn release_export_busy(&mut self) {
         if self.panels.export_busy {
             self.panels.export_busy = false;
+            self.panels.export_starting = false;
             self.busy = false;
         }
     }
@@ -708,55 +921,59 @@ impl Editor {
             let _ = runtime.observe_export(json!({"phase":"idle"}));
             return;
         }
+        self.panels.export_completed = None;
         let saved = retry.then(|| self.panels.export_retry.clone()).flatten();
-        let (published, options, media_table, playhead, name) = if let Some(frozen) = &saved {
-            (
-                frozen.publication.clone(),
-                frozen.options.clone(),
-                frozen.media_table.clone(),
-                frozen.playhead,
-                frozen.name.clone(),
-            )
-        } else {
-            let Some(published) = self.published.clone() else {
-                let _ = runtime.observe_export(json!({"phase":"idle"}));
-                return;
-            };
-            let Some(value) = value else {
-                let _ = runtime.observe_export(json!({"phase":"idle"}));
-                return;
-            };
-            let options = match pm_builtins::delivery::options(&value) {
-                Ok(options) => options,
-                Err(message) => {
-                    let _ = runtime.observe_export(json!({"phase":"failed","message":message}));
+        let (request, saved_frozen, force_picker) = match saved {
+            Some(ExportRetry::Frozen(frozen)) => {
+                (ExportRequest::retry(&frozen), Some(frozen), false)
+            }
+            Some(ExportRetry::Request(request)) => (request, None, true),
+            None => {
+                let Some(published) = self.published.clone() else {
+                    let _ = runtime.observe_export(json!({"phase":"idle"}));
                     return;
-                }
-            };
-            let name = project_name(&published);
-            (
-                published.clone(),
-                options,
-                published.media.clone(),
-                self.time,
-                name,
-            )
+                };
+                let Some(value) = value else {
+                    let _ = runtime.observe_export(json!({"phase":"idle"}));
+                    return;
+                };
+                let options = match pm_builtins::delivery::options(&value) {
+                    Ok(options) => options,
+                    Err(message) => {
+                        let _ = runtime.observe_export(json!({"phase":"failed","message":message}));
+                        return;
+                    }
+                };
+                (
+                    ExportRequest {
+                        publication: published.clone(),
+                        options,
+                        media_table: published.media.clone(),
+                        playhead: self.time,
+                        name: project_name(&published),
+                    },
+                    None,
+                    false,
+                )
+            }
         };
-        let format = options.format;
-        let document = published.snapshot.doc_id;
-        let chosen = if saved.is_none() {
+        let format = request.options.format;
+        let document = request.publication.snapshot.doc_id;
+        let chosen = if let Some(frozen) = &saved_frozen {
+            Some(frozen.destination.clone())
+        } else if force_picker {
+            None
+        } else {
             self.panels
                 .export_destinations
                 .get(&(document, format_key(format).into()))
                 .map(|destination| destination.path.clone())
-        } else {
-            saved.as_ref().map(|frozen| frozen.destination.clone())
         };
-        let remember_destination = saved.is_none();
+        let remember_destination = saved_frozen.is_none();
         let needs_picker = chosen.is_none();
         let prompt = needs_picker.then(|| {
-            let suggested = format!("{name}.{}", format.extension());
-            let directory = self.export_destination_directory(&published);
+            let suggested = format!("{}.{}", request.name, format.extension());
+            let directory = self.export_destination_directory(&request.publication);
             export_destination_prompt(&directory, &suggested, format == Format::Png, cx)
         });
         self.pause();
@@ -764,6 +981,7 @@ impl Editor {
             let _ = runtime.observe_export(json!({"phase":"idle"}));
             return;
         }
+        self.panels.export_starting = !enqueue;
         cx.notify();
         let profile = self.profile.clone();
         let queue_runtime = self.panels.queue_runtime.clone();
@@ -772,6 +990,7 @@ impl Editor {
                 Some(prompt) => prompt.await,
                 None => Ok(chosen),
             };
+            let picker_failed = picked.is_err();
             let destination = picked
                 .as_ref()
                 .ok()
@@ -787,7 +1006,11 @@ impl Editor {
                 } else {
                     let _ = runtime.observe_export(json!({"phase":"idle"}));
                 }
+                let retry_request = request.clone();
                 let _ = editor.update(cx, |editor, cx| {
+                    if picker_failed {
+                        editor.set_export_retry(Some(ExportRetry::Request(retry_request)));
+                    }
                     editor.release_export_busy();
                     cx.notify();
                 });
@@ -813,20 +1036,21 @@ impl Editor {
                 return;
             }
             let frozen_destination = destination.clone();
-            let frozen = if let Some(mut frozen) = saved {
+            let frozen = if let Some(mut frozen) = saved_frozen {
                 frozen.destination = destination;
                 frozen.replace = replace;
                 frozen
             } else {
                 FrozenExport {
-                    publication: published,
+                    publication: request.publication,
                     queue: None,
-                    options,
-                    media_table,
-                    playhead,
+                    options: request.options,
+                    media_table: request.media_table,
+                    playhead: request.playhead,
                     destination,
                     replace,
-                    name,
+                    name: request.name,
+                    pin_directory: None,
                 }
             };
             if enqueue {
@@ -926,7 +1150,7 @@ impl Editor {
         }
         let mut retry_export = frozen.clone();
         retry_export.queue = None;
-        self.panels.export_retry = Some(retry_export);
+        self.set_export_retry(Some(ExportRetry::Frozen(retry_export)));
         self.panels.export = Some(active.clone());
         cx.notify();
         let fonts = self.fonts.sibling();
@@ -1011,6 +1235,7 @@ impl Editor {
             let result = work.await;
             let cancelled = active.cancel.load(Ordering::Acquire) && result.is_err();
             let queued = frozen.queue.is_some();
+            let completed_path = result.as_ref().ok().cloned();
             let outcome = match &result {
                 Ok(path) => json!({"phase":"done","path":path.to_string_lossy()}),
                 Err(_) if cancelled => json!({"phase":if queued { "idle" } else { "cancelled" }}),
@@ -1038,8 +1263,11 @@ impl Editor {
             let _ = editor.update(cx, |editor, cx| {
                 if editor.active_export_is(&active) {
                     editor.panels.export = None;
+                    if result.is_ok() {
+                        editor.panels.export_completed = completed_path.clone();
+                    }
                     if result.is_ok() || cancelled {
-                        editor.panels.export_retry = None;
+                        editor.set_export_retry(None);
                     }
                     if cancelled && !queued
                         && let Some(handle) = editor.panels.windows.remove("export")
@@ -1058,6 +1286,13 @@ impl Editor {
 
     pub(super) fn render_pending_exports(&mut self, runtime: Arc<Builtins>, cx: &mut Context<Self>) {
         if self.panels.export.is_some() {
+            return;
+        }
+        if self.panels.export_starting {
+            self.message(
+                "An export is being prepared. Render Pending will be available when it starts or is cancelled.",
+                cx,
+            );
             return;
         }
         let (Some(template),) = (self.published.clone(),) else {
@@ -1366,6 +1601,68 @@ mod tests {
             .copy_to(&linked_copy)
             .unwrap();
         assert_eq!(std::fs::read(linked_copy).unwrap(), b"linked bytes");
+    }
+
+    #[test]
+    fn queued_image_sequence_pins_its_frames_and_repoints_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let frames = dir.path().join("frames");
+        std::fs::create_dir(&frames).unwrap();
+        std::fs::write(frames.join("frame_0001.png"), b"first original").unwrap();
+        std::fs::write(frames.join("frame_0002.png"), b"second original").unwrap();
+        let sequence = pm_media::image::sequence::Manifest {
+            powermove_image_sequence: 1,
+            dir: frames.clone(),
+            prefix: "frame_".into(),
+            suffix: ".png".into(),
+            padding: 4,
+            first: 1,
+            last: 2,
+            rate: [24, 1],
+        };
+        let original_manifest = dir.path().join("sequence.json");
+        std::fs::write(&original_manifest, sequence.to_bytes()).unwrap();
+        let mut table = MediaTable::default();
+        table.insert(MediaEntry {
+            id: "sequence".into(),
+            media_type: "video/mp4".into(),
+            revision: "revision".into(),
+            source: MediaSource::File {
+                path: original_manifest,
+                length: 0,
+                sha256: None,
+            },
+        });
+        let document = pm_model::Document::new(
+            Some(
+                pm_model::json::parse(
+                    r#"{"assets":{"sequence":{}},"layers":[],"w":1,"h":1}"#,
+                )
+                .unwrap(),
+            ),
+            0,
+        );
+        let (pinned, pin_directory) = pin_media_entries(&table, &document, profile.path()).unwrap();
+        std::fs::write(frames.join("frame_0001.png"), b"replacement").unwrap();
+        std::fs::remove_dir_all(&frames).unwrap();
+
+        let MediaSource::File { path, .. } = &pinned.get("sequence").unwrap().source else {
+            panic!("sequence manifest was not pinned as a file");
+        };
+        let pinned_sequence = pm_media::image::sequence::Manifest::read(path)
+            .unwrap()
+            .expect("pinned sequence manifest");
+        let pin_directory = pin_directory.expect("sequence pin directory");
+        assert!(pinned_sequence.dir.starts_with(&pin_directory));
+        assert_eq!(
+            std::fs::read(pinned_sequence.file(1)).unwrap(),
+            b"first original"
+        );
+        assert_eq!(
+            std::fs::read(pinned_sequence.file(2)).unwrap(),
+            b"second original"
+        );
     }
 
     #[test]
