@@ -43,7 +43,7 @@ struct Editor {
     recent: Vec<(String, String)>,
     closing: bool,
     opening: bool,
-    opening_project: Option<String>,
+    opening_project: Option<project::ProjectIdentity>,
     queued_open: Option<SessionSource>,
     close_after_save: Option<(CloseIntent, gpui::AnyWindowHandle)>,
     timeline: TimelineModel,
@@ -160,11 +160,9 @@ impl Editor {
 
     fn attach(&mut self, source: Option<SessionSource>, cx: &mut Context<Self>) {
         self.opening = source.is_some();
-        self.opening_project = source.as_ref().and_then(|source| match source {
-            SessionSource::File(path) => Some(project::stable_file_id(path)),
-            SessionSource::Library { project, .. } => Some(project.clone()),
-            SessionSource::New(_) => None,
-        });
+        self.opening_project = source
+            .as_ref()
+            .and_then(project::source_identity);
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         if self.panels.host.is_some() {
@@ -423,11 +421,7 @@ impl Editor {
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
         if !self.ready {
             if self.queued_open.is_none() {
-                self.opening_project = match &source {
-                    SessionSource::File(path) => Some(project::stable_file_id(path)),
-                    SessionSource::Library { project, .. } => Some(project.clone()),
-                    SessionSource::New(_) => None,
-                };
+                self.opening_project = project::source_identity(&source);
                 self.queued_open = Some(source);
                 self.opening = true;
                 self.message("Opening project…", cx);
@@ -441,16 +435,13 @@ impl Editor {
         self.pause();
         self.busy = true;
         self.opening = true;
-        self.opening_project = match &source {
-            SessionSource::File(path) => Some(project::stable_file_id(path)),
-            SessionSource::Library { project, .. } => Some(project.clone()),
-            SessionSource::New(_) => None,
-        };
+        self.opening_project = project::source_identity(&source);
         self.message("Opening project…", cx);
         let kernel = self.kernel.clone();
+        let profile = self.profile.clone();
         let previous = self.session.clone();
         cx.spawn(async move |this, cx| {
-            let result = project::open(&kernel, source).await;
+            let result = project::open(&kernel, &profile, source).await;
             let result = match (result, previous) {
                 (Ok(opened), Some(previous)) => {
                     match project::shell(&kernel, ShellCall::DeferClose(previous)).await {
@@ -1481,7 +1472,7 @@ mod tests {
             let kernel = actor.handle();
             project::attachment(&kernel, &profile).wait().unwrap();
             let (session, opened, _) =
-                project::open(&kernel, SessionSource::New(project::new_project()))
+                project::open(&kernel, &profile, SessionSource::New(project::new_project()))
                     .await
                     .unwrap();
             let (solid, add) = project::add_layer("solid", None, 0., None, Default::default());
@@ -1559,7 +1550,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (_, reopened, _) = project::open(&kernel, SessionSource::File(path))
+            let (_, reopened, _) = project::open(&kernel, &profile, SessionSource::File(path))
                 .await
                 .unwrap();
             assert_eq!(reopened.snapshot.layers(None).len(), 2);

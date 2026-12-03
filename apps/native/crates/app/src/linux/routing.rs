@@ -196,40 +196,73 @@ pub fn open_from_editor(
     cx.defer(move |cx| route_open(Some(entity), source, None, cx));
 }
 
-fn source_identity(source: &SessionSource) -> Option<String> {
-    match source {
-        SessionSource::File(path) => Some(project::stable_file_id(path)),
-        SessionSource::Library { project, .. } => Some(project.clone()),
-        SessionSource::New(_) => None,
-    }
-}
-
-fn published_identity(published: &pm_kernel::Published) -> Option<String> {
+fn published_identity(published: &pm_kernel::Published) -> Option<project::ProjectIdentity> {
     published
         .session
         .as_ref()
         .map(|session| match &session.destination {
-            SessionDestination::File(path) => project::stable_file_id(path),
-            SessionDestination::Library(id) => id.clone(),
+            SessionDestination::File(path) => {
+                project::ProjectIdentity::File(project::stable_file_id(path))
+            }
+            SessionDestination::Library(id) => project::ProjectIdentity::Library(id.clone()),
         })
 }
 
-fn editor_matches(editor: &Editor, identity: &str) -> bool {
-    editor
-        .session
-        .as_ref()
-        .is_some_and(|session| session.project == identity)
-        || editor.opening_project.as_deref() == Some(identity)
-        || editor
-            .published
-            .as_ref()
-            .is_some_and(|published| published.project == identity)
-        || editor
-            .published
-            .as_ref()
-            .and_then(|published| published_identity(published))
-            .as_deref()
-            == Some(identity)
+fn metadata_file_matches(metadata: &pm_model::Value, wanted: &str) -> bool {
+    [
+        metadata
+            .get("copyOf")
+            .and_then(|copy| copy.get("path"))
+            .and_then(pm_model::Value::as_str),
+        metadata
+            .get("file")
+            .and_then(|file| file.get("path"))
+            .and_then(pm_model::Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|path| project::stable_file_id(std::path::Path::new(path)) == wanted)
+}
+
+fn file_session_matches(
+    session: &pm_kernel::session::SessionMetadata,
+    _published_path: Option<&PathBuf>,
+    wanted: &str,
+) -> bool {
+    if let SessionDestination::File(path) = &session.destination {
+        return project::stable_file_id(path) == wanted;
+    }
+    metadata_file_matches(&session.metadata, wanted)
+}
+
+fn editor_matches(editor: &Editor, identity: &project::ProjectIdentity) -> bool {
+    match identity {
+        project::ProjectIdentity::File(file) => {
+            editor.opening_project.as_ref() == Some(identity)
+                || editor.published.as_ref().is_some_and(|published| {
+                    published.session.as_ref().is_some_and(|session| {
+                        file_session_matches(session, published.path.as_ref(), file)
+                    })
+                })
+        }
+        project::ProjectIdentity::Library(id) => {
+            editor
+                .session
+                .as_ref()
+                .is_some_and(|session| session.project == *id)
+                || editor.opening_project.as_ref() == Some(identity)
+                || editor
+                    .published
+                    .as_ref()
+                    .is_some_and(|published| published.project == *id)
+                || editor
+                    .published
+                    .as_ref()
+                    .is_some_and(|published| {
+                        published_identity(published).as_ref() == Some(identity)
+                    })
+        }
+    }
 }
 
 fn idle_ready(editor: &Editor) -> bool {
@@ -257,7 +290,7 @@ fn route_open(
         }
         return;
     }
-    let identity = source_identity(&source);
+    let identity = project::source_identity(&source);
     let entries = cx.global::<Router>().windows.clone();
     if let Some(identity) = &identity {
         for entry in &entries {
@@ -742,6 +775,44 @@ pub fn persist_windows(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_routing_identity_follows_the_save_as_destination() {
+        let first = PathBuf::from("/tmp/pm-routing-first.pmv");
+        let second = PathBuf::from("/tmp/pm-routing-second.pmv");
+        let original = project::stable_file_id(&first);
+        let moved = project::stable_file_id(&second);
+        let session = pm_kernel::session::SessionMetadata {
+            handle: pm_kernel::session::SessionHandle {
+                project: original.clone(),
+                generation: "generation".into(),
+            },
+            destination: SessionDestination::File(second),
+            metadata: pm_model::Value::Null,
+        };
+        assert!(!file_session_matches(&session, None, &original));
+        assert!(file_session_matches(&session, None, &moved));
+    }
+
+    #[test]
+    fn a_copy_still_routes_its_recorded_file_to_the_same_window() {
+        let file = PathBuf::from("/tmp/pm-routing-copy-source.pmv");
+        let wanted = project::stable_file_id(&file);
+        let metadata = pm_model::json::parse(&format!(
+            r#"{{"copyOf":{{"path":{}}}}}"#,
+            serde_json::json!(file.to_string_lossy())
+        ))
+        .unwrap();
+        let session = pm_kernel::session::SessionMetadata {
+            handle: pm_kernel::session::SessionHandle {
+                project: wanted.clone(),
+                generation: "generation".into(),
+            },
+            destination: SessionDestination::Library("copy-session".into()),
+            metadata,
+        };
+        assert!(file_session_matches(&session, None, &wanted));
+    }
 
     #[test]
     fn quit_decisions_are_collected_before_the_quit_is_ready() {

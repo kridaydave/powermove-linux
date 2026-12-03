@@ -126,6 +126,22 @@ pub fn stable_file_id(path: &Path) -> String {
     format!("P-file-{hash:016x}")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectIdentity {
+    File(String),
+    Library(String),
+}
+
+pub fn source_identity(source: &SessionSource) -> Option<ProjectIdentity> {
+    match source {
+        SessionSource::File(path) => Some(ProjectIdentity::File(stable_file_id(path))),
+        SessionSource::Library { project, .. } => {
+            Some(ProjectIdentity::Library(project.clone()))
+        }
+        SessionSource::New(_) => None,
+    }
+}
+
 fn canonicalish(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
@@ -150,8 +166,67 @@ fn canonicalish(path: &Path) -> PathBuf {
     }
 }
 
+fn metadata_file_path(meta: &Value) -> Option<PathBuf> {
+    Some(PathBuf::from(
+        meta.get("file")?.get("path")?.as_str()?,
+    ))
+}
+
+fn same_file_path(left: &Path, right: &Path) -> bool {
+    left == right || absolute_file_path(left) == absolute_file_path(right)
+}
+
+fn library_file_entry(profile: &Path, path: &Path) -> Option<String> {
+    let store = pm_kernel::library::LibraryStore::open(profile);
+    for row in store.projects().ok()? {
+        let Some(meta) = store
+            .read(&format!("projectMeta.{}", row.id))
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        if metadata_file_path(&meta).is_some_and(|recorded| same_file_path(&recorded, path)) {
+            return Some(row.id);
+        }
+    }
+    None
+}
+
+fn id_available_for_file(
+    store: &pm_kernel::library::LibraryStore,
+    id: &str,
+    path: &Path,
+) -> bool {
+    let meta = store.read(&format!("projectMeta.{id}")).ok().flatten();
+    if let Some(recorded) = meta.as_ref().and_then(metadata_file_path) {
+        return same_file_path(&recorded, path);
+    }
+    !store.dir().join(format!("project.{id}.json")).exists()
+}
+
+pub fn file_open_id(profile: &Path, path: &Path) -> String {
+    let path = absolute_file_path(path);
+    if let Some(id) = library_file_entry(profile, &path) {
+        return id;
+    }
+    let store = pm_kernel::library::LibraryStore::open(profile);
+    let stable = stable_file_id(&path);
+    if id_available_for_file(&store, &stable, &path) {
+        return stable;
+    }
+    for suffix in 1u32.. {
+        let candidate = format!("{stable}-o{suffix}");
+        if id_available_for_file(&store, &candidate, &path) {
+            return candidate;
+        }
+    }
+    unreachable!("a finite project id suffix is always available")
+}
+
 pub async fn open(
     kernel: &KernelHandle,
+    profile: &Path,
     source: SessionSource,
 ) -> Result<(SessionHandle, Arc<Published>, Option<String>)> {
     let source = match source {
@@ -162,7 +237,7 @@ pub async fn open(
         kernel,
         ShellCall::Open {
             id: match &source {
-                SessionSource::File(path) => stable_file_id(path),
+                SessionSource::File(path) => file_open_id(profile, path),
                 SessionSource::Library { project, .. } => project.clone(),
                 SessionSource::New(_) => pm_kernel::new_id("P"),
             },
@@ -471,6 +546,83 @@ mod tests {
     }
 
     #[test]
+    fn save_as_moves_the_file_entry_and_reopening_the_old_file_uses_a_fresh_id() {
+        pollster::block_on(async {
+            let base = std::env::temp_dir().join(format!(
+                "pm-a8-save-as-id-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            let profile = base.join("profile");
+            let first = base.join("first.pmv");
+            let second = base.join("second.pmv");
+            let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../acceptance/data/fixtures/portable-media.pmv");
+            std::fs::copy(&fixture, &first).unwrap();
+            let actor = pm_kernel::KernelActor::spawn(Default::default());
+            let kernel = actor.handle();
+            attach(&kernel, &profile);
+
+            let (session, _, _) = open(&kernel, &profile, SessionSource::File(first.clone()))
+                .await
+                .unwrap();
+            let original_id = session.project.clone();
+            assert_eq!(original_id, stable_file_id(&first));
+            let saved = shell(
+                &kernel,
+                ShellCall::SaveAs {
+                    session: session.clone(),
+                    path: second.clone(),
+                    replace: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(saved, ShellReply::Saved { .. }));
+            shell(&kernel, ShellCall::DeferClose(session)).await.unwrap();
+
+            let (reopened_first, first_published, _) =
+                open(&kernel, &profile, SessionSource::File(first.clone()))
+                    .await
+                    .unwrap();
+            assert_ne!(reopened_first.project, original_id);
+            assert_eq!(
+                first_published
+                    .session
+                    .as_ref()
+                    .map(|session| &session.destination),
+                Some(&pm_kernel::session::SessionDestination::File(first.clone()))
+            );
+
+            let (reopened_second, _, _) =
+                open(&kernel, &profile, SessionSource::File(second.clone()))
+                    .await
+                    .unwrap();
+            assert_eq!(reopened_second.project, original_id);
+            shell(&kernel, ShellCall::DeferClose(reopened_second))
+                .await
+                .unwrap();
+            shell(&kernel, ShellCall::DeferClose(reopened_first.clone()))
+                .await
+                .unwrap();
+
+            let (again_first, _, _) = open(&kernel, &profile, SessionSource::File(first.clone()))
+                .await
+                .unwrap();
+            assert_eq!(again_first.project, reopened_first.project);
+            shell(&kernel, ShellCall::DeferClose(again_first))
+                .await
+                .unwrap();
+            actor.shutdown();
+            std::fs::remove_dir_all(&base).unwrap();
+        });
+    }
+
+    #[test]
     fn library_opens_use_the_row_id_and_file_backed_destination() {
         pollster::block_on(async {
             let base = std::env::temp_dir().join(format!(
@@ -487,7 +639,7 @@ mod tests {
             let kernel = actor.handle();
             attach(&kernel, &profile);
 
-            let (session, _, _) = open(&kernel, SessionSource::New(new_project()))
+            let (session, _, _) = open(&kernel, &profile, SessionSource::New(new_project()))
                 .await
                 .unwrap();
             let row = session.project.clone();
@@ -507,6 +659,7 @@ mod tests {
 
             let (reopened_session, reopened, _) = open(
                 &kernel,
+                &profile,
                 SessionSource::Library {
                     profile: profile.clone(),
                     project: row.clone(),
