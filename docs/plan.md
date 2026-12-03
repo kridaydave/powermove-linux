@@ -92,7 +92,8 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A3. Acceptance suite coverage
 
 - Goal: run more of the pinned acceptance inventory on Linux.
-- Current: the legacy headless inventory is 1,426 passed, 0 failed and 3,178
+- Current: the pinned main report is 1,701 passed, 0 failed and 2,644
+  blocked. The legacy headless inventory is 1,426 passed, 0 failed and 3,178
   blocked (up from 1,425 / 1 / 3,178 in this lane's baseline); with every
   runtime backing marked available the metadata-only double is 1,469 / 0 /
   3,135. `cargo test --locked -p pm-acceptance` passes. The one baseline
