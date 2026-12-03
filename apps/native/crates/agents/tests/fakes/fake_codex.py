@@ -26,8 +26,9 @@ def file_store():
         config = ""
     top = config.split("\n[", 1)[0]
     found = re.search(r'^cli_auth_credentials_store\s*=\s*"([^"]*)"', top, re.M)
-    if not found or found.group(1) != "file":
-        sys.exit("fake codex: config.toml must set cli_auth_credentials_store = \"file\"")
+    wanted = "keyring" if sys.platform.startswith("linux") else "file"
+    if not found or found.group(1) != wanted:
+        sys.exit(f"fake codex: config.toml must set cli_auth_credentials_store = \"{wanted}\"")
 
 
 def store(change=None):

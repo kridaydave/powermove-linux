@@ -72,9 +72,11 @@ pub fn mask(key: &str) -> String {
 pub fn anthropic_service(env: &Environment) -> String {
     format!("{} Anthropic API Key", env.keychain_prefix)
 }
-pub fn anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Option<String> {
-    let bytes = secrets.read(&anthropic_service(env), "api-key").ok()??;
-    String::from_utf8(bytes).ok().filter(|k| !k.is_empty())
+pub fn anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Result<Option<String>, String> {
+    let Some(bytes) = secrets.read(&anthropic_service(env), "api-key")? else {
+        return Ok(None);
+    };
+    Ok(String::from_utf8(bytes).ok().filter(|k| !k.is_empty()))
 }
 /// A plausible key: what a person pasted, trimmed, one line, no spaces.
 pub fn valid_key(key: &str) -> bool {
@@ -137,6 +139,7 @@ pub fn anthropic_models(net: &dyn Net, key: &str) -> Result<Vec<Model>, String> 
     } else {
         Ok(models)
     }
+
 }
 
 #[cfg(test)]
@@ -180,5 +183,26 @@ mod tests {
         ] {
             assert!(claude_efforts(retired).is_empty(), "{retired}");
         }
+    }
+
+    #[derive(Debug)]
+    struct Broken;
+    impl Secrets for Broken {
+        fn read(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Err("the Secret Service is locked".into())
+        }
+        fn write(&self, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn locked_store_errors_are_not_an_empty_key() {
+        let env = Environment { keychain_prefix: "pm-keys-test".into(), ..Environment::default() };
+        let error = anthropic_key(&Broken, &env).unwrap_err();
+        assert!(error.contains("locked"));
     }
 }

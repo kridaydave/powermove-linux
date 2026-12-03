@@ -7,6 +7,8 @@ use crate::{
     runtime::{self, Runtime},
     transport::{self, Action, Handle, Machine, ProcessSpec},
 };
+#[cfg(target_os = "linux")]
+use crate::edge::Secrets as _;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -289,14 +291,13 @@ impl Environment {
         Ok(vars)
     }
     /// Where Codex keeps its login: Powermove's own Codex home in the
-    /// profile, with Codex's file store (`auth.json`, 0600). The person signs
-    /// in to Codex inside Powermove; their own Codex home and login are never
-    /// read, copied or shared, and nothing here touches the Keychain (Codex
-    /// is never told to use it, Powermove asks Codex who is signed in). A
-    /// login an earlier build parked beside `auth.json` comes back as it was.
-    /// With Settings › Providers on, every Codex process refreshes through
-    /// the one refresh broker. Store changes hold this home's store lock and
-    /// Codex's own credential lock.
+    /// profile. macOS uses Codex's file store (`auth.json`, 0600) there;
+    /// Linux uses the operating-system credential store with no plaintext
+    /// fallback. The person signs in to Codex inside Powermove; their own
+    /// Codex home and login are never read, copied or shared, and Powermove
+    /// asks Codex who is signed in. With Settings › Providers on, every
+    /// Codex process refreshes through the one refresh broker. Store changes
+    /// hold this home's store lock and Codex's own credential lock.
     pub fn codex_vars(&self) -> Result<BTreeMap<String, String>, String> {
         let home = self.home("codex-runtime")?;
         let _locks = (
@@ -304,10 +305,19 @@ impl Environment {
             FileLock::take(&home.join("auth.lock"))?,
         );
         private_store(&home.join("config.toml")).map_err(|e| e.to_string())?;
-        let auth = home.join("auth.json");
-        let parked = home.join("auth.json.powermove-file-store");
-        if !auth.exists() && parked.exists() {
-            fs::rename(&parked, &auth).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        self.require_secure_codex_store()?;
+        // macOS keeps Codex's private file store and restores a login an
+        // earlier build parked while it used the Keychain. Linux never
+        // restores or writes a plaintext auth.json: Codex is configured for
+        // the operating-system credential store instead.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let auth = home.join("auth.json");
+            let parked = home.join("auth.json.powermove-file-store");
+            if !auth.exists() && parked.exists() {
+                fs::rename(&parked, &auth).map_err(|e| e.to_string())?;
+            }
         }
         let mut vars = self.vars.clone();
         vars.insert("CODEX_HOME".into(), home.display().to_string());
@@ -329,6 +339,23 @@ impl Environment {
     /// OpenAI sign-in's broker and watcher. Off in shipping builds.
     pub fn provider_keys(&self) -> bool {
         self.secrets.is_some()
+    }
+
+    /// Linux's managed Codex may use only the operating-system credential
+    /// store. A missing or locked Secret Service is a user-facing error, not
+    /// a fallback to plaintext. Development lanes against the fake provider
+    /// runtime use the fake keychain and skip this probe.
+    #[cfg(target_os = "linux")]
+    fn require_secure_codex_store(&self) -> Result<(), String> {
+        if self.vars.contains_key("PM_AGENT_FAKE_KEYCHAIN") {
+            return Ok(());
+        }
+        crate::edge::SecretService
+            .read(
+                &format!("{} Codex Credential Store", self.keychain_prefix),
+                "availability-probe",
+            )
+            .map(|_| ())
     }
 }
 /// An exclusive advisory lock, given up after five seconds.
@@ -354,8 +381,10 @@ impl FileLock {
         Ok(Self { _held: file })
     }
 }
-/// Codex's file store, always (never `keyring` or `auto`, which would put
-/// the login in the Keychain under the shared name "Codex Auth").
+/// Codex's credential store. macOS uses Codex's file store inside
+/// Powermove's isolated home (never `keyring` or `auto`, which would put the
+/// login in the Keychain under the shared name "Codex Auth"). Linux requires
+/// the operating-system credential store and has no plaintext fallback.
 fn private_store(config: &Path) -> std::io::Result<()> {
     let current = match fs::read_to_string(config) {
         Ok(text) => text,
@@ -365,7 +394,11 @@ fn private_store(config: &Path) -> std::io::Result<()> {
     let mut document: toml_edit::DocumentMut = current
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    document["cli_auth_credentials_store"] = toml_edit::value("file");
+    #[cfg(target_os = "linux")]
+    let store = "keyring";
+    #[cfg(not(target_os = "linux"))]
+    let store = "file";
+    document["cli_auth_credentials_store"] = toml_edit::value(store);
     document["suppress_unstable_features_warning"] = toml_edit::value(true);
     let next = document.to_string();
     if next != current {
@@ -578,6 +611,18 @@ fn claude(
     // Settings › Providers' Anthropic key runs Claude Code only when Claude
     // Code says plainly that it is signed out: a status that times out or
     // fails never bills the key (P1-5). Switch off: nothing is read.
+    #[cfg(target_os = "linux")]
+    if env.provider_keys()
+        && crate::account::claude_key_fallback(&crate::account::claude_status_of(
+            &executable,
+            &vars,
+        ))
+        && let Some(secrets) = env.secrets.as_deref()
+        && let Some(key) = crate::keys::anthropic_key(secrets, env)?
+    {
+        vars.insert("ANTHROPIC_API_KEY".into(), key);
+    }
+    #[cfg(not(target_os = "linux"))]
     if env.provider_keys()
         && crate::account::claude_key_fallback(&crate::account::claude_status_of(
             &executable,
@@ -586,7 +631,7 @@ fn claude(
         && let Some(key) = env
             .secrets
             .as_deref()
-            .and_then(|s| crate::keys::anthropic_key(s, env))
+            .and_then(|s| crate::keys::anthropic_key(s, env).ok().flatten())
     {
         vars.insert("ANTHROPIC_API_KEY".into(), key);
     }
@@ -865,7 +910,10 @@ mod tests {
         let written: toml_edit::DocumentMut =
             std::fs::read_to_string(&config).unwrap().parse().unwrap();
         assert_eq!(written["model"].as_str(), Some("m"));
-        assert_eq!(written["cli_auth_credentials_store"].as_str(), Some("file"));
+        assert_eq!(
+            written["cli_auth_credentials_store"].as_str(),
+            Some(if cfg!(target_os = "linux") { "keyring" } else { "file" })
+        );
         assert_eq!(
             written["suppress_unstable_features_warning"].as_bool(),
             Some(true)

@@ -96,14 +96,30 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
     let opener = "xdg-open";
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     return Err("Opening a browser is not implemented on this platform.".into());
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Command::new(opener)
-        .arg(url)
-        .status()
-        .map_err(|e| e.to_string())?
-        .success()
-        .then_some(())
-        .ok_or_else(|| "The browser could not be opened.".to_owned())
+    #[cfg(target_os = "macos")]
+    {
+        Command::new(opener)
+            .arg(url)
+            .status()
+            .map_err(|e| e.to_string())?
+            .success()
+            .then_some(())
+            .ok_or_else(|| "The browser could not be opened.".to_owned())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // xdg-open can remain attached to the browser it delegated to.
+        // Waiting here would hold OAuth polling hostage, so only spawning is
+        // synchronous; a thread reaps the helper whenever it exits.
+        let mut child = Command::new(opener)
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("The browser could not be opened: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
 }
 pub struct Accounts {
     environment: Environment,
@@ -218,11 +234,18 @@ impl Accounts {
             .secrets
             .clone()
             .ok_or("The Keychain is unavailable.")?;
-        secrets.write(
+        if let Err(error) = secrets.write(
             &crate::keys::anthropic_service(&self.environment),
             "api-key",
             key.as_bytes(),
-        )?;
+        ) {
+            #[cfg(target_os = "linux")]
+            {
+                self.keys.lock().unwrap().anthropic.detail = Some(error.clone());
+                self.bump();
+            }
+            return Err(error);
+        }
         self.refresh_anthropic();
         Ok(())
     }
@@ -252,9 +275,19 @@ impl Accounts {
         };
         let this = self.clone();
         std::thread::spawn(move || {
-            let Some(key) = crate::keys::anthropic_key(secrets.as_ref(), &this.environment) else {
-                this.keys.lock().unwrap().anthropic = KeyState::default();
-                return this.bump();
+            let key = match crate::keys::anthropic_key(secrets.as_ref(), &this.environment) {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    this.keys.lock().unwrap().anthropic = KeyState::default();
+                    return this.bump();
+                }
+                Err(error) => {
+                    this.keys.lock().unwrap().anthropic = KeyState {
+                        detail: Some(error),
+                        ..KeyState::default()
+                    };
+                    return this.bump();
+                }
             };
             {
                 let mut keys = this.keys.lock().unwrap();
@@ -1561,7 +1594,7 @@ for line in sys.stdin:
         // The person's own login is never copied in: they sign in inside Powermove.
         assert!(!home.join("auth.json").exists());
         let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
-        assert!(config.contains("cli_auth_credentials_store = \"file\""));
+        assert!(config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

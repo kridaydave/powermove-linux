@@ -344,7 +344,7 @@ fn chatgpt_sign_in_is_codexs_own_file_login_and_signed_out_from_it() {
     );
     let config = std::fs::read_to_string(codex_auth::codex_home(env).join("config.toml")).unwrap();
     assert!(
-        config.contains("cli_auth_credentials_store = \"file\""),
+        config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }),
         "{config}"
     );
 
@@ -622,9 +622,10 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     accounts.close();
 }
 
-/// A file login an earlier build parked beside `auth.json` (while it kept
-/// Codex's login in the Keychain) is back as it was; a login under the old
-/// Keychain setting is never read: the person signs in again.
+/// On macOS a file login an earlier build parked beside `auth.json` (while
+/// it kept Codex's login in the Keychain) is back as it was. Linux never
+/// restores that plaintext parking place: its managed Codex requires the
+/// operating-system credential store.
 #[test]
 fn a_login_an_earlier_build_parked_comes_back_and_the_store_is_codexs_file() {
     let _serial = serial();
@@ -639,23 +640,33 @@ fn a_login_an_earlier_build_parked_comes_back_and_the_store_is_codexs_file() {
     let login = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-file"}"#;
     std::fs::write(home.join("auth.json.powermove-file-store"), login).unwrap();
     f.env.codex_vars().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(home.join("auth.json")).unwrap(),
-        login
-    );
-    assert!(!home.join("auth.json.powermove-file-store").exists());
+    if cfg!(target_os = "linux") {
+        assert!(!home.join("auth.json").exists());
+        assert!(home.join("auth.json.powermove-file-store").exists());
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(home.join("auth.json")).unwrap(),
+            login
+        );
+        assert!(!home.join("auth.json.powermove-file-store").exists());
+    }
     let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
     assert!(
-        config.contains("cli_auth_credentials_store = \"file\""),
+        config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }),
         "{config}"
     );
-    // A newer login is never replaced by a parked one.
+    // A newer login is never replaced by a parked one on macOS; on Linux
+    // the parked plaintext is never restored at all.
     std::fs::write(home.join("auth.json.powermove-file-store"), "older").unwrap();
     f.env.codex_vars().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(home.join("auth.json")).unwrap(),
-        login
-    );
+    if cfg!(target_os = "linux") {
+        assert!(!home.join("auth.json").exists());
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(home.join("auth.json")).unwrap(),
+            login
+        );
+    }
 }
 
 /// Item 3: a Codex run's App Server and a Powermove refresh ask at the same
@@ -817,7 +828,11 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
     ));
     let env = Environment {
         aero: None,
-        secrets: Some(counting.clone()),
+        // Linux's production wiring represents the switch being off by not
+        // attaching a Secret Service door at all. The counting store still
+        // catches accidental reads on platforms whose test environment keeps
+        // one attached.
+        secrets: if cfg!(target_os = "linux") { None } else { Some(counting.clone()) },
         ..f.env.clone()
     };
     let accounts = Accounts::new(env.clone(), browser(), Arc::new(|| {}));
@@ -833,7 +848,7 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
     assert!(!vars.contains_key("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
     let config = std::fs::read_to_string(codex_auth::codex_home(&env).join("config.toml")).unwrap();
     assert!(
-        config.contains("cli_auth_credentials_store = \"file\""),
+        config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }),
         "{config}"
     );
     let fetched = stats(&f.base)["requests"]
