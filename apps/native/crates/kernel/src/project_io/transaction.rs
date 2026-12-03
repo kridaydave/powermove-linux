@@ -52,9 +52,13 @@ pub struct Owner {
     pub computer: String,
     pub user: String,
     pub pid: u32,
-    /// When that process started (microseconds since 1970): what tells it
-    /// from a later process that was given the same number.
+    /// When that process started: what tells it from a later process that
+    /// was given the same number (microseconds since 1970 on macOS, clock
+    /// ticks since boot on Linux).
     pub started: u64,
+    /// The boot that process belongs to (Linux; empty where unknown or not
+    /// needed).
+    pub boot: String,
     /// The profile folder of that instance of the app.
     pub profile: String,
 }
@@ -69,23 +73,65 @@ impl Owner {
             user: std::env::var("USER").unwrap_or_default(),
             pid,
             started: started_of(pid).unwrap_or(0),
+            boot: boot_id().unwrap_or_default(),
             profile: profile.map_or(String::new(), |p| p.display().to_string()),
         }
     }
     /// Whether this is a process of this machine.
     pub fn is_here(&self) -> bool {
-        self.host == host_id()
+        self.host == host_id() || self.is_legacy_linux()
     }
     /// Whether the process that wrote the record is running on this machine
     /// now: the same number and the same start.
+    #[cfg(not(target_os = "linux"))]
     pub fn is_alive_here(&self) -> bool {
         self.is_here() && self.started != 0 && started_of(self.pid) == Some(self.started)
     }
+    /// Whether the process that wrote the record is running on this machine
+    /// now. Linux records the boot with the start, so a process number and
+    /// tick count reused after a reboot do not match. When the start cannot
+    /// be read but the number is alive, the owner may still be running.
+    #[cfg(target_os = "linux")]
+    pub fn is_alive_here(&self) -> bool {
+        if !self.is_here() {
+            return false;
+        }
+        if self.is_legacy_linux() {
+            return crate::locks::pid_alive(self.pid);
+        }
+        if !self.boot.is_empty() && boot_id().as_deref() != Some(self.boot.as_str()) {
+            return false;
+        }
+        if self.started == 0 {
+            return crate::locks::pid_alive(self.pid);
+        }
+        match started_of(self.pid) {
+            Some(started) => started == self.started,
+            None => crate::locks::pid_alive(self.pid),
+        }
+    }
     /// Whether it is the calling process.
+    #[cfg(not(target_os = "linux"))]
     pub fn is_this_process(&self) -> bool {
         self.is_here()
             && self.pid == std::process::id()
             && started_of(self.pid) == Some(self.started)
+    }
+    /// Whether it is the calling process.
+    #[cfg(target_os = "linux")]
+    pub fn is_this_process(&self) -> bool {
+        self.is_here()
+            && self.pid == std::process::id()
+            && (self.boot.is_empty() || boot_id().as_deref() == Some(self.boot.as_str()))
+            && started_of(self.pid) == Some(self.started)
+    }
+    #[cfg(target_os = "linux")]
+    fn is_legacy_linux(&self) -> bool {
+        self.boot.is_empty() && self.started == 1 && self.host == computer_name()
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn is_legacy_linux(&self) -> bool {
+        false
     }
     fn to_value(&self) -> Value {
         let mut m = Map::new();
@@ -94,6 +140,9 @@ impl Owner {
         m.insert("user", Value::from(self.user.as_str()));
         m.insert("pid", Value::from(self.pid as f64));
         m.insert("started", Value::from(self.started.to_string()));
+        if !self.boot.is_empty() {
+            m.insert("boot", Value::from(self.boot.as_str()));
+        }
         m.insert("profile", Value::from(self.profile.as_str()));
         Value::Object(m)
     }
@@ -105,6 +154,7 @@ impl Owner {
             user: text("user")?,
             pid: v.get("pid").and_then(Value::as_f64)? as u32,
             started: text("started")?.parse().ok()?,
+            boot: text("boot").unwrap_or_default(),
             profile: text("profile")?,
         })
     }
@@ -178,29 +228,40 @@ fn started_of(pid: u32) -> Option<u64> {
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 #[cfg(target_os = "linux")]
+fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+#[cfg(not(target_os = "linux"))]
+fn boot_id() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn started_of(pid: u32) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(answer) = STARTED_ANSWERS.with(|answers| answers.borrow().get(&pid).copied()) {
+        return answer;
+    }
     if pid == 0 || pid > i32::MAX as u32 {
         return None;
     }
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close = stat.rfind(')')?;
-    let ticks: u64 = stat[close + 2..]
+    stat[close + 2..]
         .split_whitespace()
         .nth(19)?
         .parse()
-        .ok()?;
-    let boot = fs::read_to_string("/proc/stat")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
-        .parse::<u64>()
-        .ok()?;
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if hz <= 0 {
-        return None;
-    }
-    Some(boot * 1_000_000 + ticks * 1_000_000 / hz as u64)
+        .ok()
 }
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static STARTED_ANSWERS: std::cell::RefCell<std::collections::HashMap<u32, Option<u64>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn started_of(pid: u32) -> Option<u64> {
     crate::locks::pid_alive(pid).then_some(1)
@@ -2113,6 +2174,63 @@ mod tests {
         };
         assert!(!elsewhere.is_here() && !elsewhere.is_alive_here());
         assert_eq!(Owner::from_value(&elsewhere.to_value()), Some(elsewhere));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_owner_identity_uses_the_boot_and_process_start_ticks() {
+        let me = Owner::this(None);
+        assert_eq!(Some(me.boot.as_str()), boot_id().as_deref());
+        let stat = fs::read_to_string(format!("/proc/{}/stat", me.pid)).unwrap();
+        let close = stat.rfind(')').unwrap();
+        let ticks: u64 = stat[close + 2..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(me.started, ticks);
+        let before_reboot = Owner {
+            boot: "another boot".into(),
+            ..me.clone()
+        };
+        assert!(!before_reboot.is_alive_here());
+        assert_eq!(Owner::from_value(&me.to_value()), Some(me));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_linux_start_with_a_live_pid_is_possibly_alive() {
+        let me = Owner::this(None);
+        STARTED_ANSWERS.with(|answers| answers.borrow_mut().insert(me.pid, None));
+        assert!(me.is_alive_here());
+        STARTED_ANSWERS.with(|answers| {
+            answers.borrow_mut().insert(me.pid, Some(me.started + 1))
+        });
+        assert!(!me.is_alive_here());
+        STARTED_ANSWERS.with(|answers| answers.borrow_mut().remove(&me.pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_linux_records_are_local_by_hostname_and_live_by_pid() {
+        let me = Owner::this(None);
+        let legacy = Owner {
+            host: computer_name(),
+            boot: String::new(),
+            started: 1,
+            ..me
+        };
+        assert!(legacy.is_here() && legacy.is_alive_here());
+        assert_eq!(Owner::from_value(&legacy.to_value()), Some(legacy.clone()));
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let dead = Owner { pid, ..legacy };
+        assert!(!dead.is_alive_here());
     }
 
     #[test]
