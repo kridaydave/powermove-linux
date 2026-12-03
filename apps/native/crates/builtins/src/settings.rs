@@ -293,12 +293,21 @@ impl Backend {
                     r["target"] = json!(masked);
                     r
                 }
-                None => action(
-                    row("anthropic-key", ANTHROPIC, "API key"),
-                    "providers.anthropic.key",
-                    "Add Key…",
-                    format!("Not added. {used}"),
-                ),
+                None => {
+                    #[cfg(target_os = "linux")]
+                    let detail = key.detail.as_deref().map_or_else(
+                        || format!("Not added. {used}"),
+                        |problem| format!("Not added. {problem}"),
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    let detail = format!("Not added. {used}");
+                    action(
+                        row("anthropic-key", ANTHROPIC, "API key"),
+                        "providers.anthropic.key",
+                        "Add Key…",
+                        detail,
+                    )
+                }
             });
         }
         rows

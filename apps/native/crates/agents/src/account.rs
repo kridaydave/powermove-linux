@@ -320,10 +320,17 @@ impl Accounts {
                     return this.bump();
                 }
                 Err(error) => {
-                    this.keys.lock().unwrap().anthropic = KeyState {
+                    #[cfg(target_os = "linux")]
+                    let state = KeyState {
                         detail: Some(error),
                         ..KeyState::default()
                     };
+                    #[cfg(not(target_os = "linux"))]
+                    let state = {
+                        let _ = error;
+                        KeyState::default()
+                    };
+                    this.keys.lock().unwrap().anthropic = state;
                     return this.bump();
                 }
             };
