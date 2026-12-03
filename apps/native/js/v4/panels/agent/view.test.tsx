@@ -291,7 +291,7 @@ test("an empty thread offers the original's suggestions; one fills the composer"
 });
 /** The window's field menu, answering with `answer` and keeping requests. */
 function fieldMenu(answer: (options: MenuOption[]) => unknown) {
-  const asked: { placeholder: string; options: MenuOption[] }[] = [];
+  const asked: Parameters<Menu>[0][] = [];
   const menu: Menu = async (request) => {
     asked.push(request);
     return answer(request.options);

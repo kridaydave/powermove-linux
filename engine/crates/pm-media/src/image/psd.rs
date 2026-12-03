@@ -173,7 +173,7 @@ fn merged_transparency(cursor: &mut Cursor, version: u16) -> Result<bool> {
     }
     const WIDE_KEYS: &[&[u8; 4]] = &[
         b"LMsk", b"Lr16", b"Lr32", b"Layr", b"Mt16", b"Mt32", b"Mtrn", b"Alph", b"FMsk",
-        b"lnk2", b"lnk3", b"lnkE", b"FEid", b"FXid", b"PxSD",
+        b"lnk2", b"lnk3", b"lnkE", b"FEid", b"FXid", b"PxSD", b"cinf", b"pths",
     ];
     while c.at < section.len() {
         if section.len() - c.at < 12 {
@@ -447,6 +447,21 @@ mod tests {
     fn saved_selection_channel_does_not_become_transparency() {
         let payload = [9, 8, 7, 0];
         let bytes = document(1, 4, 1, 1, 8, 3, &[], &[], 0, &payload);
+        let (img, _) = decode(&bytes).unwrap();
+        assert_eq!(rgba8(&img), [9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn psb_cinf_and_pths_blocks_use_eight_byte_lengths() {
+        let mut layers = 0u64.to_be_bytes().to_vec();
+        layers.extend_from_slice(&0u32.to_be_bytes());
+        for key in [b"cinf", b"pths"] {
+            layers.extend_from_slice(b"8B64");
+            layers.extend_from_slice(key);
+            layers.extend_from_slice(&1u64.to_be_bytes());
+            layers.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let bytes = document(2, 3, 1, 1, 8, 3, &[], &layers, 0, &[9, 8, 7]);
         let (img, _) = decode(&bytes).unwrap();
         assert_eq!(rgba8(&img), [9, 8, 7, 255]);
     }
