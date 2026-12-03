@@ -400,32 +400,33 @@ fn hevc_vps_max_layers(nal: &[u8]) -> u32 {
     ((v >> 4) & 0x3F) as u32 + 1
 }
 
-/// vps_max_layers_minus1 + 1 from the first VPS in an hvcC record.
+/// vps_max_layers_minus1 + 1 from the greatest VPS in an hvcC record.
 pub fn hevc_max_layers(hvcc: &[u8]) -> u32 {
     if hvcc.len() < 23 {
         return 1;
     }
+    let mut layers = 1;
     let mut p = 23;
     for _ in 0..hvcc[22] {
         if p + 3 > hvcc.len() {
-            return 1;
+            return layers;
         }
         let ty = hvcc[p] & 0x3F;
         let n = u16::from_be_bytes([hvcc[p + 1], hvcc[p + 2]]) as usize;
         p += 3;
         for _ in 0..n {
             if p + 2 > hvcc.len() {
-                return 1;
+                return layers;
             }
             let len = u16::from_be_bytes([hvcc[p], hvcc[p + 1]]) as usize;
             let nal = &hvcc[(p + 2).min(hvcc.len())..(p + 2 + len).min(hvcc.len())];
             if ty == 32 && nal.len() >= 4 {
-                return hevc_vps_max_layers(nal);
+                layers = layers.max(hevc_vps_max_layers(nal));
             }
             p += 2 + len;
         }
     }
-    1
+    layers
 }
 
 /// vps_max_layers_minus1 + 1 from the greatest VPS in an Annex B stream.
@@ -897,6 +898,21 @@ mod tests {
         assert_eq!(hevc_annexb_max_layers(&one_layer), 1);
         assert_eq!(hevc_annexb_max_layers(&two_layers), 2);
         assert_eq!(hevc_extradata_max_layers(&two_layers), 2);
+    }
+
+    #[test]
+    fn hevc_hvcc_uses_the_greatest_vps_layer_count() {
+        let one_layer = [0x40, 0x01, 0x0C, 0x01];
+        let two_layers = [0x40, 0x01, 0x0C, 0x11];
+        let mut hvcc = vec![1; 23];
+        hvcc[22] = 1;
+        hvcc.extend([0xA0, 0, 2]);
+        for nal in [one_layer, two_layers] {
+            hvcc.extend((nal.len() as u16).to_be_bytes());
+            hvcc.extend(nal);
+        }
+        assert_eq!(hevc_max_layers(&hvcc), 2);
+        assert_eq!(hevc_extradata_max_layers(&hvcc), 2);
     }
 
     #[test]
