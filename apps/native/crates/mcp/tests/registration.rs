@@ -256,6 +256,23 @@ fn handwritten_entries_and_json_comments_are_preserved() {
             .starts_with("// Keep")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_path_that_only_ends_in_powermove_native_is_handwritten() {
+    let f = Fixture::new();
+    let before = json!({"mcpServers":{"powermove":{"command":"/tmp/unrelated/powermove-native","args":["--powermove-mcp"]}}}).to_string();
+    f.write("cursor", before.as_bytes());
+    let result = f
+        .service
+        .apply(f.service.prepare("cursor", Action::Connect).unwrap(), None)
+        .unwrap();
+    assert!(!result.changed);
+    assert_eq!(result.next, "Already set up.");
+    assert!(f.service.prepare("cursor", Action::Disconnect).is_err());
+    assert_eq!(fs::read_to_string(f.path("cursor")).unwrap(), before);
+}
+
 #[test]
 fn codex_toml_retains_comments_other_tables_and_custom_server_ownership() {
     let f = Fixture::new();

@@ -271,7 +271,7 @@ impl Registration {
     };
     fs::symlink_metadata(file).is_ok()
    });
-   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref())){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
+   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref(),&self.executable)){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
    json!({"id":s.id,"name":s.name,"detail":s.detail,"state":state,"custom":custom,"configPath":self.file(s)})
   }).collect::<Vec<_>>(),"command":self.executable,"args":[FLAG]})
     }
@@ -280,7 +280,7 @@ impl Registration {
         let path = self.file(spec);
         let before = read(&path).map_err(|_| unreadable(spec, &path))?;
         let (connected, custom) =
-            state(spec, before.as_deref()).map_err(|_| unreadable(spec, &path))?;
+            state(spec, before.as_deref(), &self.executable).map_err(|_| unreadable(spec, &path))?;
         if action == Action::Disconnect && custom {
             return Err(Error::invalid(format!(
                 "This connection was set up by hand. Remove it in {}’s settings.",
@@ -393,7 +393,7 @@ impl Registration {
             let matches = if plan.review.action == Action::Disconnect {
                 observed["mcpServers"].get("powermove").is_none()
             } else {
-                own(spec.format, entry) && entry["command"].as_str() == self.executable.to_str()
+                own(spec.format, entry, &self.executable) && entry["command"].as_str() == self.executable.to_str()
             };
             if !matches {
                 return Err(conflict(
@@ -466,43 +466,64 @@ fn key(format: Format) -> &'static str {
         _ => "mcpServers",
     }
 }
-fn command_owned(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| {
+fn command_owned(value: &Value, executable: &Path) -> bool {
+    value.as_str().is_some_and(|command| {
         #[cfg(target_os = "macos")]
-        let pattern = r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$";
+        {
+            let _ = executable;
+            let pattern = r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$";
+            return regex::Regex::new(pattern).unwrap().is_match(command);
+        }
         #[cfg(target_os = "linux")]
-        let pattern = r"/(?:Powermove|powermove-native)$";
-        regex::Regex::new(pattern).unwrap().is_match(s)
+        {
+            // Exact ownership only: the launcher path this registration
+            // writes, or the canonical executable it resolves to. A suffix
+            // match would claim a hand-written installation merely because it
+            // also ends in `powermove-native`.
+            if Some(command) == executable.to_str() {
+                return true;
+            }
+            return executable
+                .canonicalize()
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned))
+                .is_some_and(|canonical| command == canonical);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = executable;
+            false
+        }
     })
 }
-fn own(format: Format, entry: &Value) -> bool {
+fn own(format: Format, entry: &Value, executable: &Path) -> bool {
     let Some(map) = entry.as_object() else {
         return false;
     };
     if format == Format::Opencode {
         return entry["command"]
             .as_array()
-            .is_some_and(|a| a.len() == 2 && command_owned(&a[0]) && a[1] == FLAG);
+            .is_some_and(|a| a.len() == 2 && command_owned(&a[0], executable) && a[1] == FLAG);
     }
     let allowed = if matches!(format, Format::Vscode | Format::ClaudeCode) {
         &["type", "command", "args", "env"][..]
     } else {
         &["command", "args"][..]
     };
-    command_owned(&entry["command"])
+    command_owned(&entry["command"], executable)
         && entry["args"] == json!([FLAG])
         && map.keys().all(|k| allowed.contains(&k.as_str()))
         && entry
             .get("env")
             .is_none_or(|e| e.as_object().is_some_and(|m| m.is_empty()))
 }
-fn state(spec: &Spec, bytes: Option<&[u8]>) -> Result<(bool, bool)> {
+fn state(spec: &Spec, bytes: Option<&[u8]>, executable: &Path) -> Result<(bool, bool)> {
     if spec.format == Format::Codex {
         let text = std::str::from_utf8(bytes.unwrap_or_default())
             .map_err(|_| Error::invalid("Unsupported configuration"))?;
         let table = codex_table(text);
         return Ok(if codex_mentioned(text) {
-            (true, table.is_none_or(|(_, _, b)| !codex_own(b)))
+            (true, table.is_none_or(|(_, _, b)| !codex_own(b, executable)))
         } else {
             (false, false)
         });
@@ -516,7 +537,7 @@ fn state(spec: &Spec, bytes: Option<&[u8]>) -> Result<(bool, bool)> {
         .ok_or_else(|| Error::invalid("Invalid configuration"))?;
     Ok(servers
         .get("powermove")
-        .map_or((false, false), |entry| (true, !own(spec.format, entry))))
+        .map_or((false, false), |entry| (true, !own(spec.format, entry, executable))))
 }
 fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> Result<Vec<u8>> {
     if spec.format == Format::Codex {
@@ -592,7 +613,7 @@ fn codex_mentioned(text: &str) -> bool {
             .unwrap()
             .is_match(text)
 }
-fn codex_own(body: &str) -> bool {
+fn codex_own(body: &str, executable: &Path) -> bool {
     let Some(command) =
         regex::Regex::new(r#"(?m)^\s*command\s*=\s*("[^"\\]*(?:\\.[^"\\]*)*")\s*$"#)
             .unwrap()
@@ -603,7 +624,7 @@ fn codex_own(body: &str) -> bool {
     let Ok(command) = serde_json::from_str::<Value>(&command[1]) else {
         return false;
     };
-    command_owned(&command)
+    command_owned(&command, executable)
         && regex::Regex::new(r#"(?m)^\s*args\s*=\s*\[\s*"--powermove-mcp"\s*,?\s*\]\s*$"#)
             .unwrap()
             .is_match(body)
