@@ -67,9 +67,16 @@ pub fn run() -> Result<()> {
         None => project::profile()?,
     };
     let path = path.as_deref().map(parse_project_argument).transpose()?;
-    let primary = match instance::claim_or_forward(&profile, path.as_deref())? {
-        instance::Claim::Primary(primary) => primary,
-        instance::Claim::Secondary => return Ok(()),
+    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let primary = if shared_workspace {
+        match instance::claim_or_forward(&profile, path.as_deref(), activation_token.as_deref())? {
+            instance::Claim::Primary(primary) => Some(primary),
+            instance::Claim::Secondary => return Ok(()),
+        }
+    } else {
+        None
     };
     let fonts = engine::Fonts::start()?;
     let actor = KernelActor::spawn(KernelConfig {
@@ -80,20 +87,37 @@ pub fn run() -> Result<()> {
     });
     let kernel = actor.handle();
     let audio = audio::Audio::new()?;
-    let (instance_send, instance_receive) = async_channel::unbounded();
-    let listener = primary.receiver();
-    std::thread::Builder::new()
-        .name("powermove-instance".into())
-        .spawn(move || {
-            while let Ok((mut stream, _)) = listener.accept() {
-                if let Ok(path) = instance::receive(&mut stream)
-                    && instance_send.send_blocking(path).is_err()
-                {
-                    break;
+    let mut instance_receive = None;
+    if shared_workspace {
+        let (instance_send, receive) = async_channel::unbounded();
+        let listener = primary
+            .as_ref()
+            .expect("shared workspace has a primary instance")
+            .receiver();
+        std::thread::Builder::new()
+            .name("powermove-instance".into())
+            .spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    match instance::receive(&mut stream) {
+                        Ok(request) => {
+                            let (ack, wait) = std::sync::mpsc::channel();
+                            if instance_send.send_blocking((request, ack)).is_err() {
+                                break;
+                            }
+                            let accepted = wait
+                                .recv_timeout(std::time::Duration::from_secs(4))
+                                .unwrap_or(false);
+                            let _ = instance::write_ack(&mut stream, accepted);
+                        }
+                        Err(_) => {
+                            let _ = instance::write_ack(&mut stream, false);
+                        }
+                    }
                 }
-            }
-        })
-        .context("Could not start the instance listener")?;
+            })
+            .context("Could not start the instance listener")?;
+        instance_receive = Some(receive);
+    }
     let window_error = std::rc::Rc::new(std::cell::RefCell::new(None));
     let launch = pm_shell::linux::run({
         let fonts = fonts.render();
@@ -109,13 +133,23 @@ pub fn run() -> Result<()> {
                 ));
                 cx.on_window_closed(|cx, id| routing::window_closed(id, cx))
                     .detach();
-                let instance_receive = instance_receive.clone();
+                let instance_receive = instance_receive
+                    .clone()
+                    .expect("shared workspace has an instance receiver");
                 cx.spawn(async move |cx| {
-                    while let Ok(path) = instance_receive.recv().await {
-                        let _ = cx.update(|cx| match path {
-                            Some(path) => routing::open_external(path, cx),
-                            None => routing::activate_any(cx),
+                    while let Ok((request, ack)) = instance_receive.recv().await {
+                        cx.update(|cx| match request.path {
+                            Some(path) => routing::open_external(
+                                path,
+                                request.activation_token.as_deref(),
+                                cx,
+                            ),
+                            None => routing::activate_any(
+                                request.activation_token.as_deref(),
+                                cx,
+                            ),
                         });
+                        let _ = ack.send(true);
                     }
                 })
                 .detach();
@@ -157,12 +191,37 @@ pub fn run() -> Result<()> {
 
 fn parse_project_argument(path: &std::path::Path) -> Result<PathBuf> {
     let text = path.to_string_lossy();
-    if !text.starts_with("file://") {
-        return Ok(PathBuf::from(path));
+    let path = if text.starts_with("file://") {
+        let url = url::Url::parse(&text).context("The file URI is not valid")?;
+        url.to_file_path()
+            .map_err(|_| anyhow::anyhow!("The file URI is not a local path"))?
+    } else {
+        PathBuf::from(path)
+    };
+    Ok(project::absolute_file_path(&path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_project_arguments_are_absolutized_before_use() {
+        let absolute = parse_project_argument(std::path::Path::new("relative.pmv")).unwrap();
+        assert!(absolute.is_absolute());
+        assert_eq!(
+            absolute,
+            project::absolute_file_path(&std::env::current_dir().unwrap().join("relative.pmv"))
+        );
     }
-    let url = url::Url::parse(&text).context("The file URI is not valid")?;
-    url.to_file_path()
-        .map_err(|_| anyhow::anyhow!("The file URI is not a local path"))
+
+    #[test]
+    fn file_uri_project_arguments_are_absolutized_before_use() {
+        let target = std::env::current_dir().unwrap().join("uri project.pmv");
+        let uri = url::Url::from_file_path(&target).unwrap();
+        let absolute = parse_project_argument(std::path::Path::new(uri.as_str())).unwrap();
+        assert_eq!(absolute, project::absolute_file_path(&target));
+    }
 }
 
 #[cfg(test)]

@@ -1,20 +1,43 @@
 //! Per-profile single-instance routing for the Linux desktop app.
 use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
 use std::{
+    fs::{File, OpenOptions},
     io::{Read, Write},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
     os::unix::{
-        fs::PermissionsExt,
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const MAX_MESSAGE: u32 = 1024 * 1024;
+/// Linux leaves room for the trailing NUL in a pathname socket address.
+const SUN_PATH: usize = 108;
+#[cfg(not(test))]
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const IO_TIMEOUT: Duration = Duration::from_millis(1000);
+#[cfg(not(test))]
+const CLAIM_WAIT: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const CLAIM_WAIT: Duration = Duration::from_secs(2);
+const CLAIM_RETRY: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub activation_token: Option<String>,
+}
 
 pub struct Primary {
     listener: UnixListener,
     socket: PathBuf,
+    _lock: File,
 }
 
 impl Primary {
@@ -39,35 +62,95 @@ pub enum Claim {
     Secondary,
 }
 
-pub fn claim_or_forward(profile: &Path, path: Option<&Path>) -> Result<Claim> {
-    claim_or_forward_at(profile, path, socket_path(profile))
+pub fn claim_or_forward(
+    profile: &Path,
+    path: Option<&Path>,
+    activation_token: Option<&str>,
+) -> Result<Claim> {
+    claim_or_forward_at(profile, path, activation_token, socket_path(profile))
 }
 
-fn claim_or_forward_at(_profile: &Path, path: Option<&Path>, socket: PathBuf) -> Result<Claim> {
-    match send_open(&socket, path) {
-        Ok(()) => return Ok(Claim::Secondary),
-        Err(error) if connect_refused_or_missing(&error) => {
-            let _ = std::fs::remove_file(&socket);
-        }
-        Err(error) => {
-            return Err(error).context("Could not contact the running Powermove instance");
+fn claim_or_forward_at(
+    _profile: &Path,
+    path: Option<&Path>,
+    activation_token: Option<&str>,
+    socket: PathBuf,
+) -> Result<Claim> {
+    let started = Instant::now();
+    loop {
+        let lock = open_lock(&socket)?;
+        let locked = try_lock(&lock)?;
+        match send_open(&socket, path, activation_token) {
+            Ok(()) => return Ok(Claim::Secondary),
+            Err(error) if connect_refused_or_missing(&error) => {
+                if locked {
+                    let _ = std::fs::remove_file(&socket);
+                    let listener = listen(&socket)?;
+                    return Ok(Claim::Primary(Primary {
+                        listener,
+                        socket,
+                        _lock: lock,
+                    }));
+                }
+                if started.elapsed() >= CLAIM_WAIT {
+                    return Err(error).context(
+                        "Timed out waiting for the running Powermove instance to accept launches",
+                    );
+                }
+                std::thread::sleep(CLAIM_RETRY);
+            }
+            Err(error) => {
+                return Err(error).context("Could not contact the running Powermove instance");
+            }
         }
     }
-    let listener = listen(&socket)?;
-    Ok(Claim::Primary(Primary { listener, socket }))
 }
 
-pub fn send_open(socket: &Path, path: Option<&Path>) -> Result<()> {
-    let mut stream = UnixStream::connect(socket)?;
-    let body = serde_json::to_vec(&path.map(|path| path.to_string_lossy().into_owned()))?;
+pub fn send_open(
+    socket: &Path,
+    path: Option<&Path>,
+    activation_token: Option<&str>,
+) -> Result<()> {
+    send_open_within(socket, path, activation_token, IO_TIMEOUT)
+}
+
+fn send_open_within(
+    socket: &Path,
+    path: Option<&Path>,
+    activation_token: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let mut stream = connect_with_timeout(socket, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let body = serde_json::to_vec(&Request {
+        path: path.map(Path::to_path_buf),
+        activation_token: activation_token.map(str::to_owned),
+    })?;
     ensure_len(body.len())?;
     stream.write_all(&(body.len() as u32).to_le_bytes())?;
     stream.write_all(&body)?;
     stream.flush()?;
+    let mut ack = [0u8; 1];
+    stream
+        .read_exact(&mut ack)
+        .context("The running Powermove instance did not acknowledge the launch")?;
+    anyhow::ensure!(
+        ack[0] == 1,
+        "The running Powermove instance did not accept the launch"
+    );
     Ok(())
 }
 
-pub fn receive(stream: &mut UnixStream) -> Result<Option<PathBuf>> {
+pub fn write_ack(stream: &mut UnixStream, accepted: bool) -> Result<()> {
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.write_all(&[u8::from(accepted)])?;
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn receive(stream: &mut UnixStream) -> Result<Request> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
     anyhow::ensure!(
         peer_is_current_user(stream)?,
         "instance peer is another user"
@@ -78,17 +161,128 @@ pub fn receive(stream: &mut UnixStream) -> Result<Option<PathBuf>> {
     anyhow::ensure!(length <= MAX_MESSAGE, "instance message is too large");
     let mut body = vec![0; length as usize];
     stream.read_exact(&mut body)?;
-    let path: Option<String> = serde_json::from_slice(&body)?;
-    Ok(path.map(PathBuf::from))
+    Ok(serde_json::from_slice(&body)?)
 }
 
 pub fn listen(socket: &Path) -> Result<UnixListener> {
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_socket_path(socket)?;
+    prepare_socket_parent(socket)?;
     let listener = UnixListener::bind(socket).context("Could not create the instance socket")?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+fn open_lock(socket: &Path) -> Result<File> {
+    prepare_socket_parent(socket)?;
+    let mut lock = socket.as_os_str().to_os_string();
+    lock.push(".lock");
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(lock)
+        .context("Could not open the instance lock")
+}
+
+fn try_lock(file: &File) -> Result<bool> {
+    loop {
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(false);
+        }
+        return Err(error).context("Could not lock the instance lock");
+    }
+}
+
+fn connect_with_timeout(socket: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    let bytes = socket.as_os_str().as_bytes();
+    if bytes.len() >= SUN_PATH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "instance socket path is too long",
+        ));
+    }
+    unsafe {
+        let fd = libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        );
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+        let mut address: libc::sockaddr_un = std::mem::zeroed();
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            address.sun_path.as_mut_ptr().cast(),
+            bytes.len(),
+        );
+        let connected = libc::connect(
+            owned.as_raw_fd(),
+            (&address as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        );
+        if connected != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(error);
+            }
+            let mut poll = libc::pollfd {
+                fd: owned.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let milliseconds = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+            loop {
+                let ready = libc::poll(&mut poll, 1, milliseconds);
+                if ready < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if ready == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out connecting to the instance socket",
+                    ));
+                }
+                break;
+            }
+            let mut socket_error: libc::c_int = 0;
+            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let checked = libc::getsockopt(
+                owned.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut socket_error as *mut libc::c_int).cast(),
+                &mut length,
+            );
+            if checked != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if socket_error != 0 {
+                return Err(std::io::Error::from_raw_os_error(socket_error));
+            }
+        }
+        let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(UnixStream::from_raw_fd(owned.into_raw_fd()))
+    }
 }
 
 fn connect_refused_or_missing(error: &anyhow::Error) -> bool {
@@ -126,6 +320,37 @@ fn ensure_len(length: usize) -> Result<()> {
     Ok(())
 }
 
+fn ensure_socket_path(socket: &Path) -> Result<()> {
+    anyhow::ensure!(
+        socket.as_os_str().as_bytes().len() < SUN_PATH,
+        "instance socket path is too long"
+    );
+    Ok(())
+}
+
+fn prepare_socket_parent(socket: &Path) -> Result<()> {
+    let Some(parent) = socket.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent)?;
+    if parent == temporary_socket_dir() {
+        let metadata = std::fs::symlink_metadata(parent)?;
+        anyhow::ensure!(metadata.is_dir(), "instance socket directory is not a directory");
+        anyhow::ensure!(
+            metadata.uid() == unsafe { libc::geteuid() },
+            "instance socket directory belongs to another user"
+        );
+        if metadata.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn temporary_socket_dir() -> PathBuf {
+    PathBuf::from("/tmp").join(format!("powermove-{}", unsafe { libc::geteuid() }))
+}
+
 fn socket_path(profile: &Path) -> PathBuf {
     socket_path_with_runtime(
         profile,
@@ -145,10 +370,19 @@ fn socket_path_with_runtime(profile: &Path, runtime: Option<PathBuf>) -> PathBuf
         hash = hash.wrapping_mul(0x100000001b3);
     }
     let name = format!("powermove-{hash:x}.sock");
-    if let Some(runtime) = runtime.filter(|runtime| runtime.is_absolute()) {
-        return runtime.join("powermove").join(name);
+    let runtime = runtime.filter(|runtime| runtime.is_absolute());
+    if let Some(runtime) = &runtime {
+        let candidate = runtime.join("powermove").join(&name);
+        if candidate.as_os_str().as_bytes().len() < SUN_PATH {
+            return candidate;
+        }
+    } else {
+        let candidate = profile.join("instance.sock");
+        if candidate.as_os_str().as_bytes().len() < SUN_PATH {
+            return candidate;
+        }
     }
-    profile.join("instance.sock")
+    temporary_socket_dir().join(name)
 }
 
 #[cfg(test)]
@@ -175,14 +409,20 @@ mod tests {
         let socket = socket_path_with_runtime(&profile, None);
         let listener = listen(&socket).unwrap();
         let payload = profile.join("b.pmv");
+        let token = "activation-token";
         let client = {
             let socket = socket.clone();
             let payload = payload.clone();
-            std::thread::spawn(move || send_open(&socket, Some(&payload)).unwrap())
+            std::thread::spawn(move || {
+                send_open(&socket, Some(&payload), Some(token)).unwrap()
+            })
         };
         let (mut stream, _) = listener.accept().unwrap();
+        let request = receive(&mut stream).unwrap();
+        assert_eq!(request.path, Some(payload));
+        assert_eq!(request.activation_token.as_deref(), Some(token));
+        write_ack(&mut stream, true).unwrap();
         client.join().unwrap();
-        assert_eq!(receive(&mut stream).unwrap(), Some(payload));
     }
 
     #[test]
@@ -190,7 +430,7 @@ mod tests {
         let profile = tempdir("stale");
         let socket = socket_path_with_runtime(&profile, None);
         std::fs::write(&socket, b"stale").unwrap();
-        let primary = match claim_or_forward_at(&profile, None, socket.clone()).unwrap() {
+        let primary = match claim_or_forward_at(&profile, None, None, socket.clone()).unwrap() {
             Claim::Primary(primary) => primary,
             Claim::Secondary => panic!("a stale socket must not claim the profile"),
         };
@@ -206,6 +446,52 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_claims_yield_exactly_one_primary() {
+        let profile = tempdir("concurrent");
+        let workers = 8;
+        let (results, received) = std::sync::mpsc::channel();
+        let mut joins = Vec::new();
+        for _ in 0..workers {
+            let profile = profile.clone();
+            let results = results.clone();
+            joins.push(std::thread::spawn(move || {
+                let result = claim_or_forward(&profile, None, None)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = results.send(result);
+            }));
+        }
+        let mut primaries = Vec::new();
+        let mut secondary = 0;
+        let mut errors = Vec::new();
+        for _ in 0..workers {
+            match received
+                .recv_timeout(Duration::from_secs(10))
+                .expect("every claim finishes")
+            {
+                Ok(Claim::Primary(primary)) => {
+                    let listener = primary.receiver();
+                    std::thread::spawn(move || {
+                        while let Ok((mut stream, _)) = listener.accept() {
+                            if receive(&mut stream).is_ok() {
+                                let _ = write_ack(&mut stream, true);
+                            }
+                        }
+                    });
+                    primaries.push(primary);
+                }
+                Ok(Claim::Secondary) => secondary += 1,
+                Err(error) => errors.push(error),
+            }
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+        assert!(errors.is_empty(), "claims failed: {errors:?}");
+        assert_eq!(primaries.len(), 1);
+        assert_eq!(secondary, workers - 1);
+    }
+
+    #[test]
     fn malformed_message_is_rejected_without_blocking_protocol_tests() {
         let pair = tempdir("protocol");
         let socket = socket_path_with_runtime(&pair, None);
@@ -218,11 +504,44 @@ mod tests {
         listener.set_nonblocking(false).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         writer.join().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
         let started = Instant::now();
         assert!(receive(&mut stream).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_unacknowledged_forward_times_out() {
+        let profile = tempdir("timeout");
+        let socket = socket_path_with_runtime(&profile, None);
+        let listener = listen(&socket).unwrap();
+        let client_socket = socket.clone();
+        let client = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = send_open_within(
+                &client_socket,
+                None,
+                None,
+                Duration::from_millis(150),
+            );
+            (started.elapsed(), result)
+        });
+        let (_stream, _) = listener.accept().unwrap();
+        let (elapsed, result) = client.join().unwrap();
+        assert!(result.is_err());
+        assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn long_socket_paths_use_the_short_fallback() {
+        let long = PathBuf::from("/tmp").join("pm-a8-long-".repeat(12));
+        let short_profile = tempdir("socket-length");
+        let fallback = socket_path_with_runtime(&short_profile, Some(long.clone()));
+        assert!(fallback.starts_with(temporary_socket_dir()));
+        assert!(fallback.as_os_str().as_bytes().len() < SUN_PATH);
+
+        let long_profile = PathBuf::from("/tmp").join("pm-a8-profile-".repeat(12));
+        let fallback = socket_path_with_runtime(&long_profile, None);
+        assert!(fallback.starts_with(temporary_socket_dir()));
+        assert!(fallback.as_os_str().as_bytes().len() < SUN_PATH);
     }
 }
