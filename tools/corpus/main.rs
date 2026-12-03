@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod imp {
 //! Private corpus worker. Only the Python driver's allowlisted results are public.
 use anyhow::{Result, ensure};
 use pm_engine_service::{EngineService, MediaCatalog, Output, ViewerConfig, jobs::*};
@@ -741,7 +743,7 @@ fn pm_export_offline(
 ) -> Vec<pm_export::render::OfflineClip> {
     pm_export::render::offline_media(&snapshot.document, comp, media)
 }
-fn main() -> Result<()> {
+pub(super) fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--engine-job") {
         return pm_engine_service::jobs::run_child();
@@ -826,4 +828,16 @@ mod corpus_tests {
         let v = json!({"assets":{"used":{"id":"used"},"unused":{"id":"unused"}},"comps":{"nested":{"layers":[{"d":{"asset":"used"}}]}}});
         assert_eq!(project_assets(&v), json!({"used":{"id":"used"}}));
     }
+}
+
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    imp::main()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("pm-corpus requires the macOS engine-service harness");
 }

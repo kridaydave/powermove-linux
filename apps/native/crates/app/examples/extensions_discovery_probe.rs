@@ -1,7 +1,9 @@
+#[cfg(target_os = "macos")]
+mod imp {
 //! Inspect an isolated migrated profile without opening an app window.
 use anyhow::{Context, Result, ensure};
 
-fn main() -> Result<()> {
+pub(super) fn main() -> Result<()> {
     let profile = std::path::PathBuf::from(
         std::env::var_os("PM_NATIVE_PROFILE").context("scratch profile required")?,
     );
@@ -32,4 +34,16 @@ fn main() -> Result<()> {
         );
     }
     Ok(())
+}
+
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    imp::main()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("extensions_discovery_probe requires the macOS extension migration harness");
 }
