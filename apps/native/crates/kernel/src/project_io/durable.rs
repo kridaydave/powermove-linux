@@ -159,6 +159,8 @@ pub(crate) mod test_hooks {
     use std::sync::Mutex;
     static COARSE: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
     static READS: Mutex<Option<HashMap<std::path::PathBuf, usize>>> = Mutex::new(None);
+    #[cfg(target_os = "linux")]
+    static RETAINED_HASH_ERRORS: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
     pub(crate) fn treat_as_coarse(stat: &super::FileStat) {
         COARSE
             .lock()
@@ -188,6 +190,26 @@ pub(crate) mod test_hooks {
             .as_ref()
             .and_then(|r| r.get(path).copied())
             .unwrap_or(0)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fail_retained_hash(path: &std::path::Path) {
+        RETAINED_HASH_ERRORS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(path.to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_retained_hash_errors() {
+        RETAINED_HASH_ERRORS.lock().unwrap().take();
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retained_hash_error(path: &std::path::Path) -> bool {
+        RETAINED_HASH_ERRORS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|paths| paths.contains(path))
     }
 }
 
@@ -2136,6 +2158,13 @@ impl Host<'_> {
 /// hash it was read with when it was replaced.
 const RETAINED_HASH: &str = "com.powermove.version-sha256";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetainedHash {
+    Absent,
+    Hash(String),
+    Unknown,
+}
+
 #[cfg(target_os = "macos")]
 fn set_retained_hash(path: &Path, hash: &str) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -2161,10 +2190,14 @@ fn set_retained_hash(path: &Path, hash: &str) -> io::Result<()> {
 
 /// The hash a retained version in the backups was read with, if it is one.
 #[cfg(target_os = "macos")]
-fn retained_hash(path: &Path) -> Option<String> {
+fn retained_hash(path: &Path) -> RetainedHash {
     use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let name = std::ffi::CString::new(RETAINED_HASH).ok()?;
+    let (Ok(path), Ok(name)) = (
+        std::ffi::CString::new(path.as_os_str().as_bytes()),
+        std::ffi::CString::new(RETAINED_HASH),
+    ) else {
+        return RetainedHash::Absent;
+    };
     let mut buf = [0u8; 64];
     // SAFETY: valid C strings and a buffer of the stated length.
     let n = unsafe {
@@ -2177,7 +2210,11 @@ fn retained_hash(path: &Path) -> Option<String> {
             libc::XATTR_NOFOLLOW,
         )
     };
-    (n == 64).then(|| String::from_utf8_lossy(&buf).into_owned())
+    if n == 64 {
+        RetainedHash::Hash(String::from_utf8_lossy(&buf).into_owned())
+    } else {
+        RetainedHash::Absent
+    }
 }
 #[cfg(target_os = "linux")]
 fn xattr_name(name: &str) -> String {
@@ -2207,10 +2244,18 @@ fn set_retained_hash(path: &Path, hash: &str) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn retained_hash(path: &Path) -> Option<String> {
+fn retained_hash(path: &Path) -> RetainedHash {
     use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let name = std::ffi::CString::new(xattr_name(RETAINED_HASH)).ok()?;
+    #[cfg(test)]
+    if test_hooks::retained_hash_error(path) {
+        return RetainedHash::Unknown;
+    }
+    let (Ok(path), Ok(name)) = (
+        std::ffi::CString::new(path.as_os_str().as_bytes()),
+        std::ffi::CString::new(xattr_name(RETAINED_HASH)),
+    ) else {
+        return RetainedHash::Unknown;
+    };
     let mut buf = [0u8; 64];
     // SAFETY: valid C strings and a buffer of the stated length.
     let n = unsafe {
@@ -2221,11 +2266,27 @@ fn retained_hash(path: &Path) -> Option<String> {
             buf.len(),
         )
     };
-    (n == 64).then(|| String::from_utf8_lossy(&buf).into_owned())
+    if n < 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENODATA) => RetainedHash::Absent,
+            _ => RetainedHash::Unknown,
+        };
+    }
+    if n != 64 {
+        return RetainedHash::Unknown;
+    }
+    if buf
+        .iter()
+        .all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        RetainedHash::Hash(String::from_utf8_lossy(&buf).into_owned())
+    } else {
+        RetainedHash::Unknown
+    }
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn retained_hash(_: &Path) -> Option<String> {
-    None
+fn retained_hash(_: &Path) -> RetainedHash {
+    RetainedHash::Absent
 }
 
 /// The extended attribute a file a save is copying into a name carries
@@ -3396,7 +3457,12 @@ pub fn tidy_backups(
         // A displaced destination can change through another app's open
         // descriptor. Use the save path's capture and verification before
         // deleting any version that used to be the original inode.
-        if let Some(hash) = retained_hash(&file) {
+        let hash = match retained_hash(&file) {
+            RetainedHash::Hash(hash) => Some(hash),
+            RetainedHash::Absent => None,
+            RetainedHash::Unknown => continue,
+        };
+        if let Some(hash) = hash {
             let captured = captured_backup(&file);
             let unchanged = |held: &File, _: &FileStat| {
                 hash_reader_while(held, &file, &idle)
@@ -3564,7 +3630,12 @@ pub(crate) fn retain(
             // read again before it goes, and kept if something wrote into
             // it since it was replaced.
             let path = policy.directory.join(&name);
-            if let Some(hash) = retained_hash(&path) {
+            let hash = match retained_hash(&path) {
+                RetainedHash::Hash(hash) => Some(hash),
+                RetainedHash::Absent => None,
+                RetainedHash::Unknown => continue,
+            };
+            if let Some(hash) = hash {
                 let fresh = captured_backup(&path);
                 let left = dispose(&path, &fresh, &holds_hash(&hash, None), hooks);
                 removed |= left.is_empty();
@@ -3657,6 +3728,30 @@ pub(crate) fn reclaim_archived(policy: &BackupPolicy, needed: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retained_hash_read_error_preserves_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&backups).unwrap();
+        let old = backups.join(format!("{}.pmv", backup_stamp(1_000)));
+        let new = backups.join(format!("{}.pmv", backup_stamp(2_000)));
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let policy = BackupPolicy {
+            directory: backups,
+            max_versions: 1,
+            max_bytes: u64::MAX,
+            min_versions: 1,
+        };
+        test_hooks::fail_retained_hash(&old);
+        let changed = retain(&policy, Some(&new), &PublishHooks::default()).unwrap();
+        assert!(old.is_file() && changed.is_empty());
+        test_hooks::clear_retained_hash_errors();
+        retain(&policy, Some(&new), &PublishHooks::default()).unwrap();
+        assert!(!old.exists());
+    }
 
     #[test]
     fn profile_hygiene_keeps_daily_backups_and_one_for_each_project() {
