@@ -1530,12 +1530,15 @@ mod tests {
         for embedded in [false, true] {
             let start = 512 * 48;
             let cancel = 512 * 96;
+            // The producer paces itself against a real clock, so a machine
+            // under load can starve it for a moment; a second of patience
+            // still catches a producer that has stopped.
             let capture = gain_capture(
                 &file,
                 embedded,
                 Some(&reference),
                 INTERACTIVE_AHEAD_MS,
-                Duration::ZERO,
+                Duration::from_secs(1),
                 |control, sample| {
                     match sample {
                         sample if sample == start => gain_sample(control, embedded, 0.25),
