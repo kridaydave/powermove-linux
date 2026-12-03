@@ -1240,7 +1240,11 @@ impl GizmoSurface {
                 )
             });
             input.stage_caret(caret.map(|c| (c, self.bounds)));
-            if start == end && !upright {
+            #[cfg(target_os = "linux")]
+            let draw_caret = start == end;
+            #[cfg(not(target_os = "linux"))]
+            let draw_caret = start == end && !upright;
+            if draw_caret {
                 let width = 1.5 * unit;
                 let rect = Rect {
                     x: c.x - width / 2.,

@@ -5,7 +5,7 @@
 //! while `text_edit` translates its events into the layer's kernel gesture.
 use crate::gizmo::text::{TextEvent, TextInput};
 use gpui::{prelude::*, *};
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Instant};
 
 pub(super) struct CanvasTextInput {
     state: Rc<RefCell<State>>,
@@ -25,6 +25,24 @@ struct State {
     focused: bool,
     focus_requested: bool,
     active: bool,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    undo_group: Option<(UndoGroup, Instant)>,
+    composition: Option<Snapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    text: String,
+    anchor: usize,
+    cursor: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UndoGroup {
+    Word,
+    Space,
+    Delete,
 }
 
 pub(super) struct CanvasText {
@@ -46,6 +64,10 @@ impl CanvasTextInput {
             focused: false,
             focus_requested: false,
             active: true,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_group: None,
+            composition: None,
         }));
         let entity = cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -88,6 +110,122 @@ fn replace(state: &mut State, range: Range<usize>, text: &str) -> Range<usize> {
     state.cursor = start + text.len();
     state.anchor = state.cursor;
     start..state.cursor
+}
+
+fn snapshot(state: &State) -> Snapshot {
+    Snapshot {
+        text: state.text.clone(),
+        anchor: state.anchor,
+        cursor: state.cursor,
+    }
+}
+
+fn restore(state: &mut State, snapshot: Snapshot) {
+    state.text = snapshot.text;
+    state.anchor = snapshot.anchor;
+    state.cursor = snapshot.cursor;
+    state.marked = None;
+    state.composition = None;
+}
+
+fn record_undo_before(state: &mut State, before: Snapshot, group: Option<UndoGroup>) {
+    let now = Instant::now();
+    let coalesce = group.is_some_and(|group| {
+        state.undo_group.is_some_and(|(last, at)| {
+            last == group && now.duration_since(at).as_millis() < 900
+        })
+    });
+    if !coalesce {
+        state.undo.push(before);
+    }
+    state.undo_group = group.map(|group| (group, now));
+    state.redo.clear();
+}
+
+fn record_undo(state: &mut State, group: Option<UndoGroup>) {
+    let before = snapshot(state);
+    record_undo_before(state, before, group);
+}
+
+fn insert_group(text: &str) -> Option<UndoGroup> {
+    if text.is_empty() {
+        Some(UndoGroup::Delete)
+    } else if text.chars().all(char::is_whitespace) {
+        Some(UndoGroup::Space)
+    } else if text.chars().all(|ch| !ch.is_whitespace()) {
+        Some(UndoGroup::Word)
+    } else {
+        None
+    }
+}
+
+fn undo(shared: &Rc<RefCell<State>>, redo: bool) -> bool {
+    let applied = {
+        let mut state = shared.borrow_mut();
+        let current = snapshot(&state);
+        let target = if redo {
+            state.redo.pop()
+        } else {
+            state.undo.pop()
+        };
+        if let Some(target) = target {
+            if redo {
+                state.undo.push(current);
+            } else {
+                state.redo.push(current);
+            }
+            restore(&mut state, target);
+            state.undo_group = None;
+            true
+        } else {
+            false
+        }
+    };
+    if applied {
+        edited(shared);
+        selection_changed(shared);
+    }
+    applied
+}
+
+fn snap_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn snap_offsets(state: &mut State) {
+    state.anchor = snap_boundary(&state.text, state.anchor);
+    state.cursor = snap_boundary(&state.text, state.cursor);
+}
+
+fn snap_snapshot(snapshot: &mut Snapshot) {
+    snapshot.anchor = snap_boundary(&snapshot.text, snapshot.anchor);
+    snapshot.cursor = snap_boundary(&snapshot.text, snapshot.cursor);
+}
+
+fn external_replace(state: &mut State, value: &str) {
+    state.text = value.to_owned();
+    snap_offsets(state);
+    state.marked = None;
+    state.composition = None;
+    for snapshot in &mut state.undo {
+        snap_snapshot(snapshot);
+    }
+    for snapshot in &mut state.redo {
+        snap_snapshot(snapshot);
+    }
+}
+
+fn vertical_key_name(key: &str, shift: bool) -> &'static str {
+    match (key, shift) {
+        ("up", true) => "shiftUp",
+        ("up", false) => "up",
+        (_, true) => "shiftDown",
+        _ => "down",
+    }
 }
 
 fn edited(shared: &Rc<RefCell<State>>) {
@@ -146,6 +284,7 @@ impl CanvasText {
                             state.text[selection.clone()].to_owned(),
                         ));
                         if stroke.key == "x" {
+                            record_undo(&mut state, Some(UndoGroup::Delete));
                             replace(&mut state, selection, "");
                             emit_text = true;
                         }
@@ -153,9 +292,24 @@ impl CanvasText {
                 }
                 "v" if !modifiers.shift => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        record_undo(&mut state, insert_group(&text));
                         replace(&mut state, selection, &text);
                         emit_text = true;
                     }
+                }
+                "z" if !modifiers.shift => {
+                    drop(state);
+                    undo(&shared, false);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" | "y" if modifiers.shift || stroke.key == "y" => {
+                    drop(state);
+                    undo(&shared, true);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
                 }
                 "b" if !modifiers.shift => {
                     drop(state);
@@ -238,12 +392,7 @@ impl CanvasText {
                     emit_selection = true;
                 }
                 "up" | "down" => {
-                    let key = match (stroke.key.as_str(), modifiers.shift) {
-                        ("up", true) => "upExtend",
-                        ("up", false) => "up",
-                        (_, true) => "downExtend",
-                        _ => "down",
-                    };
+                    let key = vertical_key_name(stroke.key.as_str(), modifiers.shift);
                     drop(state);
                     emit_event(&shared, TextEvent::Key(key));
                     cx.stop_propagation();
@@ -258,11 +407,13 @@ impl CanvasText {
                         state.cursor..after
                     };
                     if !range.is_empty() {
+                        record_undo(&mut state, Some(UndoGroup::Delete));
                         replace(&mut state, range, "");
                         emit_text = true;
                     }
                 }
                 "enter" if !modifiers.alt => {
+                    record_undo(&mut state, insert_group("\n"));
                     replace(&mut state, selection, "\n");
                     emit_text = true;
                 }
@@ -328,8 +479,20 @@ impl EntityInputHandler for CanvasText {
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.state.borrow_mut().marked.take().is_some() {
+        let accepted = {
+            let mut state = self.state.borrow_mut();
+            if state.marked.take().is_some() {
+                if let Some(before) = state.composition.take() {
+                    record_undo_before(&mut state, before, None);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if accepted {
             edited(&self.state);
+            selection_changed(&self.state);
             cx.notify();
         }
     }
@@ -344,15 +507,24 @@ impl EntityInputHandler for CanvasText {
         let shared = self.state.clone();
         {
             let mut state = shared.borrow_mut();
-            let range = range
-                .map(|range| {
-                    utf16_to_utf8_offset(&state.text, range.start)
-                        ..utf16_to_utf8_offset(&state.text, range.end)
-                })
-                .or(state.marked.take())
-                .unwrap_or_else(|| selection(&state));
-            state.marked = None;
-            replace(&mut state, range, text);
+            let explicit = range.map(|range| {
+                utf16_to_utf8_offset(&state.text, range.start)
+                    ..utf16_to_utf8_offset(&state.text, range.end)
+            });
+            let marked = state.marked.take();
+            if text.is_empty() && state.composition.is_some() {
+                if let Some(before) = state.composition.take() {
+                    restore(&mut state, before);
+                }
+            } else {
+                let range = explicit.or(marked).unwrap_or_else(|| selection(&state));
+                if let Some(before) = state.composition.take() {
+                    record_undo_before(&mut state, before, None);
+                } else {
+                    record_undo(&mut state, insert_group(text));
+                }
+                replace(&mut state, range, text);
+            }
         }
         edited(&shared);
         selection_changed(&shared);
@@ -367,8 +539,12 @@ impl EntityInputHandler for CanvasText {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let shared = self.state.clone();
         {
-            let mut state = self.state.borrow_mut();
+            let mut state = shared.borrow_mut();
+            if state.composition.is_none() {
+                state.composition = Some(snapshot(&state));
+            }
             let range = range
                 .map(|range| {
                     utf16_to_utf8_offset(&state.text, range.start)
@@ -385,7 +561,14 @@ impl EntityInputHandler for CanvasText {
                 state.cursor = cursor;
             }
             state.marked = (!marked.is_empty()).then_some(marked);
+            if text.is_empty() {
+                if let Some(before) = state.composition.take() {
+                    restore(&mut state, before);
+                }
+            }
         }
+        edited(&shared);
+        selection_changed(&shared);
         cx.notify();
     }
 
@@ -488,17 +671,22 @@ impl TextInput for CanvasTextInput {
     }
 
     fn set_selection(&self, start: usize, end: usize) {
-        let mut state = self.state.borrow_mut();
-        state.anchor = utf16_to_utf8_offset(&state.text, start);
-        state.cursor = utf16_to_utf8_offset(&state.text, end);
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let anchor = utf16_to_utf8_offset(&state.text, start);
+            let cursor = utf16_to_utf8_offset(&state.text, end);
+            let changed = state.anchor != anchor || state.cursor != cursor;
+            state.anchor = anchor;
+            state.cursor = cursor;
+            changed
+        };
+        if changed {
+            selection_changed(&self.state);
+        }
     }
 
     fn replace_value(&self, value: &str) {
-        let mut state = self.state.borrow_mut();
-        state.text = value.to_owned();
-        state.anchor = state.text.len().min(state.anchor);
-        state.cursor = state.text.len().min(state.cursor);
-        state.marked = None;
+        external_replace(&mut self.state.borrow_mut(), value);
     }
 
     fn composing(&self) -> bool {
@@ -575,5 +763,127 @@ impl TextInput for CanvasTextInput {
 
     fn element(&self) -> Option<AnyElement> {
         self.state.borrow().active.then(|| self.view())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Snapshot, State, external_replace, insert_group, record_undo, replace, selection, undo,
+        vertical_key_name,
+    };
+    use gpui::{utf8_to_utf16_offset, utf16_to_utf8_offset};
+    use std::{cell::RefCell, rc::Rc};
+
+    fn state(text: &str) -> State {
+        State {
+            text: text.to_owned(),
+            anchor: text.len(),
+            cursor: text.len(),
+            marked: None,
+            caret: None,
+            input_rect: None,
+            events: Vec::new(),
+            wake: None,
+            focused: false,
+            focus_requested: false,
+            active: true,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_group: None,
+            composition: None,
+        }
+    }
+
+    #[test]
+    fn utf16_ranges_convert_across_emoji_and_cjk() {
+        let text = "héllo 😀 世界";
+        for (utf8, utf16) in [
+            (0, 0),
+            (1, 1),
+            (3, 2),
+            (4, 3),
+            (5, 4),
+            (6, 5),
+            (7, 6),
+            (11, 8),
+            (12, 9),
+            (15, 10),
+            (18, 11),
+        ] {
+            assert_eq!(utf8_to_utf16_offset(text, utf8), utf16);
+            assert_eq!(utf16_to_utf8_offset(text, utf16), utf8);
+        }
+        assert_eq!(utf16_to_utf8_offset(text, 7), 11);
+        assert_eq!(utf8_to_utf16_offset(text, 9), 8);
+        assert_eq!(utf16_to_utf8_offset(text, usize::MAX), text.len());
+        assert_eq!(utf8_to_utf16_offset(text, usize::MAX), 11);
+    }
+
+    #[test]
+    fn typing_undo_groups_words_and_redo_restores_them() {
+        let shared = Rc::new(RefCell::new(state("")));
+        {
+            let mut state = shared.borrow_mut();
+            for text in ["h", "i", " ", "x"] {
+                record_undo(&mut state, insert_group(text));
+                let range = selection(&state);
+                replace(&mut state, range, text);
+            }
+            assert_eq!(state.undo.len(), 3);
+        }
+        assert_eq!(shared.borrow().text, "hi x");
+        assert!(undo(&shared, false));
+        assert_eq!(shared.borrow().text, "hi ");
+        assert!(undo(&shared, false));
+        assert_eq!(shared.borrow().text, "hi");
+        assert!(undo(&shared, false));
+        assert_eq!(shared.borrow().text, "");
+        assert!(!undo(&shared, false));
+        assert!(undo(&shared, true));
+        assert_eq!(shared.borrow().text, "hi");
+        assert!(undo(&shared, true));
+        assert_eq!(shared.borrow().text, "hi ");
+        assert!(undo(&shared, true));
+        assert_eq!(shared.borrow().text, "hi x");
+        assert!(!undo(&shared, true));
+    }
+
+    #[test]
+    fn vertical_key_names_match_gpui_shift_names() {
+        assert_eq!(vertical_key_name("up", false), "up");
+        assert_eq!(vertical_key_name("up", true), "shiftUp");
+        assert_eq!(vertical_key_name("down", false), "down");
+        assert_eq!(vertical_key_name("down", true), "shiftDown");
+    }
+
+    #[test]
+    fn external_replacement_snaps_all_stored_offsets() {
+        let mut state = state("😀");
+        state.anchor = 1;
+        state.cursor = 3;
+        state.undo.push(Snapshot {
+            text: "😀".to_owned(),
+            anchor: 2,
+            cursor: 4,
+        });
+        state.redo.push(Snapshot {
+            text: "😀".to_owned(),
+            anchor: 3,
+            cursor: 4,
+        });
+        state.composition = Some(Snapshot {
+            text: "😀".to_owned(),
+            anchor: 1,
+            cursor: 4,
+        });
+        external_replace(&mut state, "ab");
+        assert_eq!((state.anchor, state.cursor), (1, 2));
+        assert_eq!(state.marked, None);
+        assert_eq!(state.composition, None);
+        assert!(state.undo.iter().chain(state.redo.iter()).all(|snapshot| {
+            snapshot.text.is_char_boundary(snapshot.anchor)
+                && snapshot.text.is_char_boundary(snapshot.cursor)
+        }));
     }
 }
