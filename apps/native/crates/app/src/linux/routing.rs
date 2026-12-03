@@ -4,13 +4,85 @@ use gpui::{
     AnyWindowHandle, App, Bounds, WeakEntity, Window, WindowBounds, WindowId, WindowOptions, px,
     size,
 };
-use pm_kernel::{KernelHandle, session::SessionSource};
-use std::path::PathBuf;
+use pm_kernel::{KernelHandle, session::SessionDestination, session::SessionSource};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+};
 
 #[derive(Clone)]
 struct WindowEntry {
+    key: u64,
     handle: AnyWindowHandle,
     editor: WeakEntity<Editor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuitDecision {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DecisionProgress {
+    Waiting,
+    Cancelled,
+    Ready,
+}
+
+#[derive(Debug)]
+struct QuitDecisionTracker {
+    pending: VecDeque<u64>,
+    decisions: HashMap<u64, QuitDecision>,
+}
+
+impl QuitDecisionTracker {
+    fn start(keys: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            pending: keys.into_iter().collect(),
+            decisions: HashMap::new(),
+        }
+    }
+
+    fn decide(&mut self, key: u64, decision: QuitDecision) -> DecisionProgress {
+        if decision == QuitDecision::Cancel {
+            self.decisions.insert(key, decision);
+            return DecisionProgress::Cancelled;
+        }
+        if self.pending.front().copied() == Some(key) {
+            self.pending.pop_front();
+        } else if !self.pending.iter().any(|pending| *pending == key) {
+            return if self.pending.is_empty() {
+                DecisionProgress::Ready
+            } else {
+                DecisionProgress::Waiting
+            };
+        } else {
+            self.pending.retain(|pending| *pending != key);
+        }
+        self.decisions.insert(key, decision);
+        if self.pending.is_empty() {
+            DecisionProgress::Ready
+        } else {
+            DecisionProgress::Waiting
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuitStage {
+    Collecting,
+    Saving,
+    Closing,
+}
+
+#[derive(Debug)]
+struct QuitState {
+    tracker: QuitDecisionTracker,
+    stage: QuitStage,
+    saves: VecDeque<u64>,
+    active_save: Option<u64>,
 }
 
 pub struct Router {
@@ -19,7 +91,10 @@ pub struct Router {
     fonts: pm_render::text::host::RenderFonts,
     audio: audio::Audio,
     windows: Vec<WindowEntry>,
-    quitting: bool,
+    next_window: u64,
+    quit: Option<QuitState>,
+    recent: Vec<(String, String)>,
+    recent_loading: bool,
 }
 
 impl gpui::Global for Router {}
@@ -37,7 +112,10 @@ impl Router {
             fonts,
             audio,
             windows: Vec::new(),
-            quitting: false,
+            next_window: 1,
+            quit: None,
+            recent: Vec::new(),
+            recent_loading: false,
         }
     }
 }
@@ -70,114 +148,166 @@ pub fn open_initial(path: Option<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
     if !opened {
         open_window(None, cx)?;
     }
+    refresh_recents(cx);
     Ok(())
 }
 
-pub fn activate_any(cx: &mut App) {
+fn activate_handle(handle: &AnyWindowHandle, token: Option<&str>, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| {
+        if token.is_some_and(|token| window.activate_with_token(token)) {
+            return;
+        }
+        window.activate();
+    });
+}
+
+fn activate_entry(entry: &WindowEntry, token: Option<&str>, cx: &mut App) {
+    activate_handle(&entry.handle, token, cx);
+}
+
+pub fn activate_any(token: Option<&str>, cx: &mut App) {
     if let Some(entry) = cx
         .try_global::<Router>()
         .and_then(|router| router.windows.first().cloned())
     {
-        let _ = entry.handle.update(cx, |_, window, _| window.activate());
+        activate_entry(&entry, token, cx);
     }
 }
 
-pub fn open_external(path: PathBuf, cx: &mut App) {
-    let id = project::stable_file_id(&path);
-    let entries = cx.global::<Router>().windows.clone();
-    let mut empty = None;
-    for entry in entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        let (same, is_empty) = {
-            let editor = editor.read(cx);
-            let same = editor
-                .session
-                .as_ref()
-                .is_some_and(|session| session.project == id)
-                || editor.opening_project.as_deref() == Some(id.as_str())
-                || editor
-                    .published
-                    .as_ref()
-                    .and_then(|published| published.path.as_ref())
-                    .is_some_and(|open| project::stable_file_id(open) == id);
-            (
-                same,
-                editor.session.is_none() && !editor.busy && !editor.closing && !editor.opening,
-            )
-        };
-        if same {
-            let _ = entry.handle.update(cx, |_, window, _| window.activate());
-            return;
-        }
-        if is_empty && empty.is_none() {
-            empty = Some((entry, editor));
-        }
-    }
-    if let Some((entry, editor)) = empty {
-        let source = SessionSource::File(path);
-        let _ = editor.update(cx, |editor, cx| editor.open(source, cx));
-        let _ = entry.handle.update(cx, |_, window, _| window.activate());
-    } else {
-        if let Err(error) = open_window(Some(SessionSource::File(path)), cx) {
-            eprintln!("powermove: could not open project window: {error:#}");
-        }
-    }
+pub fn open_external(path: PathBuf, activation_token: Option<&str>, cx: &mut App) {
+    route_open(
+        None,
+        SessionSource::File(project::absolute_file_path(&path)),
+        activation_token,
+        cx,
+    );
 }
 
 pub fn open_from_editor(
-    _editor: &mut Editor,
+    editor: &mut Editor,
     source: SessionSource,
     cx: &mut gpui::Context<Editor>,
 ) {
+    if cx.try_global::<Router>().is_none() {
+        editor.open(source, cx);
+        return;
+    }
     let entity = cx.entity().downgrade();
-    cx.defer(move |cx| open_from_editor_deferred(entity, source, cx));
+    cx.defer(move |cx| route_open(Some(entity), source, None, cx));
 }
 
-fn open_from_editor_deferred(entity: WeakEntity<Editor>, source: SessionSource, cx: &mut App) {
-    if let SessionSource::Library { project, .. } = &source {
-        let entries = cx
-            .try_global::<Router>()
-            .map(|router| router.windows.clone())
-            .unwrap_or_default();
-        for entry in entries {
-            let Some(window_editor) = entry.editor.upgrade() else {
+fn source_identity(source: &SessionSource) -> Option<String> {
+    match source {
+        SessionSource::File(path) => Some(project::stable_file_id(path)),
+        SessionSource::Library { project, .. } => Some(project.clone()),
+        SessionSource::New(_) => None,
+    }
+}
+
+fn published_identity(published: &pm_kernel::Published) -> Option<String> {
+    published
+        .session
+        .as_ref()
+        .map(|session| match &session.destination {
+            SessionDestination::File(path) => project::stable_file_id(path),
+            SessionDestination::Library(id) => id.clone(),
+        })
+}
+
+fn editor_matches(editor: &Editor, identity: &str) -> bool {
+    editor
+        .session
+        .as_ref()
+        .is_some_and(|session| session.project == identity)
+        || editor.opening_project.as_deref() == Some(identity)
+        || editor
+            .published
+            .as_ref()
+            .is_some_and(|published| published.project == identity)
+        || editor
+            .published
+            .as_ref()
+            .and_then(|published| published_identity(published))
+            .as_deref()
+            == Some(identity)
+}
+
+fn idle_ready(editor: &Editor) -> bool {
+    editor.ready
+        && editor.session.is_none()
+        && !editor.busy
+        && !editor.closing
+        && !editor.opening
+        && editor.queued_open.is_none()
+}
+
+fn attaching_idle(editor: &Editor) -> bool {
+    !editor.ready && !editor.closing && !editor.opening && editor.queued_open.is_none()
+}
+
+fn route_open(
+    invoker: Option<WeakEntity<Editor>>,
+    source: SessionSource,
+    activation_token: Option<&str>,
+    cx: &mut App,
+) {
+    if cx.try_global::<Router>().is_none() {
+        if let Some(invoker) = invoker.and_then(|entity| entity.upgrade()) {
+            let _ = invoker.update(cx, |editor, cx| editor.open(source, cx));
+        }
+        return;
+    }
+    let identity = source_identity(&source);
+    let entries = cx.global::<Router>().windows.clone();
+    if let Some(identity) = &identity {
+        for entry in &entries {
+            let Some(editor) = entry.editor.upgrade() else {
                 continue;
             };
-            if window_editor.read(cx).opening_project.as_deref() == Some(project.as_str())
-                || window_editor
-                    .read(cx)
-                    .published
-                    .as_ref()
-                    .is_some_and(|published| published.project == *project)
-            {
-                let _ = entry.handle.update(cx, |_, window, _| window.activate());
+            if editor_matches(editor.read(cx), identity) {
+                activate_entry(entry, activation_token, cx);
                 return;
             }
         }
     }
-    let mut new_window = false;
-    let mut open_error = None;
-    let updated = entity.update(cx, |editor, cx| {
-        if editor.session.is_none() && !editor.busy && !editor.closing && !editor.opening {
-            editor.open(source.clone(), cx);
-        } else {
-            new_window = true;
+
+    let mut chosen = invoker
+        .and_then(|entity| entity.upgrade())
+        .filter(|editor| idle_ready(editor.read(cx)))
+        .map(|editor| (None, editor));
+    if chosen.is_none() {
+        for entry in &entries {
+            let Some(editor) = entry.editor.upgrade() else {
+                continue;
+            };
+            if idle_ready(editor.read(cx)) {
+                chosen = Some((Some(entry.clone()), editor));
+                break;
+            }
         }
-    });
-    if updated.is_err() {
-        new_window = true;
     }
-    if new_window {
-        if let Err(error) = open_window(Some(source), cx) {
-            open_error = Some(error);
+    if chosen.is_none() {
+        for entry in &entries {
+            let Some(editor) = entry.editor.upgrade() else {
+                continue;
+            };
+            if attaching_idle(editor.read(cx)) {
+                chosen = Some((Some(entry.clone()), editor));
+                break;
+            }
         }
     }
-    if let Some(error) = open_error {
-        let _ = entity.update(cx, |editor, cx| {
-            editor.message(format!("Could not open a project window: {error:#}"), cx)
-        });
+
+    if let Some((entry, editor)) = chosen {
+        let _ = editor.update(cx, |editor, cx| editor.open(source, cx));
+        if let Some(entry) = entry {
+            activate_entry(&entry, activation_token, cx);
+        }
+        return;
+    }
+    match open_window(Some(source), cx) {
+        Ok(handle) => activate_handle(&handle, activation_token, cx),
+        Err(error) => eprintln!("powermove: could not open project window: {error:#}"),
     }
 }
 
@@ -196,7 +326,10 @@ pub fn install_close_interceptor(window: &mut Window, editor: WeakEntity<Editor>
     });
 }
 
-pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Result<()> {
+pub fn open_window(
+    source: Option<SessionSource>,
+    cx: &mut App,
+) -> anyhow::Result<AnyWindowHandle> {
     let (kernel, profile, fonts, audio) = {
         let router = cx.global::<Router>();
         (
@@ -217,30 +350,48 @@ pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Resul
     let _ = window.update(cx, |_, window, cx| {
         install_close_interceptor(window, weak.clone(), cx)
     });
-    cx.global_mut::<Router>().windows.push(WindowEntry {
-        handle: window.into(),
+    let handle: AnyWindowHandle = window.into();
+    let router = cx.global_mut::<Router>();
+    let key = router.next_window;
+    router.next_window += 1;
+    router.windows.push(WindowEntry {
+        key,
+        handle: handle.clone(),
         editor: weak,
     });
-    Ok(())
+    Ok(handle)
 }
 
 pub fn window_closed(id: WindowId, cx: &mut App) {
     if cx.try_global::<Router>().is_none() {
         return;
     }
-    let router = cx.global_mut::<Router>();
-    if let Some(index) = router
-        .windows
-        .iter()
-        .position(|entry| entry.handle.window_id() == id)
-    {
-        router.windows.remove(index);
-    }
-    let quitting = router.quitting;
+    let (quitting, closing, empty) = {
+        let router = cx.global_mut::<Router>();
+        if let Some(index) = router
+            .windows
+            .iter()
+            .position(|entry| entry.handle.window_id() == id)
+        {
+            router.windows.remove(index);
+        }
+        (
+            router.quit.is_some(),
+            router
+                .quit
+                .as_ref()
+                .is_some_and(|quit| quit.stage == QuitStage::Closing),
+            router.windows.is_empty(),
+        )
+    };
     if !quitting {
         persist_windows(cx);
+    } else if closing {
+        if empty {
+            cx.quit();
+        }
     } else {
-        continue_quit(cx);
+        abort_quit(cx);
     }
 }
 
@@ -249,43 +400,251 @@ pub fn request_quit(cx: &mut App) {
         cx.quit();
         return;
     }
-    if cx.global::<Router>().quitting {
+    if cx.global::<Router>().quit.is_some() {
         return;
     }
-    cx.global_mut::<Router>().quitting = true;
-    continue_quit(cx);
+    let entries = cx.global::<Router>().windows.clone();
+    if entries.is_empty() {
+        cx.quit();
+        return;
+    }
+    for entry in &entries {
+        let Some(editor) = entry.editor.upgrade() else {
+            continue;
+        };
+        if editor.read(cx).closing {
+            activate_entry(entry, None, cx);
+            return;
+        }
+    }
+    for entry in &entries {
+        let Some(editor) = entry.editor.upgrade() else {
+            continue;
+        };
+        if editor.read(cx).busy || editor.read(cx).opening {
+            let _ = editor.update(cx, |editor, cx| {
+                editor.message("Finish the current operation before quitting", cx)
+            });
+            activate_entry(entry, None, cx);
+            return;
+        }
+    }
+    let mut dirty = Vec::new();
+    for entry in &entries {
+        let Some(editor) = entry.editor.upgrade() else {
+            continue;
+        };
+        let editor = editor.read(cx);
+        if editor.session.is_some()
+            && editor
+                .published
+                .as_ref()
+                .is_some_and(|published| published.dirty)
+        {
+            dirty.push(entry.key);
+        }
+    }
+    cx.global_mut::<Router>().quit = Some(QuitState {
+        tracker: QuitDecisionTracker::start(dirty),
+        stage: QuitStage::Collecting,
+        saves: VecDeque::new(),
+        active_save: None,
+    });
+    ask_next_quit_decision(cx);
 }
 
-fn continue_quit(cx: &mut App) {
-    loop {
-        let entry = cx
-            .try_global::<Router>()
-            .and_then(|router| router.windows.first().cloned());
-        let Some(entry) = entry else {
-            cx.quit();
+fn ask_next_quit_decision(cx: &mut App) {
+    let Some((key, entries)) = cx.try_global::<Router>().map(|router| {
+        (
+            router
+                .quit
+                .as_ref()
+                .and_then(|quit| quit.tracker.pending.front().copied()),
+            router.windows.clone(),
+        )
+    }) else {
+        return;
+    };
+    let Some(key) = key else {
+        begin_quit_saves(cx);
+        return;
+    };
+    let Some(entry) = entries.iter().find(|entry| entry.key == key).cloned() else {
+        quit_decision(key, QuitDecision::DontSave, cx);
+        return;
+    };
+    let Some(editor) = entry.editor.upgrade() else {
+        quit_decision(key, QuitDecision::DontSave, cx);
+        return;
+    };
+    let asked = entry.handle.update(cx, |_, window, cx| {
+        editor.update(cx, |editor, cx| editor.ask_quit_decision(key, window, cx))
+    });
+    if asked.is_err() {
+        quit_decision(key, QuitDecision::Cancel, cx);
+    }
+}
+
+pub(super) fn quit_decision(key: u64, decision: QuitDecision, cx: &mut App) {
+    let progress = {
+        let router = cx.global_mut::<Router>();
+        let Some(quit) = router.quit.as_mut() else {
             return;
         };
+        if quit.stage != QuitStage::Collecting {
+            return;
+        }
+        quit.tracker.decide(key, decision)
+    };
+    match progress {
+        DecisionProgress::Cancelled => abort_quit(cx),
+        DecisionProgress::Waiting => ask_next_quit_decision(cx),
+        DecisionProgress::Ready => begin_quit_saves(cx),
+    }
+}
+
+fn begin_quit_saves(cx: &mut App) {
+    let (entries, saves) = {
+        let router = cx.global_mut::<Router>();
+        let Some(quit) = router.quit.as_mut() else {
+            return;
+        };
+        if quit.stage != QuitStage::Collecting {
+            return;
+        }
+        let entries = router.windows.clone();
+        let saves = entries
+            .iter()
+            .filter_map(|entry| {
+                (quit.tracker.decisions.get(&entry.key) == Some(&QuitDecision::Save))
+                    .then_some(entry.key)
+            })
+            .collect::<VecDeque<_>>();
+        quit.stage = QuitStage::Saving;
+        quit.saves = saves.clone();
+        (entries, saves)
+    };
+    let _ = (entries, saves);
+    start_next_quit_save(cx);
+}
+
+fn start_next_quit_save(cx: &mut App) {
+    let next = {
+        let router = cx.global_mut::<Router>();
+        let Some(quit) = router.quit.as_mut() else {
+            return;
+        };
+        if quit.stage != QuitStage::Saving {
+            return;
+        }
+        let next = quit.saves.pop_front();
+        quit.active_save = next;
+        next.map(|key| {
+            router
+                .windows
+                .iter()
+                .find(|entry| entry.key == key)
+                .cloned()
+                .map(|entry| (key, entry))
+        })
+    };
+    let Some(Some((key, entry))) = next else {
+        finish_quit_saves(cx);
+        return;
+    };
+    let Some(editor) = entry.editor.upgrade() else {
+        quit_save_finished(key, Err("The window closed before saving".into()), cx);
+        return;
+    };
+    let started = entry.handle.update(cx, |_, _window, cx| {
+        editor.update(cx, |editor, cx| editor.save_for_quit(key, cx))
+    });
+    if started.is_err() {
+        quit_save_finished(key, Err("The window closed before saving".into()), cx);
+    }
+}
+
+pub(super) fn quit_save_finished(key: u64, result: Result<(), String>, cx: &mut App) {
+    let finished = {
+        let router = cx.global_mut::<Router>();
+        let Some(quit) = router.quit.as_mut() else {
+            return;
+        };
+        if quit.stage != QuitStage::Saving || quit.active_save != Some(key) {
+            return;
+        }
+        quit.active_save = None;
+        true
+    };
+    if !finished {
+        return;
+    }
+    if result.is_err() {
+        abort_quit(cx);
+    } else {
+        start_next_quit_save(cx);
+    }
+}
+
+fn finish_quit_saves(cx: &mut App) {
+    persist_windows_for_quit(cx);
+    let entries = {
+        let router = cx.global_mut::<Router>();
+        let Some(quit) = router.quit.as_mut() else {
+            return;
+        };
+        quit.stage = QuitStage::Closing;
+        router.windows.clone()
+    };
+    if entries.is_empty() {
+        cx.quit();
+        return;
+    }
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             forget(entry.handle, cx);
             continue;
         };
-        let updated = entry.handle.update(cx, |_, window, cx| {
+        let discard = cx
+            .global::<Router>()
+            .quit
+            .as_ref()
+            .and_then(|quit| quit.tracker.decisions.get(&entry.key).copied())
+            == Some(QuitDecision::DontSave);
+        let closed = entry.handle.update(cx, |_, window, cx| {
             editor.update(cx, |editor, cx| {
-                editor.request_close(super::CloseIntent::Quit, window, cx)
+                editor.close_session(super::CloseIntent::Quit, discard, window, cx)
             })
         });
-        if updated.is_err() {
+        if closed.is_err() {
             forget(entry.handle, cx);
-            continue;
         }
+    }
+}
+
+fn abort_quit(cx: &mut App) {
+    if cx.try_global::<Router>().is_none() {
         return;
     }
+    let entries = {
+        let router = cx.global_mut::<Router>();
+        router.quit = None;
+        router.windows.clone()
+    };
+    for entry in entries {
+        if let Some(editor) = entry.editor.upgrade() {
+            let _ = editor.update(cx, |editor, cx| {
+                editor.closing = false;
+                cx.notify();
+            });
+        }
+    }
+    cx.defer(persist_windows);
 }
 
 pub fn close_aborted(intent: super::CloseIntent, cx: &mut App) {
     if intent == super::CloseIntent::Quit && cx.try_global::<Router>().is_some() {
-        cx.global_mut::<Router>().quitting = false;
-        cx.defer(persist_windows);
+        abort_quit(cx);
     }
 }
 
@@ -303,28 +662,114 @@ pub fn forget(handle: AnyWindowHandle, cx: &mut App) {
     }
 }
 
-pub fn persist_windows(cx: &mut App) {
-    let Some((profile, entries, quitting)) = cx.try_global::<Router>().map(|router| {
-        (
-            router.profile.clone(),
-            router.windows.clone(),
-            router.quitting,
-        )
-    }) else {
-        return;
-    };
-    if quitting {
+pub fn refresh_recents(cx: &mut App) {
+    if cx.try_global::<Router>().is_none() {
         return;
     }
+    let kernel = {
+        let router = cx.global_mut::<Router>();
+        if router.recent_loading {
+            return;
+        }
+        router.recent_loading = true;
+        router.kernel.clone()
+    };
+    cx.spawn(async move |cx| {
+        let result = project::recent(&kernel).await;
+        let _ = cx.update(|cx| {
+            let (entries, recent) = {
+                let router = cx.global_mut::<Router>();
+                router.recent_loading = false;
+                if let Ok(recent) = result {
+                    router.recent = recent;
+                }
+                (router.windows.clone(), router.recent.clone())
+            };
+            for entry in entries {
+                if let Some(editor) = entry.editor.upgrade() {
+                    let recent = recent.clone();
+                    let _ = editor.update(cx, |editor, cx| {
+                        editor.recent = recent;
+                        cx.notify();
+                    });
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+pub fn shared_recents(cx: &App) -> Option<Vec<(String, String)>> {
+    cx.try_global::<Router>()
+        .map(|router| router.recent.clone())
+}
+
+fn collect_window_records(cx: &App) -> Option<(PathBuf, Vec<session_store::StoredWindow>)> {
+    let router = cx.try_global::<Router>()?;
     let mut windows = Vec::new();
-    for entry in entries {
+    for entry in &router.windows {
         if let Some(editor) = entry.editor.upgrade()
             && let Some(record) = editor.read(cx).stored_project()
         {
             windows.push(record);
         }
     }
-    if let Err(error) = session_store::save(&profile, &windows) {
+    Some((router.profile.clone(), windows))
+}
+
+fn store_window_records(cx: &App) {
+    if let Some((profile, windows)) = collect_window_records(cx)
+        && let Err(error) = session_store::save(&profile, &windows)
+    {
         eprintln!("powermove: could not persist window session: {error:#}");
+    }
+}
+
+fn persist_windows_for_quit(cx: &mut App) {
+    store_window_records(cx);
+}
+
+pub fn persist_windows(cx: &mut App) {
+    if cx
+        .try_global::<Router>()
+        .is_some_and(|router| router.quit.is_some())
+    {
+        return;
+    }
+    store_window_records(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_decisions_are_collected_before_the_quit_is_ready() {
+        let mut tracker = QuitDecisionTracker::start([10, 20]);
+        assert_eq!(
+            tracker.decide(10, QuitDecision::Save),
+            DecisionProgress::Waiting
+        );
+        assert!(!tracker.pending.is_empty());
+        assert_eq!(
+            tracker.decide(20, QuitDecision::DontSave),
+            DecisionProgress::Ready
+        );
+        assert_eq!(tracker.decisions[&10], QuitDecision::Save);
+        assert_eq!(tracker.decisions[&20], QuitDecision::DontSave);
+    }
+
+    #[test]
+    fn a_cancel_after_another_decision_aborts_before_any_save() {
+        let mut tracker = QuitDecisionTracker::start([10, 20]);
+        assert_eq!(
+            tracker.decide(10, QuitDecision::Save),
+            DecisionProgress::Waiting
+        );
+        assert_eq!(
+            tracker.decide(20, QuitDecision::Cancel),
+            DecisionProgress::Cancelled
+        );
+        assert!(!tracker.pending.is_empty());
     }
 }

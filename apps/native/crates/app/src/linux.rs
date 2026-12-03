@@ -23,7 +23,7 @@ use pm_engine_service::linux_audio as audio;
 use pm_kernel::{
     Call, Caller, Command, HistoryCall, KernelHandle, Published, Reply, Request, SelectionCall,
     TimingCommand,
-    session::{SessionHandle, SessionSource, ShellCall, ShellReply},
+    session::{SessionDestination, SessionHandle, SessionSource, ShellCall, ShellReply},
 };
 use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
 use pm_panel_timeline::TimelineModel;
@@ -44,6 +44,7 @@ struct Editor {
     closing: bool,
     opening: bool,
     opening_project: Option<String>,
+    queued_open: Option<SessionSource>,
     close_after_save: Option<(CloseIntent, gpui::AnyWindowHandle)>,
     timeline: TimelineModel,
     timeline_surface: Option<Entity<crate::timeline_surface::TimelineSurface>>,
@@ -127,6 +128,7 @@ impl Editor {
             closing: false,
             opening: false,
             opening_project: None,
+            queued_open: None,
             close_after_save: None,
             timeline: TimelineModel::default(),
             timeline_surface: None,
@@ -158,6 +160,11 @@ impl Editor {
 
     fn attach(&mut self, source: Option<SessionSource>, cx: &mut Context<Self>) {
         self.opening = source.is_some();
+        self.opening_project = source.as_ref().and_then(|source| match source {
+            SessionSource::File(path) => Some(project::stable_file_id(path)),
+            SessionSource::Library { project, .. } => Some(project.clone()),
+            SessionSource::New(_) => None,
+        });
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         if self.panels.host.is_some() {
@@ -189,7 +196,8 @@ impl Editor {
                     editor.status.clear();
                     editor.mount_panels(false, cx);
                     editor.load_recent(cx);
-                    if let Some(source) = source {
+                    let queued = editor.queued_open.take();
+                    if let Some(source) = source.or(queued) {
                         editor.open(source, cx);
                     }
                     cx.notify();
@@ -206,6 +214,10 @@ impl Editor {
     }
 
     fn load_recent(&mut self, cx: &mut Context<Self>) {
+        if cx.try_global::<routing::Router>().is_some() {
+            cx.defer(routing::refresh_recents);
+            return;
+        }
         let kernel = self.kernel.clone();
         cx.spawn(async move |this, cx| {
             let result = project::recent(&kernel).await;
@@ -221,17 +233,20 @@ impl Editor {
 
     fn stored_project(&self) -> Option<session_store::StoredWindow> {
         let published = self.published.as_ref()?;
-        let project = if let Some(path) = published.path.clone() {
-            session_store::StoredProject::File { path }
-        } else {
-            session_store::StoredProject::Library {
-                id: published.project.clone(),
-            }
+        let project = match &published.session.as_ref()?.destination {
+            SessionDestination::File(path) => session_store::StoredProject::File {
+                path: project::absolute_file_path(path),
+            },
+            SessionDestination::Library(id) => session_store::StoredProject::Library { id: id.clone() },
         };
         Some(session_store::StoredWindow { project })
     }
 
     fn request_close(&mut self, intent: CloseIntent, window: &mut Window, cx: &mut Context<Self>) {
+        if intent == CloseIntent::Quit {
+            routing::request_quit(cx);
+            return;
+        }
         if self.closing {
             return;
         }
@@ -277,6 +292,40 @@ impl Editor {
                 this.update(cx, |editor, cx| {
                     editor.close_answered(answer, intent, window, cx)
                 })
+            });
+        })
+        .detach();
+    }
+
+    fn ask_quit_decision(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.pause();
+        self.closing = true;
+        let name = self
+            .published
+            .as_ref()
+            .and_then(|published| published.snapshot.root())
+            .and_then(|root| root.get("name"))
+            .and_then(|name| name.to_value().as_str().map(str::to_owned))
+            .unwrap_or_else(|| "this project".into());
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("Save changes to “{name}” before quitting?"),
+            Some("If you don't save, your changes will be discarded."),
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await.ok();
+            let _ = this.update(cx, |_, cx| {
+                let decision = match answer {
+                    Some(0) => routing::QuitDecision::Save,
+                    Some(1) => routing::QuitDecision::DontSave,
+                    _ => routing::QuitDecision::Cancel,
+                };
+                cx.defer(move |cx| routing::quit_decision(key, decision, cx));
             });
         })
         .detach();
@@ -372,9 +421,23 @@ impl Editor {
     }
 
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
-        if !self.ready || self.busy {
+        if !self.ready {
+            if self.queued_open.is_none() {
+                self.opening_project = match &source {
+                    SessionSource::File(path) => Some(project::stable_file_id(path)),
+                    SessionSource::Library { project, .. } => Some(project.clone()),
+                    SessionSource::New(_) => None,
+                };
+                self.queued_open = Some(source);
+                self.opening = true;
+                self.message("Opening project…", cx);
+            }
             return;
         }
+        if self.busy {
+            return;
+        }
+        self.queued_open = None;
         self.pause();
         self.busy = true;
         self.opening = true;
@@ -400,7 +463,11 @@ impl Editor {
                 }
                 (result, _) => result,
             };
-            let _ = this.update(cx, |editor, cx| {
+            let orphaned = result
+                .as_ref()
+                .ok()
+                .map(|(session, _, _)| session.clone());
+            let updated = this.update(cx, |editor, cx| {
                 editor.busy = false;
                 editor.opening = false;
                 editor.opening_project = None;
@@ -427,8 +494,24 @@ impl Editor {
                     Err(error) => editor.message(error.to_string(), cx),
                 }
             });
+            if updated.is_err()
+                && let Some(session) = orphaned
+            {
+                let kernel = kernel.clone();
+                std::thread::spawn(move || {
+                    let _ = kernel.shell(ShellCall::DeferClose(session)).wait();
+                });
+            }
         })
         .detach();
+    }
+
+    fn open_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if cx.try_global::<routing::Router>().is_some() {
+            cx.defer(move |cx| routing::open_external(path, None, cx));
+        } else {
+            self.open(SessionSource::File(project::absolute_file_path(&path)), cx);
+        }
     }
 
     fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
@@ -457,7 +540,7 @@ impl Editor {
                 cx.notify();
                 match result {
                     Ok(Some(path)) => match pick {
-                        Pick::Project => cx.defer(move |cx| routing::open_external(path, cx)),
+                        Pick::Project => editor.open_project_path(path, cx),
                         Pick::Media => editor.import(path, cx),
                     },
                     Ok(None) => {}
@@ -580,6 +663,50 @@ impl Editor {
         .detach();
     }
 
+    fn save_for_quit(&mut self, key: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone().filter(|_| !self.busy) else {
+            cx.defer(move |cx| {
+                routing::quit_save_finished(key, Err("The project is busy".into()), cx)
+            });
+            return;
+        };
+        self.busy = true;
+        self.message("Saving project…", cx);
+        let kernel = self.kernel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let reply = project::shell(&kernel, ShellCall::Save(session.clone())).await?;
+                ensure!(
+                    matches!(reply, ShellReply::Saved { .. }),
+                    "Save did not complete"
+                );
+                Ok::<_, anyhow::Error>(kernel.published(&session.project))
+            }
+            .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                let outcome = match &result {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                match result {
+                    Ok(published) => {
+                        if let Some(published) = published {
+                            editor.adopt(published, cx);
+                        }
+                        editor.message("Project saved", cx);
+                        editor.load_recent(cx);
+                    }
+                    Err(error) => {
+                        editor.message(error.to_string(), cx);
+                    }
+                }
+                cx.defer(move |cx| routing::quit_save_finished(key, outcome, cx));
+            });
+        })
+        .detach();
+    }
+
     fn export(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some(published) = self.published.clone().filter(|_| !self.busy) else {
             return;
@@ -623,7 +750,7 @@ impl Editor {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pmv"))
         {
             let path = path.to_owned();
-            cx.defer(move |cx| routing::open_external(path, cx));
+            self.open_project_path(path, cx);
         } else {
             self.import(path.to_owned(), cx);
         }
@@ -957,7 +1084,7 @@ impl Editor {
     fn pause(&mut self) {
         self.playing = None;
         self.play_task = None;
-        self.audio.pause();
+        self.audio.pause(self.play_run);
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -979,9 +1106,7 @@ impl Editor {
         if self.time + frame >= self.timeline.index.duration {
             self.time = 0.;
         }
-        self.play_run += 1;
-        self.audio.play(
-            self.play_run,
+        self.play_run = self.audio.play(
             published.snapshot.clone(),
             media,
             engine::ticks(self.time),
@@ -1007,6 +1132,13 @@ impl Editor {
         let Some((started, from)) = self.playing else {
             return false;
         };
+        if self.audio.owner() != Some(self.play_run) {
+            self.playing = None;
+            self.play_task = None;
+            self.publish_panels();
+            cx.notify();
+            return false;
+        }
         let current = match self.audio.time(self.play_run) {
             audio::AudioTime::Playing(time) => {
                 self.playing = Some((Instant::now(), time));

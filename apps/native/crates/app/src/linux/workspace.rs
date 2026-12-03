@@ -229,7 +229,8 @@ impl Integration for Bridge {
     }
 
     fn recent(&self, cx: &App) -> Vec<(String, String)> {
-        self.0.read(cx).recent.clone()
+        super::routing::shared_recents(cx)
+            .unwrap_or_else(|| self.0.read(cx).recent.clone())
     }
 
     fn project_id(&self, cx: &App) -> Option<String> {
