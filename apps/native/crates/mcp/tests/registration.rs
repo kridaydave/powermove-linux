@@ -19,11 +19,22 @@ const CLIENTS: &[(&str, &str)] = &[
     ("codex", ".codex/config.toml"),
     (
         "claude-desktop",
-        "Library/Application Support/Claude/claude_desktop_config.json",
+        if cfg!(target_os = "linux") {
+            ".config/Claude/claude_desktop_config.json"
+        } else {
+            "Library/Application Support/Claude/claude_desktop_config.json"
+        },
     ),
     ("gemini-cli", ".gemini/settings.json"),
     ("cursor", ".cursor/mcp.json"),
-    ("vscode", "Library/Application Support/Code/User/mcp.json"),
+    (
+        "vscode",
+        if cfg!(target_os = "linux") {
+            ".config/Code/User/mcp.json"
+        } else {
+            "Library/Application Support/Code/User/mcp.json"
+        },
+    ),
     ("windsurf", ".codeium/windsurf/mcp_config.json"),
     ("lm-studio", ".lmstudio/mcp.json"),
     ("opencode", ".config/opencode/opencode.json"),

@@ -27,6 +27,31 @@ enum Format {
     Codex,
     ClaudeCode,
 }
+
+#[cfg(target_os = "linux")]
+const CLAUDE_DESKTOP_CONFIG: &str = ".config/Claude/claude_desktop_config.json";
+#[cfg(target_os = "macos")]
+const CLAUDE_DESKTOP_CONFIG: &str = "Library/Application Support/Claude/claude_desktop_config.json";
+#[cfg(target_os = "linux")]
+const CLAUDE_DESKTOP_INSTALLED: &[&str] = &[".config/Claude"];
+#[cfg(target_os = "macos")]
+const CLAUDE_DESKTOP_INSTALLED: &[&str] = &[
+    "/Applications/Claude.app",
+    "Applications/Claude.app",
+    "Library/Application Support/Claude",
+];
+#[cfg(target_os = "linux")]
+const VSCODE_CONFIG: &str = ".config/Code/User/mcp.json";
+#[cfg(target_os = "macos")]
+const VSCODE_CONFIG: &str = "Library/Application Support/Code/User/mcp.json";
+#[cfg(target_os = "linux")]
+const VSCODE_INSTALLED: &[&str] = &[".config/Code/User"];
+#[cfg(target_os = "macos")]
+const VSCODE_INSTALLED: &[&str] = &[
+    "/Applications/Visual Studio Code.app",
+    "Library/Application Support/Code/User",
+];
+
 struct Spec {
     id: &'static str,
     name: &'static str,
@@ -59,13 +84,9 @@ const SPECS: &[Spec] = &[
         id: "claude-desktop",
         name: "Claude",
         detail: "Your Claude plan, in the Claude app.",
-        config: "Library/Application Support/Claude/claude_desktop_config.json",
+        config: CLAUDE_DESKTOP_CONFIG,
         format: Format::Servers,
-        installed: &[
-            "/Applications/Claude.app",
-            "Applications/Claude.app",
-            "Library/Application Support/Claude",
-        ],
+        installed: CLAUDE_DESKTOP_INSTALLED,
         restart: "Quit and reopen Claude to use it.",
     },
     Spec {
@@ -90,12 +111,9 @@ const SPECS: &[Spec] = &[
         id: "vscode",
         name: "VS Code",
         detail: "GitHub Copilot’s agent mode.",
-        config: "Library/Application Support/Code/User/mcp.json",
+        config: VSCODE_CONFIG,
         format: Format::Vscode,
-        installed: &[
-            "/Applications/Visual Studio Code.app",
-            "Library/Application Support/Code/User",
-        ],
+        installed: VSCODE_INSTALLED,
         restart: "Reload VS Code to use it.",
     },
     Spec {
@@ -171,6 +189,29 @@ pub struct Applied {
     pub archive: Option<PathBuf>,
     pub next: String,
 }
+
+#[cfg(target_os = "linux")]
+fn config_relative(home: &Path, relative: &str) -> PathBuf {
+    let Some(rest) = relative.strip_prefix(".config/") else {
+        return home.join(relative);
+    };
+    let real_home = std::env::var_os("HOME").map(PathBuf::from);
+    let registration_is_real_home = real_home.as_ref().is_some_and(|real| {
+        match (real.canonicalize(), home.canonicalize()) {
+            (Ok(real), Ok(home)) => real == home,
+            _ => false,
+        }
+    });
+    if registration_is_real_home
+        && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    {
+        return xdg.join(rest);
+    }
+    home.join(relative)
+}
+
 impl Registration {
     pub fn new(
         home: PathBuf,
@@ -210,12 +251,24 @@ impl Registration {
             .ok_or_else(|| Error::invalid("Unknown agent app."))
     }
     fn file(&self, spec: &Spec) -> PathBuf {
-        self.home.join(spec.config)
+        #[cfg(target_os = "linux")]
+        {
+            config_relative(&self.home, spec.config)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.home.join(spec.config)
+        }
     }
     pub fn inspect(&self) -> Value {
         json!({"clients":SPECS.iter().map(|s|{
    let installed=s.installed.iter().any(|p|{
-    let file=if let Some(name)=p.strip_prefix("/Applications/"){self.applications.join(name)}else{self.home.join(p)};
+    let file=if let Some(name)=p.strip_prefix("/Applications/"){self.applications.join(name)}else{
+     #[cfg(target_os = "linux")]
+     { config_relative(&self.home,p) }
+     #[cfg(not(target_os = "linux"))]
+     { self.home.join(p) }
+    };
     fs::symlink_metadata(file).is_ok()
    });
    let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref())){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
@@ -415,11 +468,11 @@ fn key(format: Format) -> &'static str {
 }
 fn command_owned(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
-        regex::Regex::new(
-            r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$",
-        )
-        .unwrap()
-        .is_match(s)
+        #[cfg(target_os = "macos")]
+        let pattern = r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$";
+        #[cfg(target_os = "linux")]
+        let pattern = r"/(?:Powermove|powermove-native)$";
+        regex::Regex::new(pattern).unwrap().is_match(s)
     })
 }
 fn own(format: Format, entry: &Value) -> bool {
