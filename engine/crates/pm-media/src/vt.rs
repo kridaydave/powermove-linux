@@ -390,6 +390,16 @@ fn format_description(
     ))
 }
 
+/// vps_max_layers_minus1 + 1 in one HEVC VPS NAL unit.
+fn hevc_vps_max_layers(nal: &[u8]) -> u32 {
+    if nal.len() < 4 {
+        return 1;
+    }
+    // 2-byte NAL header, then id(4) base_internal(1) base_available(1) max_layers_minus1(6).
+    let v = u16::from_be_bytes([nal[2], nal[3]]);
+    ((v >> 4) & 0x3F) as u32 + 1
+}
+
 /// vps_max_layers_minus1 + 1 from the first VPS in an hvcC record.
 pub fn hevc_max_layers(hvcc: &[u8]) -> u32 {
     if hvcc.len() < 23 {
@@ -410,14 +420,32 @@ pub fn hevc_max_layers(hvcc: &[u8]) -> u32 {
             let len = u16::from_be_bytes([hvcc[p], hvcc[p + 1]]) as usize;
             let nal = &hvcc[(p + 2).min(hvcc.len())..(p + 2 + len).min(hvcc.len())];
             if ty == 32 && nal.len() >= 4 {
-                // 2-byte NAL header, then id(4) base_internal(1) base_available(1) max_layers_minus1(6).
-                let v = u16::from_be_bytes([nal[2], nal[3]]);
-                return ((v >> 4) & 0x3F) as u32 + 1;
+                return hevc_vps_max_layers(nal);
             }
             p += 2 + len;
         }
     }
     1
+}
+
+/// vps_max_layers_minus1 + 1 from the greatest VPS in an Annex B stream.
+pub fn hevc_annexb_max_layers(b: &[u8]) -> u32 {
+    annexb_nals(b)
+        .into_iter()
+        .filter(|nal| nal.first().is_some_and(|h| (h >> 1) & 0x3F == 32))
+        .map(hevc_vps_max_layers)
+        .max()
+        .unwrap_or(1)
+}
+
+/// Layer count signalled by HEVC configuration bytes, whether they are an
+/// hvcC record (MOV/MP4/Matroska) or Annex B parameter sets (MPEG-TS/AVI).
+pub fn hevc_extradata_max_layers(extradata: &[u8]) -> u32 {
+    if extradata.first() == Some(&1) && extradata.len() > 22 {
+        hevc_max_layers(extradata)
+    } else {
+        hevc_annexb_max_layers(extradata)
+    }
 }
 
 /// Splits an Annex B byte stream into NAL units.
@@ -861,6 +889,15 @@ pub use macos_impl::VtDecoder;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_annexb_vps_layer_counts_are_detected() {
+        let one_layer = [0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01];
+        let two_layers = [0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x11];
+        assert_eq!(hevc_annexb_max_layers(&one_layer), 1);
+        assert_eq!(hevc_annexb_max_layers(&two_layers), 2);
+        assert_eq!(hevc_extradata_max_layers(&two_layers), 2);
+    }
 
     #[test]
     fn annexb_rewrites_to_length_prefixes_without_parameter_sets() {

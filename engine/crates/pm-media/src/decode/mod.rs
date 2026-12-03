@@ -385,7 +385,7 @@ pub(crate) fn open_lazily<'i>(
 ) -> Result<(Decoder, Vec<String>)> {
     let mut order = backends(spec.info, spec.index);
     #[cfg(target_os = "linux")]
-    if spec.info.codec == "hevc" && crate::vt::hevc_max_layers(spec.extradata) > 1 {
+    if spec.info.codec == "hevc" && crate::vt::hevc_extradata_max_layers(spec.extradata) > 1 {
         order.retain(|b| *b != Backend::FfmpegHw);
     }
     if let Some(p) = prefer {

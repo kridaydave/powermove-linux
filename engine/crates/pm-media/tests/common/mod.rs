@@ -342,7 +342,7 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
         #[cfg(target_os = "linux")]
         if b == Backend::FfmpegHw
             && source.info.codec == "hevc"
-            && pm_media::vt::hevc_max_layers(&source.extradata) > 1
+            && pm_media::vt::hevc_extradata_max_layers(&source.extradata) > 1
         {
             continue;
         }
