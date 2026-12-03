@@ -128,10 +128,6 @@ pub fn corpus_root() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
-fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 pub fn read_json(path: &Path) -> pm_model::Value {
     pm_model::json::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
