@@ -400,6 +400,13 @@ fn layer_plan_request(
         )
         .with_document(published.snapshot.doc_id),
     )
+
+fn preview_quality(model: &pm_panel_viewerchrome::ViewModel) -> f64 {
+    if model.chrome.quality == pm_panel_viewerchrome::state::Quality::Auto {
+        model.chrome.effective_quality
+    } else {
+        model.chrome.quality.scale()
+    }
 }
 
 impl Editor {
@@ -1344,6 +1351,7 @@ impl Editor {
                 || old.snapshot.open_comp() != published.snapshot.open_comp()
                 || !old.media.shares_entries_with(&published.media)
         });
+        let old_quality = self.viewer.model.as_ref().map(preview_quality);
         let same_project = self
             .published
             .as_ref()
@@ -1383,6 +1391,7 @@ impl Editor {
                     .ok();
         }
         self.disabled_commands = disabled_commands(&published);
+        let quality_changed = old_quality != self.viewer.model.as_ref().map(preview_quality);
         self.published = Some(published);
         if end_nudge_burst {
             self.request_nudge_close(true, cx);
@@ -1396,7 +1405,7 @@ impl Editor {
         if same_project && changed {
             self.publish_panels();
         }
-        if redraw {
+        if redraw || quality_changed {
             self.clamp_time();
             self.request_preview(cx);
         }
@@ -1414,26 +1423,16 @@ impl Editor {
         };
         self.preview_requested = false;
         self.preview_running = true;
+        let quality_scale = self.viewer.model.as_ref().map(preview_quality).unwrap_or(1.0);
         let stamp = (
             published.snapshot.doc_id,
             published.revision(),
             published.snapshot.open_comp(),
+            quality_scale,
         );
         let table = published.media.clone();
         let time = self.time;
         let playing = self.playing.is_some();
-        let quality_scale = self
-            .viewer
-            .model
-            .as_ref()
-            .map(|model| {
-                if model.chrome.quality == pm_panel_viewerchrome::state::Quality::Auto {
-                    model.chrome.effective_quality
-                } else {
-                    model.chrome.quality.scale()
-                }
-            })
-            .unwrap_or(1.0);
         let play_run = self.play_run;
         let media = self.media.clone().filter(|media| media.matches(&table));
         let preview = self.preview.clone();
@@ -1489,7 +1488,14 @@ impl Editor {
                 let current = editor
                     .published
                     .as_ref()
-                    .is_some_and(|p| (p.snapshot.doc_id, p.revision(), p.snapshot.open_comp()) == stamp);
+                    .is_some_and(|p| {
+                        (
+                            p.snapshot.doc_id,
+                            p.revision(),
+                            p.snapshot.open_comp(),
+                            editor.viewer.model.as_ref().map(preview_quality).unwrap_or(1.0),
+                        ) == stamp
+                    });
                 if current && Arc::ptr_eq(&editor.preview, &preview) {
                     match result {
                         Ok((rendered, media)) => {

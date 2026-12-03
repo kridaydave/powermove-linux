@@ -227,7 +227,7 @@ async fn check(
     if command == "toolSelect" {
         cx.update(|cx| {
             editor.update(cx, |editor, cx| {
-                editor.viewer_command("toolHand", &[], cx);
+                editor.viewer_command("toolHand", &[], false, cx);
             })
         });
     }

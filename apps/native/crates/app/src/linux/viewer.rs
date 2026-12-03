@@ -314,6 +314,10 @@ impl Host for GizmoHost {
     fn overlay(&self, lines: Vec<OverlayLine>, at: Option<Placement>, cx: &mut App) {
         let lines = self.static_overlays(lines, cx);
         let mut overlay = self.overlays.borrow_mut();
+        // Playback hides the dynamic selection overlay with `(empty, None)`.
+        // Static guides and safe areas belong to the viewer chrome, not the
+        // selection, so they keep the composition placement they already had.
+        let at = at.or_else(|| (!lines.is_empty()).then_some(overlay.placement).flatten());
         if overlay.lines != lines || overlay.placement != at {
             overlay.lines = lines;
             overlay.placement = at;
@@ -376,7 +380,7 @@ impl Host for GizmoHost {
     }
     fn command(&self, name: &str, cx: &mut App) {
         let _ = self.owner.update(cx, |editor, cx| {
-            editor.viewer_command(name, &[], cx);
+            editor.viewer_command(name, &[], false, cx);
         });
     }
     fn drop_project_svg(&self, alt: bool, _: Option<[f64; 2]>, cx: &mut App) {
@@ -582,7 +586,7 @@ impl Editor {
                         gizmo.cancel(cx);
                     })
                 });
-                self.viewer_command("toolSelect", &[], cx)
+                self.viewer_command("toolSelect", &[], false, cx)
             }
             _ => false,
         }
@@ -633,24 +637,28 @@ impl Editor {
         &mut self,
         name: &str,
         args: &[Value],
+        shortcut: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.viewer_available(name) {
             return false;
         }
         if tool(name).is_some() {
-            if name == "toolShape" && self.viewer.tool == name {
-                const VARIANTS: [&str; 5] = ["rect", "rounded", "ellipse", "polygon", "star"];
-                let index = VARIANTS
-                    .iter()
-                    .position(|v| *v == self.viewer.shape_variant)
-                    .unwrap_or(0);
-                self.viewer.shape_variant = VARIANTS[(index + 1) % VARIANTS.len()].into();
-            }
-            if let Some(variant) = args.first().and_then(Value::as_str)
-                && ["rect", "rounded", "ellipse", "polygon", "star"].contains(&variant)
-            {
-                self.viewer.shape_variant = variant.into();
+            const VARIANTS: [&str; 5] = ["rect", "rounded", "ellipse", "polygon", "star"];
+            if name == "toolShape" {
+                // The segment menu names a variant; Q again on the Shape tool
+                // cycles them; a toolbar click keeps the current one.
+                if let Some(variant) = args.first().and_then(Value::as_str)
+                    && VARIANTS.contains(&variant)
+                {
+                    self.viewer.shape_variant = variant.into();
+                } else if shortcut && self.viewer.tool == name {
+                    let index = VARIANTS
+                        .iter()
+                        .position(|v| *v == self.viewer.shape_variant)
+                        .unwrap_or(0);
+                    self.viewer.shape_variant = VARIANTS[(index + 1) % VARIANTS.len()].into();
+                }
             }
             self.viewer.tool = name.to_owned();
             self.refresh_gizmo(cx);
@@ -753,7 +761,12 @@ impl Editor {
                 },
             ),
             Navigate::Zoom { factor, at } => {
-                let at = at - stage.origin;
+                let ruler = if self.viewer.rulers {
+                    pm_shell::scale().metrics.viewer_ruler
+                } else {
+                    0.
+                };
+                let at = at - stage.origin - point(px(ruler), px(ruler));
                 nav.zoom_at(
                     viewport,
                     Pan {
