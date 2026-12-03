@@ -1421,6 +1421,18 @@ impl Editor {
         let table = published.media.clone();
         let time = self.time;
         let playing = self.playing.is_some();
+        let quality_scale = self
+            .viewer
+            .model
+            .as_ref()
+            .map(|model| {
+                if model.chrome.quality == pm_panel_viewerchrome::state::Quality::Auto {
+                    model.chrome.effective_quality
+                } else {
+                    model.chrome.quality.scale()
+                }
+            })
+            .unwrap_or(1.0);
         let play_run = self.play_run;
         let media = self.media.clone().filter(|media| media.matches(&table));
         let preview = self.preview.clone();
@@ -1452,7 +1464,13 @@ impl Editor {
             };
             let media_ms = media_started.elapsed().as_secs_f64() * 1000.;
             let started = Instant::now();
-            let rendered = engine.frame(&snapshot, &media.paths, engine::ticks(time), playing);
+            let rendered = engine.frame(
+                &snapshot,
+                &media.paths,
+                engine::ticks(time),
+                playing,
+                quality_scale,
+            );
             if trace {
                 eprintln!(
                     "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={} new_ms={new_ms:.3} prewarm_ms={prewarm_ms:.3} media_ms={media_ms:.3} total_ms={:.3}",

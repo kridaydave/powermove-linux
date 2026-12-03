@@ -18,15 +18,38 @@ use pm_panel_viewerchrome::{
 use serde_json::Value;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-#[derive(Default)]
 pub(super) struct Viewer {
     pub canvas: Option<Entity<Canvas>>,
     pub clock: Option<Entity<Timecode>>,
     pub model: Option<ViewModel>,
     pub stage: Bounds<Pixels>,
     pub tool: String,
+    shape_variant: String,
+    rulers: bool,
+    grid: bool,
+    safe_areas: bool,
+    guides: bool,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
+}
+
+impl Default for Viewer {
+    fn default() -> Self {
+        Self {
+            canvas: None,
+            clock: None,
+            model: None,
+            stage: Bounds::default(),
+            tool: String::new(),
+            shape_variant: "rect".into(),
+            rulers: false,
+            grid: false,
+            safe_areas: false,
+            guides: false,
+            navigation: None,
+            save_navigation: None,
+        }
+    }
 }
 
 pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
@@ -282,7 +305,14 @@ impl Host for GizmoHost {
             .and_then(|e| tool(&e.read(cx).viewer.tool))
             .unwrap_or(Tool::Select)
     }
+    fn shape_variant(&self, cx: &App) -> String {
+        self.owner.upgrade().map_or_else(
+            || "rect".into(),
+            |e| e.read(cx).viewer.shape_variant.clone(),
+        )
+    }
     fn overlay(&self, lines: Vec<OverlayLine>, at: Option<Placement>, cx: &mut App) {
+        let lines = self.static_overlays(lines, cx);
         let mut overlay = self.overlays.borrow_mut();
         if overlay.lines != lines || overlay.placement != at {
             overlay.lines = lines;
@@ -346,7 +376,7 @@ impl Host for GizmoHost {
     }
     fn command(&self, name: &str, cx: &mut App) {
         let _ = self.owner.update(cx, |editor, cx| {
-            editor.viewer_command(name, cx);
+            editor.viewer_command(name, &[], cx);
         });
     }
     fn drop_project_svg(&self, alt: bool, _: Option<[f64; 2]>, cx: &mut App) {
@@ -384,6 +414,7 @@ impl Host for GizmoHost {
         let editor = self.owner.upgrade()?;
         editor.read(cx).effect_visible(layer, effect)
     }
+
 }
 
 fn tool(id: &str) -> Option<Tool> {
@@ -402,11 +433,70 @@ fn tool(id: &str) -> Option<Tool> {
     })
 }
 
+
+fn static_overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
+    let mut lines = Vec::new();
+    let mut rect = |scale: f32| {
+        let (a, b) = ((1. - scale) / 2., (1. + scale) / 2.);
+        for ends in [[a, a, b, a], [b, a, b, b], [b, b, a, b], [a, b, a, a]] {
+            lines.push(OverlayLine {
+                ends,
+                color: [0.75, 0.75, 0.75, 0.7],
+            });
+        }
+    };
+    if safe {
+        rect(0.93);
+        rect(0.90);
+    }
+    if guides {
+        let color = [0.05, 0.35, 1.0, 0.7];
+        for third in [1. / 3., 2. / 3.] {
+            lines.push(OverlayLine {
+                ends: [third, 0., third, 1.],
+                color,
+            });
+            lines.push(OverlayLine {
+                ends: [0., third, 1., third],
+                color,
+            });
+        }
+        lines.push(OverlayLine {
+            ends: [0.48, 0.5, 0.52, 0.5],
+            color,
+        });
+        lines.push(OverlayLine {
+            ends: [0.5, 0.48, 0.5, 0.52],
+            color,
+        });
+    }
+    lines
+}
+
+impl GizmoHost {
+    /// Static composition overlays owned by the viewer chrome. They use the
+    /// same normalized geometry and colours as the macOS viewer.
+    fn static_overlays(&self, mut lines: Vec<OverlayLine>, cx: &App) -> Vec<OverlayLine> {
+        let Some(owner) = self.owner.upgrade() else {
+            return lines;
+        };
+        let editor = owner.read(cx);
+        let mut statics = static_overlay_lines(editor.viewer.safe_areas, editor.viewer.guides);
+        statics.append(&mut lines);
+        statics
+    }
+}
+
 impl Viewer {
     fn viewport(&self, model: &ViewModel, bounds: Bounds<Pixels>) -> Option<Viewport> {
+        let ruler = if self.rulers {
+            f64::from(pm_shell::scale().metrics.viewer_ruler)
+        } else {
+            0.
+        };
         let stage = Extent {
-            width: f64::from(bounds.size.width),
-            height: f64::from(bounds.size.height),
+            width: (f64::from(bounds.size.width) - ruler).max(1.),
+            height: (f64::from(bounds.size.height) - ruler).max(1.),
         };
         let inset = f64::from(pm_shell::scale().metrics.inset);
         model
@@ -425,8 +515,13 @@ impl Viewer {
         let viewport = self.viewport(model, bounds)?;
         let navigation = self.navigation.unwrap_or(model.chrome.navigation);
         let origin = navigation.origin(viewport).ok()?;
+        let ruler = if self.rulers {
+            px(pm_shell::scale().metrics.viewer_ruler)
+        } else {
+            px(0.)
+        };
         Some(ViewFrame {
-            origin: bounds.origin + point(px(origin.x as f32), px(origin.y as f32)),
+            origin: bounds.origin + point(px(origin.x as f32) + ruler, px(origin.y as f32) + ruler),
             scale: navigation.shown(viewport).ok()?,
             size: [model.size.width, model.size.height],
         })
@@ -477,7 +572,7 @@ impl Editor {
                         gizmo.cancel(cx);
                     })
                 });
-                self.viewer_command("toolSelect", cx)
+                self.viewer_command("toolSelect", &[], cx)
             }
             _ => false,
         }
@@ -514,18 +609,92 @@ impl Editor {
                         | "viewer.zoom.in"
                         | "viewer.zoom.out"
                         | "toggleLayerControls"
+                        | "viewer.safeAreas"
+                        | "viewer.rulers"
+                        | "viewer.grid"
+                        | "viewer.clearGuides"
+                        | "viewer.lockGuides"
+                        | "viewer.snapping"
+                        | "viewer.guides"
                 ))
     }
 
-    pub(super) fn viewer_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn viewer_command(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.viewer_available(name) {
             return false;
         }
         if tool(name).is_some() {
+            if name == "toolShape" && self.viewer.tool == name {
+                const VARIANTS: [&str; 5] = ["rect", "rounded", "ellipse", "polygon", "star"];
+                let index = VARIANTS
+                    .iter()
+                    .position(|v| *v == self.viewer.shape_variant)
+                    .unwrap_or(0);
+                self.viewer.shape_variant = VARIANTS[(index + 1) % VARIANTS.len()].into();
+            }
+            if let Some(variant) = args.first().and_then(Value::as_str)
+                && ["rect", "rounded", "ellipse", "polygon", "star"].contains(&variant)
+            {
+                self.viewer.shape_variant = variant.into();
+            }
             self.viewer.tool = name.to_owned();
             self.refresh_gizmo(cx);
             cx.notify();
             return true;
+        }
+        match name {
+            "viewer.safeAreas" | "viewer.guides" => {
+                if name == "viewer.safeAreas" {
+                    self.viewer.safe_areas = !self.viewer.safe_areas;
+                } else {
+                    self.viewer.guides = !self.viewer.guides;
+                }
+                self.refresh_gizmo(cx);
+                cx.notify();
+                return true;
+            }
+            "viewer.rulers" | "viewer.grid" => {
+                if name == "viewer.rulers" {
+                    self.viewer.rulers = !self.viewer.rulers;
+                } else {
+                    self.viewer.grid = !self.viewer.grid;
+                }
+                let (rulers, grid) = (self.viewer.rulers, self.viewer.grid);
+                if let Some(canvas) = &self.viewer.canvas {
+                    let gizmo = canvas.read(cx).gizmo.clone();
+                    cx.defer(move |cx| {
+                        gizmo.update(cx, |gizmo, cx| gizmo.set_rulers(rulers, grid, cx))
+                    });
+                }
+                cx.notify();
+                return true;
+            }
+            "viewer.snapping" | "viewer.lockGuides" | "viewer.clearGuides" => {
+                let Some(canvas) = &self.viewer.canvas else {
+                    return false;
+                };
+                let gizmo = canvas.read(cx).gizmo.clone();
+                let clear = name == "viewer.clearGuides";
+                let lock = name == "viewer.lockGuides";
+                cx.defer(move |cx| {
+                    gizmo.update(cx, |gizmo, cx| {
+                        if clear {
+                            gizmo.clear_guides(cx);
+                        } else if lock {
+                            gizmo.toggle_guides_locked(cx);
+                        } else {
+                            gizmo.toggle_snapping(cx);
+                        }
+                    })
+                });
+                return true;
+            }
+            _ => {}
         }
         let Some(model) = self.viewer.model.as_ref() else {
             return false;
@@ -632,5 +801,30 @@ impl Editor {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::static_overlay_lines;
+
+    #[test]
+    fn linux_static_overlays_match_the_macos_normalized_geometry() {
+        assert!(static_overlay_lines(false, false).is_empty());
+        let safe = static_overlay_lines(true, false);
+        assert_eq!(safe.len(), 8);
+        for (actual, expected) in [
+            (safe[0].ends, [0.035, 0.035, 0.965, 0.035]),
+            (safe[4].ends, [0.05, 0.05, 0.95, 0.05]),
+        ] {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6);
+            }
+        }
+        let guides = static_overlay_lines(false, true);
+        assert_eq!(guides.len(), 6);
+        assert_eq!(guides[0].ends, [1. / 3., 0., 1. / 3., 1.]);
+        assert_eq!(guides[4].ends, [0.48, 0.5, 0.52, 0.5]);
+        assert_eq!(guides[5].ends, [0.5, 0.48, 0.5, 0.52]);
     }
 }

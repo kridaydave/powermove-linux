@@ -204,7 +204,7 @@ impl Integration for Bridge {
         }
         self.0.update(cx, |editor, cx| {
             if editor.vector_command(&command.name, &command.args, cx)
-                || editor.viewer_command(&command.name, cx)
+                || editor.viewer_command(&command.name, &command.args, cx)
                 || editor.timeline_effect(&command.name, &command.args, cx)
                 || editor.transport_command(&command.name, &command.args, cx)
             {

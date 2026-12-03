@@ -21,6 +21,18 @@ pub struct Preview {
     targets: Vec<PreviewTarget>,
 }
 
+fn preview_size(width: u32, height: u32, quality_scale: f64) -> pm_protocol::common::Size {
+    let size = render::still_size(width, height, 960);
+    let quality_scale = quality_scale.clamp(0.25, 1.0);
+    if quality_scale >= 1.0 {
+        return size;
+    }
+    pm_protocol::common::Size::new(
+        (f64::from(size.width) * quality_scale).round().max(2.0) as u32,
+        (f64::from(size.height) * quality_scale).round().max(2.0) as u32,
+    )
+}
+
 impl Preview {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, fonts: RenderFonts) -> Self {
         let mut renderer = Renderer::new(device, queue);
@@ -58,13 +70,14 @@ impl Preview {
         media: &MediaPaths,
         time: Ticks,
         playing: bool,
+        quality_scale: f64,
     ) -> Result<(Arc<wgpu::Texture>, Option<String>)> {
         self.prewarm(snapshot)?;
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
         let composition = snapshot.render_comp();
         let (width, height) = render::composition_size(&snapshot.document, &composition)?;
-        let size = render::still_size(width, height, 960);
+        let size = preview_size(width, height, quality_scale);
         let mut request = RenderRequest::sized(size, Precision::Float16);
         request.read_ahead = playing;
         request.viewer = true;
@@ -166,3 +179,17 @@ impl Media {
 
 #[path = "linux_viewer/overlay.rs"]
 pub mod overlay;
+
+#[cfg(test)]
+mod tests {
+    use super::preview_size;
+    use pm_protocol::common::Size;
+
+    #[test]
+    fn linux_preview_quality_scales_the_capped_still_size() {
+        assert_eq!(preview_size(1920, 1080, 1.0), Size::new(960, 540));
+        assert_eq!(preview_size(1920, 1080, 0.5), Size::new(480, 270));
+        assert_eq!(preview_size(1920, 1080, 0.25), Size::new(240, 135));
+        assert_eq!(preview_size(8, 8, 0.01), Size::new(2, 2));
+    }
+}
