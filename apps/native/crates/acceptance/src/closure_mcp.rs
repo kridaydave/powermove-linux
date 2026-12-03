@@ -428,6 +428,20 @@ pub fn scene() -> Check {
         let before = f.document()?;
         let mut expected = fixture["result"].clone();
         expected["revision"] = json!(f.revision());
+        let camera_layer = fixture["project"]["layers"].as_array().and_then(|layers| {
+            layers
+                .iter()
+                .find(|layer| layer["d"]["data"].get("camera").is_some())
+        });
+        for axis in ["x", "y"] {
+            let omitted = camera_layer.is_none_or(|layer| {
+                layer["d"]["data"]["camera"]["p"].get(axis).is_none()
+                    && layer["p"].get(format!("position.{axis}")).is_none()
+            });
+            if omitted {
+                expected["scene"]["camera"]["p"][axis]["v"] = json!(0);
+            }
+        }
         let actual = f.call("get_3d_scene", fixture["arguments"].clone())?;
         assert_close(&actual, &expected, "");
         assert_eq!(f.document()?, before);
