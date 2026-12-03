@@ -42,7 +42,19 @@ cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin 
 
 The editor stores its profile under
 `${XDG_DATA_HOME:-$HOME/.local/share}/powermove/native`. Use `--profile` to
-open an isolated profile. Launch without a project path to open Welcome.
+open an isolated profile. Launch without a project path to open Welcome or to
+restore the project windows open when the app last quit.
+
+One app instance owns a profile. A second `powermove-native` invocation with
+the same profile sends its project path or `file://` URI to the running app
+over a per-profile Unix socket and exits successfully. The running app focuses
+the project when it is already open, reuses an empty window, or opens another
+project window. Linux has one project per window; native tab groups and window
+geometry restoration are still pending. New Project, Open and Open Recent use
+the current window when it is empty and otherwise open a window. Each window's
+menus and shortcuts act on that window. Closing or quitting a dirty project
+asks whether to save, discard or cancel. Quitting keeps the open project list
+in the profile's `windows.json`, and the next launch reopens those projects.
 
 The dock hosts the shared native timeline and canvas tools, plus the
 authored Viewer, Project, Properties, Effect Controls, Effects, Settings,
@@ -287,8 +299,8 @@ renders SDR video and a separate WGSL pass for selection geometry, transform
 handles and the anchor. The shared GPUI canvas draws vector and effect
 control details alongside it.
 
-Apple-specific onboarding, multiwindow project routing and restoration,
-canvas text editing, gradient colour popovers, HDR/EDR, scopes, the disk
-render cache, WebKit compatibility, some account services, updates,
-ScreenCaptureKit, Quick Look, haptics, and Seatbelt remain pending. The
-Linux build of Aero core reports that it is unavailable.
+Apple-specific onboarding, native project tab groups and window geometry
+restoration, canvas text editing, gradient colour popovers, HDR/EDR, scopes,
+the disk render cache, WebKit compatibility, some account services, updates,
+ScreenCaptureKit, Quick Look, haptics, and Seatbelt remain pending. The Linux
+build of Aero core reports that it is unavailable.

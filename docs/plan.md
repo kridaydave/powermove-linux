@@ -165,13 +165,16 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A8. Multi-window and project routing
 
 - Goal: several projects and auxiliary windows behave like macOS.
-- Current: Linux still runs its own project and app services
-  (`app/src/linux/{project,engine}.rs`) under the shared shell. That is less
-  than the macOS session controller covers.
+- Current: one Linux instance owns a profile. Later launches forward project
+  paths and `file://` URIs to it over a per-profile Unix socket, already-open
+  projects are focused, and additional projects open one per window. Window
+  menus and shortcuts route to their own window, dirty close/quit prompts offer
+  Save / Don't Save / Cancel, recent projects persist, and quitting and
+  relaunching restores the open project windows. Native project tabs, window
+  geometry restoration, onboarding and account services, and the rest of the
+  macOS session command surface are still pending.
 - Items: onboarding and account services, more of the macOS session command
-  surface, opening a second project in a new window, project tabs and
-  restoring them, routing menu commands to the focused window, prompting about
-  unsaved changes on close and quit, and a recent-projects list.
+  surface, project tabs and window geometry restoration.
 
 ## Phase B: Platform services
 
