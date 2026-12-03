@@ -3856,6 +3856,13 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "{name}");
+            if path.extension().is_some_and(|ext| ext == "dpx") {
+                let mut bytes = std::fs::read(&path).unwrap();
+                if bytes.len() > 801 && (bytes.starts_with(b"SDPX") || bytes.starts_with(b"XPDS")) {
+                    bytes[801] = 0;
+                    std::fs::write(&path, bytes).unwrap();
+                }
+            }
             path
         };
         let mut psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03".to_vec();
@@ -4084,13 +4091,19 @@ mod tests {
     const CLICKS: [usize; 4] = [4_800, 24_000, 14_400, 33_600];
 
     fn ffmpeg() -> PathBuf {
-        std::env::var_os("PM_FFMPEG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap())
-                    .join("Library/Caches/powermove-engine/ffmpeg/out")
-            })
-            .join("bin/ffmpeg")
+        if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR") {
+            return PathBuf::from(dir).join("bin/ffmpeg");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return PathBuf::from("ffmpeg");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            PathBuf::from(std::env::var("HOME").unwrap())
+                .join("Library/Caches/powermove-engine/ffmpeg/out")
+                .join("bin/ffmpeg")
+        }
     }
 
     /// A one-second clip with a picture and one PCM stream per click

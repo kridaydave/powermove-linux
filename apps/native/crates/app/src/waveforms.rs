@@ -107,13 +107,15 @@ mod tests {
     fn a_clip_draws_the_streams_it_plays_where_it_plays_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("two.mov");
-        let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap())
-                    .join("Library/Caches/powermove-engine/ffmpeg/out")
-            })
-            .join("bin/ffmpeg");
+        let ffmpeg = if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR") {
+            PathBuf::from(dir).join("bin/ffmpeg")
+        } else if cfg!(target_os = "linux") {
+            PathBuf::from("ffmpeg")
+        } else {
+            PathBuf::from(std::env::var("HOME").unwrap())
+                .join("Library/Caches/powermove-engine/ffmpeg/out")
+                .join("bin/ffmpeg")
+        };
         // Stream 0 clicks at 0.1 s; stream 1, starting 0.25 s into the
         // file, clicks 0.5 s into its own sound.
         let status = std::process::Command::new(ffmpeg)
