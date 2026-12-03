@@ -115,6 +115,22 @@ impl Integration for Bridge {
                     editor.request_close(super::CloseIntent::Project, window, cx);
                     return true;
                 }
+                "providerKey.openai" | "providerKey.anthropic" => {
+                    let kind = if command.name == "providerKey.openai" {
+                        super::key_prompt::Kind::OpenAi
+                    } else {
+                        super::key_prompt::Kind::Anthropic
+                    };
+                    let accounts = editor
+                        .panels
+                        .application
+                        .as_ref()
+                        .and_then(|mounted| mounted.runtime.agent_accounts());
+                    if let Some(accounts) = accounts {
+                        super::key_prompt::open(kind, accounts, window, cx);
+                    }
+                    return true;
+                }
                 "settings" if editor.panels.application.is_some() => {
                     editor.open_panel_window("settings", Some(window), cx);
                     return true;

@@ -24,6 +24,8 @@ pub(super) struct Field {
     pub text: String,
     pub placeholder: String,
     pub disabled: bool,
+    /// Show a mask instead of the secret being edited.
+    pub secure: bool,
     pub number: Option<NumberFacts>,
     drag: Option<NumberDrag>,
     pub tokens: pm_design::Tokens,
@@ -45,6 +47,7 @@ impl Field {
             text,
             placeholder: String::new(),
             disabled: false,
+            secure: false,
             number: None,
             drag: None,
             tokens,
@@ -359,8 +362,12 @@ impl Render for Field {
         let tokens = &self.tokens;
         let focused = self.focus.is_focused(window) && !self.disabled;
         let placeholder = self.text.is_empty() && !focused;
+        let masked;
         let content = if placeholder {
             &self.placeholder
+        } else if self.secure {
+            masked = "*".repeat(self.text.len());
+            &masked
         } else {
             &self.text
         };
@@ -396,7 +403,7 @@ impl Render for Field {
             .id("panel-field")
             .role(Role::TextInput)
             .track_focus(&self.focus)
-            .aria_value(self.text.clone())
+            .aria_value(if self.secure { "*".repeat(self.text.len()) } else { self.text.clone() })
             .aria_disabled(self.disabled)
             .w_full()
             .h(px(tokens.metrics.field))
