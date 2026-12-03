@@ -20,7 +20,7 @@ const HEIGHT: u32 = WIDTH * 9 / 16;
 /// The picture a cached file is made with: a change of recipe makes them again.
 const RECIPE: &str = "powermove media thumbnail 2";
 /// At most this many made at once.
-const AT_ONCE: usize = 2;
+pub(crate) const AT_ONCE: usize = 2;
 
 fn registry() -> &'static Mutex<HashMap<String, PathBuf>> {
     static KEYS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
@@ -305,8 +305,7 @@ impl Thumbs {
     }
 }
 
-/// Makes `item`'s thumbnail under `dir` (or finds it made): its key and file.
-pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, PathBuf)> {
+fn key_file(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
     let meta = std::fs::metadata(&item.path).ok()?;
     let modified = meta
         .modified()
@@ -321,9 +320,23 @@ pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, P
     let digest = hash.finalize().to_hex()[..32].to_owned();
     let file = dir.join(format!("{digest}.png"));
     let key = format!("thumb/{digest}");
+    Some((key, file))
+}
+
+/// The cached thumbnail for `item`, without starting its potentially slow
+/// decode when the cache is cold.
+pub(crate) fn cached(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
+    let (key, file) = key_file(dir, item)?;
+    file.is_file().then_some((key, file))
+}
+
+/// Makes `item`'s thumbnail under `dir` (or finds it made): its key and file.
+pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, PathBuf)> {
+    let (key, file) = key_file(dir, item)?;
     if file.is_file() {
         return Some((key, file));
     }
+    let digest = key.strip_prefix("thumb/")?;
     std::fs::create_dir_all(dir).ok()?;
     let staged = dir.join(format!(".{digest}.{}.png", std::process::id()));
     let rgba = match item.kind.as_str() {
