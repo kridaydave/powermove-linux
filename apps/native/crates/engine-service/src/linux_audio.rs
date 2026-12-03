@@ -9,14 +9,17 @@ use pm_protocol::{
     clock::{SeekMode, TransportCommand, TransportState},
     common::{HostMicros, PlaybackRate, TICKS_PER_SECOND, Ticks},
 };
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Audio {
     commands: mpsc::Sender<Control>,
     clock: Arc<Mutex<OutputClock>>,
+    owner: Arc<AtomicU64>,
 }
+
+static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 
 enum OutputClock {
     Unavailable,
@@ -42,19 +45,23 @@ enum Control {
         media: Arc<Media>,
         time: Ticks,
     },
-    Pause,
+    Pause {
+        run: u64,
+    },
 }
 
 impl Audio {
     pub fn new() -> std::io::Result<Self> {
         let (commands, pending) = mpsc::channel();
         let clock = Arc::new(Mutex::new(OutputClock::Unavailable));
+        let owner = Arc::new(AtomicU64::new(0));
         let published = clock.clone();
         std::thread::Builder::new()
             .name("powermove-audio".into())
             .spawn(move || {
                 let mut output = None;
                 let mut playing_media = None;
+                let mut transport_run = None;
                 while let Ok(control) = pending.recv() {
                     match control {
                         Control::Play {
@@ -63,6 +70,7 @@ impl Audio {
                             media,
                             time,
                         } => {
+                            transport_run = Some(run);
                             let result = start(&mut output, &snapshot, &media, time);
                             let mut published = published.lock().unwrap();
                             if let Ok(device) = result.as_ref() {
@@ -85,9 +93,12 @@ impl Audio {
                                 }
                             }
                         }
-                        Control::Pause => {
-                            if let Some(output) = &output {
-                                let _ = output.command(TransportCommand::Pause);
+                        Control::Pause { run } => {
+                            if transport_run == Some(run) {
+                                transport_run = None;
+                                if let Some(output) = &output {
+                                    let _ = output.command(TransportCommand::Pause);
+                                }
                             }
                         }
                     }
@@ -95,10 +106,19 @@ impl Audio {
                 drop(output);
                 drop(playing_media);
             })?;
-        Ok(Self { commands, clock })
+        Ok(Self {
+            commands,
+            clock,
+            owner,
+        })
     }
 
-    pub fn play(&self, run: u64, snapshot: Snapshot, media: Arc<Media>, time: Ticks) {
+    pub fn play(&self, snapshot: Snapshot, media: Arc<Media>, time: Ticks) -> u64 {
+        let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+        let previous = self.owner.swap(run, Ordering::AcqRel);
+        if previous != 0 {
+            let _ = self.commands.send(Control::Pause { run: previous });
+        }
         if !media.paths.paths.is_empty() {
             let mut clock = self.clock.lock().unwrap();
             *clock = OutputClock::Starting(run);
@@ -114,12 +134,29 @@ impl Audio {
             {
                 *clock = OutputClock::Unavailable;
             }
+        } else {
+            *self.clock.lock().unwrap() = OutputClock::Unavailable;
+        }
+        run
+    }
+
+    pub fn pause(&self, run: u64) {
+        if run != 0
+            && self
+                .owner
+                .compare_exchange(run, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            *self.clock.lock().unwrap() = OutputClock::Unavailable;
+            let _ = self.commands.send(Control::Pause { run });
         }
     }
 
-    pub fn pause(&self) {
-        *self.clock.lock().unwrap() = OutputClock::Unavailable;
-        let _ = self.commands.send(Control::Pause);
+    pub fn owner(&self) -> Option<u64> {
+        match self.owner.load(Ordering::Acquire) {
+            0 => None,
+            run => Some(run),
+        }
     }
 
     pub fn time(&self, run: u64) -> AudioTime {
