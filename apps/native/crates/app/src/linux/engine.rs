@@ -154,6 +154,7 @@ pub fn export(
             delivery: Default::default(),
         },
         fonts,
+        Overwrite::Fail,
         &AtomicBool::new(false),
         &mut |_| {},
     )
@@ -165,6 +166,7 @@ pub(super) fn render_delivery(
     destination: PathBuf,
     settings: ExportSettings,
     fonts: RenderFonts,
+    overwrite: Overwrite,
     cancel: &AtomicBool,
     progress: &mut (dyn FnMut(render::Progress) + Send),
 ) -> Result<PathBuf> {
@@ -183,7 +185,7 @@ pub(super) fn render_delivery(
         settings,
         media: Arc::new(media.clone()),
         destination,
-        overwrite: Overwrite::Fail,
+        overwrite,
         mode: None,
         seed: 1,
     };
@@ -210,4 +212,63 @@ pub fn export_file(input: &Path, output: PathBuf) -> Result<PathBuf> {
     let snapshot = store.snapshot();
     let media = Media::resolve(&snapshot, store.media().clone())?;
     export(snapshot, &media.paths, output, 0., fonts.render())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercises real renderer cancellation and atomic-output cleanup. It is
+    // ignored in normal unit runs because it needs a Vulkan adapter.
+    #[test]
+    #[ignore = "requires a Vulkan adapter"]
+    fn cancelled_delivery_leaves_no_output_or_partial_file() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../acceptance/data/fixtures/portable-media.pmv");
+        let fonts = Fonts::start().unwrap();
+        let opened = pm_kernel::open_project(&fixture, Default::default()).unwrap();
+        let store = pm_kernel::DocumentStore::open(opened);
+        let snapshot = store.snapshot();
+        let media = Media::resolve(&snapshot, store.media().clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("cancelled.mp4");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker_destination = destination.clone();
+        let worker = std::thread::spawn(move || {
+            render_delivery(
+                snapshot,
+                &media.paths,
+                worker_destination,
+                ExportSettings {
+                    format: ExportFormat::H264,
+                    alpha: AlphaOutput::None,
+                    quality: QualityTier::High,
+                    size: Size::new(1024, 1024),
+                    frame_rate: FrameRate::new(30, 1),
+                    range: TickRange { start: Ticks::ZERO, end: ticks(10.) },
+                    audio: false,
+                    audio_index_playhead: None,
+                    motion_blur: false,
+                    color: OutputColor::Rec709QuickTime { candidate: QuickTimeTag::Cicp1_13_1 },
+                    precision: Precision::Float32,
+                    dither: false,
+                    draft_from_proxies: false,
+                    delivery: Default::default(),
+                },
+                fonts.render(),
+                Overwrite::Fail,
+                &worker_cancel,
+                &mut |_| {},
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        let result = worker.join().unwrap();
+        assert!(result.is_err(), "cancelled render unexpectedly finished");
+        assert!(!destination.exists(), "cancelled render committed its destination");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(leftovers.is_empty(), "partial output remains: {leftovers:?}");
+    }
 }

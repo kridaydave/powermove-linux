@@ -57,12 +57,14 @@ pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-scene3d = { path = "../scene3d" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+serde = { version = "1", features = ["derive"] }
 pm-mcp = { path = "../mcp" }
 pm-services = { path = "../services" }
 pm-panel-media = { path = "../panel-media" }
 pm-runtime-v8 = { path = "../runtime-v8" }
 pm-engine-service = { path = "../engine-service" }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
+pm-promedia = { path = "../promedia" }
 gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

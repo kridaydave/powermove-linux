@@ -1,5 +1,5 @@
 //! Mount the authored panel bundles in the shared dock host.
-use super::{Editor, engine, panel_view::PanelView};
+use super::{Editor, engine, export::{ActiveExport, ExportDestination, FrozenExport}, panel_view::PanelView};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, PlatformRequest};
 use pm_design::Tokens;
@@ -28,16 +28,17 @@ const APPLICATION_PANELS: &[&str] = &["settings", "agent"];
 pub(super) struct Panels {
     pub application: Option<Mounted>,
     pub project: Option<Mounted>,
-    windows: BTreeMap<&'static str, AnyWindowHandle>,
+    pub(super) windows: BTreeMap<&'static str, AnyWindowHandle>,
     pub host: Option<std::rc::Rc<std::cell::RefCell<pm_shell::Host>>>,
     project_grid: bool,
     settings_sidebar: Value,
-    export: Option<Arc<AtomicBool>>,
-    destination: Option<(String, PathBuf)>,
+    pub(super) export: Option<ActiveExport>,
+    pub(super) export_destinations: BTreeMap<(u64, String), ExportDestination>,
+    pub(super) export_retry: Option<FrozenExport>,
 }
 
 pub(super) struct Mounted {
-    runtime: Arc<Builtins>,
+    pub(super) runtime: Arc<Builtins>,
     views: BTreeMap<String, Entity<PanelView>>,
     _wake: Task<()>,
     publish: async_channel::Sender<PanelUpdate>,
@@ -161,7 +162,7 @@ impl Editor {
             if let Some(handle) = self.panels.windows.remove("export") {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
-            self.panels.destination = None;
+            self.panels.export_destinations.clear();
             self.panels.project = Some(mounted);
             self.publish_panels();
         } else {
@@ -343,19 +344,53 @@ impl Editor {
                 }
                 Ok(Value::Null)
             }
-            "export.estimate" | "export.queue.list" | "export.reveal" => Ok(Value::Null),
-            "export.begin" | "export.retry" | "export.destination.choose" => {
-                self.choose_panel_export(
-                    runtime.clone(),
-                    &request.input,
-                    request.operation != "export.destination.choose",
-                    cx,
-                );
+            "export.estimate" => Ok(Value::Null),
+            "export.queue.list" => {
+                self.publish_render_queue();
+                Ok(Value::Null)
+            }
+            "export.reveal" => {
+                if self.panel_view("export").is_some() {
+                    self.open_panel_window("export", None, cx);
+                }
+                Ok(Value::Null)
+            }
+            "export.destination.choose" => {
+                self.choose_export_destination(runtime.clone(), &request.input, cx);
+                Ok(Value::Null)
+            }
+            "export.begin" => {
+                self.begin_export(runtime.clone(), Some(request.input.clone()), false, false, cx);
+                Ok(Value::Null)
+            }
+            "export.retry" | "export.without" => {
+                self.begin_export(runtime.clone(), None, false, true, cx);
+                Ok(Value::Null)
+            }
+            "export.queue.add" => {
+                let input = if request.input["options"].is_object() {
+                    request.input["options"].clone()
+                } else {
+                    request.input.clone()
+                };
+                self.begin_export(runtime.clone(), Some(input), true, false, cx);
+                Ok(Value::Null)
+            }
+            "export.queue.render" => {
+                self.render_pending_exports(runtime.clone(), cx);
+                Ok(Value::Null)
+            }
+            "export.queue.action" => {
+                self.export_queue_action(runtime.clone(), request.id, request.input.clone(), cx);
+                return;
+            }
+            "export.queue.finder" => {
+                self.reveal_queue_export(request.input.clone(), cx);
                 Ok(Value::Null)
             }
             "export.cancel" => {
-                if let Some(cancel) = &self.panels.export {
-                    cancel.store(true, Ordering::Release);
+                if let Some(active) = &self.panels.export {
+                    active.cancel.store(true, Ordering::Release);
                 }
                 Ok(Value::Null)
             }
@@ -391,161 +426,6 @@ impl Editor {
             .as_ref()?
             .runtime
             .viewer_effect_visible(layer, effect)
-    }
-
-    fn choose_panel_export(
-        &mut self,
-        runtime: Arc<Builtins>,
-        value: &Value,
-        render: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
-            return;
-        };
-        let options = match pm_builtins::delivery::options(value) {
-            Ok(options) => options,
-            Err(message) => {
-                let _ = runtime.observe_export(json!({"phase":"failed","message":message}));
-                return;
-            }
-        };
-        // Sequence destinations need a folder chooser and a reservation over
-        // every frame. The embedded sheet can still plan them.
-        if value["format"] == "png"
-            || options.opaque.get("includeExtensions") == Some(&Value::Bool(true))
-        {
-            let _ = runtime.observe_export_destination(Value::Null);
-            let _ = runtime.observe_export(json!({
-                "phase":"failed",
-                "message":"This export requires a desktop service unavailable in the Linux workspace",
-            }));
-            return;
-        }
-        let extension = options.format.extension();
-        let name = published
-            .snapshot
-            .root()
-            .and_then(|root| root.get("name"))
-            .and_then(|name| name.to_value().as_str().map(str::to_owned))
-            .unwrap_or_else(|| "Export".into())
-            .replace(['/', '\0'], "_");
-        let time = self.time;
-        let fonts = self.fonts.sibling();
-        let retained = self
-            .media
-            .clone()
-            .filter(|media| media.matches(&published.media));
-        let saved = self
-            .panels
-            .destination
-            .as_ref()
-            .filter(|(ext, _)| render && ext == extension)
-            .map(|(_, path)| path.clone());
-        let directory = published
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .or_else(|| {
-                self.panels
-                    .destination
-                    .as_ref()
-                    .and_then(|(_, path)| path.parent())
-            })
-            .map(Path::to_owned)
-            .unwrap_or_else(|| self.profile.clone());
-        let prompt = saved
-            .is_none()
-            .then(|| cx.prompt_for_new_path(&directory, Some(&format!("{name}.{extension}"))));
-        self.pause();
-        self.busy = true;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.panels.export = Some(cancel.clone());
-        cx.notify();
-        let project = published.project.clone();
-        cx.spawn(async move |editor, cx| {
-            let chosen = match prompt {
-                Some(prompt) => prompt.await.map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string())),
-                None => Ok(saved),
-            };
-            let path = chosen.as_ref().ok().and_then(|path| path.clone())
-                .map(|mut path| {
-                    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension)) {
-                        let mut name = path.file_name().unwrap_or_default().to_owned();
-                        name.push(format!(".{extension}"));
-                        path.set_file_name(name);
-                    }
-                    path
-                });
-            let _ = runtime.observe_export_destination(if let Some(path) = &path {
-                json!({"path":path, "label":path.file_name().and_then(|n| n.to_str()).unwrap_or_default()})
-            } else {
-                Value::Null
-            });
-            if let Some(path) = &path {
-                let active = editor.update(cx, |editor, _| {
-                    if editor.published.as_ref().is_some_and(|p| p.project == project) {
-                        editor.panels.destination = Some((extension.into(), path.clone()));
-                    }
-                });
-                if active.is_err() {
-                    return;
-                }
-            }
-            let outcome = if let Some(path) = path.filter(|_| render) {
-                let _ = runtime.observe_export(json!({"phase":"preparing"}));
-                let updates = runtime.clone();
-                let flag = cancel.clone();
-                let work = cx.background_executor().spawn(async move {
-                    use anyhow::{Context as _, Error};
-                    let media = match retained {
-                        Some(media) => media,
-                        None => Arc::new(engine::Media::resolve(&published.snapshot, published.media.clone())?),
-                    };
-                    let settings = pm_builtins::delivery::plan(&published.snapshot, &options, time)
-                        .map_err(Error::msg)?.settings;
-                    let Some(settings) = settings else {
-                        let originals = &media.paths.paths;
-                        return pm_builtins::delivery::portable(&published.snapshot, originals, &path, false, &flag)
-                            .map_err(Error::msg);
-                    };
-                    let started = Instant::now();
-                    let mut updated = None::<Instant>;
-                    engine::render_delivery(
-                        published.snapshot.clone(), &media.paths, path, settings, fonts, &flag,
-                        &mut |p| {
-                            let now = Instant::now();
-                            if updated.is_some_and(|last| now - last < Duration::from_millis(150)) {
-                                return;
-                            }
-                            updated = Some(now);
-                            let _ = updates.observe_export(json!({
-                                "phase":"rendering", "frame":p.frames_done,
-                                "total":p.frames, "elapsed":started.elapsed().as_secs_f64(),
-                            }));
-                        },
-                    ).context("Export failed")
-                });
-                match work.await {
-                    Ok(path) => json!({"phase":"done","path":path}),
-                    Err(_) if cancel.load(Ordering::Acquire) => json!({"phase":"cancelled"}),
-                    Err(error) => json!({"phase":"failed","message":format!("{error:#}")}),
-                }
-            } else if let Err(message) = chosen {
-                json!({"phase":"failed","message":message})
-            } else {
-                json!({"phase":"idle"})
-            };
-            if render || outcome["phase"] == "failed" {
-                let _ = runtime.observe_export(outcome);
-            }
-            let _ = editor.update(cx, |editor, cx| {
-                editor.busy = false;
-                editor.panels.export = None;
-                cx.notify();
-            });
-        }).detach();
     }
 
     pub(super) fn place_project_drag(
@@ -688,7 +568,7 @@ impl Editor {
     pub(super) fn open_panel_window(
         &mut self,
         id: &'static str,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.panels.windows.get(id)
@@ -730,7 +610,7 @@ impl Editor {
             } else {
                 WindowKind::Floating
             },
-            parent: Some(window.window_handle()),
+            parent: window.map(|window| window.window_handle()),
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some(pm_shell::linux::APP_ID.into()),
             ..Default::default()

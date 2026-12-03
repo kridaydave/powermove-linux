@@ -103,15 +103,15 @@ impl Integration for Bridge {
             }
             match command.name.as_str() {
                 "settings" if editor.panels.application.is_some() => {
-                    editor.open_panel_window("settings", window, cx);
+                    editor.open_panel_window("settings", Some(window), cx);
                     return true;
                 }
                 "agent" if editor.panels.application.is_some() => {
-                    editor.open_panel_window("agent", window, cx);
+                    editor.open_panel_window("agent", Some(window), cx);
                     return true;
                 }
                 "export" if editor.panels.project.is_some() && !editor.busy => {
-                    editor.open_panel_window("export", window, cx);
+                    editor.open_panel_window("export", Some(window), cx);
                     return true;
                 }
                 _ => {}
