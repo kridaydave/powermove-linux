@@ -85,6 +85,18 @@ in milliseconds, and the video and audio media times when each playback
 frame is ready. The viewer currently renders at up to 960 pixels on the
 longest edge.
 
+### Shader caches
+
+On Vulkan, Powermove stores its pipeline cache under
+`${XDG_CACHE_HOME:-$HOME/.cache}/powermove/pipeline-cache/`. File names include
+the adapter's vendor and device IDs plus a hash of its name, driver and PCI
+identity, so a driver or adapter change uses a fresh cache. Translated GLSL
+programs are under `${XDG_CACHE_HOME:-$HOME/.cache}/powermove/shader-cache/`.
+Both directories are cache data: remove them (or use a fresh `XDG_CACHE_HOME`)
+to measure or recover from a cold start. Corrupt or incompatible entries are
+ignored and translated or compiled again. Set `PM_GPU_PIPELINE_CACHE=0` to
+disable the persistent pipeline cache for a measurement or comparison.
+
 Linux audio uses the shared `pm-audio` playback stream through CPAL's
 default ALSA output. With the PipeWire ALSA plugin, `pactl list sink-inputs`
 shows an ALSA stream from `powermove-native` during playback. The audio

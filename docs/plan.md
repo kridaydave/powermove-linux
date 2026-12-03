@@ -219,10 +219,14 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 
 ### C3. Cold-start shader compile time
 
-- With empty shader caches, the first frame took more than 2 minutes on both
-  GPUs. Persist wgpu pipeline caches (`PipelineCache` on Vulkan) under the XDG
-  cache directory, and warm the pipelines for the common effects in the
-  background at startup.
+- Empty-cache first frames were dominated by eager source/id pipeline and
+  shader-module compilation in `Pipelines::new` (about 34 s of a 37–41 s cold
+  start in the fixed Linux measurement; an earlier serial cold run took 143 s).
+  Vulkan pipeline caches now persist under the XDG cache directory keyed by
+  adapter and driver identity, translated GLSL uses the same cache root, and
+  source/id/compositing pipelines are lazy or warmed in parallel in the
+  background. Measured fixed-project first preview frames are about 3.4 s cold
+  and 0.9 s warm on NVIDIA, and 2.0 s cold and sub-second warm on AMD.
 
 ### C4. HDR and color
 
