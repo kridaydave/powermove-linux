@@ -114,6 +114,48 @@ tar -xzf powermove-linux-x86_64.tar.gz
 xdg-mime default com.powermove.native.desktop application/vnd.powermove.project
 ```
 
+To uninstall a prefix installation, remove Powermove's installed files
+(adjust `prefix` if a different prefix was used), then refresh the
+desktop, MIME and icon caches when their tools are available:
+
+```sh
+prefix="$HOME/.local"
+rm -f \
+  "$prefix/bin/powermove" \
+  "$prefix/lib/powermove/powermove-native" \
+  "$prefix/lib/powermove/pm-glsl-compiler" \
+  "$prefix/lib/powermove/ffmpeg" \
+  "$prefix/lib/powermove/ffprobe"
+rm -f \
+  "$prefix/share/applications/com.powermove.native.desktop" \
+  "$prefix/share/metainfo/com.powermove.native.metainfo.xml" \
+  "$prefix/share/mime/packages/com.powermove.native.xml" \
+  "$prefix/share/doc/powermove/copyright" \
+  "$prefix/share/icons/hicolor/16x16/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/22x22/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/24x24/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/32x32/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/48x48/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/64x64/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/128x128/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/256x256/apps/com.powermove.native.png" \
+  "$prefix/share/icons/hicolor/512x512/apps/com.powermove.native.png"
+rmdir "$prefix/lib/powermove" "$prefix/share/doc/powermove" 2>/dev/null || true
+for size in 16x16 22x22 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+  rmdir "$prefix/share/icons/hicolor/$size/apps" \
+    "$prefix/share/icons/hicolor/$size" 2>/dev/null || true
+done
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$prefix/share/applications"
+fi
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database "$prefix/share/mime"
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "$prefix/share/icons/hicolor"
+fi
+```
+
 The desktop entry passes `%u`; the Linux launcher accepts a local path or a
 `file://` URI. Opening a `.pmv` while Powermove is already running currently
 starts another process because Linux does not yet have the macOS multiwindow

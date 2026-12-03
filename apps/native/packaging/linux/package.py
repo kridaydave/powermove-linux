@@ -112,23 +112,83 @@ def stage_payload(stage, binary_dir):
         stage / "install.sh",
         r'''#!/bin/sh
 set -eu
-prefix=${1:-"$HOME/.local"}
+prefix_input=${1:-"$HOME/.local"}
+case $prefix_input in
+  *%*)
+    printf '%s\n' "install.sh: installation prefixes containing '%' are not supported" >&2
+    printf '%s\n' "install.sh: choose a prefix without '%' because desktop Exec entries reserve that character" >&2
+    exit 2
+    ;;
+esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-mkdir -p "$prefix"
-prefix=$(CDPATH= cd -- "$prefix" && pwd)
+mkdir -p "$prefix_input"
+prefix=$(CDPATH= cd -- "$prefix_input" && pwd)
+case $prefix in
+  *%*)
+    printf '%s\n' "install.sh: installation prefixes containing '%' are not supported" >&2
+    printf '%s\n' "install.sh: choose a prefix without '%' because desktop Exec entries reserve that character" >&2
+    exit 2
+    ;;
+esac
 mkdir -p "$prefix/bin" "$prefix/lib/powermove" "$prefix/share"
-cp -R "$root/usr/share/." "$prefix/share/"
-cp "$root/usr/bin/powermove-native" \
-  "$root/usr/bin/pm-glsl-compiler" \
-  "$root/usr/bin/ffmpeg" \
-  "$root/usr/bin/ffprobe" \
-  "$prefix/lib/powermove/"
-cat > "$prefix/bin/powermove" <<'LAUNCHER'
+
+fail_before_desktop() {
+  printf 'install.sh: %s\n' "$1" >&2
+  printf '%s\n' 'install.sh: installation stopped before updating desktop integration files' >&2
+  exit 1
+}
+
+install_binary() {
+  source=$1
+  target=$2
+  temporary="$target.install.$$"
+  rm -f "$temporary"
+  if ! cp "$source" "$temporary"; then
+    rm -f "$temporary"
+    fail_before_desktop "could not copy $source to $target"
+  fi
+  if ! chmod 755 "$temporary"; then
+    rm -f "$temporary"
+    fail_before_desktop "could not make $target executable"
+  fi
+  if ! mv -f "$temporary" "$target"; then
+    rm -f "$temporary"
+    fail_before_desktop "could not replace $target"
+  fi
+}
+
+install_binary "$root/usr/bin/powermove-native" "$prefix/lib/powermove/powermove-native"
+install_binary "$root/usr/bin/pm-glsl-compiler" "$prefix/lib/powermove/pm-glsl-compiler"
+install_binary "$root/usr/bin/ffmpeg" "$prefix/lib/powermove/ffmpeg"
+install_binary "$root/usr/bin/ffprobe" "$prefix/lib/powermove/ffprobe"
+
+write_launcher() {
+cat <<'LAUNCHER'
 #!/bin/sh
 here=$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)
 exec "$here/../lib/powermove/powermove-native" "$@"
 LAUNCHER
-chmod 755 "$prefix/bin/powermove"
+}
+launcher_target="$prefix/bin/powermove"
+launcher_temporary="$launcher_target.install.$$"
+rm -f "$launcher_temporary"
+if ! write_launcher > "$launcher_temporary"; then
+  rm -f "$launcher_temporary"
+  fail_before_desktop "could not write $launcher_target"
+fi
+if ! chmod 755 "$launcher_temporary"; then
+  rm -f "$launcher_temporary"
+  fail_before_desktop "could not make $launcher_target executable"
+fi
+if ! mv -f "$launcher_temporary" "$launcher_target"; then
+  rm -f "$launcher_temporary"
+  fail_before_desktop "could not replace $launcher_target"
+fi
+
+if ! cp -R "$root/usr/share/." "$prefix/share/"; then
+  printf '%s\n' 'install.sh: could not copy desktop integration files' >&2
+  exit 1
+fi
 desktop="$prefix/share/applications/com.powermove.native.desktop"
 escape_exec() {
   printf '%s' "$1" | sed \
