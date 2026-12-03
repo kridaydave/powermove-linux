@@ -42,6 +42,10 @@ jobs:
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
       VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
       LIBGL_ALWAYS_SOFTWARE: '1'
+      # The builtins media tests spawn `$PM_FFMPEG_DIR/bin/ffmpeg`; the distro
+      # FFmpeg is a system prefix, so /usr resolves it to /usr/bin/ffmpeg, and
+      # pm-media's build script falls back to pkg-config for the same build.
+      PM_FFMPEG_DIR: /usr
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,6 +100,13 @@ jobs:
         run: |
           set -euo pipefail
           bun install --frozen-lockfile
+      - name: GLSL compiler binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The builtins effect tests spawn $CARGO_TARGET_DIR/debug/pm-glsl-compiler:
+          # compiling pm-glsl as a dependency builds its library, not its binary.
+          cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin pm-glsl-compiler
       - name: pm-shell tests
         shell: bash
         run: |
