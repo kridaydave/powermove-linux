@@ -276,6 +276,59 @@ in milliseconds, and the video and audio media times when each playback
 frame is ready. The viewer currently renders at up to 960 pixels on the
 longest edge.
 
+### Hardware video acceleration
+
+Linux decoding uses FFmpeg hardware acceleration for 4:2:0 H.264 and HEVC
+when available: CUDA/NVDEC on NVIDIA and VA-API on AMD or Intel. The decoded
+hardware frame is downloaded and repacked without chroma resampling, so the
+decoder still delivers the same planar CPU frame layout and colour metadata
+as the software decoder. Layered HEVC alpha stays on the software decoder
+because hardware decoding drops its alpha layer. If device creation, decoder
+opening, decoding, or frame download fails, the session retries once and then uses the software
+FFmpeg decoder for that stream. Hardware frames are therefore offloaded but
+not zero-copy.
+
+Linux export uses `h264_nvenc`/`hevc_nvenc` or `h264_vaapi`/`hevc_vaapi` for
+opaque 8-bit 4:2:0 H.264 and HEVC when a one-frame probe of the exact codec,
+size, rate, bit rate and colour tags succeeds. The probe is decoded again and
+must return a clean black frame: an encoder that opens but corrupts the
+picture is rejected. Failed probes and unsupported settings use
+`libx264`/`libx265`. Ten-bit HEVC, alpha, and top-left-sited 4:2:0 chroma
+(including HDR delivery) currently remain on the software encoders because
+these hardware encoder paths cannot preserve those output contracts.
+
+`PM_HWACCEL` controls both decode and encode:
+
+- `auto` (default): probe CUDA/NVDEC and VA-API, using `PM_GPU_ADAPTER` as a
+  vendor hint for probe order where the adapter name identifies NVIDIA, AMD,
+  or Intel.
+- `off`: always use software decode and encode.
+- `vaapi`: probe VA-API only.
+- `nvdec`: probe CUDA/NVDEC and NVENC only.
+
+VA-API uses the `/dev/dri/renderD*` nodes; NVIDIA's hardware path uses the
+proprietary CUDA driver. Hardware support varies by GPU generation, driver,
+codec, resolution and bit depth. Fallback is part of normal operation, so a
+machine without usable hardware still exports and plays the same files in
+software.
+
+On the RTX 5050 / Radeon 860M development machine, sequential 10 s
+3840x2160 30 fps decode through the decode service measured:
+
+| codec | software | CUDA/NVDEC | VA-API |
+|---|---:|---:|---:|
+| H.264 | 237.86 fps, 337% CPU | 30.93 fps, 88% CPU | 38.08 fps, 97% CPU |
+| HEVC | 203.52 fps, 358% CPU | 37.37 fps, 94% CPU | 38.20 fps, 96% CPU |
+
+Hardware decode therefore has lower throughput but much lower CPU use; it is
+an offload path, not zero-copy throughput. Hardware frame hashes matched
+software for the sampled frames. A 10 s 4K headless H.264 export measured
+54.03 s with NVENC and 53.35 s with VA-API, versus 93.17 s on NVIDIA and
+172.86 s on AMD with software encoding before the change. On this machine
+`hevc_vaapi` failed the decoded black-frame probe (the decoded picture was
+noisy), so HEVC through VA-API fell back to libx265; `h264_vaapi` and both
+NVENC codecs passed their probes.
+
 ### Shader caches
 
 On Vulkan, Powermove stores its pipeline cache under

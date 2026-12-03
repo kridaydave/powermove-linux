@@ -298,8 +298,31 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 
 ### C5. Hardware video decode and encode
 
-- Add VA-API (AMD/Intel) and NVDEC/NVENC (NVIDIA) through FFmpeg hwaccel,
-  falling back to software. Benchmark 4K H.264/HEVC playback before and after.
+- Linux 4:2:0 H.264/HEVC decode probes CUDA/NVDEC and VA-API through FFmpeg
+  hwaccel, downloads to the existing planar pool-frame format, and falls back
+  to software on open or decode failure. Layered HEVC alpha is excluded from
+  hardware decode. Opaque 8-bit H.264/HEVC export probes `*_nvenc` and
+  `*_vaapi` with the exact output settings, decodes the probe frame and
+  rejects a noisy or wrong-colour result before falling back to
+  libx264/libx265; 10-bit HEVC, alpha and top-left chroma siting stay
+  software. `PM_HWACCEL=off|auto|vaapi|nvdec` is documented in
+  `docs/native/linux.md`.
+- Measurements on the RTX 5050 / Radeon 860M test machine used 3840x2160 30
+  fps 10 s clips through the decode service. H.264 software decode was 237.86
+  fps at 337% CPU; NVDEC was 30.93 fps at 88% CPU and VA-API 38.08 fps at
+  97% CPU. HEVC software decode was 203.52 fps at 358% CPU; NVDEC was 37.37
+  fps at 94% CPU and VA-API 38.20 fps at 96% CPU. Hardware decode is a
+  CPU-offload path, not a throughput improvement, because frames are
+  downloaded and repacked in CPU pool memory. CUDA/NVDEC and VA-API frame
+  hashes matched software exactly for 30 sampled frames of both codecs.
+- The same 10 s 4K headless H.264 export changed from 93.17 s on NVIDIA and
+  172.86 s on AMD with software encode to 54.03 s with NVENC and 53.35 s
+  with VA-API. Outputs kept frame dimensions, frame count, 30 fps timing,
+  yuv420p format, BT.709 CICP tags and left chroma siting;
+  `PM_HWACCEL=off` produced the x264 encoder. On this machine
+  `hevc_vaapi` failed the decoded-black-frame probe (its output was noisy),
+  so HEVC exports through VA-API correctly remained on libx265; NVENC HEVC
+  and VA-API H.264 passed.
 
 ### C6. Formatting and lint debt
 
