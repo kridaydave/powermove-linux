@@ -104,7 +104,7 @@ pub async fn shell(kernel: &KernelHandle, call: ShellCall) -> Result<ShellReply>
         .context("The project service stopped")??)
 }
 
-pub fn stable_file_id(path: &Path) -> String {
+pub fn absolute_file_path(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -112,7 +112,11 @@ pub fn stable_file_id(path: &Path) -> String {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let canonical = canonicalish(&absolute);
+    canonicalish(&absolute)
+}
+
+pub fn stable_file_id(path: &Path) -> String {
+    let canonical = absolute_file_path(path);
     let bytes = canonical.as_os_str().as_encoded_bytes();
     let mut hash = 0xcbf29ce484222325u64;
     for byte in bytes {
@@ -142,12 +146,17 @@ pub async fn open(
     kernel: &KernelHandle,
     source: SessionSource,
 ) -> Result<(SessionHandle, Arc<Published>, Option<String>)> {
+    let source = match source {
+        SessionSource::File(path) => SessionSource::File(absolute_file_path(&path)),
+        source => source,
+    };
     match shell(
         kernel,
         ShellCall::Open {
             id: match &source {
                 SessionSource::File(path) => stable_file_id(path),
-                _ => pm_kernel::new_id("P"),
+                SessionSource::Library { project, .. } => project.clone(),
+                SessionSource::New(_) => pm_kernel::new_id("P"),
             },
             source,
             electron_profile: None,
@@ -369,6 +378,9 @@ mod tests {
                 .join("project.pmv"),
         );
         assert_eq!(direct, indirect);
+        let link = base.join("linked.pmv");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(direct, stable_file_id(&link));
         assert!(direct.starts_with("P-file-"));
     }
 
@@ -417,6 +429,62 @@ mod tests {
         rows.iter()
             .filter_map(|row| row.get("id")?.as_str().map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn library_opens_use_the_row_id_and_file_backed_destination() {
+        pollster::block_on(async {
+            let base = std::env::temp_dir().join(format!(
+                "pm-a8-library-open-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            let profile = base.join("profile");
+            let actor = pm_kernel::KernelActor::spawn(Default::default());
+            let kernel = actor.handle();
+            attach(&kernel, &profile);
+
+            let (session, _, _) = open(&kernel, SessionSource::New(new_project()))
+                .await
+                .unwrap();
+            let row = session.project.clone();
+            let file = base.join("backed.pmv");
+            let saved = shell(
+                &kernel,
+                ShellCall::SaveAs {
+                    session: session.clone(),
+                    path: file.clone(),
+                    replace: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(saved, ShellReply::Saved { .. }));
+            shell(&kernel, ShellCall::DeferClose(session)).await.unwrap();
+
+            let (reopened_session, reopened, _) = open(
+                &kernel,
+                SessionSource::Library {
+                    profile: profile.clone(),
+                    project: row.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(reopened_session.project, row);
+            assert_eq!(
+                reopened.session.as_ref().map(|session| &session.destination),
+                Some(&pm_kernel::session::SessionDestination::File(file))
+            );
+            shell(&kernel, ShellCall::DeferClose(reopened_session))
+                .await
+                .unwrap();
+            actor.shutdown();
+        });
     }
 
     #[test]
