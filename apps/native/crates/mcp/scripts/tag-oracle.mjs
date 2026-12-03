@@ -7,12 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..');
 const taggedCommit = '07ed5fa17ee640659cb075f9cad1af2095011d60';
-let sourceRef = taggedCommit;
-try {
-  execFileSync('git', ['rev-parse', '--verify', 'v1.2.0^{commit}'], { cwd: root, stdio: 'ignore' });
-  sourceRef = 'v1.2.0';
-} catch {}
-export const tag = file => execFileSync('git', ['show', `${sourceRef}:${file}`], { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+export const tag = file => execFileSync('git', ['show', `${taggedCommit}:${file}`], { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
 export function evaluate(source, names, bindings = {}) {
   const code = stripTypeScriptTypes(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { mode: 'strip' });
   return vm.runInNewContext(`${code}\n;({${names.join(',')}})`, bindings);
