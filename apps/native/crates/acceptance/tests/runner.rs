@@ -8,7 +8,16 @@ fn full_run_keeps_partial_evidence_separate_and_maps_every_spec() {
     let r = run(&c, &Filter::default(), &[]).unwrap();
     assert_eq!(r.workflows.len(), 83);
     assert_eq!(r.specs.len(), 396);
-    assert_eq!(r.counts(), (1426, 0, 3178));
+    assert_eq!(
+        r.counts(),
+        (1426, 0, 3178),
+        "failing cases: {:?}",
+        r.cases
+            .iter()
+            .filter(|c| c.status == Status::Fail)
+            .map(|c| (&c.id, &c.reason))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(r.exit_code(false), 0);
     assert_eq!(r.exit_code(true), 2);
     assert_eq!(
@@ -154,7 +163,17 @@ fn configured_blockers_are_complete_and_workflow_status_columns_cannot_drift() {
         Some(&Available),
     )
     .unwrap();
-    assert_eq!(report.counts(), (1469, 0, 3135));
+    assert_eq!(
+        report.counts(),
+        (1469, 0, 3135),
+        "failing cases: {:?}",
+        report
+            .cases
+            .iter()
+            .filter(|c| c.status == Status::Fail)
+            .map(|c| (&c.id, &c.reason))
+            .collect::<Vec<_>>()
+    );
     let rows = csv_rows(&report.blockers_csv()).unwrap();
     assert_eq!(rows.len(), 3136);
     assert!(
