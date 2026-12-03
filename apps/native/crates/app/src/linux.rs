@@ -602,21 +602,29 @@ impl Editor {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: matches!(pick, Pick::Media),
             prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this, cx| {
-            let result = async {
-                Ok::<_, anyhow::Error>(chosen.await??.and_then(|paths| paths.into_iter().next()))
-            }
-            .await;
+            let result = async { Ok::<_, anyhow::Error>(chosen.await??) }.await;
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
                 cx.notify();
                 match result {
-                    Ok(Some(path)) => match pick {
-                        Pick::Project => editor.open_project_path(path, cx),
-                        Pick::Media => editor.import(path, cx),
+                    Ok(Some(paths)) => match pick {
+                        Pick::Project => {
+                            if let Some(path) = paths.into_iter().next() {
+                                editor.open_project_path(path, cx)
+                            }
+                        }
+                        Pick::Media => editor.import_files(
+                            paths,
+                            Some((editor.time, None)),
+                            None,
+                            false,
+                            pm_builtins::media_import::SvgPlacement::default(),
+                            cx,
+                        ),
                     },
                     Ok(None) => {}
                     Err(error) => editor.message(error.to_string(), cx),
