@@ -242,6 +242,7 @@ pub struct Queue {
     path: PathBuf,
     index: Index,
     load_error: Option<String>,
+    panel_pins: HashSet<PathBuf>,
 }
 
 impl Queue {
@@ -250,6 +251,7 @@ impl Queue {
             path,
             index: Index::default(),
             load_error: None,
+            panel_pins: HashSet::new(),
         };
         if let Err(error) = queue.read_index() {
             queue.load_error = Some(format!("Could not read render queue: {error}"));
@@ -361,6 +363,7 @@ impl Queue {
             .iter()
             .filter(|row| row.status.retains_pin())
             .filter_map(|row| row.pin_directory.as_ref().map(PinDirectory::path))
+            .chain(self.panel_pins.iter().cloned())
             .filter(|path| self.owns_pin_directory(path))
             .collect()
     }
@@ -456,6 +459,10 @@ impl Queue {
                     self.remove_pin_directory(&path);
                 }
             }
+        } else if status == Status::Rendering
+            && let Some(pin) = PinDirectory::from_input(&input)
+        {
+            self.panel_pins.remove(&pin.path());
         }
         result
     }
@@ -584,11 +591,20 @@ impl Queue {
         Ok(())
     }
 
-    /// A failed row's pinned media backs the export panel's in-memory Try
-    /// Again. When that retry is superseded, succeeds or is cancelled, the
-    /// host releases the row's ownership; active retry rows that share the
-    /// directory still keep it alive through their own references.
+    /// The export panel's in-memory Try Again owns the failed export's pins
+    /// until a retry row starts rendering or the failure is dismissed.
+    pub fn retain_failed_pin(&mut self, path: &Path) -> Result<(), String> {
+        if self.owns_pin_directory(path) {
+            self.panel_pins.insert(path.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// When the panel retry is superseded, succeeds or is cancelled, the host
+    /// releases its ownership and the failed row's; active retry rows that
+    /// share the directory still keep it alive through their own references.
     pub fn release_failed_pin(&mut self, path: &Path) -> Result<(), String> {
+        self.panel_pins.remove(path);
         let pin = PinDirectory::new(path);
         self.change(|index| {
             for row in &mut index.rows {
@@ -1019,6 +1035,37 @@ mod tests {
         let _queue = Queue::load(path);
         assert!(!failed_pin.exists());
         assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn panel_retry_ownership_survives_row_removal_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::load(dir.path().join("queue.json"));
+        let pin = plant_pin(dir.path(), "panel-retry");
+        let failed = queue.add(pinned_input(&pin)).unwrap();
+        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        queue.retain_failed_pin(&pin).unwrap();
+        queue.action(failed, "remove").unwrap();
+        assert!(pin.exists(), "the panel retry still owns the pins");
+        queue.release_failed_pin(&pin).unwrap();
+        assert!(!pin.exists());
+    }
+
+    #[test]
+    fn starting_a_retry_transfers_panel_pin_ownership_to_the_retry_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::load(dir.path().join("queue.json"));
+        let pin = plant_pin(dir.path(), "panel-transfer");
+        let failed = queue.add(pinned_input(&pin)).unwrap();
+        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        queue.retain_failed_pin(&pin).unwrap();
+        queue.action(failed, "remove").unwrap();
+        let retry = queue.add_rendering(pinned_input(&pin)).unwrap();
+        assert!(!queue.panel_pins.contains(&pin));
+        queue.release_failed_pin(&pin).unwrap();
+        assert!(pin.exists(), "the rendering retry row owns the pins");
+        queue.finish(retry, "Done", String::new()).unwrap();
+        assert!(!pin.exists());
     }
 
     #[cfg(unix)]

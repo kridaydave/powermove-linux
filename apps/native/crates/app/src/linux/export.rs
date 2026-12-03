@@ -745,12 +745,15 @@ impl Editor {
             .and_then(ExportRetry::pin_directory)
             .map(Path::to_path_buf);
         self.panels.export_retry = retry;
-        if old_pin != new_pin
-            && let Some(path) = old_pin
-        {
-            crate::render_queue::store(&self.profile).submit(move |queue| {
-                queue.release_failed_pin(&path)
-            });
+        if old_pin != new_pin {
+            if let Some(path) = new_pin {
+                crate::render_queue::store(&self.profile)
+                    .submit(move |queue| queue.retain_failed_pin(&path));
+            }
+            if let Some(path) = old_pin {
+                crate::render_queue::store(&self.profile)
+                    .submit(move |queue| queue.release_failed_pin(&path));
+            }
         }
     }
 
