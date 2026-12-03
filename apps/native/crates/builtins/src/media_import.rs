@@ -4084,13 +4084,25 @@ mod tests {
     const CLICKS: [usize; 4] = [4_800, 24_000, 14_400, 33_600];
 
     fn ffmpeg() -> PathBuf {
-        std::env::var_os("PM_FFMPEG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap())
-                    .join("Library/Caches/powermove-engine/ffmpeg/out")
-            })
-            .join("bin/ffmpeg")
+        // Linux links the system's own FFmpeg (pm-media's build script reads
+        // it through pkg-config), so the fixtures come from the `ffmpeg` on
+        // PATH; the Mac uses the pinned build beside the app.
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var_os("PM_FFMPEG_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("ffmpeg"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::var_os("PM_FFMPEG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(std::env::var("HOME").unwrap())
+                        .join("Library/Caches/powermove-engine/ffmpeg/out")
+                })
+                .join("bin/ffmpeg")
+        }
     }
 
     /// A one-second clip with a picture and one PCM stream per click
