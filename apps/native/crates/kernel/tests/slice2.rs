@@ -6128,8 +6128,8 @@ fn a_file_restored_from_a_backup_is_offered_its_unsaved_work() {
     let backup = fs::read(&file).unwrap();
     crash_with_edit(&native, "A", &file, 20.0);
     let restored = dir.path("cut restored.pmv");
-    fs::write(&restored, &backup).unwrap();
     fs::remove_file(&file).unwrap();
+    fs::write(&restored, &backup).unwrap();
     let journal = native.join("journals/A");
     let left = tree(&journal);
     let mut k = kernel(&native);
@@ -6155,6 +6155,45 @@ fn a_file_restored_from_a_backup_is_offered_its_unsaved_work() {
     );
     assert_eq!(live_sessions(&native, "A"), 0, "taken once it was chosen");
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn the_same_inode_with_another_birth_time_is_not_handed_the_journal_unasked() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = common::TempDir::new("journal-inode-reuse");
+    let native = dir.path("native");
+    let file = dir.path("cut.pmv");
+    saved_file(&native, &file);
+    let backup = fs::read(&file).unwrap();
+    crash_with_edit(&native, "A", &file, 20.0);
+    fs::remove_file(&file).unwrap();
+    let restored = dir.path("cut restored.pmv");
+    fs::write(&restored, &backup).unwrap();
+    let stat = fs::metadata(&restored).unwrap();
+    let store = LibraryStore::open(&native);
+    let mut meta = store.read("projectMeta.A").unwrap().unwrap();
+    let recorded = meta
+        .as_object_mut()
+        .and_then(|m| m.get_mut("file"))
+        .and_then(Value::as_object_mut)
+        .unwrap();
+    assert!(recorded.get("btime").and_then(Value::as_str).is_some());
+    recorded.insert("dev", Value::from(stat.dev().to_string()));
+    recorded.insert("ino", Value::from(stat.ino().to_string()));
+    let w = writer(&native);
+    w.set("projectMeta.A", meta).unwrap();
+    w.flush().unwrap();
+    drop(w);
+    let mut k = kernel(&native);
+    let (_, offer) = prepare(&mut k, "R", SessionSource::File(restored));
+    assert_eq!(
+        offer,
+        RecoveryResult::FromOtherFile {
+            name: "cut.pmv".into(),
+            truncated: false
+        }
+    );
+}
+
 /// A journal left by a project that is not open and cannot be folded into
 /// the library (here its library slot is unreadable) never fails a quit: the
 /// quit's compaction succeeds, the library is released, and the journal is

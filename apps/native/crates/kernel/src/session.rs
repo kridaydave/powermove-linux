@@ -3023,6 +3023,48 @@ impl Kernel {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn birth_time(path: &std::path::Path) -> Option<i128> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: a valid NUL-terminated path for the call and output storage
+    // of the type the syscall fills.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            libc::STATX_BTIME,
+            stx.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let stx = unsafe { stx.assume_init() };
+    (stx.stx_mask & libc::STATX_BTIME != 0).then(|| {
+        stx.stx_btime.tv_sec as i128 * 1_000_000_000 + stx.stx_btime.tv_nsec as i128
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn birth_matches(file: &Value, path: &std::path::Path) -> bool {
+    match (
+        file.get("btime").and_then(Value::as_str),
+        birth_time(path),
+    ) {
+        (Some(recorded), Some(now)) => recorded == now.to_string(),
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn birth_matches(_: &Value, _: &std::path::Path) -> bool {
+    true
+}
+
 /// Unsaved work a file entry left behind, as it relates to a file being
 /// opened ([`Kernel::left_behind`]).
 enum Left {
@@ -3287,8 +3329,9 @@ impl Kernel {
     /// It *is* this file when it names this path already (a save followed
     /// the file here), or when it recorded this very file: the device and
     /// inode it had when last opened or saved, which a rename or a move
-    /// within the volume keep and a copy never has, with exactly these
-    /// bytes. Then its journal becomes this file's and its metadata is
+    /// within the volume keep. Linux also requires the birth time, since a
+    /// restored copy can reuse the inode number; in every case the bytes
+    /// match exactly. Then its journal becomes this file's and its metadata is
     /// returned ([`Left::Mine`]).
     ///
     /// It only *may* be this file when it was saved with exactly these bytes
@@ -3333,7 +3376,8 @@ impl Kernel {
             let same_bytes = text("savedHash") == Some(version.hash.as_str());
             let same_file = same_bytes
                 && text("dev") == Some(&version.stat.dev.to_string())
-                && text("ino") == Some(&version.stat.ino.to_string());
+                && text("ino") == Some(&version.stat.ino.to_string())
+                && birth_matches(file, path);
             if was == Some(path) || same_file {
                 // An empty folder left by an earlier open of this id is no journal.
                 let _ = std::fs::remove_dir(&to);
@@ -4104,9 +4148,16 @@ fn file_metadata(meta: Value, store: &crate::DocumentStore) -> Value {
         file.insert("savedHash", Value::from(version.hash.clone()));
         file.insert("baselineHash", Value::from(version.hash.clone()));
         // Which file this was (text: neither fits a JSON number). A rename
-        // keeps both; a copy of the file has neither.
+        // keeps both; Linux also keeps the birth time, which a copy never has.
         file.insert("dev", Value::from(version.stat.dev.to_string()));
         file.insert("ino", Value::from(version.stat.ino.to_string()));
+        #[cfg(target_os = "linux")]
+        {
+            file.remove("btime");
+            if let Some(btime) = birth_time(&version.path) {
+                file.insert("btime", Value::from(btime.to_string()));
+            }
+        }
     }
     m.insert("file", Value::Object(file));
     Value::Object(m)
