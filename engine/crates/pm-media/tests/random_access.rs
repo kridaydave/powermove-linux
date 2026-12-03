@@ -23,7 +23,7 @@ use pm_media::vt::DecodePurpose;
 
 #[test]
 fn e2e_fixtures() {
-    run_all(&videos(&fixtures_dir(), &|_| true), DecodePurpose::Display);
+    run_baseline(&videos(&fixtures_dir(), &|_| true), DecodePurpose::Display);
 }
 
 /// The structures that break frame-exact random access, in every run:
@@ -44,7 +44,7 @@ fn seek_fixtures() {
         })
         .count();
     assert_eq!(late, 3, "the transport streams and the fragmented MP4");
-    run_all(&files, DecodePurpose::Display);
+    run_baseline(&files, DecodePurpose::Display);
 }
 
 /// Cancellation can stop a seek after reset, before any picture is fed.

@@ -603,11 +603,11 @@ pub fn summary(r: &FileRun) -> String {
     s
 }
 
-pub fn run_all(files: &[PathBuf], purpose: DecodePurpose) {
+fn run_every(files: &[PathBuf], purpose: DecodePurpose, only: Option<&[Backend]>) {
     assert!(!files.is_empty(), "no files");
     let mut failures = vec![];
     for p in files {
-        let r = run_file(p, None, purpose);
+        let r = run_file(p, only, purpose);
         eprintln!("{}", summary(&r));
         failures.extend(check(&r));
     }
@@ -617,4 +617,19 @@ pub fn run_all(files: &[PathBuf], purpose: DecodePurpose) {
         failures.len(),
         failures.join("\n")
     );
+}
+
+pub fn run_all(files: &[PathBuf], purpose: DecodePurpose) {
+    run_every(files, purpose, None);
+}
+
+/// The always-run fixture baseline. Linux hardware decode is an explicit
+/// opt-in conformance path (tests/hwdecode.rs), not something this baseline
+/// requires of every host.
+pub fn run_baseline(files: &[PathBuf], purpose: DecodePurpose) {
+    #[cfg(target_os = "linux")]
+    let only = Some(&[Backend::Ffmpeg, Backend::Dav1d, Backend::FfmpegAlphaPair][..]);
+    #[cfg(not(target_os = "linux"))]
+    let only = None;
+    run_every(files, purpose, only);
 }
