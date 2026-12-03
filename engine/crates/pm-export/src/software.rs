@@ -63,6 +63,234 @@ impl Default for SoftwareTools {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardwareApi {
+    Nvenc,
+    Vaapi,
+}
+
+#[derive(Clone, Debug)]
+struct HardwareEncoder {
+    api: HardwareApi,
+    codec: &'static str,
+    device: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HwMode {
+    Off,
+    Auto,
+    Vaapi,
+    Nvdec,
+}
+
+#[cfg(target_os = "linux")]
+fn hw_mode_value(value: Option<&str>) -> HwMode {
+    match value.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+        "off" => HwMode::Off,
+        "vaapi" => HwMode::Vaapi,
+        "nvdec" => HwMode::Nvdec,
+        _ => HwMode::Auto,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn vendor_hint(selection: &str) -> Option<u32> {
+    let s = selection.trim().to_ascii_lowercase();
+    if s == "nvidia" || s.contains("geforce") || s.contains("rtx") || s.contains("nvidia") {
+        Some(0x10de)
+    } else if s == "amd" || s.contains("radeon") || s.contains("amd") {
+        Some(0x1002)
+    } else if s == "intel" || s.contains("intel") {
+        Some(0x8086)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn node_vendor(name: &str) -> Option<u32> {
+    let text = fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor")).ok()?;
+    u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn vaapi_nodes(prefer: Option<u32>) -> Vec<PathBuf> {
+    let mut nodes = vec![];
+    if let Ok(entries) = fs::read_dir("/dev/dri") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("renderD") {
+                nodes.push((entry.path(), node_vendor(&name)));
+            }
+        }
+    }
+    nodes.sort_by(|(a, av), (b, bv)| {
+        let rank = |v: &Option<u32>| usize::from(*v != prefer);
+        rank(av).cmp(&rank(bv)).then_with(|| a.cmp(b))
+    });
+    nodes.into_iter().map(|(path, _)| path).collect()
+}
+
+/// Hardware encoding is useful only where it can preserve the exact output
+/// contract without a format conversion: opaque 8-bit 4:2:0 H.264/HEVC with
+/// the codecs' default chroma siting. Hardware encoders currently do not emit
+/// top-left chroma siting, so HDR/topleft exports stay on libx264/libx265.
+#[cfg(target_os = "linux")]
+fn hardware_encoder_candidates(spec: &ExportSpec) -> Vec<HardwareEncoder> {
+    if hw_mode_value(std::env::var("PM_HWACCEL").ok().as_deref()) == HwMode::Off
+        || spec.alpha != AlphaOutput::None
+        || spec.input_format() != InputFormat::V420
+        || spec.tags.chroma_location() == ChromaLocation::TopLeft
+    {
+        return vec![];
+    }
+    let mode = hw_mode_value(std::env::var("PM_HWACCEL").ok().as_deref());
+    let (nvenc, vaapi) = match spec.codec {
+        Codec::H264 { .. } => ("h264_nvenc", "h264_vaapi"),
+        Codec::Hevc { ten_bit: false, .. } => ("hevc_nvenc", "hevc_vaapi"),
+        _ => return vec![],
+    };
+    let nvenc = || HardwareEncoder {
+        api: HardwareApi::Nvenc,
+        codec: nvenc,
+        device: None,
+    };
+    let prefer = std::env::var("PM_GPU_ADAPTER")
+        .ok()
+        .and_then(|s| vendor_hint(&s));
+    let vaapi: Vec<_> = vaapi_nodes(prefer)
+        .into_iter()
+        .map(|device| HardwareEncoder {
+            api: HardwareApi::Vaapi,
+            codec: vaapi,
+            device: Some(device),
+        })
+        .collect();
+    match mode {
+        HwMode::Off => vec![],
+        HwMode::Nvdec => vec![nvenc()],
+        HwMode::Vaapi => vaapi,
+        HwMode::Auto => match prefer {
+            Some(0x1002) | Some(0x8086) => vaapi.into_iter().chain([nvenc()]).collect(),
+            Some(0x10de) => [nvenc()].into_iter().chain(vaapi).collect(),
+            _ => vaapi.into_iter().chain([nvenc()]).collect(),
+        },
+    }
+}
+
+/// Probes the exact codec, dimensions, rate, bit rate and colour tags with a
+/// one-frame encode before committing the export to a hardware encoder.
+#[cfg(target_os = "linux")]
+fn probe_hardware_encoder(
+    tools: &SoftwareTools,
+    spec: &ExportSpec,
+    encoder: &HardwareEncoder,
+    scratch: &Path,
+) -> bool {
+    let mut cmd = command(&tools.ffmpeg);
+    if let (HardwareApi::Vaapi, Some(device)) = (encoder.api, &encoder.device) {
+        cmd.arg("-vaapi_device").arg(device);
+    }
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        &format!(
+            "color=black:size={}x{}:rate={}/{}",
+            spec.width,
+            spec.height,
+            spec.rate.num(),
+            spec.rate.den()
+        ),
+        "-frames:v",
+        "1",
+    ]);
+    if encoder.api == HardwareApi::Vaapi {
+        cmd.args(["-vf", "format=nv12,hwupload"]);
+    }
+    video_options(&mut cmd, spec, Some(encoder));
+    if mux_options(&mut cmd, spec).is_err() {
+        return false;
+    }
+    let encoded = scratch.join("hardware-probe.mp4");
+    cmd.args(["-f", "mp4", "-y"]).arg(&encoded);
+    if run(cmd, &AtomicBool::new(false), scratch).is_err() {
+        return false;
+    }
+    // Opening the encoder is not enough: a hardware encoder can accept the
+    // stream and still produce a corrupt picture (as Mesa HEVC does on some
+    // Radeon parts). Black has no edges or motion, so a working encoder keeps
+    // it essentially uniform. Reject probes whose one frame is noisy or whose
+    // black/chroma levels moved.
+    validate_black_probe(tools, spec, &encoded)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_black_probe(tools: &SoftwareTools, spec: &ExportSpec, encoded: &Path) -> bool {
+    let w = spec.width as usize;
+    let h = spec.height as usize;
+    let frame_bytes = w * h * 3 / 2;
+    let mut frames = 0usize;
+    let mut valid = false;
+    let mut cmd = command(&tools.ffmpeg);
+    cmd.arg("-i")
+        .arg(encoded)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
+    decode_frames(cmd, frame_bytes, &AtomicBool::new(false), &mut |_, frame| {
+        frames += 1;
+        valid = black_nv12_frame(frame, w, h);
+    })
+    .is_ok()
+        && frames == 1
+        && valid
+}
+
+#[cfg(target_os = "linux")]
+fn black_nv12_frame(frame: &[u8], w: usize, h: usize) -> bool {
+    let ylen = w * h;
+    if frame.len() != ylen * 3 / 2 {
+        return false;
+    }
+    let stats = |bytes: &[u8]| {
+        let mut min = u8::MAX;
+        let mut max = 0u8;
+        let mut sum = 0u64;
+        for &b in bytes {
+            min = min.min(b);
+            max = max.max(b);
+            sum += u64::from(b);
+        }
+        (min, max, sum as f64 / bytes.len().max(1) as f64)
+    };
+    let (ymin, ymax, _) = stats(&frame[..ylen]);
+    let (cmin, cmax, cmean) = stats(&frame[ylen..]);
+    // Limited-range black is 16 (full-range black would be lower), and neutral
+    // chroma is 128. Allow only codec noise around those levels.
+    ymax <= 40 && ymax - ymin <= 4 && cmax - cmin <= 4 && (120.0..=136.0).contains(&cmean)
+}
+
+#[cfg(target_os = "linux")]
+fn select_hardware_encoder(
+    tools: &SoftwareTools,
+    spec: &ExportSpec,
+    scratch: &Path,
+) -> Option<HardwareEncoder> {
+    hardware_encoder_candidates(spec)
+        .into_iter()
+        .find(|encoder| probe_hardware_encoder(tools, spec, encoder, scratch))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn select_hardware_encoder(
+    _tools: &SoftwareTools,
+    _spec: &ExportSpec,
+    _scratch: &Path,
+) -> Option<HardwareEncoder> {
+    None
+}
+
 struct Process(Child);
 impl Process {
     fn wait(&mut self, cancel: &AtomicBool) -> Result<(), Error> {
@@ -185,6 +413,7 @@ pub struct SoftwareSink {
     evidence: Evidence,
     /// Frames of the written file checked so far.
     checked: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    hardware_encoder: bool,
 }
 
 impl SoftwareSink {
@@ -232,7 +461,14 @@ impl SoftwareSink {
             .audio
             .map(|_| private_file(&scratch.0.join("audio.pcm")))
             .transpose()?;
+        let hardware = select_hardware_encoder(&tools, spec, &scratch.0);
         let mut cmd = command(&tools.ffmpeg);
+        if let Some(hw) = &hardware
+            && hw.api == HardwareApi::Vaapi
+            && let Some(device) = &hw.device
+        {
+            cmd.arg("-vaapi_device").arg(device);
+        }
         cmd.args([
             "-f",
             "rawvideo",
@@ -254,7 +490,12 @@ impl SoftwareSink {
             "pipe:0",
             "-an",
         ]);
-        video_options(&mut cmd, spec);
+        if let Some(hw) = &hardware
+            && hw.api == HardwareApi::Vaapi
+        {
+            cmd.args(["-vf", "format=nv12,hwupload"]);
+        }
+        video_options(&mut cmd, spec, hardware.as_ref());
         mux_options(&mut cmd, spec)?;
         let video_path = scratch
             .0
@@ -279,6 +520,7 @@ impl SoftwareSink {
             audio_frames: 0,
             evidence: Evidence::default(),
             checked: Default::default(),
+            hardware_encoder: hardware.is_some(),
         })
     }
 
@@ -359,6 +601,7 @@ impl SoftwareSink {
             cancel,
             &self.checked,
             &self.scratch.0,
+            self.hardware_encoder,
         )?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -480,7 +723,7 @@ fn raw_format(format: InputFormat, alpha: AlphaOutput) -> &'static str {
         _ => unreachable!("software codec validated before opening"),
     }
 }
-fn video_options(cmd: &mut Command, s: &ExportSpec) {
+fn video_options(cmd: &mut Command, s: &ExportSpec, hardware: Option<&HardwareEncoder>) {
     cmd.args(["-threads", "2", "-filter_threads", "1"]);
     match s.codec {
         Codec::ProRes(p) => {
@@ -512,35 +755,45 @@ fn video_options(cmd: &mut Command, s: &ExportSpec) {
             ]);
         }
         Codec::H264 { .. } => {
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-profile:v",
-                "high",
-                "-pix_fmt",
-                "yuv420p",
-            ]);
+            if let Some(hw) = hardware {
+                cmd.args(["-c:v", hw.codec, "-profile:v", "high"]);
+            } else {
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-profile:v",
+                    "high",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
         }
         Codec::Hevc { ten_bit, .. } => {
-            // Some FFmpeg builds do not forward chroma_sample_location to
-            // libx265. Set the HEVC VUI directly for non-default siting.
-            let x265_params = if s.tags.chroma_location() == ChromaLocation::TopLeft {
-                "pools=none:frame-threads=1:log-level=error:chromaloc=2"
+            if let Some(hw) = hardware {
+                cmd.args([
+                    "-c:v", hw.codec, "-profile:v", "main", "-tag:v", "hvc1",
+                ]);
             } else {
-                "pools=none:frame-threads=1:log-level=error"
-            };
-            cmd.args([
-                "-c:v",
-                "libx265",
-                "-profile:v",
-                if ten_bit { "main10" } else { "main" },
-                "-pix_fmt",
-                if ten_bit { "yuv420p10le" } else { "yuv420p" },
-                "-x265-params",
-                x265_params,
-                "-tag:v",
-                "hvc1",
-            ]);
+                // Some FFmpeg builds do not forward chroma_sample_location to
+                // libx265. Set the HEVC VUI directly for non-default siting.
+                let x265_params = if s.tags.chroma_location() == ChromaLocation::TopLeft {
+                    "pools=none:frame-threads=1:log-level=error:chromaloc=2"
+                } else {
+                    "pools=none:frame-threads=1:log-level=error"
+                };
+                cmd.args([
+                    "-c:v",
+                    "libx265",
+                    "-profile:v",
+                    if ten_bit { "main10" } else { "main" },
+                    "-pix_fmt",
+                    if ten_bit { "yuv420p10le" } else { "yuv420p" },
+                    "-x265-params",
+                    x265_params,
+                    "-tag:v",
+                    "hvc1",
+                ]);
+            }
         }
         Codec::Vp9 { .. } | Codec::Vp8 { .. } => {
             cmd.args([
@@ -735,6 +988,7 @@ fn probe_and_verify(
     cancel: &AtomicBool,
     checked: &std::sync::atomic::AtomicU64,
     scratch: &Path,
+    hardware_encoder: bool,
 ) -> Result<VerifyReport, Error> {
     let mut cmd = Command::new(&tools.ffprobe);
     cmd.args([
@@ -1044,7 +1298,7 @@ fn probe_and_verify(
         notes,
         dolby_vision,
         content_light: None,
-        hardware_encoder: Some(false),
+        hardware_encoder: Some(hardware_encoder),
         bytes: fs::metadata(path).map_err(io)?.len(),
         mix: None,
     })
@@ -1086,6 +1340,30 @@ mod tests {
         let removed = software_tools_for_exe_dir(Some(&root));
         assert_eq!(removed.ffmpeg, PathBuf::from("ffmpeg"));
         assert_eq!(removed.ffprobe, PathBuf::from("ffprobe"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hwaccel_mode_and_gpu_vendor_hints() {
+        assert_eq!(hw_mode_value(None), HwMode::Auto);
+        assert_eq!(hw_mode_value(Some("off")), HwMode::Off);
+        assert_eq!(hw_mode_value(Some("VAAPI")), HwMode::Vaapi);
+        assert_eq!(hw_mode_value(Some("nvdec")), HwMode::Nvdec);
+        assert_eq!(vendor_hint("nvidia"), Some(0x10de));
+        assert_eq!(vendor_hint("Radeon 860M"), Some(0x1002));
+        assert_eq!(vendor_hint("intel"), Some(0x8086));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn black_probe_accepts_clean_black_and_rejects_noise() {
+        let (w, h) = (4, 4);
+        let clean = [vec![16; w * h], vec![128; w * h / 2]].concat();
+        assert!(black_nv12_frame(&clean, w, h));
+        let mut noisy = clean.clone();
+        noisy[0] = 0;
+        noisy[w * h - 1] = 255;
+        assert!(!black_nv12_frame(&noisy, w, h));
     }
 
     #[test]

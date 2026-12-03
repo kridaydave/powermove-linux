@@ -791,3 +791,82 @@ fn probe_failure_never_publishes_or_replaces_user_output() {
     assert_eq!(std::fs::read(&s.destination).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
 }
+
+
+#[cfg(target_os = "linux")]
+#[test]
+fn small_dimensions_fall_back_to_software_encode() {
+    let t = Temp::new();
+    let mut s = spec(
+        &t.0,
+        Codec::H264 {
+            bitrate_bps: 4_000_000,
+        },
+        Container::Mp4,
+    );
+    s.frames = 2;
+    let sink = software::SoftwareSink::new(&s).unwrap();
+    let mut job = Pipeline::new(s.clone(), sink).unwrap();
+    for n in 0..s.frames {
+        job.push_frame(&WorkingFrame {
+            width: 96,
+            height: 64,
+            rgba: &picture(n, false),
+        })
+        .unwrap();
+    }
+    let d = job.finish().unwrap();
+    assert_eq!(d.report.hardware_encoder, Some(false));
+    assert_eq!(d.report.frames, 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hardware_h264_and_hevc_encode_when_available() {
+    if std::env::var("PM_HWACCEL").ok().as_deref() == Some("off") {
+        eprintln!("SKIP hardware encode: PM_HWACCEL=off");
+        return;
+    }
+    let mut accelerated = 0;
+    for codec in [
+        Codec::H264 {
+            bitrate_bps: 4_000_000,
+        },
+        Codec::Hevc {
+            bitrate_bps: 4_000_000,
+            ten_bit: false,
+        },
+    ] {
+        let t = Temp::new();
+        let mut s = spec(&t.0, codec, Container::Mp4);
+        s.width = 256;
+        s.height = 256;
+        s.frames = 2;
+        let sink = software::SoftwareSink::new(&s).unwrap();
+        let mut job = Pipeline::new(s.clone(), sink).unwrap();
+        let mut rgba = vec![0.5f32; 256 * 256 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 1.0;
+        }
+        for _ in 0..s.frames {
+            job.push_frame(&WorkingFrame {
+                width: s.width,
+                height: s.height,
+                rgba: &rgba,
+            })
+            .unwrap();
+        }
+        let d = job.finish().unwrap();
+        eprintln!("codec {:?}: hardware {:?}", codec, d.report.hardware_encoder);
+        if d.report.hardware_encoder == Some(true) {
+            accelerated += 1;
+            assert_eq!(d.report.frames, 2);
+            assert_eq!(d.report.cicp, ColorTags::Rec709QuickTime.cicp());
+        }
+    }
+    if accelerated == 0 {
+        eprintln!("SKIP hardware encode: no probed NVENC or VA-API encoder");
+    } else {
+        eprintln!("hardware-accelerated codecs: {accelerated}");
+    }
+}
