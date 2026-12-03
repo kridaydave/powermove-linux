@@ -343,6 +343,11 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 .strip_prefix(&format!("{note}\n\n")).unwrap();
             actual["description"] = serde_json::json!(base);
         }
+        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
+            let base = actual["description"].as_str().unwrap()
+                .strip_suffix(suffix).unwrap();
+            actual["description"] = serde_json::json!(base);
+        }
         if let Some(properties) = overlay["properties"].as_object() {
             for (key, schema) in properties {
                 assert_eq!(
@@ -537,6 +542,9 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
         .as_array_mut()
         .unwrap()
         .extend([serde_json::json!("pairedWith"), serde_json::json!("offset")]);
+    if let Some(fields) = speed["commandFields"]["edit_vector"].as_array() {
+        command_fields["edit_vector"] = serde_json::json!(fields);
+    }
     assert_eq!(command_fields, expected["commandFields"]);
     // The app subset adds native panel authoring and portable project export.
     let mut app = bare["app"].as_array().unwrap().clone();
