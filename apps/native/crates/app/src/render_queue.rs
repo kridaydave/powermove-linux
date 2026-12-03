@@ -109,6 +109,28 @@ struct Details {
     cancel: bool,
 }
 
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let mut absolute = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    };
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => absolute.push(prefix.as_os_str()),
+            std::path::Component::RootDir => absolute.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !absolute.pop() {
+                    absolute.push("..");
+                }
+            }
+            std::path::Component::Normal(part) => absolute.push(part),
+        }
+    }
+    absolute
+}
+
 fn input_path(input: &Value, text: &str, bytes: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     if let Some(bytes) = input[bytes].as_array() {
@@ -243,6 +265,8 @@ pub struct Queue {
     index: Index,
     load_error: Option<String>,
     panel_pins: HashSet<PathBuf>,
+    snapshot_pins: HashSet<PathBuf>,
+    pin_sweep_safe: bool,
 }
 
 impl Queue {
@@ -252,26 +276,95 @@ impl Queue {
             index: Index::default(),
             load_error: None,
             panel_pins: HashSet::new(),
+            snapshot_pins: HashSet::new(),
+            pin_sweep_safe: true,
         };
         if let Err(error) = queue.read_index() {
             queue.load_error = Some(format!("Could not read render queue: {error}"));
         } else {
             queue.remove_orphaned_snapshots();
             queue.remove_orphaned_pin_directories();
+            queue.snapshot_pins.clear();
         }
         queue
+    }
+
+    fn recover_snapshot_pins(&mut self) {
+        if !Self::real_directory(&self.snapshot_dir()) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(self.snapshot_dir()) else {
+            return;
+        };
+        let mut by_id = HashMap::new();
+        for entry in entries.flatten() {
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".pmv-snapshot"))
+                .and_then(|id| id.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let input = fs::read(entry.path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let Some(input) = input else {
+                self.pin_sweep_safe = false;
+                continue;
+            };
+            if input.get("pinDirectory").is_none() && input.get("pinDirectoryBytes").is_none() {
+                continue;
+            }
+            let key = PinDirectory::from_input(&input)
+                .and_then(|pin| self.pin_key(&pin.path()));
+            if let Some(key) = key {
+                self.snapshot_pins.insert(key.clone());
+                by_id.insert(id, key);
+            } else {
+                self.pin_sweep_safe = false;
+            }
+        }
+        let normalized: HashMap<u64, Option<PinDirectory>> = self
+            .index
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.pin_directory
+                        .as_ref()
+                        .and_then(|pin| self.normalized_pin(pin)),
+                )
+            })
+            .collect();
+        for row in &mut self.index.rows {
+            row.pin_directory = normalized.get(&row.id).cloned().flatten();
+            if row.pin_directory.is_none()
+                && row.status.has_snapshot()
+                && let Some(key) = by_id.get(&row.id)
+            {
+                row.pin_directory = Some(PinDirectory::new(key));
+            }
+        }
     }
 
     fn read_index(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.recover_snapshot_pins();
+                return Ok(());
+            }
             Err(error) => return Err(error.into()),
         };
         if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
             let legacy: Vec<LegacyRow> = serde_json::from_slice(&bytes)?;
             for old in legacy {
                 let mut row = Row::new(old.id, old.status, &old.input);
+                if let Some(pin) = row.pin_directory.take() {
+                    row.pin_directory = self.normalized_pin(&pin);
+                }
                 row.finished_at = old.finished_at;
                 if row.status.has_snapshot() {
                     row.status = Status::Interrupted;
@@ -297,6 +390,7 @@ impl Queue {
                 row.pin_directory = None;
             }
         }
+        self.recover_snapshot_pins();
         Ok(())
     }
 
@@ -348,28 +442,45 @@ impl Queue {
         }
     }
 
-    fn owns_pin_directory(&self, path: &Path) -> bool {
-        let directory = self.snapshot_dir();
-        path.parent() == Some(directory.as_path())
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("export-media-"))
+    fn pin_key(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?;
+        if !name
+            .to_str()
+            .is_some_and(|name| name.starts_with("export-media-"))
+        {
+            return None;
+        }
+        let key = Path::new("render-jobs").join(name);
+        if path == key || path == Path::new(name) {
+            return Some(key);
+        }
+        let parent = path.parent()?;
+        (lexical_absolute(parent) == lexical_absolute(&self.snapshot_dir())).then_some(key)
     }
 
-    fn live_pin_directories(&self) -> HashSet<PathBuf> {
+    fn normalized_pin(&self, pin: &PinDirectory) -> Option<PinDirectory> {
+        self.pin_key(&pin.path()).map(|key| PinDirectory::new(&key))
+    }
+
+    fn real_directory(path: &Path) -> bool {
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.file_type().is_dir() && !metadata.file_type().is_symlink())
+    }
+
+    fn live_pin_keys(&self) -> HashSet<PathBuf> {
         self.index
             .rows
             .iter()
             .filter(|row| row.status.retains_pin())
             .filter_map(|row| row.pin_directory.as_ref().map(PinDirectory::path))
+            .filter_map(|path| self.pin_key(&path))
             .chain(self.panel_pins.iter().cloned())
-            .filter(|path| self.owns_pin_directory(path))
+            .chain(self.snapshot_pins.iter().cloned())
             .collect()
     }
 
     fn remove_pin_directory(&self, path: &Path) {
-        if !self.owns_pin_directory(path) {
+        if self.pin_key(path).is_none() || !Self::real_directory(path) {
             return;
         }
         if let Err(error) = fs::remove_dir_all(path)
@@ -380,18 +491,19 @@ impl Queue {
     }
 
     fn remove_orphaned_pin_directories(&self) {
+        if !self.pin_sweep_safe || !Self::real_directory(&self.snapshot_dir()) {
+            return;
+        }
         let Ok(entries) = fs::read_dir(self.snapshot_dir()) else {
             return;
         };
-        let live = self.live_pin_directories();
+        let live = self.live_pin_keys();
         for entry in entries.flatten() {
             let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("export-media-"))
-                && !live.contains(&path)
+            if entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                && self.pin_key(&path).is_some_and(|key| !live.contains(&key))
             {
                 self.remove_pin_directory(&path);
             }
@@ -444,7 +556,10 @@ impl Queue {
             .last_id
             .checked_add(1)
             .ok_or("Render queue ran out of IDs")?;
-        let row = Row::new(id, status, &input);
+        let mut row = Row::new(id, status, &input);
+        if let Some(pin) = row.pin_directory.take() {
+            row.pin_directory = self.normalized_pin(&pin);
+        }
         self.write_snapshot(id, &input)?;
         let result = self.change(|index| {
             index.last_id = id;
@@ -455,14 +570,18 @@ impl Queue {
             self.remove_snapshot(id);
             if let Some(pin) = PinDirectory::from_input(&input) {
                 let path = pin.path();
-                if !self.live_pin_directories().contains(&path) {
+                if self
+                    .pin_key(&path)
+                    .is_some_and(|key| !self.live_pin_keys().contains(&key))
+                {
                     self.remove_pin_directory(&path);
                 }
             }
         } else if status == Status::Rendering
             && let Some(pin) = PinDirectory::from_input(&input)
+            && let Some(key) = self.pin_key(&pin.path())
         {
-            self.panel_pins.remove(&pin.path());
+            self.panel_pins.remove(&key);
         }
         result
     }
@@ -532,10 +651,9 @@ impl Queue {
         self.index.prune_history();
         // The worker has already finished. Release the in-memory reservation
         // even if saving fails. Keep its snapshot until a new index is saved.
-        let saved = self.save();
+        self.save()?;
         self.remove_orphaned_snapshots();
         self.remove_orphaned_pin_directories();
-        saved?;
         Ok(())
     }
 
@@ -594,8 +712,8 @@ impl Queue {
     /// The export panel's in-memory Try Again owns the failed export's pins
     /// until a retry row starts rendering or the failure is dismissed.
     pub fn retain_failed_pin(&mut self, path: &Path) -> Result<(), String> {
-        if self.owns_pin_directory(path) {
-            self.panel_pins.insert(path.to_path_buf());
+        if let Some(key) = self.pin_key(path) {
+            self.panel_pins.insert(key);
         }
         Ok(())
     }
@@ -604,8 +722,11 @@ impl Queue {
     /// releases its ownership and the failed row's; active retry rows that
     /// share the directory still keep it alive through their own references.
     pub fn release_failed_pin(&mut self, path: &Path) -> Result<(), String> {
-        self.panel_pins.remove(path);
-        let pin = PinDirectory::new(path);
+        let Some(key) = self.pin_key(path) else {
+            return Ok(());
+        };
+        self.panel_pins.remove(&key);
+        let pin = PinDirectory::new(&key);
         self.change(|index| {
             for row in &mut index.rows {
                 if row.status == Status::Failed && row.pin_directory.as_ref() == Some(&pin) {
@@ -1066,6 +1187,110 @@ mod tests {
         assert!(pin.exists(), "the rendering retry row owns the pins");
         queue.finish(retry, "Done", String::new()).unwrap();
         assert!(!pin.exists());
+    }
+
+    fn cwd_scratch(test: &str) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("pm-queue-{test}-{}-{nanos}", std::process::id());
+        let absolute = std::env::current_dir().unwrap().join(&name);
+        fs::create_dir_all(&absolute).unwrap();
+        (absolute, PathBuf::from(name))
+    }
+
+    #[test]
+    fn pin_lookup_survives_relative_then_absolute_profile_paths() {
+        let (absolute, relative) = cwd_scratch("relative");
+        let pin_relative = relative.join("render-jobs").join("export-media-relative");
+        let pin_absolute = absolute.join("render-jobs").join("export-media-relative");
+        {
+            let mut queue = Queue::load(relative.join("queue.json"));
+            fs::create_dir_all(&pin_relative).unwrap();
+            fs::write(pin_relative.join("media"), b"frozen media").unwrap();
+            queue.add(pinned_input(&pin_relative)).unwrap();
+        }
+        let queue = Queue::load(absolute.join("queue.json"));
+        assert!(pin_absolute.exists(), "the live pin survived the path spelling change");
+        let index = fs::read_to_string(absolute.join("queue.json")).unwrap();
+        assert!(index.contains("render-jobs/export-media-relative"), "{index}");
+        drop(queue);
+        fs::remove_dir_all(absolute).unwrap();
+    }
+
+    #[test]
+    fn legacy_and_metadataless_jobs_keep_pins_while_unreferenced_orphans_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_pin = plant_pin(dir.path(), "legacy");
+        let orphan = plant_pin(dir.path(), "orphan");
+        let legacy = json!([
+            {"id": 1, "status": "Rendering", "input": pinned_input(&legacy_pin)}
+        ]);
+        let path = dir.path().join("queue.json");
+        fs::write(&path, legacy.to_string()).unwrap();
+        let queue = Queue::load(path.clone());
+        assert!(legacy_pin.exists(), "a legacy job's pin is still referenced");
+        assert!(!orphan.exists(), "an unreferenced pin directory is swept");
+        drop(queue);
+
+        let mut queue = Queue::load(path.clone());
+        let recovered_pin = plant_pin(dir.path(), "recovered");
+        let id = queue.add(pinned_input(&recovered_pin)).unwrap();
+        let mut index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        index["rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["id"].as_u64() == Some(id))
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("pin_directory");
+        fs::write(&path, index.to_string()).unwrap();
+        drop(queue);
+        let _queue = Queue::load(path);
+        assert!(recovered_pin.exists(), "the snapshot restored the pin reference");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_sweep_never_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_pin = outside.join("export-media-outside");
+        fs::create_dir_all(&outside_pin).unwrap();
+        fs::write(outside_pin.join("media"), b"outside").unwrap();
+
+        let linked_profile = dir.path().join("linked-profile");
+        fs::create_dir_all(&linked_profile).unwrap();
+        std::os::unix::fs::symlink(&outside, linked_profile.join("render-jobs")).unwrap();
+        let _queue = Queue::load(linked_profile.join("queue.json"));
+        assert!(outside_pin.exists(), "a symlinked render-jobs directory is not followed");
+
+        let profile = dir.path().join("profile");
+        let jobs = profile.join("render-jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        std::os::unix::fs::symlink(&outside_pin, jobs.join("export-media-link")).unwrap();
+        let _queue = Queue::load(profile.join("queue.json"));
+        assert!(outside_pin.exists(), "a symlinked pin candidate is not followed");
+        assert!(jobs.join("export-media-link").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn failed_finish_save_keeps_the_snapshot_and_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::load(path.clone());
+        let pin = plant_pin(dir.path(), "failed-save");
+        let id = queue.add(pinned_input(&pin)).unwrap();
+        queue.take_pending().unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(queue.finish(id, "Done", String::new()).is_err());
+        assert!(queue.snapshot_path(id).exists());
+        assert!(pin.exists());
     }
 
     #[cfg(unix)]
