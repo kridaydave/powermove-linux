@@ -169,6 +169,137 @@ impl Secrets for FakeKeychain {
     }
 }
 
+
+/// The freedesktop Secret Service: Linux's credential store for Powermove's
+/// own secrets. There is deliberately no file fallback. When no session bus
+/// or Secret Service provider is available every operation fails with a
+/// user-facing explanation rather than writing a token outside encrypted
+/// storage.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SecretService;
+
+#[cfg(target_os = "linux")]
+impl SecretService {
+    fn entry(service: &str, account: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(service, account).map_err(|error| {
+            format!("The Linux Secret Service rejected this credential name: {error}")
+        })
+    }
+
+    fn explain(error: keyring::Error) -> String {
+        match error {
+            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => format!(
+                "The desktop Secret Service is unavailable or locked. Start or unlock a Secret Service provider (for example GNOME Keyring or KWallet) and try again: {error}"
+            ),
+            other => format!("The desktop Secret Service could not complete the operation: {other}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Secrets for SecretService {
+    fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        match Self::entry(service, account)?.get_secret() {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(Self::explain(error)),
+        }
+    }
+
+    fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        Self::entry(service, account)?
+            .set_secret(bytes)
+            .map_err(Self::explain)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        match Self::entry(service, account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(Self::explain(error)),
+        }
+    }
+}
+
+/// A blocking HTTP client for Linux builds. Redirects are not followed: a
+/// request's credentials never travel to another origin.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct ReqwestNet;
+
+#[cfg(target_os = "linux")]
+impl Net for ReqwestNet {
+    fn stream(
+        &self,
+        request: &NetRequest<'_>,
+        stop: &AtomicBool,
+        on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use reqwest::blocking::Client;
+        use reqwest::header::{HeaderName, HeaderValue};
+        use std::time::Duration;
+
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut call = client.request(method, request.url).body(request.body.to_vec());
+        for (name, value) in request.headers {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?;
+            let value = HeaderValue::from_str(value).map_err(|e| e.to_string())?;
+            call = call.header(name, value);
+        }
+        let mut response = call.send().map_err(|e| e.to_string())?;
+        on(Chunk::Status(response.status().as_u16()))?;
+        let mut bytes = [0; 16 * 1024];
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("Stopped.".into());
+            }
+            let read = response.read(&mut bytes).map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Ok(());
+            }
+            on(Chunk::Data(&bytes[..read]))?;
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_secret_service_tests {
+    use super::{SecretService, Secrets};
+
+    /// Requires a live session bus and an unlocked Secret Service provider.
+    /// Run explicitly with:
+    /// `cargo test -p pm-agents linux_secret_service -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a live desktop Secret Service"]
+    fn secret_service_round_trip() {
+        let service = "powermove-b1-test";
+        let account = format!("dummy-{}", std::process::id());
+        let store = SecretService;
+        let _ = store.delete(service, &account);
+        store
+            .write(service, &account, b"dummy-secret-not-a-real-token")
+            .expect("write through the Linux Secret Service");
+        assert_eq!(
+            store.read(service, &account).expect("read through the Linux Secret Service"),
+            Some(b"dummy-secret-not-a-real-token".to_vec())
+        );
+        store
+            .delete(service, &account)
+            .expect("delete through the Linux Secret Service");
+        assert_eq!(
+            store.read(service, &account).expect("read after delete"),
+            None
+        );
+        eprintln!("secret-service round trip: write, read, delete OK");
+    }
+}
+
 /// What a streamed response delivers: its status once, then its bytes.
 pub enum Chunk<'a> {
     Status(u16),

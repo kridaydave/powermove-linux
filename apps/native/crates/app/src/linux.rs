@@ -1,5 +1,6 @@
 #[cfg(debug_assertions)]
 mod acceptance;
+mod agents;
 mod engine;
 mod export;
 pub(crate) mod entry;

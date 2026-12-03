@@ -141,6 +141,8 @@ impl Editor {
                 return;
             }
         };
+        let (environment, open) = super::agents::environment(self.profile.clone());
+        runtime.set_agent_environment(environment, open);
         for &id in ids {
             match runtime.mount(id) {
                 Ok(ticket) => cx

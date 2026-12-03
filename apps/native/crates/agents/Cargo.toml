@@ -24,3 +24,7 @@ url = "2"
 toml_edit = "0.25"
 pm-aero-core = { path = "../aero-core" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

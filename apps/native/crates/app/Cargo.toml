@@ -60,6 +60,7 @@ pm-scene3d = { path = "../scene3d" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+pm-agents = { path = "../agents" }
 pm-mcp = { path = "../mcp" }
 pm-services = { path = "../services" }
 pm-panel-media = { path = "../panel-media" }

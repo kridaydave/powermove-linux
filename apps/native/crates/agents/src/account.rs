@@ -81,13 +81,23 @@ struct Slot {
 pub type Opener = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 /// The browser hop, a parameter because it is the one step a test must not take.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
-    // A development or lane build never opens the person's browser (a
+    // A macOS development or lane build never opens the person's browser (a
     // provider's sign-in page included): it says what it would have opened.
-    if cfg!(debug_assertions) || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some() {
+    // Linux development builds do use xdg-open so the port's sign-in path can
+    // be exercised; PM_NATIVE_NO_ORIGINAL still suppresses the hop.
+    let mac_lane = cfg!(debug_assertions) && cfg!(target_os = "macos");
+    if mac_lane || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some() {
         eprintln!("Powermove (development build) would open: {url}");
         return Ok(());
     }
-    Command::new("/usr/bin/open")
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(target_os = "linux")]
+    let opener = "xdg-open";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return Err("Opening a browser is not implemented on this platform.".into());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Command::new(opener)
         .arg(url)
         .status()
         .map_err(|e| e.to_string())?
