@@ -59,6 +59,7 @@ struct Editor {
     kernel: KernelHandle,
     profile: PathBuf,
     ready: bool,
+    simple_editor: bool,
     attachment: EditorAttachment,
     busy: bool,
     session: Option<SessionHandle>,
@@ -144,6 +145,7 @@ impl Editor {
             kernel,
             profile,
             ready: false,
+            simple_editor: cx.try_global::<routing::Router>().is_none(),
             attachment: EditorAttachment::Pending,
             busy: false,
             session: None,
@@ -1380,11 +1382,10 @@ impl Editor {
             "performMiniaturize:"
             | "performZoom:"
             | "toggleFullScreen:"
-            | "newWindow"
-            | "newTab"
             | "quit"
             | pm_shell::menu::QUIT_ACTION
             | "closeWindow" => true,
+            "newWindow" | "newTab" => !self.simple_editor,
             "closeTab" => self.session.is_some(),
             "openRecent" => self.ready && !self.recent.is_empty(),
             "newProject" | "open" => self.ready && !self.busy,
@@ -1430,6 +1431,9 @@ impl Editor {
             }
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
+                if self.simple_editor {
+                    return;
+                }
                 if let Err(error) = routing::open_window(None, cx) {
                     self.message(format!("Could not open a window: {error:#}"), cx);
                 }
