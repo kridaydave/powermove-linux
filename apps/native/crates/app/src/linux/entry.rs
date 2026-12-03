@@ -270,7 +270,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod launch_path_tests {
     use super::launch_path;
     use std::{ffi::OsStr, path::PathBuf};
 
