@@ -61,13 +61,14 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A1. Test failures in the shell and built-ins
 
 - Goal: get `pm-shell` and `pm-builtins` to zero failures on Linux.
-- Current: `pm-shell` has 327 passed and 6 failed. The failures are pinned
-  shortcut assignments, a pinned menu shortcut label
-  (`display_only_menu_items_carry_the_old_apps_registry_shortcuts`) and the
-  Escape bypass (`escape_decline_bypasses_without_resolving_held_command`).
-  `pm-builtins` has 342 passed and 9 failed, in the Agent panel (for example
-  the "Connect ChatGPT" text), media import, Properties, Easing, fonts and
-  Trim Paths.
+- Current: `pm-shell` passes on Linux. `pm-builtins` is at 350 passed, 0
+  failed and 1 ignored (`--lib`). The remaining ignored test needs macOS
+  system font families. The last media-import failures were test fixtures
+  that assumed the macOS FFmpeg cache; Linux uses the system FFmpeg, and the
+  generated DPX fixtures are made explicitly untagged so newer FFmpeg's
+  linear-transfer tag does not change the samples being tested. Two Agent
+  panel tests failed only in the first heavily saturated inventory and pass
+  singly and in the final full crate run; no product change was made.
 - Approach: decide per test whether it is a Linux behavior bug (Ctrl vs Cmd
   mapping, missing platform service) or an expectation that only holds on
   macOS. Fix the first kind; gate the second with
@@ -78,34 +79,36 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 ### A2. Timeline and engine-service test targets
 
 - Goal: the timeline and engine-service test suites pass on Linux.
-- Current: `pm-panel-timeline` has 348 passed and 2 failed (graph and editor
-  paint snapshots). `pm-panel-viewerchrome` passes (65/65), as do the portable
-  engine-service tests (`--lib --test av`, 69/69). The broader engine-service
-  integration targets still import AppKit-only modules such as
-  `pm_engine_service::jobs`, `Scene`, `MediaCatalog` and `ViewerConfig`, and
-  don't compile on Linux.
-- Approach: check whether the paint snapshots differ because of Linux font
-  rasterization (add a Linux reference with a reason) or a real paint bug.
-  Then cfg-gate the macOS-only integration tests, or port the module surface
-  they need.
+- Current: `pm-panel-timeline` and `pm-panel-viewerchrome` pass on Linux.
+  `pm-engine-service` now builds and passes its Linux-enabled integration
+  targets as well as `--lib --test av`; macOS-only harnesses compile to empty
+  targets or carry specific ignores. The Studio WGSL integration tests are
+  slow in debug builds but pass.
+- Approach: keep macOS-only integration harnesses precisely gated, and fix
+  Linux rendering or paint differences only where the product is wrong.
 - Done: `cargo test --locked -p pm-panel-timeline -p pm-panel-viewerchrome -p pm-engine-service`
   builds and passes.
 
 ### A3. Acceptance suite coverage
 
 - Goal: run more of the pinned acceptance inventory on Linux.
-- Current: 1,737 passed, 23 failed and 2,584 blocked, up from 1,678 / 23 /
-  2,643. 2,484 of the blocked cases are still marked macOS-dependent. The
-  Linux desktop driver (`crates/acceptance/src/desktop.rs`,
-  `crates/app/src/linux/acceptance.rs`) runs 58 normal and held-key cases and
-  the group-split end-to-end case against the real controller. It checks GPUI
-  command receipts and the resulting kernel state. The run command is in
+- Current: the legacy headless inventory is 1,426 passed, 0 failed and 3,178
+  blocked (up from 1,425 / 1 / 3,178 in this lane's baseline); with every
+  runtime backing marked available the metadata-only double is 1,469 / 0 /
+  3,135. `cargo test --locked -p pm-acceptance` passes. The one baseline
+  failure was the pinned Studio3D camera comparison: native deliberately
+  defaults an omitted camera x/y to 0, while explicit layer positions such as
+  (3, 2, 6) still compare exactly. Concurrent full-inventory runs are
+  serialized inside the acceptance harness because they otherwise compete for
+  the production two-slot GLSL compiler pool. The Linux desktop driver
+  (`crates/acceptance/src/desktop.rs`, `crates/app/src/linux/acceptance.rs`)
+  runs 58 normal and held-key cases and the group-split end-to-end case
+  against the real controller. It checks GPUI command receipts and the
+  resulting kernel state. The run command is in
   [native/linux.md](native/linux.md).
 - Approach: extend the desktop driver context by context (timeline, viewer,
-  text, pen, shape, panels) and add the workflow fixtures each needs. Triage
-  the 23 failures separately: they come from MCP catalog drift, the Shift+G and
-  P shortcut changes, and a Studio3D camera default. Update the reference only
-  where upstream intentionally changed behavior.
+  text, pen, shape, panels) and add the workflow fixtures each needs. Update
+  the reference only where upstream intentionally changed behavior.
 - Done: the blocked count drops with every context, the run report is in the
   PR description, and no previously passing case regresses.
 
