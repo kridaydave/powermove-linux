@@ -5,7 +5,7 @@ use futures::channel::oneshot;
 use crate::{
     AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
-    StatefulInteractiveElement, Styled, div, opaque_grey, white,
+    StatefulInteractiveElement, Styled, div, opaque_grey, px, rgb, white,
 };
 
 use super::Window;
@@ -91,7 +91,12 @@ pub fn fallback_prompt_renderer(
         focus: cx.focus_handle(),
     });
 
-    handle.with_view(renderer, window, cx)
+    let first_action = renderer.read(cx).action_focus.first().cloned();
+    let handle = handle.with_view(renderer, window, cx);
+    if let Some(first_action) = first_action {
+        window.focus(&first_action, cx);
+    }
+    handle
 }
 
 /// The default GPUI fallback for rendering prompts, when the platform doesn't support it.
@@ -113,11 +118,7 @@ impl Render for FallbackPromptRenderer {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "tab" => {
-                        if event.keystroke.modifiers.shift {
-                            window.focus_prev(cx);
-                        } else {
-                            window.focus_next(cx);
-                        }
+                        this.cycle_action_focus(event.keystroke.modifiers.shift, window, cx);
                         cx.stop_propagation();
                     }
                     "enter" => {
@@ -176,6 +177,9 @@ impl Render for FallbackPromptRenderer {
                     .track_focus(&self.action_focus[ix])
                     .focusable()
                     .tab_stop(true)
+                    .focus_visible_style(|style| {
+                        style.ring(px(2.)).ring_color(rgb(0x2f6fed))
+                    })
                     .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                             cx.emit(PromptResponse(ix));
@@ -217,6 +221,26 @@ impl Render for FallbackPromptRenderer {
                             .child(prompt),
                     ),
             )
+    }
+}
+
+impl FallbackPromptRenderer {
+    fn cycle_action_focus(&self, backwards: bool, window: &mut Window, cx: &mut App) {
+        if self.action_focus.is_empty() {
+            return;
+        }
+        let current = window.focused(cx).and_then(|focused| {
+            self.action_focus
+                .iter()
+                .position(|handle| *handle == focused)
+        });
+        let next = match (current, backwards) {
+            (Some(index), true) => index.checked_sub(1).unwrap_or(self.action_focus.len() - 1),
+            (Some(index), false) => (index + 1) % self.action_focus.len(),
+            (None, true) => self.action_focus.len() - 1,
+            (None, false) => 0,
+        };
+        window.focus(&self.action_focus[next], cx);
     }
 }
 
