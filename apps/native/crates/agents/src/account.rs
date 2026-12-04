@@ -19,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const REQUEST: Duration = Duration::from_secs(15);
 const MODELS: Duration = Duration::from_secs(30);
@@ -43,6 +44,9 @@ pub struct Status {
     /// Codex signed in with an OpenAI API key (its `account/read` says
     /// `apiKey`). Codex never hands out the key, so none is shown.
     pub api_key: bool,
+    /// A sign-in URL too long to show inline; Settings offers it as a copy
+    /// action instead. Never a credential.
+    pub copy_url: Option<String>,
 }
 impl Status {
     fn of(state: State, detail: Option<String>) -> Self {
@@ -52,6 +56,7 @@ impl Status {
             plan: None,
             detail: detail.map(|d| d.chars().take(DETAIL_LIMIT).collect()),
             api_key: false,
+            copy_url: None,
         }
     }
 }
@@ -175,7 +180,7 @@ pub struct Accounts {
 struct Keys {
     anthropic: KeyState,
     /// A key waiting for Codex to save it (`connect_openai_key`).
-    pending_openai: Option<String>,
+    pending_openai: Option<Zeroizing<String>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
@@ -255,6 +260,11 @@ impl Accounts {
     }
     /// OpenAI's second way in: Codex saves `key` in the shared Keychain item.
     pub fn connect_openai_key(self: &Arc<Self>, key: String) {
+        self.connect_openai_key_zeroizing(Zeroizing::new(key));
+    }
+    /// The zeroizing form secure fields use: the pending handoff never keeps a
+    /// plain key in `Accounts` after the worker takes it.
+    pub fn connect_openai_key_zeroizing(self: &Arc<Self>, key: Zeroizing<String>) {
         self.keys.lock().unwrap().pending_openai = Some(key);
         self.start(Provider::Chatgpt, Job::ConnectKey);
     }
@@ -263,15 +273,23 @@ impl Accounts {
     }
     /// Saves the Anthropic API key in the Keychain and lists its models.
     pub fn set_anthropic_key(self: &Arc<Self>, key: String) -> Result<(), String> {
-        let key = key.trim().to_owned();
-        if !crate::keys::valid_key(&key) {
+        self.set_anthropic_key_zeroizing(Zeroizing::new(key))
+    }
+    /// The zeroizing form secure fields use. The trimmed key is borrowed all
+    /// the way to the credential-store write; no second plain string is made.
+    pub fn set_anthropic_key_zeroizing(
+        self: &Arc<Self>,
+        key: Zeroizing<String>,
+    ) -> Result<(), String> {
+        let key = key.trim();
+        if !crate::keys::valid_key(key) {
             return Err("That doesn’t look like an API key.".into());
         }
-        let secrets = self
-            .environment
-            .secrets
-            .clone()
-            .ok_or("The Keychain is unavailable.")?;
+        #[cfg(target_os = "linux")]
+        let unavailable = "The desktop Secret Service is unavailable.";
+        #[cfg(not(target_os = "linux"))]
+        let unavailable = "The Keychain is unavailable.";
+        let secrets = self.environment.secrets.clone().ok_or(unavailable)?;
         if let Err(error) = secrets.write(
             &crate::keys::anthropic_service(&self.environment),
             "api-key",
@@ -605,7 +623,15 @@ impl Accounts {
                     && self.environment.vars.get("PM_AGENT_FAKE_BROWSER").is_some_and(|v| v == "1")
                     && url.starts_with("http://127.0.0.1:");
                 let url = if fake { url.to_owned() } else { trusted_auth_url(url)? };
-                let mut browser = (self.open)(&url)?;
+                let mut browser = match (self.open)(&url) {
+                    Ok(browser) => browser,
+                    Err(error) => {
+                        // Do not leave Codex's OAuth login armed when no browser
+                        // ever reached the user.
+                        let _ = peer.request("account/login/cancel", json!({"loginId":login}), REQUEST);
+                        return Err(error);
+                    }
+                };
                 self.publish(
                     Provider::Chatgpt,
                     Status::of(
@@ -613,17 +639,16 @@ impl Accounts {
                         Some("Finish signing in in your browser.".into()),
                     ),
                 );
-                let manual = format!("Couldn't open a browser — open this URL manually: {url}");
+                let (manual, copy_url) = manual_sign_in_detail(&url);
                 if let Some(failure) = wait_for_login(
                     &mut peer,
                     login,
                     cancel,
                     &mut browser,
                     || {
-                        self.publish(
-                            Provider::Chatgpt,
-                            Status::of(State::Connecting, Some(manual.clone())),
-                        );
+                        let mut status = Status::of(State::Connecting, Some(manual.clone()));
+                        status.copy_url = copy_url.clone();
+                        self.publish(Provider::Chatgpt, status);
                     },
                 )? {
                     return Ok(Status::of(State::Disconnected, Some(failure)));
@@ -737,6 +762,23 @@ fn text(value: &Value, limit: usize) -> Option<String> {
         .filter(|s| !s.is_empty() && s.len() <= limit)
         .map(str::to_owned)
 }
+/// The manual-browser fallback: inline only when the whole detail fits the
+/// status limit and the URL itself is within the display cap. Longer URLs stay
+/// copyable out of band so the settings row never carries a truncated link.
+fn manual_sign_in_detail(url: &str) -> (String, Option<String>) {
+    const DISPLAYED_URL_LIMIT: usize = 500;
+    let inline = format!("Couldn't open a browser — open this URL manually: {url}");
+    if !cfg!(target_os = "linux")
+        || (url.chars().count() <= DISPLAYED_URL_LIMIT && inline.chars().count() <= DETAIL_LIMIT)
+    {
+        (inline, None)
+    } else {
+        (
+            "Couldn't open a browser — use Copy Sign-in URL.".into(),
+            Some(url.to_owned()),
+        )
+    }
+}
 fn trusted_auth_url(raw: &str) -> Result<String, String> {
     let url = url::Url::parse(raw).map_err(|e| e.to_string())?;
     let host = url.host_str().unwrap_or_default().to_lowercase();
@@ -768,6 +810,7 @@ fn chatgpt_status(peer: &mut Peer) -> Result<Status, String> {
         plan: text(&account["planType"], 80).map(|p| plan_name(&p)),
         detail: None,
         api_key: false,
+        copy_url: None,
     })
 }
 fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
@@ -926,6 +969,7 @@ fn claude_status(
         plan: text(&value["subscriptionType"], 80).map(|p| plan_name(&p)),
         detail: None,
         api_key: false,
+        copy_url: None,
     })
 }
 /// Claude Code answers an initialize control request without a user prompt.
@@ -1631,6 +1675,62 @@ for line in sys.stdin:
         assert!(accounts.models(Provider::Chatgpt).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn long_manual_sign_in_urls_move_to_the_copy_channel() {
+        let short = "https://chatgpt.com/auth";
+        let (detail, copy) = manual_sign_in_detail(short);
+        assert!(detail.contains(short));
+        assert_eq!(copy, None);
+        let long = format!("https://chatgpt.com/auth?state={}", "x".repeat(600));
+        let (detail, copy) = manual_sign_in_detail(&long);
+        assert_eq!(copy, Some(long.clone()));
+        assert!(!detail.contains(&long));
+        assert!(detail.contains("Copy Sign-in URL"));
+    }
+
+    #[test]
+    fn a_browser_spawn_failure_cancels_codex_login() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pm-account-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let codex = root.join("codex");
+        std::fs::write(&codex, r#"#!/usr/bin/python3
+import json, os, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m, i = r.get('method'), r.get('id')
+    if m == 'account/read':
+        print(json.dumps({'id': i, 'result': {'account': None}}), flush=True)
+    elif m == 'account/login/start':
+        print(json.dumps({'id': i, 'result': {'loginId': 'l', 'authUrl': 'https://chatgpt.com/auth'}}), flush=True)
+    elif m == 'account/login/cancel':
+        open(os.path.join(os.environ['CODEX_HOME'], 'login-cancelled'), 'w').close()
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+    elif i is not None:
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environment = Environment {
+            profile: root.join("profile"),
+            vars: BTreeMap::from([
+                ("HOME".into(), root.join("home").display().to_string()),
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("CODEX_BINARY".into(), codex.display().to_string()),
+            ]),
+            ..Default::default()
+        };
+        let accounts = Accounts::new(
+            environment,
+            Arc::new(|_| Err("spawn failed".into())),
+            Arc::new(|| {}),
+        );
+        let status = accounts.run(Provider::Chatgpt, Job::Connect, &AtomicBool::new(false));
+        assert_eq!(status.state, State::Unavailable);
+        assert_eq!(status.detail.as_deref(), Some("spawn failed"));
+        assert!(root.join("profile/codex-runtime/login-cancelled").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_browser_helper_failure_is_reported_while_login_keeps_polling() {
         use std::os::unix::fs::PermissionsExt;

@@ -6544,6 +6544,7 @@ dependencies = [
  "sha2",
  "toml_edit",
  "url",
+ "zeroize",
 ]
 
 [[package]]

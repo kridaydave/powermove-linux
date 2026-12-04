@@ -76,7 +76,13 @@ pub fn anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Result<Option<
     let Some(bytes) = secrets.read(&anthropic_service(env), "api-key")? else {
         return Ok(None);
     };
-    Ok(String::from_utf8(bytes).ok().filter(|k| !k.is_empty()))
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    // Never echo the stored bytes in the error: they may be credential material.
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "The saved Anthropic API key is unreadable.".into())
 }
 /// A plausible key: what a person pasted, trimmed, one line, no spaces.
 pub fn valid_key(key: &str) -> bool {

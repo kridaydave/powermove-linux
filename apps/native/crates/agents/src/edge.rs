@@ -182,17 +182,23 @@ pub struct SecretService;
 #[cfg(target_os = "linux")]
 impl SecretService {
     fn entry(service: &str, account: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(service, account).map_err(|error| {
-            format!("The Linux Secret Service rejected this credential name: {error}")
-        })
+        keyring::Entry::new(service, account)
+            .map_err(|_| "The Linux Secret Service rejected this credential name.".into())
     }
 
+    /// User-facing Secret Service failures deliberately omit the backend's
+    /// error object: D-Bus diagnostics can carry message payloads, and this
+    /// credential API's payloads are secrets.
     fn explain(error: keyring::Error) -> String {
         match error {
-            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => format!(
-                "The desktop Secret Service is unavailable or locked. Start or unlock a Secret Service provider (for example GNOME Keyring or KWallet) and try again: {error}"
-            ),
-            other => format!("The desktop Secret Service could not complete the operation: {other}"),
+            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
+                concat!(
+                    "The desktop Secret Service is unavailable or locked. Start or unlock ",
+                    "a Secret Service provider (for example GNOME Keyring or KWallet) and try again."
+                )
+                .into()
+            }
+            _ => "The desktop Secret Service could not complete the operation.".into(),
         }
     }
 }
@@ -728,5 +734,34 @@ mod tests {
             Some("http://127.0.0.1:9/backend-api/codex/responses")
         );
         assert!(probe.target("https://chatgpt.com.evil/x").is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod secret_service_tests {
+    use super::SecretService;
+    use std::error::Error;
+    use std::fmt::{Display, Formatter};
+
+    #[derive(Debug)]
+    struct Sensitive(&'static str);
+    impl Display for Sensitive {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl Error for Sensitive {}
+
+    #[test]
+    fn backend_payloads_never_reach_user_facing_errors() {
+        for error in [
+            keyring::Error::NoStorageAccess(Box::new(Sensitive("sk-test-backend-payload"))),
+            keyring::Error::PlatformFailure(Box::new(Sensitive("sk-test-backend-payload"))),
+        ] {
+            let shown = SecretService::explain(error);
+            assert!(shown.contains("Secret Service"));
+            assert!(!shown.contains("sk-test-backend-payload"), "{shown}");
+            assert!(!shown.contains("backend payload"), "{shown}");
+        }
     }
 }
