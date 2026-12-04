@@ -12,6 +12,30 @@ pub(super) struct Control {
     stops: Vec<Stop>,
     visibility: Option<(String, bool)>,
 }
+#[derive(Clone)]
+pub(super) struct ColourTarget {
+    control: usize,
+    stop: usize,
+    color: [f64; 4],
+    stops: Vec<Stop>,
+}
+
+impl ColourTarget {
+    fn matches(&self, control: usize, stops: &[Stop]) -> bool {
+        control == self.control
+            && stops.len() == self.stops.len()
+            && stops.iter().enumerate().all(|(index, stop)| {
+                let original = &self.stops[index];
+                stop.position == original.position
+                    && if index == self.stop {
+                        stop.color == self.color
+                    } else {
+                        stop.color == original.color
+                    }
+            })
+    }
+}
+
 pub(super) struct Drag {
     index: usize,
     part: usize,
@@ -457,10 +481,8 @@ impl GizmoSurface {
         });
         if self.effect_picker.is_some() {
             self.effect_picker = self.effect_stop;
-            if self.effect_picker.is_none() {
-                if let Some((picker, _, _)) = self.effect_colour.take() {
-                    picker.update(cx, |p, _| p.cancel_pending());
-                }
+            if self.effect_picker.is_none() || !self.effect_colour_valid() {
+                self.effects_finish_colour(false, cx);
             }
         }
         self.draw(cx);
@@ -552,6 +574,10 @@ impl GizmoSurface {
                 .is_some_and(|b| b.contains(&event.position))
             {
                 return true;
+            }
+            if let Some(picker) = self.effect_colour.as_ref().map(|(p, _, _)| p.clone()) {
+                picker.update(cx, |picker, cx| picker.finish(true, cx));
+                self.effects_write_colour(cx);
             }
             self.effects_finish_colour(true, cx);
         }
@@ -959,12 +985,25 @@ impl GizmoSurface {
             colour_picker::{Edit, Picker},
         };
         self.effect_picker = Some((i, j));
+        self.effect_colour_target = Some(ColourTarget {
+            control: i,
+            stop: j,
+            color: self.effect_controls[i].stops[j].color,
+            stops: self.effect_controls[i].stops.clone(),
+        });
         let color = Color(self.effect_controls[i].stops[j].color.map(|v| v as f32));
         let tokens = self.tokens.clone();
         let source = self.host.sample_color(cx);
-        let picker = cx.new(|cx| Picker::new(color, tokens, window, source, cx));
-        let subscription = cx.subscribe(&picker, |g, entity, event, cx| match event {
+        let picker = cx.new(|cx| {
+            let mut picker = Picker::new(color, tokens, window, source, cx);
+            picker.host_dismisses_outside();
+            picker
+        });
+        let subscription = cx.subscribe(&picker, |g, _entity, event, cx| match event {
             Edit::Begin => {
+                if g.effect_colour_invalidated(cx) {
+                    return;
+                }
                 if let Some((i, j)) = g.effect_picker {
                     g.effect_drag = Some(Drag {
                         index: i,
@@ -980,17 +1019,11 @@ impl GizmoSurface {
                 }
             }
             Edit::Value(_) => {
-                if let Some((i, j)) = g.effect_picker {
-                    let Some(time) = g.effect_drag.as_ref().map(|d| d.time) else {
-                        return;
-                    };
-                    g.effect_controls[i].stops[j].color = entity.read(cx).color.0.map(f64::from);
-                    if let Some(command) = g.effect_controls[i].stop_command(time) {
-                        g.queue.push_back(Job::Step(vec![command], true));
-                        g.pump(cx);
-                    }
-                    cx.notify();
+                if g.effect_colour_invalidated(cx) {
+                    return;
                 }
+                g.effects_write_colour(cx);
+                cx.notify();
             }
             Edit::CancelDrag => g.effects_release_drag(false, cx),
             Edit::Finish(commit) => g.effects_finish_colour(*commit, cx),
@@ -999,6 +1032,47 @@ impl GizmoSurface {
         self.effect_colour = Some((picker, subscription, window.window_handle()));
         cx.notify();
     }
+    fn effect_colour_valid(&self) -> bool {
+        let Some((i, j)) = self.effect_picker else {
+            return false;
+        };
+        let Some(target) = &self.effect_colour_target else {
+            return false;
+        };
+        self.effect_controls
+            .get(i)
+            .is_some_and(|control| j == target.stop && target.matches(i, &control.stops))
+    }
+
+    fn effect_colour_invalidated(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.effect_colour.is_some() && !self.effect_colour_valid() {
+            self.effects_finish_colour(false, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn effects_write_colour(&mut self, cx: &mut Context<Self>) {
+        if self.effect_colour_invalidated(cx) {
+            return;
+        }
+        if let Some((picker, _, _)) = &self.effect_colour
+            && let Some((i, j)) = self.effect_picker
+            && let Some(time) = self.effect_drag.as_ref().map(|d| d.time)
+        {
+            let color = picker.read(cx).color.0.map(f64::from);
+            self.effect_controls[i].stops[j].color = color;
+            if let Some(target) = self.effect_colour_target.as_mut() {
+                target.color = color;
+            }
+            if let Some(command) = self.effect_controls[i].stop_command(time) {
+                self.queue.push_back(Job::Step(vec![command], true));
+                self.pump(cx);
+            }
+        }
+    }
+
     pub(super) fn effects_finish_colour(&mut self, commit: bool, cx: &mut Context<Self>) {
         if let Some((picker, _, handle)) = self.effect_colour.take() {
             picker.update(cx, |p, _| p.cancel_pending());
@@ -1009,6 +1083,7 @@ impl GizmoSurface {
             }
         }
         self.effect_picker = None;
+        self.effect_colour_target = None;
         self.effects_release_drag(commit, cx);
         cx.notify();
     }
@@ -1027,7 +1102,20 @@ impl GizmoSurface {
             .into_any_element(),
         )
     }
-    #[cfg(test)]
+    pub fn effect_colour_lifecycle_open(&self) -> bool {
+        self.effect_colour.is_some()
+            || self.effect_drag.is_some()
+            || !self.queue.is_empty()
+            || self.gesture.is_some()
+    }
+
+    pub fn settle_effect_colour(&mut self, cx: &mut Context<GizmoSurface>) -> bool {
+        if let Some(picker) = self.effect_colour.as_ref().map(|(p, _, _)| p.clone()) {
+            picker.update(cx, |picker, cx| picker.finish(true, cx));
+        }
+        self.effect_colour_lifecycle_open()
+    }
+
     pub fn effect_colour_entity(&self) -> Option<Entity<crate::colour_picker::Picker>> {
         self.effect_colour.as_ref().map(|(p, _, _)| p.clone())
     }
@@ -1354,6 +1442,49 @@ mod linux_picker_tests {
                 },
             ],
             visibility: None,
+        }
+    }
+
+
+    #[::core::prelude::v1::test]
+    fn gradient_stop_picker_closes_instead_of_writing_after_stop_list_changes() {
+        for reorder in [false, true] {
+            let cx = &mut TestAppContext::single();
+            let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+            let (surface, vcx) = cx.add_window_view(|_, _cx| {
+                crate::gizmo::GizmoSurface::new(
+                    actor.handle(),
+                    "gradient-picker-stale-test".into(),
+                    pm_shell::scale().clone(),
+                    Rc::new(TestHost),
+                )
+            });
+            vcx.update(|window, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.effect_controls.push(control());
+                    surface.effects_open_colour(0, 1, window, cx);
+                    if reorder {
+                        surface.effect_controls[0].stops.swap(1, 2);
+                    } else {
+                        surface.effect_controls[0].stops.remove(1);
+                    }
+                });
+            });
+            let picker = surface
+                .read_with(vcx, |surface, _| surface.effect_colour_entity())
+                .expect("gradient stop picker");
+            picker.update(vcx, |picker, cx| picker.edit_rgba([1., 0., 0., 1.], cx));
+            vcx.run_until_parked();
+            assert!(surface.read_with(vcx, |surface, _| surface.effect_colour_entity().is_none()));
+            let stops = surface.read_with(vcx, |surface, _| surface.effect_controls[0].stops.clone());
+            if reorder {
+                assert_eq!(stops[1].color, [1., 1., 1., 1.]);
+                assert_eq!(stops[2].color, [0.5, 0., 0.5, 1.]);
+            } else {
+                assert_eq!(stops.len(), 2);
+                assert!(stops.iter().all(|stop| stop.color != [1., 0., 0., 1.]));
+            }
+            actor.shutdown();
         }
     }
 

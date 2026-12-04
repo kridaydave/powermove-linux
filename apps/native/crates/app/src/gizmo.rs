@@ -554,6 +554,7 @@ pub struct GizmoSurface {
     effect_stop: Option<(usize, usize)>,
     effect_picker: Option<(usize, usize)>,
     effect_colour: Option<(Entity<crate::colour_picker::Picker>, Subscription, AnyWindowHandle)>,
+    effect_colour_target: Option<effect_handles::ColourTarget>,
     /// The layer a click would select under the pointer, outlined
     /// (viewer.ts hoverTargetId): its id and composition corners.
     hover_box: Option<(String, [[f64; 2]; 4])>,
@@ -1305,6 +1306,7 @@ impl GizmoSurface {
             effect_stop: None,
             effect_picker: None,
             effect_colour: None,
+            effect_colour_target: None,
             hover_box: None,
             hover_out: false,
             hover_next: None,
