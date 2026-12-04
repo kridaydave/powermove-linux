@@ -4981,6 +4981,80 @@ fn an_absent_store_refuses_the_save_and_keeps_the_entry_reachable() {
     backend.native.agent_link.close();
 }
 
+/// A browser that will not spawn settles `Unavailable` with the opener's own
+/// words, which is the row's detail the way a read error already shows it, and
+/// never leaves the provider holding `Connecting`. The fake answers signed out
+/// so the flow reaches the open at all.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_browser_that_will_not_spawn_settles_unavailable_without_a_token() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/fake-provider.py");
+    let bundled = root.path().join("Resources/codex/bin");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::copy(&fake, bundled.join("codex")).unwrap();
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.facts = json!({"cloud":{"revision":1,"signedIn":false}});
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            profile: root.path().into(),
+            resources: Some(root.path().join("Resources")),
+            app_version: "test".into(),
+            executable: std::path::PathBuf::from("/bin/false"),
+            vars: std::collections::BTreeMap::from([
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("PM_FAKE_PROVIDER".into(), "signed-out".into()),
+            ]),
+            secrets: Some(std::sync::Arc::new(pm_agents::edge::MemorySecrets::default())),
+            keychain_prefix: String::new(),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Err("no browser is installed".into())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    let read = || accounts.status(pm_agents::Provider::Chatgpt);
+    accounts.connect(pm_agents::Provider::Chatgpt);
+    // Long enough to observe the settle rather than merely to time out: a hang
+    // reports what it is still holding.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while matches!(
+        read().state,
+        pm_agents::account::State::Checking | pm_agents::account::State::Connecting
+    ) {
+        let held = read();
+        assert!(
+            Instant::now() < deadline,
+            "still {:?} after twenty seconds: {held:?}",
+            held.state
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let status = read();
+    assert_eq!(
+        status.state,
+        pm_agents::account::State::Unavailable,
+        "{status:?}"
+    );
+    assert_eq!(
+        status.detail.clone().unwrap_or_default(),
+        "no browser is installed"
+    );
+    let rows = backend.account_rows();
+    let publication = serde_json::to_string(&rows).unwrap();
+    assert!(
+        publication.contains("no browser is installed"),
+        "{publication}"
+    );
+    assert!(!publication.contains("sk-ant"), "{publication}");
+    backend.native.agent_link.close();
+}
+
 /// Settings › Providers on Linux: there is no Aero launcher, and the provider
 /// rows are still there — the key actions with them, which is what makes the
 /// provider-key entry reachable in practice.
