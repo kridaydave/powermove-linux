@@ -1,4 +1,4 @@
-//! Verify/install public pinned macOS archives on Linux without executing them.
+//! Verify/install public pinned macOS and Linux archives without executing them.
 //! Run with the directory produced by scripts/capture-runtime-layout.py.
 use pm_agents::runtime::{self, Arch, Os, Pin, Probe, Registry, Runtime};
 use serde_json::{Value, json};
@@ -25,13 +25,19 @@ impl Registry for Archive {
         Ok(Box::new(File::open(&self.path)?))
     }
 }
-struct HeaderProbe(String);
+struct HeaderProbe(String, Os);
 impl Probe for HeaderProbe {
     fn version(&mut self, binary: &Path) -> io::Result<String> {
         let mut magic = [0; 4];
         File::open(binary)?.read_exact(&mut magic)?;
-        if magic != [0xcf, 0xfa, 0xed, 0xfe] {
-            return Err(io::Error::other("Expected Mach-O 64-bit native executable"));
+        let expected = match self.1 {
+            Os::Macos => [0xcf, 0xfa, 0xed, 0xfe],
+            Os::Linux => [0x7f, b'E', b'L', b'F'],
+        };
+        if magic != expected {
+            return Err(io::Error::other(
+                "Expected a native Mach-O or ELF executable",
+            ));
         }
         Ok(self.0.clone())
     }
@@ -43,36 +49,40 @@ fn main() -> io::Result<()> {
             .ok_or_else(|| io::Error::other("Pass the public tarball fixture directory"))?,
     );
     for provider in [Runtime::Codex, Runtime::Claude] {
-        for (arch, name) in [(Arch::Arm64, "arm64"), (Arch::X64, "x64")] {
-            let pin = runtime::bundled_pin_for(provider, arch, Os::Macos);
-            let mut source = Archive {
-                pin: pin.clone(),
-                path: dir.join(format!("{}-darwin-{name}.tgz", provider.name())),
-            };
-            let root = dir.join(format!("verified-runtimes-{}-{name}", provider.name()));
-            let binary = runtime::install(
-                &root,
-                "layout-check",
-                &pin,
-                &mut source,
-                &mut HeaderProbe(pin.version.clone()),
-            )?;
-            if provider == Runtime::Codex {
-                let tree = binary.parent().unwrap().parent().unwrap();
-                for relative in [
-                    "bin/codex-code-mode-host",
-                    "codex-path/rg",
-                    "codex-resources/voice/bin/codex-voice-host",
-                ] {
-                    if !fs::metadata(tree.join(relative))?.is_file() {
-                        return Err(io::Error::other("Native helper/resource is missing"));
+        for (os, system) in [(Os::Macos, "darwin"), (Os::Linux, "linux")] {
+            for (arch, name) in [(Arch::Arm64, "arm64"), (Arch::X64, "x64")] {
+                let pin = runtime::bundled_pin_for(provider, arch, os);
+                let mut source = Archive {
+                    pin: pin.clone(),
+                    path: dir.join(format!("{}-{system}-{name}.tgz", provider.name())),
+                };
+                let root = dir.join(format!(
+                    "verified-runtimes-{}-{system}-{name}",
+                    provider.name()
+                ));
+                let binary = runtime::install(
+                    &root,
+                    "layout-check",
+                    &pin,
+                    &mut source,
+                    &mut HeaderProbe(pin.version.clone(), os),
+                )?;
+                if provider == Runtime::Codex {
+                    let tree = binary.parent().unwrap().parent().unwrap();
+                    for relative in ["bin/codex-code-mode-host", "codex-path/rg"] {
+                        if !fs::metadata(tree.join(relative))?.is_file() {
+                            return Err(io::Error::other("Native helper/resource is missing"));
+                        }
+                    }
+                    if tree.join("codex-resources/voice").exists() {
+                        return Err(io::Error::other("Excluded voice resource was installed"));
                     }
                 }
+                println!(
+                    "{} {system} {name}: pinned URL, SRI, extraction and native header verified; no executable launched",
+                    provider.name()
+                );
             }
-            println!(
-                "{} {name}: pinned SRI, extraction and Mach-O header verified; no executable launched",
-                provider.name()
-            );
         }
     }
     Ok(())
