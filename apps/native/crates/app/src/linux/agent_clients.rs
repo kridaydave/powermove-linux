@@ -366,13 +366,26 @@ pub(crate) fn request(id: String, add: bool, window: &mut Window, cx: &mut Conte
                         answer,
                     }
                     .run(&mut ProfileConsent(profile));
-                    if accepted && let Err(error) = recorded.result {
-                        cx.global_mut::<Clients>().notes.insert(
-                            id.clone(),
-                            format!("Could not record Claude Desktop consent: {error}"),
-                        );
-                        changed(cx);
-                        return;
+                    if accepted {
+                        match recorded.result {
+                            Ok(recorded) if recorded.answer == Answer::Added => {}
+                            Ok(_) => {
+                                cx.global_mut::<Clients>().notes.insert(
+                                    id.clone(),
+                                    "Claude Desktop consent is not recorded as added.".into(),
+                                );
+                                changed(cx);
+                                return;
+                            }
+                            Err(error) => {
+                                cx.global_mut::<Clients>().notes.insert(
+                                    id.clone(),
+                                    format!("Could not record Claude Desktop consent: {error}"),
+                                );
+                                changed(cx);
+                                return;
+                            }
+                        }
                     }
                 }
                 if accepted {
