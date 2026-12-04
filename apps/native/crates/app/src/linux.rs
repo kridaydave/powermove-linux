@@ -4,6 +4,7 @@ mod agents;
 mod canvas_text;
 mod key_prompt;
 mod engine;
+pub(crate) mod mcp_host;
 mod export;
 pub(crate) mod entry;
 mod instance;

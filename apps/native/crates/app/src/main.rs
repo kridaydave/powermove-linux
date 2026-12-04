@@ -55,6 +55,8 @@ include!("main_macos.rs");
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod mcp;
+#[cfg(target_os = "linux")]
 mod render_queue;
 
 #[cfg(target_os = "linux")]

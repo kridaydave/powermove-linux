@@ -33,6 +33,62 @@ mod resolve_tests {
     }
 }
 
+fn attach_once(kernel: &KernelHandle, profile: &Path) -> Result<(), String> {
+    match kernel
+        .shell(ShellCall::AttachLibrary {
+            profile: profile.to_owned(),
+            format: DiskFormat::V1_3,
+            electron_profile: None,
+        })
+        .wait()
+    {
+        Some(Ok(ShellReply::Library(OpenDecision::Writable))) => Ok(()),
+        Some(Ok(_)) => Err("The profile is in use or read-only".to_owned()),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Err("The project service stopped".to_owned()),
+    }
+}
+
+/// A headless `--powermove-mcp` process can hold the library before the GUI
+/// starts. Ask it to hand off through the authenticated MCP descriptor, then
+/// retry briefly; a lock held by anything else still refuses to attach.
+fn attach_with_handoff(kernel: &KernelHandle, profile: &Path) -> Result<(), String> {
+    let first = match attach_once(kernel, profile) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        match pm_mcp::transport::request_headless_handoff(
+            profile,
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(pm_mcp::transport::HandoffOutcome::HandedOff) => {
+                let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                loop {
+                    match attach_once(kernel, profile) {
+                        Ok(()) => return Ok(()),
+                        Err(_) if std::time::Instant::now() < retry_deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok(pm_mcp::transport::HandoffOutcome::NoHeadlessHost) => {
+                if attach_once(kernel, profile).is_ok() {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(first);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return Err(first),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Attachment {
     state: Arc<(Mutex<AttachmentState>, Condvar)>,
@@ -52,20 +108,10 @@ impl Attachment {
         profile: PathBuf,
         state: Arc<(Mutex<AttachmentState>, Condvar)>,
     ) {
-        let answer = kernel.shell(ShellCall::AttachLibrary {
-            profile,
-            format: DiskFormat::V1_3,
-            electron_profile: None,
-        });
         std::thread::Builder::new()
             .name("powermove-library-attach".into())
             .spawn(move || {
-                let result = match answer.wait() {
-                    Some(Ok(ShellReply::Library(OpenDecision::Writable))) => Ok(()),
-                    Some(Ok(_)) => Err("The profile is in use or read-only".to_owned()),
-                    Some(Err(error)) => Err(error.to_string()),
-                    None => Err("The project service stopped".to_owned()),
-                };
+                let result = attach_with_handoff(&kernel, &profile);
                 let (lock, ready) = &*state;
                 *lock.lock().expect("attachment") = match result {
                     Ok(()) => AttachmentState::Ready,

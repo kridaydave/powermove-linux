@@ -59,6 +59,9 @@ pub fn run() -> Result<()> {
     if args.len() == 1 && args[0] == "--acceptance-keyboard" {
         return super::acceptance::run();
     }
+    if let Some(launch) = super::mcp_host::parse(&args)? {
+        return super::mcp_host::run(launch);
+    }
     if args.first().is_some_and(|arg| arg == "--help") {
         println!(
             "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png\nSet POWERMOVE_LINUX_SIMPLE_EDITOR=1 to start the simple editor."
@@ -115,6 +118,47 @@ pub fn run() -> Result<()> {
         ..Default::default()
     });
     let kernel = actor.handle();
+    let mcp_host = crate::mcp::Host::new(kernel.clone(), profile.clone());
+    let mcp_tools = crate::mcp::Tools::new(mcp_host, profile.join("exports"));
+    mcp_tools.keep_for_stills();
+    {
+        let mut automation = mcp_tools.automation.lock().unwrap();
+        automation.agent_workspace = Some(std::sync::Arc::new(pm_agents::launch::grants::workspace));
+        automation.agent_grants = Some(std::sync::Arc::new(|token: &str| {
+            pm_agents::launch::grants::resolve(token).map(|(run, access)| {
+                let access = if access == pm_agents::Access::Editor {
+                    "editor"
+                } else {
+                    "project"
+                };
+                (run, access.to_owned())
+            })
+        }));
+        automation.agent_projects = Some(std::sync::Arc::new(pm_agents::launch::grants::project));
+    }
+    // The descriptor appears only after the library is attached, as on macOS;
+    // provider stdio processes proxy to this loopback host once it exists.
+    let mcp_server = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let attachment = project::attachment(&kernel, &profile);
+        let server_out = mcp_server.clone();
+        let tools = mcp_tools.clone();
+        let server_profile = profile.clone();
+        std::thread::Builder::new()
+            .name("powermove-mcp-server".into())
+            .spawn(move || {
+                if attachment.wait().is_err() {
+                    return;
+                }
+                match pm_mcp::transport::LoopbackServer::start_with(&server_profile, move || {
+                    tools.connect()
+                }) {
+                    Ok(server) => *server_out.lock().unwrap() = Some(server),
+                    Err(error) => eprintln!("MCP server did not start: {error}"),
+                }
+            })
+            .context("Could not start the MCP server worker")?;
+    }
     let audio = audio::Audio::new()?;
     let mut instance_receive = None;
     if shared_workspace {
