@@ -232,6 +232,20 @@ struct MediaPublication {
     observed: pm_panel_media::readiness::ObservedRuntime,
 }
 
+fn pending_media_publication(
+    stamp: pm_panel_media::Stamp,
+    originals: BTreeMap<String, PathBuf>,
+) -> MediaPublication {
+    MediaPublication {
+        observed: pm_panel_media::readiness::ObservedRuntime::new(
+            stamp.clone(),
+            BTreeMap::new(),
+        ),
+        stamp,
+        originals,
+    }
+}
+
 struct PosterWorkers {
     jobs: async_channel::Sender<PosterJob>,
     cancel: Arc<AtomicBool>,
@@ -663,14 +677,14 @@ async fn publish(
                         &mut queued,
                         &mut failed,
                     );
-                    if posters_changed && let Some(publication) = media_publication.as_ref() {
-                        publish_posters(&runtime, publication, &posters);
-                    }
                     let changed = latest_media.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &media))
                         || latest_revision != Some(stamp.revision);
                     if changed {
                         probe_serial += 1;
-                        media_publication = None;
+                        media_publication = Some(pending_media_publication(
+                            stamp.clone(),
+                            originals.clone(),
+                        ));
                         latest_media = Some(media.clone());
                         latest_revision = Some(stamp.revision);
                         let _ = observe_requests.force_send(MediaObserveRequest {
@@ -680,6 +694,9 @@ async fn publish(
                             snapshot: update.published.snapshot.clone(),
                             originals: originals.clone(),
                         });
+                    }
+                    if posters_changed && let Some(publication) = media_publication.as_ref() {
+                        publish_posters(&runtime, publication, &posters);
                     }
                 }
                 publish = true;
@@ -1590,7 +1607,7 @@ mod tests {
     use super::{
         POSTER_COMPLETIONS_BEFORE_UPDATE, MediaPublication, Poster, PosterDone, PosterWorkers,
         PublisherInput, finish_poster_state, media_with_posters, next_input, panel_transport,
-        plan_dropped_import, queue_poster_item,
+        pending_media_publication, plan_dropped_import, queue_poster_item,
     };
     use std::path::Path;
 
@@ -1954,6 +1971,36 @@ mod tests {
         let runtime = media_with_posters(&publication, &posters);
 
         assert_eq!(runtime.state(&stamp, "asset").poster, None);
+    }
+
+
+    #[test]
+    fn a_pending_probe_publication_carries_current_posters_on_the_incoming_stamp() {
+        use pm_panel_media::MediaRuntime as _;
+        let stamp = pm_panel_media::Stamp {
+            project: "project".into(),
+            document: 7,
+            revision: 9,
+        };
+        let publication = pending_media_publication(stamp.clone(), std::collections::BTreeMap::new());
+        let posters = std::collections::BTreeMap::from([(
+            "asset".to_owned(),
+            Poster {
+                source: "source".into(),
+                key: "thumb/current".into(),
+            },
+        )]);
+
+        let runtime = media_with_posters(&publication, &posters);
+
+        assert_eq!(
+            runtime.state(&stamp, "asset").poster.as_deref(),
+            Some("thumb/current")
+        );
+        assert_eq!(
+            runtime.state(&stamp, "asset").availability,
+            pm_panel_media::Availability::default()
+        );
     }
 
     #[test]
