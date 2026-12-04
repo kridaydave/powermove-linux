@@ -107,6 +107,18 @@ pub fn new_project() -> Value {
 }
 
 pub async fn shell(kernel: &KernelHandle, call: ShellCall) -> Result<ShellReply> {
+    let call = match call {
+        ShellCall::SaveAs {
+            session,
+            path,
+            replace,
+        } => ShellCall::SaveAs {
+            session,
+            path: absolute_file_path(&path),
+            replace,
+        },
+        call => call,
+    };
     Ok(kernel
         .shell(call)
         .await
@@ -624,6 +636,69 @@ mod tests {
                 .unwrap();
             assert_eq!(again_first.project, reopened_first.project);
             shell(&kernel, ShellCall::DeferClose(again_first))
+                .await
+                .unwrap();
+            actor.shutdown();
+            std::fs::remove_dir_all(&base).unwrap();
+        });
+    }
+
+    #[test]
+    fn save_as_through_a_symlinked_folder_reopens_the_same_project() {
+        pollster::block_on(async {
+            let base = std::env::temp_dir().join(format!(
+                "pm-a8-save-as-link-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let real = base.join("real");
+            std::fs::create_dir_all(&real).unwrap();
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let profile = base.join("profile");
+            let actor = pm_kernel::KernelActor::spawn(Default::default());
+            let kernel = actor.handle();
+            attach(&kernel, &profile);
+
+            let (session, _, _) = open(&kernel, &profile, SessionSource::New(new_project()))
+                .await
+                .unwrap();
+            let row = session.project.clone();
+            let linked = link.join("saved.pmv");
+            let saved = shell(
+                &kernel,
+                ShellCall::SaveAs {
+                    session: session.clone(),
+                    path: linked.clone(),
+                    replace: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(saved, ShellReply::Saved { .. }));
+            let canonical = real.canonicalize().unwrap().join("saved.pmv");
+            assert_eq!(
+                kernel.published(&row).and_then(|published| published
+                    .session
+                    .as_ref()
+                    .map(|session| session.destination.clone())),
+                Some(pm_kernel::session::SessionDestination::File(canonical.clone()))
+            );
+            shell(&kernel, ShellCall::DeferClose(session)).await.unwrap();
+
+            let (reopened_session, reopened, _) =
+                open(&kernel, &profile, SessionSource::File(linked))
+                    .await
+                    .unwrap();
+            assert_eq!(reopened_session.project, row);
+            assert_eq!(
+                reopened.session.as_ref().map(|session| &session.destination),
+                Some(&pm_kernel::session::SessionDestination::File(canonical))
+            );
+            shell(&kernel, ShellCall::DeferClose(reopened_session))
                 .await
                 .unwrap();
             actor.shutdown();
