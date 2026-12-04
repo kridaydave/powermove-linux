@@ -89,7 +89,6 @@ struct DroppedImport {
 /// and a complete numbered image run becomes one sequence unless Option/Alt
 /// asks for the files to stay apart.
 fn plan_dropped_import(paths: Vec<PathBuf>, alt: bool) -> DroppedImport {
-    use pm_media::image::sequence::ImageSequence;
     let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
     let mut plan = DroppedImport {
         kept: vec![],
@@ -110,7 +109,7 @@ fn plan_dropped_import(paths: Vec<PathBuf>, alt: bool) -> DroppedImport {
             && plan.sequence.is_none()
             && candidates.len() >= 2
             && candidates.len() == importable.len()
-            && let Ok(sequence) = ImageSequence::from_paths(&candidates)
+            && let Some(sequence) = valid_sequence(&candidates)
         {
             plan.sequence = Some(sequence_frames(&sequence));
         } else {
@@ -121,13 +120,24 @@ fn plan_dropped_import(paths: Vec<PathBuf>, alt: bool) -> DroppedImport {
     if !alt
         && plan.sequence.is_none()
         && candidates.len() >= 2
-        && let Ok(sequence) = ImageSequence::from_paths(&candidates)
+        && let Some(sequence) = valid_sequence(&candidates)
     {
         let frames = sequence_frames(&sequence);
         plan.sequence = Some(frames.clone());
         plan.files.retain(|path| !frames.contains(path));
     }
     plan
+}
+
+fn valid_sequence(paths: &[PathBuf]) -> Option<pm_media::image::sequence::ImageSequence> {
+    use pm_media::image::sequence::{ImageSequence, Manifest};
+    let parent = paths.first()?.parent()?;
+    if !paths.iter().all(|path| path.parent() == Some(parent)) {
+        return None;
+    }
+    let sequence = ImageSequence::from_paths(paths).ok()?;
+    Manifest::of(&sequence, pm_time::Rate::new(30, 1).ok()?).ok()?;
+    Some(sequence)
 }
 
 fn sequence_candidates(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -1323,6 +1333,38 @@ mod tests {
 
         assert!(plan.kept.is_empty());
         assert_eq!(plan.sequence.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn frames_in_different_directories_stay_in_the_ordinary_import_batch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let a = temporary.path().join("a");
+        let b = temporary.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let first = a.join("frame0001.png");
+        let second = b.join("frame0002.png");
+        write(&first);
+        write(&second);
+
+        let plan = plan_dropped_import(vec![first.clone(), second.clone()], false);
+
+        assert_eq!(plan.files, vec![first, second]);
+        assert!(plan.sequence.is_none());
+    }
+
+    #[test]
+    fn inconsistently_padded_frames_stay_in_the_ordinary_import_batch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let first = temporary.path().join("frame001.png");
+        let second = temporary.path().join("frame0002.png");
+        write(&first);
+        write(&second);
+
+        let plan = plan_dropped_import(vec![first.clone(), second.clone()], false);
+
+        assert_eq!(plan.files, vec![first, second]);
+        assert!(plan.sequence.is_none());
     }
 
     #[test]
