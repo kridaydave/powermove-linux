@@ -115,6 +115,11 @@ impl Attachment {
             _ => None,
         }
     }
+
+    fn ready(&self) -> bool {
+        let (lock, _) = &*self.state;
+        matches!(*lock.lock().expect("attachment"), AttachmentState::Ready)
+    }
 }
 
 pub fn attachment_failure(profile: &Path) -> Option<String> {
@@ -124,6 +129,15 @@ pub fn attachment_failure(profile: &Path) -> Option<String> {
         .expect("attachments")
         .get(profile)
         .and_then(Attachment::failure)
+}
+
+pub fn attachment_unready(profile: &Path) -> bool {
+    ATTACHMENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("attachments")
+        .get(profile)
+        .is_some_and(|attachment| !attachment.ready())
 }
 
 pub fn attachment(kernel: &KernelHandle, profile: &Path) -> Attachment {

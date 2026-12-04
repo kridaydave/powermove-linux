@@ -463,6 +463,25 @@ fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
     }
 }
 
+pub fn attachment_ready(cx: &mut App) {
+    let Some(entries) = cx
+        .try_global::<Router>()
+        .map(|router| router.windows.clone())
+    else {
+        return;
+    };
+    for entry in &entries {
+        let Some(editor) = entry.editor.upgrade() else {
+            continue;
+        };
+        let _ = editor.update(cx, |editor, cx| {
+            if matches!(editor.attachment, super::EditorAttachment::Failed(_)) {
+                editor.attachment_ready(cx);
+            }
+        });
+    }
+}
+
 fn route_open(
     invoker: Option<WeakEntity<Editor>>,
     source: SessionSource,
@@ -486,19 +505,18 @@ fn route_open(
     };
     if project::attachment_failure(&profile).is_some() {
         let retry = project::attachment(&kernel, &profile);
-        if let Err(error) = retry.wait() {
-            return Err(error.to_string());
-        }
-        for entry in &entries {
-            let Some(editor) = entry.editor.upgrade() else {
-                continue;
-            };
-            let _ = editor.update(cx, |editor, cx| {
-                if matches!(editor.attachment, super::EditorAttachment::Failed(_)) {
-                    editor.attachment_ready(cx);
-                }
-            });
-        }
+        let waiting = gpui::AppContext::background_spawn(cx, async move { retry.wait() });
+        let activation_token = activation_token.map(str::to_owned);
+        cx.spawn(async move |cx| {
+            if waiting.await.is_ok() {
+                cx.update(|cx| {
+                    attachment_ready(cx);
+                    let _ = route_open(invoker, source, activation_token.as_deref(), cx);
+                });
+            }
+        })
+        .detach();
+        return Ok(());
     }
     let identity = project::source_identity(&source);
     if let Some(identity) = &identity {

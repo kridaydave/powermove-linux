@@ -138,22 +138,18 @@ pub fn run() -> Result<()> {
                 let instance_receive = instance_receive
                     .clone()
                     .expect("shared workspace has an instance receiver");
+                let instance_kernel = kernel.clone();
+                let instance_profile = profile.clone();
                 cx.spawn(async move |cx| {
                     while let Ok((request, ack)) = instance_receive.recv().await {
-                        let result = cx.update(|cx| {
-                            route_forwarded(request, |request| match request.path {
-                                Some(path) => routing::open_external(
-                                    path,
-                                    request.activation_token.as_deref(),
-                                    cx,
-                                ),
-                                None => routing::activate_any(
-                                    request.activation_token.as_deref(),
-                                    cx,
-                                ),
-                            })
-                        });
-                        let _ = ack.send(result);
+                        let kernel = instance_kernel.clone();
+                        let profile = instance_profile.clone();
+                        cx.spawn(async move |cx| {
+                            let result =
+                                route_forwarded_request(request, &kernel, &profile, cx).await;
+                            let _ = ack.send(result);
+                        })
+                        .detach();
                     }
                 })
                 .detach();
@@ -193,13 +189,53 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+async fn route_forwarded_request(
+    request: instance::Request,
+    kernel: &pm_kernel::KernelHandle,
+    profile: &std::path::Path,
+    cx: &mut gpui::AsyncApp,
+) -> std::result::Result<(), String> {
+    ensure_forwarded_live(&request, "before routing")?;
+    if request.path.is_some() && project::attachment_unready(profile) {
+        let retry = project::attachment(kernel, profile);
+        let waiting = cx.background_spawn(async move { retry.wait() });
+        if let Err(error) = waiting.await {
+            return Err(error.to_string());
+        }
+        ensure_forwarded_live(&request, "while waiting for the project library")?;
+    }
+    cx.update(|cx| {
+        routing::attachment_ready(cx);
+        route_forwarded_after_retry(request, |request| match request.path {
+            Some(path) => routing::open_external(path, request.activation_token.as_deref(), cx),
+            None => routing::activate_any(request.activation_token.as_deref(), cx),
+        })
+    })
+}
+
+fn ensure_forwarded_live(
+    request: &instance::Request,
+    phase: &str,
+) -> std::result::Result<(), String> {
+    if request.expired() {
+        return Err(format!("The launch request expired {phase}"));
+    }
+    Ok(())
+}
+
+fn route_forwarded_after_retry(
+    request: instance::Request,
+    route: impl FnOnce(instance::Request) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    ensure_forwarded_live(&request, "while waiting for the project library")?;
+    route(request)
+}
+
 fn route_forwarded(
     request: instance::Request,
     route: impl FnOnce(instance::Request) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
-    if request.expired() {
-        return Err("The launch request expired before routing".into());
-    }
+    ensure_forwarded_live(&request, "before routing")?;
     route(request)
 }
 
@@ -245,6 +281,25 @@ mod tests {
         });
         assert_eq!(result, Ok(()));
         assert!(routed);
+    }
+
+    #[test]
+    fn expired_forwarded_requests_are_dropped_after_the_attachment_retry() {
+        let expired = instance::Request {
+            path: Some(std::path::PathBuf::from("/tmp/project.pmv")),
+            activation_token: None,
+            deadline_ms: 0,
+        };
+        let mut routed = false;
+        let result = route_forwarded_after_retry(expired, |_| {
+            routed = true;
+            Ok(())
+        });
+        assert_eq!(
+            result,
+            Err("The launch request expired while waiting for the project library".into())
+        );
+        assert!(!routed);
     }
 
     #[test]
