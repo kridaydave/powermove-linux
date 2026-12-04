@@ -3024,18 +3024,18 @@ impl Kernel {
 }
 
 #[cfg(target_os = "linux")]
-fn birth_time(path: &std::path::Path) -> Option<i128> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+fn birth_time(file: &std::fs::File) -> Option<i128> {
+    use std::os::fd::AsRawFd;
+    let empty = std::ffi::CString::new("").ok()?;
     let mut stx = std::mem::MaybeUninit::<libc::statx>::zeroed();
-    // SAFETY: a valid NUL-terminated path for the call and output storage
-    // of the type the syscall fills.
+    // SAFETY: a live descriptor, a valid NUL-terminated empty path with
+    // AT_EMPTY_PATH, and output storage of the type the syscall fills.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_statx,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            0,
+            file.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_EMPTY_PATH,
             libc::STATX_BTIME,
             stx.as_mut_ptr(),
         )
@@ -3050,10 +3050,18 @@ fn birth_time(path: &std::path::Path) -> Option<i128> {
 }
 
 #[cfg(target_os = "linux")]
-fn birth_matches(file: &Value, path: &std::path::Path) -> bool {
+fn version_birth_time(version: &project_io::FileVersion) -> Option<i128> {
+    version
+        .held
+        .as_ref()
+        .and_then(|held| birth_time(held.file()))
+}
+
+#[cfg(target_os = "linux")]
+fn birth_matches(file: &Value, version: &project_io::FileVersion) -> bool {
     match (
         file.get("btime").and_then(Value::as_str),
-        birth_time(path),
+        version_birth_time(version),
     ) {
         (Some(recorded), Some(now)) => recorded == now.to_string(),
         _ => false,
@@ -3061,7 +3069,7 @@ fn birth_matches(file: &Value, path: &std::path::Path) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn birth_matches(_: &Value, _: &std::path::Path) -> bool {
+fn birth_matches(_: &Value, _: &project_io::FileVersion) -> bool {
     true
 }
 
@@ -3377,7 +3385,7 @@ impl Kernel {
             let same_file = same_bytes
                 && text("dev") == Some(&version.stat.dev.to_string())
                 && text("ino") == Some(&version.stat.ino.to_string())
-                && birth_matches(file, path);
+                && birth_matches(file, version);
             if was == Some(path) || same_file {
                 // An empty folder left by an earlier open of this id is no journal.
                 let _ = std::fs::remove_dir(&to);
@@ -4148,13 +4156,14 @@ fn file_metadata(meta: Value, store: &crate::DocumentStore) -> Value {
         file.insert("savedHash", Value::from(version.hash.clone()));
         file.insert("baselineHash", Value::from(version.hash.clone()));
         // Which file this was (text: neither fits a JSON number). A rename
-        // keeps both; Linux also keeps the birth time, which a copy never has.
+        // keeps both; Linux also keeps the birth time of the file held open,
+        // which a copy never has.
         file.insert("dev", Value::from(version.stat.dev.to_string()));
         file.insert("ino", Value::from(version.stat.ino.to_string()));
         #[cfg(target_os = "linux")]
         {
             file.remove("btime");
-            if let Some(btime) = birth_time(&version.path) {
+            if let Some(btime) = version_birth_time(version) {
                 file.insert("btime", Value::from(btime.to_string()));
             }
         }
