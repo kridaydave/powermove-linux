@@ -13,11 +13,14 @@
 //! Each seek runs under a watchdog: a request that does not return within
 //! `--timeout-ms` is reported as a stall with the decoder's live hardware
 //! counters, so a hang names the call it is stuck in instead of just hanging.
-//! Frame targets use the same generator as the app's tracer measurement
-//! (`e2e/native-engine-tracer-measure.spec.ts`, seed 7), so latencies compare.
+//! Frame targets use the same generator as
+//! `examples/seek_bench.rs` (the LCG at `seek_bench.rs:64-67`, seed 7), so the
+//! latencies compare with that harness and with the app's tracer measurement.
 //!
-//! Exit codes: 0 pass, 1 stall, 2 wrong frame, 3 the requested arm is not
-//! available on this host (the printed reason says why), 4 bad arguments.
+//! Exit codes: 0 pass, 1 stall, 2 wrong frame, 3 the requested arm did not run
+//! here (no device, or the session fell back to software; the printed reason
+//! says which), 4 bad arguments and 5 a seek returned an error. A run with no
+//! completed seek is never a pass.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -124,7 +127,28 @@ fn run() -> i32 {
         match rx.recv_timeout(Duration::from_millis(args.timeout_ms)) {
             Ok(Event::Arm(arm)) => {
                 println!("arm: backend {:?} ({}, hardware {}, zero copy {})", arm.backend, arm.name, arm.hardware, arm.zero_copy);
+                // A named hardware arm that opened software has not been
+                // measured: say so instead of reporting a software pass.
+                if let Some(want) = requested_hardware_arm() {
+                    if !arm.hardware {
+                        eprintln!(
+                            "seek_stall: PM_HWACCEL={want} opened the {} backend, not a hardware decoder; \
+                             this run measures software and is not a {want} arm",
+                            format_args!("{:?}", arm.backend),
+                        );
+                        return 3;
+                    }
+                }
                 backend = Some(arm);
+            }
+            Ok(Event::Unavailable(reason)) => {
+                eprintln!("seek_stall: the decode service could not open a session: {reason}");
+                return 3;
+            }
+            Ok(Event::Failed(reason)) => {
+                eprintln!("seek_stall: {reason}");
+                verdict = 5;
+                break;
             }
             Ok(Event::Seek(done)) => {
                 if !done.exact {
@@ -215,6 +239,14 @@ fn run() -> i32 {
     }
 
     let _ = backend.map(|b| b.hardware);
+    if verdict == 5 {
+        println!("VERDICT: fail (a seek returned an error)");
+        return 5;
+    }
+    if latencies.is_empty() {
+        eprintln!("seek_stall: no seek completed, so nothing was measured");
+        return 3;
+    }
     if stalls > 0 {
         println!("VERDICT: fail ({stalls} stalls)");
         return 1;
@@ -248,10 +280,33 @@ fn run() -> i32 {
     0
 }
 
+/// The hardware arm `PM_HWACCEL` names, if it names one: `vaapi` or `nvdec`.
+/// `auto` and unset may legitimately decode in software.
+#[cfg(target_os = "linux")]
+fn requested_hardware_arm() -> Option<&'static str> {
+    match std::env::var("PM_HWACCEL").ok()?.trim().to_ascii_lowercase().as_str() {
+        "vaapi" => Some("vaapi"),
+        "nvdec" => Some("nvdec"),
+        _ => None,
+    }
+}
+
 /// The call a stalled decoder is inside, from whichever counter last moved
 /// the furthest: the point of the instrumentation is to name it.
 #[cfg(target_os = "linux")]
 fn hold(stats: pm_media::ff::decoder::HardwareStats) -> &'static str {
+    use pm_media::ff::decoder::{
+        CALL_DECODER_OPEN, CALL_DEVICE_OPEN, CALL_FLUSH, CALL_RECEIVE, CALL_SEND, CALL_TRANSFER,
+    };
+    match stats.in_flight {
+        CALL_DEVICE_OPEN => return "av_hwdevice_ctx_create (CUDA/VA-API device)",
+        CALL_DECODER_OPEN => return "avcodec_open2 (decoder open)",
+        CALL_FLUSH => return "avcodec_flush_buffers (a reset)",
+        CALL_SEND => return "avcodec_send_packet",
+        CALL_RECEIVE => return "avcodec_receive_frame",
+        CALL_TRANSFER => return "av_hwframe_transfer_data (download)",
+        _ => {}
+    }
     let calls = [
         (stats.flush_max_us, "avcodec_flush_buffers (a reset)"),
         (stats.send_max_us, "avcodec_send_packet"),
@@ -327,6 +382,10 @@ enum Event {
     Arm(pm_media::decode::DecoderInfo),
     Seek(SeekDone),
     Stall(usize, usize, u64, pm_media::ff::decoder::HardwareStats),
+    /// The requested arm could not be opened on this host.
+    Unavailable(String),
+    /// A seek failed: an error, not an unavailable arm.
+    Failed(String),
     Done,
 }
 
@@ -358,8 +417,7 @@ fn seek_loop(
     let mut session = match service.session(&src, 1, DecodePurpose::Display) {
         Ok(session) => session,
         Err(e) => {
-            eprintln!("seek_stall: {e}");
-            let _ = tx.send(Event::Done);
+            let _ = tx.send(Event::Unavailable(e.to_string()));
             return;
         }
     };
@@ -375,8 +433,8 @@ fn seek_loop(
             session = match service.session(&src, 1, DecodePurpose::Display) {
                 Ok(session) => session,
                 Err(e) => {
-                    eprintln!("seek_stall: reopen at seek {at}: {e}");
-                    break;
+                    let _ = tx.send(Event::Failed(format!("reopen at seek {at}: {e}")));
+                    return;
                 }
             };
         }
@@ -386,8 +444,8 @@ fn seek_loop(
         let decoded = match session.frame(frame) {
             Ok(decoded) => decoded,
             Err(e) => {
-                eprintln!("seek_stall: seek {at} to frame {frame}: {e}");
-                break;
+                let _ = tx.send(Event::Failed(format!("seek {at} to frame {frame}: {e}")));
+                return;
             }
         };
         let ms = t.elapsed().as_secs_f64() * 1e3;
