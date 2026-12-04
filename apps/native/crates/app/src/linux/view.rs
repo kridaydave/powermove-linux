@@ -466,7 +466,9 @@ impl Editor {
                 "Split",
                 has_selection,
                 cx,
-                |editor, _, _, cx| editor.split(cx),
+                |editor, _, _, cx| {
+                    editor.layer_command("split", &[], cx);
+                },
             ))
             .child(button(
                 "undo",

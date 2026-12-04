@@ -262,6 +262,10 @@ impl Integration for Bridge {
         })
     }
 
+    fn transition_refusal(&self, cx: &App) -> Option<String> {
+        self.0.read(cx).transition_refusal().map(str::to_owned)
+    }
+
     fn disabled(&self, cx: &App) -> std::collections::BTreeSet<String> {
         let editor = self.0.read(cx);
         pm_shell::menu::menus()
