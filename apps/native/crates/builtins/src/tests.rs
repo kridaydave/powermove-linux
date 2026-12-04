@@ -5150,6 +5150,187 @@ fn a_linux_keyring_read_error_is_an_error_not_an_absent_key() {
     backend.native.agent_link.close();
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct WriteRefusedKeychain(String);
+
+#[cfg(target_os = "linux")]
+impl pm_agents::edge::Secrets for WriteRefusedKeychain {
+    fn read(&self, _: &str, _: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+
+    fn write(&self, _: &str, _: &str, _: &[u8]) -> std::result::Result<(), String> {
+        Err(self.0.clone())
+    }
+
+    fn delete(&self, _: &str, _: &str) -> std::result::Result<(), String> {
+        Err(self.0.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_locked_store_says_why_the_anthropic_key_cannot_be_saved() {
+    let problem = "The desktop Secret Service is unavailable or locked: locked";
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            secrets: Some(std::sync::Arc::new(WriteRefusedKeychain(problem.into()))),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    let key = "sk-ant-locked-test";
+    assert_eq!(accounts.set_anthropic_key(key.into()), Err(problem.into()));
+
+    let rows = backend.account_rows();
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == "providers.anthropic-key")
+        .unwrap();
+    assert_eq!(row["detail"], "Error.");
+    assert_eq!(row["error"], problem);
+    assert_eq!(row["action"], "providers.anthropic.key");
+    assert_eq!(row["actionLabel"], "Add Key…");
+    let publication = serde_json::to_string(&rows).unwrap();
+    assert!(!publication.contains(key), "{publication}");
+    backend.native.agent_link.close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_absent_store_refuses_the_save_and_keeps_the_entry_reachable() {
+    let problem = "The desktop Secret Service is unavailable.";
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            secrets: Some(std::sync::Arc::new(WriteRefusedKeychain(problem.into()))),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    let key = "sk-ant-absent-test";
+    assert_eq!(accounts.set_anthropic_key(key.into()), Err(problem.into()));
+
+    let rows = backend.account_rows();
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == "providers.anthropic-key")
+        .unwrap();
+    assert_eq!(row["detail"], "Error.");
+    assert_eq!(row["error"], problem);
+    assert_eq!(row["action"], "providers.anthropic.key");
+    assert_eq!(row["actionLabel"], "Add Key…");
+    let publication = serde_json::to_string(&rows).unwrap();
+    assert!(!publication.contains(key), "{publication}");
+    backend.native.agent_link.close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_browser_that_will_not_spawn_settles_unavailable_without_a_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let codex = root.path().join("codex");
+    std::fs::write(
+        &codex,
+        r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m, i = r.get('method'), r.get('id')
+    if m == 'account/read':
+        print(json.dumps({'id': i, 'result': {'account': None}}), flush=True)
+    elif m == 'account/login/start':
+        print(json.dumps({'id': i, 'result': {'loginId': 'login', 'authUrl': 'https://chatgpt.com/auth'}}), flush=True)
+    elif i is not None:
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            profile: root.path().join("profile"),
+            secrets: Some(std::sync::Arc::new(
+                pm_agents::edge::MemorySecrets::default(),
+            )),
+            vars: std::collections::BTreeMap::from([
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("CODEX_BINARY".into(), codex.display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.path().join("fake-keychain.json").display().to_string(),
+                ),
+            ]),
+            keychain_prefix: String::new(),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Err("no browser is installed".into())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    accounts.connect(pm_agents::Provider::Chatgpt);
+    let read = || accounts.status(pm_agents::Provider::Chatgpt);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while matches!(
+        read().state,
+        pm_agents::account::State::Checking | pm_agents::account::State::Connecting
+    ) {
+        let held = read();
+        assert!(
+            Instant::now() < deadline,
+            "the sign-in never settled: {held:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let status = read();
+    assert_eq!(
+        status.state,
+        pm_agents::account::State::Unavailable,
+        "{status:?}"
+    );
+    assert_eq!(status.detail.as_deref(), Some("no browser is installed"));
+    let rows = backend.account_rows();
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == "providers.openai")
+        .unwrap();
+    assert_eq!(row["detail"], "no browser is installed");
+    assert_eq!(row["action"], "providers.openai.sign-in");
+    let publication = serde_json::to_string(&rows).unwrap();
+    assert!(
+        publication.contains("no browser is installed"),
+        "{publication}"
+    );
+    assert!(!publication.contains("sk-ant"), "{publication}");
+    backend.native.agent_link.close();
+}
+
 #[test]
 fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
     let actor = actor();
