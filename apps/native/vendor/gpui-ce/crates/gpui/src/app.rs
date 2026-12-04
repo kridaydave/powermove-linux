@@ -802,6 +802,7 @@ pub struct App {
     #[cfg(any(test, feature = "headless-support", debug_assertions))]
     pub(crate) name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    clipboard_write_generation: Cell<u64>,
 
     pub(crate) window_update_stack: Vec<WindowId>,
     pub(crate) mode: GpuiMode,
@@ -860,6 +861,7 @@ impl App {
                 platform: platform.clone(),
                 text_system,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
+                clipboard_write_generation: Cell::new(0),
                 mode: GpuiMode::Production,
                 settle_draws: false,
                 actions: Rc::new(ActionRegistry::default()),
@@ -1530,7 +1532,18 @@ impl App {
 
     /// Writes data to the platform clipboard.
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
+        self.clipboard_write_generation
+            .set(self.clipboard_write_generation.get().wrapping_add(1));
         self.platform.write_to_clipboard(item)
+    }
+
+    /// A process-local token identifying the current clipboard write.
+    ///
+    /// Every write through [`App::write_to_clipboard`] advances it, so a
+    /// payload associated with one write can tell that any later write from
+    /// this process replaced it.
+    pub fn clipboard_write_generation(&self) -> u64 {
+        self.clipboard_write_generation.get()
     }
 
     /// Reads data from the primary selection buffer.

@@ -56,11 +56,12 @@ impl Delegate for TimelineHost {
                     .update(cx, |editor, cx| editor.open_composition(id, cx));
             }
             HostEffect::CopyKeys(tracks) => {
-                super::set_clipboard(super::LinuxClipboard::Keys(tracks));
-                cx.write_to_clipboard(super::powermove_clipboard_item(
+                super::write_powermove_clipboard(
+                    cx,
                     "Powermove keyframes".into(),
                     super::KEYS_CLIPBOARD_METADATA,
-                ));
+                    super::LinuxClipboard::Keys(tracks),
+                );
             }
             _ => {}
         }

@@ -138,15 +138,15 @@ enum LinuxClipboard {
 const LAYERS_CLIPBOARD_METADATA: &str = "powermove-linux/layers-v1";
 const KEYS_CLIPBOARD_METADATA: &str = "powermove-linux/keyframes-v1";
 
-static CLIPBOARD: Mutex<LinuxClipboard> = Mutex::new(LinuxClipboard::Empty);
+static CLIPBOARD: Mutex<(LinuxClipboard, u64)> = Mutex::new((LinuxClipboard::Empty, 0));
 
-fn clipboard() -> LinuxClipboard {
+fn clipboard() -> (LinuxClipboard, u64) {
     CLIPBOARD.lock().map(|c| c.clone()).unwrap_or_default()
 }
 
-fn set_clipboard(value: LinuxClipboard) {
+fn set_clipboard(value: LinuxClipboard, generation: u64) {
     if let Ok(mut clipboard) = CLIPBOARD.lock() {
-        *clipboard = value;
+        *clipboard = (value, generation);
     }
 }
 
@@ -154,10 +154,30 @@ fn powermove_clipboard_item(text: String, metadata: &str) -> gpui::ClipboardItem
     gpui::ClipboardItem::new_string_with_metadata(text, metadata.into())
 }
 
-/// The in-memory payload only while this process still owns the clipboard
-/// typed copy that put it there. Text copied elsewhere replaces it.
-fn current_clipboard_payload(stored: LinuxClipboard, owned: bool) -> LinuxClipboard {
-    if owned { stored } else { LinuxClipboard::Empty }
+fn write_powermove_clipboard(
+    cx: &gpui::App,
+    text: String,
+    metadata: &str,
+    payload: LinuxClipboard,
+) {
+    cx.write_to_clipboard(powermove_clipboard_item(text, metadata));
+    set_clipboard(payload, cx.clipboard_write_generation());
+}
+
+/// The in-memory payload only for the exact clipboard write that carried it:
+/// this process must still own the clipboard, and no later write from it may
+/// have replaced that write. Text copied anywhere else falls back to text.
+fn current_clipboard_payload(
+    stored: LinuxClipboard,
+    owned: bool,
+    payload_generation: u64,
+    current_generation: u64,
+) -> LinuxClipboard {
+    if owned && payload_generation == current_generation {
+        stored
+    } else {
+        LinuxClipboard::Empty
+    }
 }
 
 impl Editor {
@@ -1454,11 +1474,12 @@ impl Editor {
         if let Some(timeline) = &self.timeline_surface {
             let keys = timeline.read(cx).copied_keys();
             if !keys.is_empty() {
-                set_clipboard(LinuxClipboard::Keys(keys));
-                cx.write_to_clipboard(powermove_clipboard_item(
+                write_powermove_clipboard(
+                    cx,
                     "Powermove keyframes".into(),
                     KEYS_CLIPBOARD_METADATA,
-                ));
+                    LinuxClipboard::Keys(keys),
+                );
                 self.message("Copied keyframes", cx);
                 return;
             }
@@ -1509,14 +1530,15 @@ impl Editor {
             .filter_map(|layer| layer.get("name").and_then(pm_model::Value::as_str))
             .collect::<Vec<_>>()
             .join("\n");
-        set_clipboard(LinuxClipboard::Layers {
-            document: published.snapshot.doc_id,
-            layers,
-        });
-        cx.write_to_clipboard(powermove_clipboard_item(
+        write_powermove_clipboard(
+            cx,
             text,
             LAYERS_CLIPBOARD_METADATA,
-        ));
+            LinuxClipboard::Layers {
+                document: published.snapshot.doc_id,
+                layers,
+            },
+        );
         self.message(if cut { "Cut layers" } else { "Copied layers" }, cx);
         if cut && !captured_ids.is_empty() {
             let command = pm_kernel::LayerCommand::DeleteAt {
@@ -1531,7 +1553,13 @@ impl Editor {
         if self.busy || self.published.is_none() {
             return;
         }
-        match current_clipboard_payload(clipboard(), cx.owns_clipboard()) {
+        let (stored, generation) = clipboard();
+        match current_clipboard_payload(
+            stored,
+            cx.owns_clipboard(),
+            generation,
+            cx.clipboard_write_generation(),
+        ) {
             LinuxClipboard::Keys(tracks) => {
                 if let Some(timeline) = self.timeline_surface.clone() {
                     let time = self.time;
@@ -1587,7 +1615,9 @@ impl Editor {
                 !self.busy && !self.timeline.selection.layers().is_empty()
             }
             "pasteLayers" | "contextPaste" => {
-                !self.busy && self.published.is_some() && !matches!(clipboard(), LinuxClipboard::Empty)
+                !self.busy
+                    && self.published.is_some()
+                    && !matches!(clipboard().0, LinuxClipboard::Empty)
             }
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
@@ -1740,19 +1770,35 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_ownership_gates_the_stored_layer_payload() {
+    fn clipboard_ownership_and_generation_gate_the_stored_layer_payload() {
         let stored = LinuxClipboard::Layers {
             document: 1,
             layers: vec![pm_model::json::parse(r#"{"id":"L1","name":"Layer"}"#).unwrap()],
         };
         assert!(matches!(
-            current_clipboard_payload(stored.clone(), true),
+            current_clipboard_payload(stored.clone(), true, 7, 7),
             LinuxClipboard::Layers { .. }
         ));
         assert!(matches!(
-            current_clipboard_payload(stored, false),
+            current_clipboard_payload(stored.clone(), false, 7, 7),
             LinuxClipboard::Empty
         ));
+        assert!(matches!(
+            current_clipboard_payload(stored, true, 7, 8),
+            LinuxClipboard::Empty
+        ));
+    }
+
+    #[gpui::test]
+    fn every_clipboard_write_advances_its_generation(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| {
+            let first = app.clipboard_write_generation();
+            app.write_to_clipboard(gpui::ClipboardItem::new_string("layer".into()));
+            let payload = app.clipboard_write_generation();
+            assert_eq!(payload, first + 1);
+            app.write_to_clipboard(gpui::ClipboardItem::new_string("plain text".into()));
+            assert_eq!(app.clipboard_write_generation(), payload + 1);
+        });
     }
 
     #[test]
