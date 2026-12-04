@@ -45,6 +45,41 @@ use pm_kernel::{
 use pm_model::{Map, Value};
 use std::{collections::VecDeque, rc::Rc};
 
+#[cfg(target_os = "linux")]
+fn vertical_selection(
+    selection: (usize, usize),
+    next: usize,
+    extend: bool,
+    down: bool,
+) -> (usize, usize) {
+    if extend {
+        (selection.0, next)
+    } else if selection.0 != selection.1 {
+        let edge = if down {
+            selection.0.max(selection.1)
+        } else {
+            selection.0.min(selection.1)
+        };
+        (edge, edge)
+    } else {
+        (next, next)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn extended_anchor(selection: (usize, usize), _: usize) -> usize {
+    selection.0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn extended_anchor(selection: (usize, usize), index: usize) -> usize {
+    if index < selection.0 {
+        selection.1
+    } else {
+        selection.0
+    }
+}
+
 /// The native editor a session types into. The host makes it; tests fake it.
 pub trait TextInput {
     fn value(&self) -> String;
@@ -930,12 +965,23 @@ impl GizmoSurface {
                 let (start, end) = s.selection;
                 let down = key.ends_with("own");
                 let extend = key.starts_with("shift");
-                // The anchor is the end the caret did not move from.
+                // The anchor is the end the caret did not move from. Linux's
+                // input keeps that order; macOS reports only a sorted range.
+                #[cfg(target_os = "linux")]
+                let focus = if extend {
+                    end
+                } else if down {
+                    start.max(end)
+                } else {
+                    start.min(end)
+                };
+                #[cfg(not(target_os = "linux"))]
                 let (anchor, focus) = if s.dragging.is_none() && extend && start != end {
                     if down { (start, end) } else { (end, start) }
                 } else {
                     (start, end)
                 };
+                #[cfg(not(target_os = "linux"))]
                 let focus = if extend {
                     focus
                 } else if down {
@@ -949,6 +995,12 @@ impl GizmoSurface {
                     .layout
                     .vertical(focus, down, sticky)
                     .unwrap_or(if down { pose.layout.length } else { 0 });
+                #[cfg(target_os = "linux")]
+                {
+                    let (anchor, caret) = vertical_selection((start, end), next, extend, down);
+                    input.set_selection(anchor, caret);
+                }
+                #[cfg(not(target_os = "linux"))]
                 if extend {
                     input.set_selection(anchor.min(next), anchor.max(next));
                 } else if start != end {
@@ -1037,10 +1089,13 @@ impl GizmoSurface {
             _ => {
                 let (start, end) = input.selection();
                 let anchor = if event.modifiers.shift {
-                    if index < start { end } else { start }
+                    extended_anchor((start, end), index)
                 } else {
                     index
                 };
+                #[cfg(target_os = "linux")]
+                input.set_selection(anchor, index);
+                #[cfg(not(target_os = "linux"))]
                 input.set_selection(anchor.min(index), anchor.max(index));
                 s.dragging = Some(anchor);
             }
@@ -1055,6 +1110,9 @@ impl GizmoSurface {
             return false;
         };
         if let (Some(index), Some(input)) = (s.index_at(at), s.input.clone()) {
+            #[cfg(target_os = "linux")]
+            input.set_selection(anchor, index);
+            #[cfg(not(target_os = "linux"))]
             input.set_selection(anchor.min(index), anchor.max(index));
         }
         true
@@ -1072,8 +1130,8 @@ impl GizmoSurface {
         }
         if let (Some(input), Some(index)) = (s.input.clone(), s.index_at(at)) {
             let (start, end) = s.selection;
-            let word = if start != end && (start..=end).contains(&index) {
-                (start, end)
+            let word = if start != end && (start.min(end)..=start.max(end)).contains(&index) {
+                (start.min(end), start.max(end))
             } else {
                 word_range(&input.value(), index)
             };
@@ -1179,7 +1237,7 @@ impl GizmoSurface {
         }
         let (start, end) = s.selection;
         let wash = rgba((t.colors.accent << 8) | 0x4D);
-        for r in layout.selection_rects(start, end) {
+        for r in layout.selection_rects(start.min(end), start.max(end)) {
             fill(quad(r), wash, window);
         }
         let underline = |a: usize, b: usize, color: Rgba, window: &mut Window| {
@@ -1855,5 +1913,17 @@ mod tests {
         assert_eq!(first_line("\n  Hello  \nthere"), "Hello");
         let long = "x".repeat(50);
         assert_eq!(first_line(&long).chars().count(), 40);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::vertical_selection;
+
+    #[test]
+    fn shift_down_then_shift_up_shrinks_the_selection_back() {
+        let extended = vertical_selection((1, 1), 4, true, true);
+        assert_eq!(extended, (1, 4));
+        assert_eq!(vertical_selection(extended, 1, true, false), (1, 1));
     }
 }
