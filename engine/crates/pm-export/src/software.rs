@@ -683,8 +683,21 @@ fn select_hardware_encoder(
     None
 }
 
-struct Process(Child);
+struct Process(Option<Child>);
 impl Process {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("process child")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn detach_reaper(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            child.stdin.take();
+            let _ = child.kill();
+            let _ = std::thread::spawn(move || reap_detached_child(child));
+        }
+    }
+
     fn wait(&mut self, cancel: &AtomicBool) -> Result<(), Error> {
         self.wait_with_deadline(cancel, None)
     }
@@ -694,12 +707,12 @@ impl Process {
         cancel: &AtomicBool,
         deadline: Option<Instant>,
     ) -> Result<(), Error> {
-        self.0.stdin.take();
+        self.child().stdin.take();
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            if let Some(status) = self.0.try_wait().map_err(io)? {
+            if let Some(status) = self.child().try_wait().map_err(io)? {
                 return if status.success() {
                     Ok(())
                 } else {
@@ -709,6 +722,8 @@ impl Process {
                 };
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                #[cfg(target_os = "linux")]
+                self.detach_reaper();
                 return Err(Error::Encode("software codec probe timed out".into()));
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -717,9 +732,41 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        self.0.stdin.take();
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            child.stdin.take();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_detached_child(mut child: Child) {
+    #[cfg(test)]
+    detached_reap_test_gate();
+    let _ = child.wait();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone)]
+struct DetachedReapTestGate {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Arc<(Mutex<bool>, Condvar)>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static DETACHED_REAP_TEST_GATE: Mutex<Option<DetachedReapTestGate>> = Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+fn detached_reap_test_gate() {
+    let gate = DETACHED_REAP_TEST_GATE.lock().unwrap().clone();
+    if let Some(gate) = gate {
+        let _ = gate.entered.send(());
+        let (lock, ready) = &*gate.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = ready.wait(released).unwrap();
+        }
     }
 }
 
@@ -782,7 +829,7 @@ fn run_to_file_with_deadline(
     cmd.stdout(Stdio::from(file))
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    let mut process = Process(cmd.spawn().map_err(io)?);
+    let mut process = Process(Some(cmd.spawn().map_err(io)?));
     process.wait_with_deadline(cancel, deadline)?;
     Ok(())
 }
@@ -799,8 +846,8 @@ fn decode_frames(
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    let mut process = Process(cmd.spawn().map_err(io)?);
-    let mut out = process.0.stdout.take().expect("piped output");
+    let mut process = Process(Some(cmd.spawn().map_err(io)?));
+    let mut out = process.child().stdout.take().expect("piped output");
     let mut frame = vec![0u8; frame_bytes];
     let mut index = 0u64;
     'frames: loop {
@@ -932,7 +979,7 @@ impl SoftwareSink {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
-        let encoder = Process(cmd.spawn().map_err(io)?);
+        let encoder = Process(Some(cmd.spawn().map_err(io)?));
         Ok(Self {
             encoder,
             audio_file,
@@ -1053,7 +1100,7 @@ impl Sink for SoftwareSink {
         }
         let bytes = pack(input, self.spec.alpha);
         self.encoder
-            .0
+            .child()
             .stdin
             .as_mut()
             .ok_or_else(|| Error::Encode("encoder pipe closed".into()))?
@@ -2072,6 +2119,37 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    struct InstalledReapGate {
+        release: std::sync::Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl InstalledReapGate {
+        fn install() -> (Self, std::sync::mpsc::Receiver<()>) {
+            let (entered, receiver) = std::sync::mpsc::channel();
+            let release = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+            *DETACHED_REAP_TEST_GATE.lock().unwrap() = Some(DetachedReapTestGate {
+                entered,
+                release: release.clone(),
+            });
+            (Self { release }, receiver)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for InstalledReapGate {
+        fn drop(&mut self) {
+            {
+                let (lock, ready) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                *released = true;
+                ready.notify_all();
+            }
+            DETACHED_REAP_TEST_GATE.lock().unwrap().take();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn write_executable(path: &Path, text: &str) {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, text).unwrap();
@@ -2107,6 +2185,7 @@ mod tests {
     #[test]
     fn hanging_probe_times_out_and_a_concurrent_waiter_also_uses_software() {
         let _state = ProbeTestState::new(HwMode::Nvdec, Duration::from_millis(150));
+        let (_reap_gate, reaper_entered) = InstalledReapGate::install();
         let root = std::env::temp_dir().join(format!(
             "pm-export-hanging-probe-{}-{}",
             std::process::id(),
@@ -2129,6 +2208,23 @@ mod tests {
         );
         write_executable(&ffprobe, "#!/bin/sh\nexit 1\n");
         let tools = SoftwareTools { ffmpeg, ffprobe };
+        let probe_spec = hanging_probe_spec(root.join("key.mp4"));
+        let probe_key = HardwareProbeKey {
+            ffmpeg: tools.ffmpeg.clone(),
+            ffprobe: tools.ffprobe.clone(),
+            encoder: HardwareEncoder {
+                api: HardwareApi::Nvenc,
+                codec: "h264_nvenc",
+                device: None,
+                gpu: Some(nvenc_gpu_index()),
+            },
+            width: probe_spec.width,
+            height: probe_spec.height,
+            rate: (probe_spec.rate.num(), probe_spec.rate.den()),
+            codec: probe_spec.codec,
+            container: probe_spec.container,
+            tags: probe_spec.tags,
+        };
 
         let open = |name: &str| {
             let tools = tools.clone();
@@ -2146,6 +2242,9 @@ mod tests {
         }
         assert!(started.exists(), "the hanging probe did not start");
         let second = open("two.mp4");
+        reaper_entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the timed-out probe child was not detached for reaping");
 
         let (first_sink, first_elapsed) = first.join().unwrap();
         let (second_sink, second_elapsed) = second.join().unwrap();
@@ -2159,6 +2258,8 @@ mod tests {
             second_elapsed < Duration::from_secs(2),
             "probe waiter took {second_elapsed:?}"
         );
+        let (cache, _) = hardware_probe_cache();
+        assert!(!cache.lock().unwrap().contains_key(&probe_key));
         drop(first_sink);
         drop(second_sink);
         drop(cleanup);
