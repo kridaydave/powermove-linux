@@ -1490,6 +1490,10 @@ impl Editor {
         if window.has_active_prompt() {
             return false;
         }
+        if event.keystroke.key == "escape" && self.gesture.is_some() {
+            self.cancel_gesture(cx);
+            return true;
+        }
         if host.borrow().menu_key(event, cx) {
             return true;
         }

@@ -7,6 +7,8 @@ pub use menu_bar::MenuBar;
 pub use crate::native::open_integrated;
 
 pub const APP_ID: &str = "com.powermove.native";
+pub const LAYERS_CLIPBOARD_METADATA: &str = "powermove-linux/layers-v1";
+pub const KEYS_CLIPBOARD_METADATA: &str = "powermove-linux/keyframes-v1";
 
 pub fn run(launch: impl FnOnce(&mut App) + 'static) -> anyhow::Result<()> {
     anyhow::ensure!(

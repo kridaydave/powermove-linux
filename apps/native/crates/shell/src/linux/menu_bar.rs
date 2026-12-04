@@ -2,7 +2,7 @@
 use crate::{keymap, menu};
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 type Available = dyn Fn(&menu::Item, &App) -> bool;
 type Dispatch = dyn Fn(&menu::Item, &mut Window, &mut App);
@@ -14,6 +14,55 @@ pub struct MenuBar {
     available: Rc<Available>,
     dispatch: Rc<Dispatch>,
     recent: Rc<Recent>,
+    clipboard_state: Option<(bool, u64)>,
+    clipboard_watch: u64,
+}
+
+fn clipboard_state(cx: &App) -> (bool, u64) {
+    (cx.owns_clipboard(), cx.clipboard_write_generation())
+}
+
+fn structured_metadata_available(owned: bool, metadata: Option<&str>) -> bool {
+    owned
+        && metadata.is_some_and(|metadata| {
+            metadata == super::LAYERS_CLIPBOARD_METADATA
+                || metadata == super::KEYS_CLIPBOARD_METADATA
+        })
+}
+
+pub(crate) fn structured_clipboard_available(cx: &App) -> bool {
+    structured_metadata_available(
+        cx.owns_clipboard(),
+        cx.read_from_clipboard()
+            .as_ref()
+            .and_then(gpui::ClipboardItem::metadata)
+            .map(String::as_str),
+    )
+}
+
+fn flat_rows(items: &[menu::Item], recent: Vec<(String, String)>) -> Vec<menu::Item> {
+    let mut rows = Vec::new();
+    for item in items {
+        rows.push(item.clone());
+        if item.command == "openRecent" {
+            rows.extend(recent.iter().map(|(id, name)| menu::Item {
+                label: format!("  {name}"),
+                command: format!("openRecentProject:{id}"),
+                chord: String::new(),
+                role: None,
+                args: Vec::new(),
+            }));
+        }
+        if item.command == "new3d" && item.args.is_empty() {
+            rows.extend(menu::new3d().into_iter().map(|mut child| {
+                if !child.label.is_empty() {
+                    child.label = format!("  {}", child.label);
+                }
+                child
+            }));
+        }
+    }
+    rows
 }
 
 impl MenuBar {
@@ -35,16 +84,56 @@ impl MenuBar {
             available: Rc::new(available),
             dispatch: Rc::new(dispatch),
             recent: Rc::new(recent),
+            clipboard_state: None,
+            clipboard_watch: 0,
         }
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        self.clipboard_watch = self.clipboard_watch.wrapping_add(1);
         if self.open.take().is_some() {
             cx.notify();
             true
         } else {
             false
         }
+    }
+
+    fn watch_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_watch = self.clipboard_watch.wrapping_add(1);
+        let serial = self.clipboard_watch;
+        self.clipboard_state = Some(clipboard_state(cx));
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let keep = this
+                    .update(cx, |bar, cx| {
+                        if bar.open.is_none() || bar.clipboard_watch != serial {
+                            return false;
+                        }
+                        let state = clipboard_state(cx);
+                        if bar.clipboard_state != Some(state) {
+                            bar.clipboard_state = Some(state);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn item_enabled(&self, item: &menu::Item, cx: &App) -> bool {
+        (self.available)(item, cx)
+            && (!matches!(item.command.as_str(), "pasteLayers" | "contextPaste")
+                || structured_clipboard_available(cx))
+            && !(item.command == "new3d" && item.args.is_empty())
     }
 
     /// Resolve only commands the host can actually handle. Control is GPUI's
@@ -88,19 +177,7 @@ impl MenuBar {
         let inset = t.space.xs;
         let radius = t.radius.lg;
         let dispatch = &self.dispatch;
-        let mut rows = Vec::new();
-        for item in items {
-            rows.push(item.clone());
-            if item.command == "openRecent" {
-                rows.extend((self.recent)(cx).into_iter().map(|(id, name)| menu::Item {
-                    label: format!("  {name}"),
-                    command: format!("openRecentProject:{id}"),
-                    chord: String::new(),
-                    role: None,
-                    args: Vec::new(),
-                }));
-            }
-        }
+        let rows = flat_rows(items, (self.recent)(cx));
         div()
             .id("desktop-menu")
             .role(Role::Menu)
@@ -123,7 +200,7 @@ impl MenuBar {
                         .bg(rgb(t.colors.separator))
                         .into_any_element();
                 }
-                let enabled = (self.available)(item, cx);
+                let enabled = self.item_enabled(item, cx);
                 let key = linux_chord(&item.chord).map_or_else(String::new, shortcut_label);
                 let hint = if item.command == "checkForUpdates" {
                     "Unavailable on Linux".into()
@@ -196,6 +273,11 @@ impl Render for MenuBar {
                     .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
                     .on_click(cx.listener(move |bar, _, _, cx| {
                         bar.open = crate::menu_input::opens_after_activation(open).then_some(index);
+                        if bar.open.is_some() {
+                            bar.watch_clipboard(cx);
+                        } else {
+                            bar.clipboard_watch = bar.clipboard_watch.wrapping_add(1);
+                        }
                         cx.notify();
                     }))
                     .child(*name)
@@ -212,6 +294,49 @@ impl Render for MenuBar {
                         )
                     })
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{flat_rows, structured_metadata_available};
+    use crate::menu;
+
+    #[test]
+    fn structured_paste_requires_owned_powermove_metadata() {
+        assert!(structured_metadata_available(
+            true,
+            Some(super::super::LAYERS_CLIPBOARD_METADATA)
+        ));
+        assert!(structured_metadata_available(
+            true,
+            Some(super::super::KEYS_CLIPBOARD_METADATA)
+        ));
+        assert!(!structured_metadata_available(true, Some("text/plain")));
+        assert!(!structured_metadata_available(
+            false,
+            Some(super::super::LAYERS_CLIPBOARD_METADATA)
+        ));
+        assert!(!structured_metadata_available(true, None));
+    }
+
+    #[test]
+    fn add_3d_layer_expands_to_argument_bearing_rows() {
+        let parent = menu::Item {
+            label: "Add 3D Layer".into(),
+            command: "new3d".into(),
+            chord: String::new(),
+            role: None,
+            args: Vec::new(),
+        };
+        let rows = flat_rows(&[parent], Vec::new());
+        let cube = rows
+            .iter()
+            .find(|row| row.label == "  Cube")
+            .expect("flattened Cube row");
+        assert_eq!(cube.command, "new3d");
+        assert_eq!(cube.args, vec![serde_json::json!("box")]);
+        assert!(rows.iter().any(|row| row.label == "  Sphere"));
     }
 }
 
