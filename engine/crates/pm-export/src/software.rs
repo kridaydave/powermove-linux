@@ -229,16 +229,16 @@ fn hardware_encoder_candidates(spec: &ExportSpec) -> Vec<HardwareEncoder> {
     }
 }
 
-/// The NVIDIA encoder device. `PM_GPU_ADAPTER` primarily names or classes the
-/// Vulkan adapter; when it is a plain number it is also the CUDA/NVENC index.
-/// Otherwise GPU 0 is the deterministic default (and the right device on the
-/// common single-NVIDIA-GPU host).
+/// The CUDA ordinal passed to NVENC. GPU 0 is the deterministic default (and
+/// the right device on the common single-NVIDIA-GPU host).
 #[cfg(target_os = "linux")]
 fn nvenc_gpu_index() -> u32 {
-    std::env::var("PM_GPU_ADAPTER")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    nvenc_gpu_index_value(std::env::var("PM_NVENC_GPU").ok().as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn nvenc_gpu_index_value(value: Option<&str>) -> u32 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
 /// ffprobe's names for the CICP tags this exporter writes.
@@ -615,9 +615,17 @@ fn select_hardware_encoder(
     spec: &ExportSpec,
     scratch: &Path,
 ) -> Option<HardwareEncoder> {
-    hardware_encoder_candidates(spec)
-        .into_iter()
-        .find(|encoder| probe_hardware_encoder_cached(tools, spec, encoder, scratch))
+    select_hardware_encoder_from(hardware_encoder_candidates(spec), |encoder| {
+        probe_hardware_encoder_cached(tools, spec, encoder, scratch)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn select_hardware_encoder_from(
+    candidates: Vec<HardwareEncoder>,
+    mut probe: impl FnMut(&HardwareEncoder) -> bool,
+) -> Option<HardwareEncoder> {
+    candidates.into_iter().find(|encoder| probe(encoder))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2024,6 +2032,40 @@ mod tests {
             HardwareProbeOutcome::Transient
         }));
         assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvenc_gpu_uses_the_dedicated_cuda_ordinal() {
+        assert_eq!(nvenc_gpu_index_value(None), 0);
+        assert_eq!(nvenc_gpu_index_value(Some("2")), 2);
+        assert_eq!(nvenc_gpu_index_value(Some(" 1 ")), 1);
+        assert_eq!(nvenc_gpu_index_value(Some("nvidia")), 0);
+        assert_eq!(nvenc_gpu_index_value(Some("-1")), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_nvenc_probe_continues_to_vaapi() {
+        let nvenc = HardwareEncoder {
+            api: HardwareApi::Nvenc,
+            codec: "h264_nvenc",
+            device: None,
+            gpu: Some(7),
+        };
+        let vaapi = HardwareEncoder {
+            api: HardwareApi::Vaapi,
+            codec: "h264_vaapi",
+            device: Some(PathBuf::from("/dev/dri/renderD999")),
+            gpu: None,
+        };
+        let selected = select_hardware_encoder_from(vec![nvenc, vaapi], |encoder| {
+            encoder.api == HardwareApi::Vaapi
+        });
+        assert_eq!(
+            selected.map(|encoder| encoder.api),
+            Some(HardwareApi::Vaapi)
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -307,7 +307,8 @@ output contracts.
 
 - `auto` (default): software decode; probe NVENC and VA-API encode, using
   `PM_GPU_ADAPTER` as a vendor hint for probe order where the adapter name
-  identifies NVIDIA, AMD, or Intel.
+  identifies NVIDIA, AMD, or Intel. `PM_NVENC_GPU` selects the CUDA ordinal
+  passed to NVENC (default 0) independently of the Vulkan adapter selection.
 - `off`: always use software decode and encode.
 - `vaapi`: probe VA-API decode and encode only.
 - `nvdec`: probe CUDA/NVDEC decode and NVENC encode only.
