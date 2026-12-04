@@ -99,7 +99,13 @@ impl Owner {
         if self.is_legacy_linux() {
             return crate::locks::pid_alive(self.pid);
         }
-        if !self.boot.is_empty() && boot_id().as_deref() != Some(self.boot.as_str()) {
+        // The boot check has three answers: a confirmed mismatch means the
+        // writer is dead, a match proves nothing by itself, and an unreadable
+        // boot id is unknown. In either non-mismatch case the process number
+        // and start decide whether the writer may still be running.
+        if !self.boot.is_empty()
+            && boot_id().is_some_and(|current| current != self.boot)
+        {
             return false;
         }
         if self.started == 0 {
@@ -229,6 +235,10 @@ fn started_of(pid: u32) -> Option<u64> {
 }
 #[cfg(target_os = "linux")]
 fn boot_id() -> Option<String> {
+    #[cfg(test)]
+    if let Some(answer) = BOOT_ID_ANSWER.with(|answer| answer.borrow().clone()) {
+        return answer;
+    }
     let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = id.trim();
     (!id.is_empty()).then(|| id.to_owned())
@@ -257,9 +267,14 @@ fn started_of(pid: u32) -> Option<u64> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+type BootIdAnswer = Option<Option<String>>;
+
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static STARTED_ANSWERS: std::cell::RefCell<std::collections::HashMap<u32, Option<u64>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static BOOT_ID_ANSWER: std::cell::RefCell<BootIdAnswer> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -2147,6 +2162,18 @@ fn use_leftover_now(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    fn boot_answer(answer: Option<String>) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BOOT_ID_ANSWER.with(|answers| answers.borrow_mut().take());
+            }
+        }
+        BOOT_ID_ANSWER.with(|answers| answers.borrow_mut().replace(answer));
+        Reset
+    }
+
     #[test]
     fn a_record_is_read_up_to_its_first_torn_line() {
         let mut m = Map::new();
@@ -2196,6 +2223,30 @@ mod tests {
         };
         assert!(!before_reboot.is_alive_here());
         assert_eq!(Owner::from_value(&me.to_value()), Some(me));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_boot_id_falls_through_to_pid_liveness() {
+        let me = Owner::this(None);
+        {
+            let _answer = boot_answer(None);
+            assert!(
+                me.is_alive_here(),
+                "an unreadable boot id is unknown, not a confirmed mismatch"
+            );
+        }
+        {
+            let _answer = boot_answer(Some("current boot".into()));
+            let before_reboot = Owner {
+                boot: "another boot".into(),
+                ..me
+            };
+            assert!(
+                !before_reboot.is_alive_here(),
+                "a confirmed boot mismatch means the writer is dead"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
