@@ -13,12 +13,32 @@ use pm_shell::kit::{Button, Kit, Recipes};
 #[cfg(target_os = "macos")]
 use pm_shell::text::{TextEvent, TextField as PickerField, TextKind};
 
-pub type SampleSource = std::rc::Rc<
-    dyn Fn(
-        Point<Pixels>,
-        &App,
-    ) -> Result<async_channel::Receiver<Result<[f32; 4], String>>, String>,
->;
+pub struct SampleRequest {
+    receiver: async_channel::Receiver<Result<[f32; 4], String>>,
+    cancel: Box<dyn FnOnce() + Send>,
+}
+
+impl SampleRequest {
+    pub fn uncancellable(receiver: async_channel::Receiver<Result<[f32; 4], String>>) -> Self {
+        Self {
+            receiver,
+            cancel: Box::new(|| {}),
+        }
+    }
+
+    fn cancellable(
+        receiver: async_channel::Receiver<Result<[f32; 4], String>>,
+        cancel: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            receiver,
+            cancel: Box::new(cancel),
+        }
+    }
+}
+
+pub type SampleSource =
+    std::rc::Rc<dyn Fn(Point<Pixels>, &App) -> Result<SampleRequest, String>>;
 
 /// Portal-backed screen colour sampler. xdg-desktop-portal's PickColor dialog
 /// owns the compositor interaction on both Wayland and X11, so no pointer or
@@ -27,24 +47,113 @@ pub type SampleSource = std::rc::Rc<
 pub fn portal_sample_source() -> Option<SampleSource> {
     Some(std::rc::Rc::new(|_, _| {
         let (send, receive) = async_channel::bounded(1);
+        let (cancel_send, cancel) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let result = pollster::block_on(async {
-                let request = ashpd::desktop::Color::pick()
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let color = request.response().map_err(|error| error.to_string())?;
-                Ok::<[f32; 4], String>([
-                    color.red() as f32,
-                    color.green() as f32,
-                    color.blue() as f32,
-                    1.,
-                ])
-            });
-            let _ = send.try_send(result);
+            let result = pollster::block_on(portal_pick_colour(cancel));
+            if let Some(result) = result {
+                let _ = send.try_send(result);
+            }
         });
-        Ok(receive)
+        Ok(SampleRequest::cancellable(receive, move || {
+            let _ = cancel_send.try_send(());
+        }))
     }))
+}
+
+#[cfg(target_os = "linux")]
+async fn portal_pick_colour(
+    cancel: async_channel::Receiver<()>,
+) -> Option<Result<[f32; 4], String>> {
+    use ashpd::{
+        desktop::{Color, Response},
+        zbus::{self, export::futures_core::Stream, zvariant},
+    };
+    use std::{collections::HashMap, future::poll_fn, pin::Pin, task::Poll};
+
+    async fn run(cancel: async_channel::Receiver<()>) -> Result<Option<Result<[f32; 4], String>>, String> {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|error| error.to_string())?;
+        static TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let token = format!(
+            "powermove_{}_{}",
+            std::process::id(),
+            TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let unique = connection
+            .unique_name()
+            .ok_or("The portal connection has no unique name")?
+            .trim_start_matches(':')
+            .replace('.', "_");
+        let request_path = format!("/org/freedesktop/portal/desktop/request/{unique}/{token}");
+        let request = zbus::Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            request_path.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let mut responses = request
+            .receive_signal("Response")
+            .await
+            .map_err(|error| error.to_string())?;
+        let portal = zbus::Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let options = HashMap::from([("handle_token", zvariant::Value::new(token))]);
+        portal
+            .call_method("PickColor", &("", options))
+            .await
+            .map_err(|error| error.to_string())?;
+        let response = Box::pin(async move {
+            poll_fn(|cx| Pin::new(&mut responses).poll_next(cx)).await
+        });
+        let mut response = response;
+        let mut cancelled = Box::pin(async move { cancel.recv().await });
+        let picked = poll_fn(|cx| {
+            if let Poll::Ready(message) = response.as_mut().poll(cx) {
+                return Poll::Ready(Ok(message));
+            }
+            if let Poll::Ready(_) = cancelled.as_mut().poll(cx) {
+                return Poll::Ready(Err(()));
+            }
+            Poll::Pending
+        })
+        .await;
+        match picked {
+            Err(()) => {
+                let _ = request.call_method("Close", &()).await;
+                Ok(None)
+            }
+            Ok(None) => Err("The portal closed without a colour".to_owned()),
+            Ok(Some(message)) => {
+                let response = message
+                    .body()
+                    .deserialize::<Response<Color>>()
+                    .map_err(|error| error.to_string())?;
+                match response {
+                    Response::Ok(color) => Ok(Some(Ok([
+                        color.red() as f32,
+                        color.green() as f32,
+                        color.blue() as f32,
+                        1.,
+                    ]))),
+                    Response::Err(error) => Ok(Some(Err(error.to_string()))),
+                }
+            }
+        }
+    }
+
+    match run(cancel).await {
+        Ok(result) => result,
+        Err(error) => Some(Err(error)),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +187,7 @@ pub struct Picker {
     hue: f32,
     pub sampling: bool,
     sample_source: Option<SampleSource>,
+    sample_cancel: Option<Box<dyn FnOnce() + Send>>,
     generation: u64,
     status: String,
     stops: Vec<FocusHandle>,
@@ -93,6 +203,7 @@ pub struct Picker {
     hue_mode: u8,
     drag: Option<Drag>,
     cancelled_press: bool,
+    host_dismisses: bool,
     focus: FocusHandle,
     fields: Vec<Entity<PickerField>>,
     subscriptions: Vec<Subscription>,
@@ -122,6 +233,7 @@ impl Picker {
             },
             sampling: false,
             sample_source,
+            sample_cancel: None,
             generation: 0,
             status: String::new(),
             stops: (0..STOP_COUNT)
@@ -139,6 +251,7 @@ impl Picker {
             hue_mode,
             drag: None,
             cancelled_press: false,
+            host_dismisses: false,
             focus,
             fields: vec![],
             subscriptions: vec![],
@@ -153,7 +266,7 @@ impl Picker {
                 let value = p.channel_text(i);
                 let t = p.tokens.clone();
                 let field = cx.new(|cx| {
-                    TextField::new(
+                    PickerField::new(
                         if i == 9 {
                             TextKind::DenseText
                         } else {
@@ -197,13 +310,17 @@ impl Picker {
                             p.input(i, &format!("{}", n + d * step), cx);
                         }
                         TextEvent::Key("tab") => {
-                            let text = p.fields[i].read(cx).editing_text();
-                            p.input(i, &text, cx);
+                            if p.draft.as_ref().is_some_and(|(index, _)| *index == i) {
+                                let text = p.fields[i].read(cx).editing_text();
+                                p.input(i, &text, cx);
+                            }
                             p.navigate(1, cx);
                         }
                         TextEvent::Key("backtab") => {
-                            let text = p.fields[i].read(cx).editing_text();
-                            p.input(i, &text, cx);
+                            if p.draft.as_ref().is_some_and(|(index, _)| *index == i) {
+                                let text = p.fields[i].read(cx).editing_text();
+                                p.input(i, &text, cx);
+                            }
                             p.navigate(-1, cx);
                         }
                         TextEvent::Key("escape") | TextEvent::Cancelled => {
@@ -214,7 +331,9 @@ impl Picker {
                             }
                         }
                         TextEvent::Submitted(s) => {
-                            p.input(i, s, cx);
+                            if p.draft.as_ref().is_some_and(|(index, _)| *index == i) {
+                                p.input(i, s, cx);
+                            }
                             if p.status.is_empty() {
                                 if i == 9 {
                                     p.finish(true, cx);
@@ -285,8 +404,10 @@ impl Picker {
                             p.input(i, &format!("{}", n + d * step), cx);
                         }
                         FieldEdit::Key(key) if key == "tab" || key == "backtab" => {
-                            let text = p.fields[i].read(cx).editing_text();
-                            p.input(i, &text, cx);
+                            if p.draft.as_ref().is_some_and(|(index, _)| *index == i) {
+                                let text = p.fields[i].read(cx).editing_text();
+                                p.input(i, &text, cx);
+                            }
                             p.navigate(if key == "tab" { 1 } else { -1 }, cx);
                         }
                         FieldEdit::Cancel => {
@@ -297,8 +418,10 @@ impl Picker {
                             }
                         }
                         FieldEdit::Enter => {
-                            let text = p.fields[i].read(cx).editing_text();
-                            p.input(i, &text, cx);
+                            if p.draft.as_ref().is_some_and(|(index, _)| *index == i) {
+                                let text = p.fields[i].read(cx).editing_text();
+                                p.input(i, &text, cx);
+                            }
                             if p.status.is_empty() {
                                 if i == 9 {
                                     p.finish(true, cx);
@@ -367,6 +490,9 @@ impl Picker {
         });
     }
     fn begin_sample(&mut self, cx: &mut Context<Self>) {
+        if self.sampling {
+            return;
+        }
         self.sampling = true;
         self.generation += 1;
         self.status.clear();
@@ -381,6 +507,9 @@ impl Picker {
     }
 
     fn cancel_sample(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.sample_cancel.take() {
+            cancel();
+        }
         self.sampling = false;
         self.status.clear();
         self.generation += 1;
@@ -395,7 +524,9 @@ impl Picker {
             .and_then(|source| source(at, cx));
         let generation = self.generation;
         match result {
-            Ok(rx) => {
+            Ok(request) => {
+                self.sample_cancel = Some(request.cancel);
+                let rx = request.receiver;
                 cx.spawn(async move |this, cx| {
                     let result = rx.recv().await;
                     let _ = this.update(cx, |p, cx| p.resolve_sample(generation, result, cx));
@@ -415,6 +546,7 @@ impl Picker {
             return;
         }
         self.sampling = false;
+        self.sample_cancel = None;
         match result {
             Ok(Ok(mut c)) => {
                 // Electron's eyedropper changes RGB, retaining the chosen opacity.
@@ -454,14 +586,10 @@ impl Picker {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
     fn apply_active(&mut self, cx: &mut Context<Self>) {
-        let pending = self.draft.clone().or_else(|| {
-            let i = (0..10).find(|i| Self::field_stop(*i) == self.focus_index)?;
-            self.fields.get(i).map(|f| (i, f.read(cx).editing_text()))
-        });
-        if let Some((i, text)) = pending {
-            if text != self.channel_text(i) {
-                self.input(i, &text, cx);
-            }
+        if let Some((i, text)) = self.draft.clone()
+            && text != self.channel_text(i)
+        {
+            self.input(i, &text, cx);
         }
     }
     fn modes(&self) -> &'static [&'static str] {
@@ -829,8 +957,25 @@ impl Picker {
         cx.emit(Edit::Value(c.hex()));
         cx.notify();
     }
+    #[cfg(test)]
+    pub(crate) fn cancel_active_edit_for_test(&mut self, cx: &mut Context<Self>) {
+        if self.drag.is_none() {
+            self.drag = Some(Drag {
+                track: Track::Alpha,
+                bounds: Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
+                color: self.color,
+                hue: self.hue,
+                was_active: false,
+            });
+        }
+        self.cancel_drag(cx);
+    }
+
     /// Invalidate pending sampling before a host removes this view.
     pub fn cancel_pending(&mut self) {
+        if let Some(cancel) = self.sample_cancel.take() {
+            cancel();
+        }
         self.draft = None;
         self.drag = None;
         self.generation += 1;
@@ -845,6 +990,9 @@ impl Picker {
         }
         #[cfg(target_os = "linux")]
         let _ = (window, cx);
+    }
+    pub fn host_dismisses_outside(&mut self) {
+        self.host_dismisses = true;
     }
     /// Close the transaction. True commits; false cancels all live preview.
     pub fn finish(&mut self, commit: bool, cx: &mut Context<Self>) {
@@ -1179,6 +1327,14 @@ fn native_backdrop() -> impl IntoElement {
     gpui::Empty
 }
 
+impl Drop for Picker {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.sample_cancel.take() {
+            cancel();
+        }
+    }
+}
+
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -1217,6 +1373,7 @@ impl Render for Picker {
                         }
                         MouseButton::Left => {
                             p.cancelled_press = false;
+                            #[cfg(target_os = "macos")]
                             if p.sampling {
                                 cx.stop_propagation();
                                 p.request_sample(e.position, cx);
@@ -1567,14 +1724,16 @@ impl Render for Picker {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_down_out(cx.listener(|p, e: &MouseDownEvent, _, cx| {
-                if e.button == MouseButton::Right && (p.drag.is_some() || p.cancelled_press) {
-                    return;
-                }
-                if !p.sampling {
-                    p.finish(true, cx);
-                }
-            }))
+            .when(!self.host_dismisses, |d| {
+                d.on_mouse_down_out(cx.listener(|p, e: &MouseDownEvent, _, cx| {
+                    if e.button == MouseButton::Right && (p.drag.is_some() || p.cancelled_press) {
+                        return;
+                    }
+                    if !p.sampling {
+                        p.finish(true, cx);
+                    }
+                }))
+            })
             .child(native_backdrop())
             .child(
                 div()
@@ -1844,6 +2003,26 @@ mod tests {
         });
     }
     #[::core::prelude::v1::test]
+    fn untouched_fractional_opacity_is_not_rounded_on_commit() {
+        let cx = &mut TestAppContext::single();
+        let (picker, vcx) = cx.add_window_view(|w, cx| {
+            Picker::new(
+                Color([1., 0., 0., 0.5004]),
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                w,
+                None,
+                cx,
+            )
+        });
+        picker.update(vcx, |p, cx| {
+            p.focus_index = VALUE_STOP;
+            assert!(p.draft.is_none());
+            p.finish(true, cx);
+            assert_eq!(p.color.0[3], 0.5004);
+        });
+    }
+
+    #[::core::prelude::v1::test]
     fn colour_keyboard_nudges_and_wraps_focus() {
         let cx = &mut TestAppContext::single();
         let (picker, vcx) = cx.add_window_view(|w, cx| {
@@ -1930,7 +2109,7 @@ mod tests {
         }
     }
     #[cfg(target_os = "macos")]
-    #[test]
+    #[::core::prelude::v1::test]
     fn colour_picker_headless_captures() {
         let Ok(dir) = std::env::var("PM_COLOR_PICKER_CAPTURE") else {
             return;

@@ -619,6 +619,7 @@ impl Controller {
                         },
                         [x.floor() as u32, y.floor() as u32],
                     )
+                    .map(crate::colour_picker::SampleRequest::uncancellable)
                     .map_err(|e| e.to_string())
             }));
 
