@@ -6,7 +6,7 @@ use crate::account::Model;
 use crate::edge::{Net, NetRequest, Secrets, fetch};
 use crate::launch::Environment;
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -86,7 +86,11 @@ pub fn anthropic_key(
     // Never echo the stored bytes in the error: they may be credential material.
     String::from_utf8(bytes)
         .map(|key| Some(Zeroizing::new(key)))
-        .map_err(|_| "The saved Anthropic API key is unreadable.".into())
+        .map_err(|error| {
+            let mut bytes = error.into_bytes();
+            bytes.zeroize();
+            "The saved Anthropic API key is unreadable.".into()
+        })
 }
 /// A plausible key: what a person pasted, trimmed, one line, no spaces.
 pub fn valid_key(key: &str) -> bool {

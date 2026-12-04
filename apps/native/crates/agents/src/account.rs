@@ -1862,6 +1862,10 @@ for line in sys.stdin:
                 ("HOME".into(), root.join("home").display().to_string()),
                 ("PATH".into(), std::env::var("PATH").unwrap()),
                 ("CODEX_BINARY".into(), codex.display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
             ]),
             ..Default::default()
         };
