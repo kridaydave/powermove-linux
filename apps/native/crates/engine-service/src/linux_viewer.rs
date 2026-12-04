@@ -63,11 +63,16 @@ impl PlaybackQuality {
     /// A playing frame drawn at [`Self::scale`]`(Moment::Playing)` took
     /// `cost_ms` against a `content_ms` content frame, `at_s` seconds into
     /// this viewer's clock: whether the next playing frame draws at another
-    /// scale. The GPU's own share is not timed on this path, so Auto comes
-    /// back to full late rather than early.
+    /// scale. The GPU's own share of that cost is not timed on this path, so
+    /// the whole cost is given as the part that scales with pixels: a
+    /// half-resolution frame is predicted to cost four times as much at full.
+    /// Auto therefore returns to full only when half resolution was under a
+    /// fifth of the content frame — conservative, late, never a cycle
+    /// between the two, and a genuine improvement still returns it.
     pub fn measure_play(&mut self, cost_ms: f64, content_ms: f64, at_s: f64) -> bool {
         let before = self.scale(policy::Moment::Playing);
-        self.auto.record_play(cost_ms, 0., content_ms, before, at_s);
+        self.auto
+            .record_play(cost_ms, cost_ms, content_ms, before, at_s);
         self.scale(policy::Moment::Playing) != before
     }
 }
@@ -254,6 +259,18 @@ mod tests {
             "a slow run plays at half"
         );
         assert_eq!(auto.scale(Moment::Paused), 1., "a stop is exact");
+        // A pass near the content frame is not a return: at half, 30 ms of a
+        // 41.7 ms frame predicts a full frame at four times that, which does
+        // not fit. An untimed GPU share predicts 30 and would have returned,
+        // then dropped again — the cycle this pins.
+        for _ in 0..40 {
+            play(&mut auto, 30., &mut at);
+        }
+        assert_eq!(
+            auto.scale(Moment::Playing),
+            policy::AUTO_FLOOR,
+            "a pass near the content frame does not return"
+        );
         let mut cheap = 1;
         while auto.scale(Moment::Playing) < 1. && cheap < 120 {
             play(&mut auto, 4., &mut at);
