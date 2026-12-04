@@ -1342,6 +1342,109 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn a_single_window_close_mismatch_reprompts_after_the_close_turn(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let (session, published, _) = pollster::block_on(project::open(
+            &kernel,
+            &profile,
+            SessionSource::New(project::new_project()),
+        ))
+        .unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        cx.set_global(Router::new(
+            kernel.clone(),
+            profile.clone(),
+            fonts.clone(),
+            audio.clone(),
+        ));
+        let editor = cx.new(|cx| {
+            Editor::new(
+                kernel.clone(),
+                profile.clone(),
+                fonts.clone(),
+                audio.clone(),
+                cx,
+            )
+        });
+        cx.update(|cx| {
+            editor.update(cx, |editor, _| {
+                editor.ready = true;
+                editor.attachment = super::super::EditorAttachment::Ready;
+                editor.session = Some(session.clone());
+                editor.published = Some(published.clone());
+            });
+        });
+        let window = cx.add_window(|_, _| gpui::EmptyView);
+        let handle: AnyWindowHandle = window.into();
+        let current = CoveredRevision::of(&published);
+        let stale = revision(current.document, current.revision + 1);
+        cx.update_global::<Router, _>(|router, _| {
+            router.windows.push(WindowEntry {
+                key: 1,
+                handle,
+                editor: editor.downgrade(),
+            });
+            let mut tracker = QuitDecisionTracker::start([1]);
+            assert_eq!(
+                tracker.decide(1, QuitDecision::DontSave, stale),
+                DecisionProgress::Ready
+            );
+            router.quit = Some(QuitState {
+                tracker,
+                stage: QuitStage::Closing,
+                saves: VecDeque::new(),
+                active_save: None,
+                closing: HashSet::from([1]),
+            });
+        });
+
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.close_session(
+                        super::super::CloseIntent::Quit,
+                        true,
+                        Some(CloseExpectation::Discard {
+                            document: stale.document,
+                            revision: stale.revision,
+                        }),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if cx.has_pending_prompt() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            cx.has_pending_prompt(),
+            "the mismatch re-prompts after the window and editor updates return"
+        );
+        cx.read(|cx| {
+            let quit = cx.global::<Router>().quit.as_ref().unwrap();
+            assert_eq!(quit.stage, QuitStage::Collecting);
+            assert_eq!(quit.tracker.pending.front().copied(), Some(1));
+        });
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        actor.shutdown();
+    }
+
     #[test]
     fn a_conditional_close_mismatch_requeues_the_window_for_a_prompt() {
         let mut tracker = QuitDecisionTracker::start([10]);

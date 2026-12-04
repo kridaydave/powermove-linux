@@ -508,7 +508,7 @@ impl Editor {
                         Ok(project::CloseOutcome::Mismatch) => {
                             editor.closing = false;
                             cx.notify();
-                            routing::close_mismatched(mismatch, cx);
+                            cx.defer(move |cx| routing::close_mismatched(mismatch, cx));
                         }
                         Err(error) => {
                             editor.closing = false;
