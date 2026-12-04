@@ -289,6 +289,41 @@ fn mean_matches(mean: f64, expected: u8) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn regional_means_match(
+    width: usize,
+    height: usize,
+    expected: u8,
+    sample: impl Fn(usize, usize) -> u8,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    const GRID: usize = 4;
+    let grid_x = width.min(GRID);
+    let grid_y = height.min(GRID);
+    for gy in 0..grid_y {
+        let y0 = gy * height / grid_y;
+        let y1 = (gy + 1) * height / grid_y;
+        for gx in 0..grid_x {
+            let x0 = gx * width / grid_x;
+            let x1 = (gx + 1) * width / grid_x;
+            let mut sum = 0u64;
+            let mut len = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += u64::from(sample(x, y));
+                    len += 1;
+                }
+            }
+            if !mean_matches(sum as f64 / len.max(1) as f64, expected) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
 fn tagged_nv12_frame(frame: &[u8], w: usize, h: usize) -> bool {
     let ylen = w * h;
     if frame.len() != ylen * 3 / 2 {
@@ -298,7 +333,16 @@ fn tagged_nv12_frame(frame: &[u8], w: usize, h: usize) -> bool {
     let y = channel_mean(frame[..ylen].iter().copied());
     let u = channel_mean(chroma.iter().step_by(2).copied());
     let v = channel_mean(chroma.iter().skip(1).step_by(2).copied());
-    mean_matches(y, 40) && mean_matches(u, 90) && mean_matches(v, 170) && v - u >= 32.0
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let uv = |x, y| ylen + (y * cw + x) * 2;
+    mean_matches(y, 40)
+        && mean_matches(u, 90)
+        && mean_matches(v, 170)
+        && regional_means_match(w, h, 40, |x, y| frame[y * w + x])
+        && regional_means_match(cw, ch, 90, |x, y| frame[uv(x, y)])
+        && regional_means_match(cw, ch, 170, |x, y| frame[uv(x, y) + 1])
+        && v - u >= 32.0
 }
 
 /// A hardware probe's durable result. Only compatible probes and probes that
@@ -1702,6 +1746,21 @@ mod tests {
             };
         }
         assert!(tagged_nv12_frame(&noisy, w, h));
+        assert!(tagged_nv12_frame(&tagged_nv12_input(2, 2), 2, 2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tagged_probe_rejects_a_regional_luma_inversion_with_the_same_mean() {
+        let (w, h) = (64, 64);
+        let mut half = tagged_nv12_input(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                half[y * w + x] = if x < w / 2 { 16 } else { 64 };
+            }
+        }
+        assert_eq!(channel_mean(half[..w * h].iter().copied()), 40.0);
+        assert!(!tagged_nv12_frame(&half, w, h));
     }
 
     #[cfg(target_os = "linux")]
