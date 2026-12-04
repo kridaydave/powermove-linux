@@ -1,5 +1,6 @@
 #[cfg(debug_assertions)]
 mod acceptance;
+mod agent_clients;
 mod agents;
 mod canvas_text;
 mod key_prompt;
