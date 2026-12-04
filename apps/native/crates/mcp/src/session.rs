@@ -1704,6 +1704,13 @@ impl McpSession {
                     "Extension staging is inert: nothing here activates."
                 });
             }
+            #[cfg(target_os = "linux")]
+            let instructions = if context == "app" {
+                "No project is open. Call create_project (or open_project), then you can add layers. Use finish_session commit:true to keep edits. api/mcp-tools.json lists the tool contract."
+            } else {
+                "Read get_project_state before edits. Its compositions list includes every composition; pass optional compositionId to composition tools to work inside a precomp without switching the editor. Omit it for the open composition. Use apply_commands for typed, editable commands. finish_session commit:true keeps edits; false or disconnect attempts guarded rollback. api/mcp-tools.json lists the public contract. A tool this build lacks returns an error naming what is missing, so report that instead of retrying."
+            };
+            #[cfg(not(target_os = "linux"))]
             let instructions = if context == "app" {
                 "For effect work, iterate with render_effect_lab from the first draft. It works without a project. No project is open. Call create_project (or open_project), then you can add layers and use render_frames. Use finish_session commit:true to keep edits. api/mcp-tools.json lists the tool contract."
             } else {

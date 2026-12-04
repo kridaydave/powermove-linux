@@ -325,6 +325,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
         // implementation is the missing engine-service connection.
         const ENGINE_BACKED: &[&str] = &[
             "render_frames",
+            "render_effect_lab",
             "probe_media",
             "sample_media_frames",
             "media_contact_sheet",

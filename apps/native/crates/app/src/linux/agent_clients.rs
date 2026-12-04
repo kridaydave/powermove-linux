@@ -121,7 +121,7 @@ fn open_child_no_follow(
 #[cfg(target_os = "linux")]
 fn read_child_no_follow(directory: &std::fs::File, name: &str) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
-    let mut file = match open_child_no_follow(directory, name, libc::O_RDONLY, 0) {
+    let mut file = match open_child_no_follow(directory, name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -191,8 +191,13 @@ fn write_child_atomic_no_follow(
 }
 
 pub(crate) struct ProfileConsent(pub PathBuf);
-impl ConsentStore for ProfileConsent {
-    fn record_once(&mut self, key: &str, answer: Answer) -> pm_services::Result<Recorded> {
+impl ProfileConsent {
+    fn record(
+        &mut self,
+        key: &str,
+        answer: Answer,
+        replace_declined: bool,
+    ) -> pm_services::Result<Recorded> {
         let directory = open_directory(&self.0)?;
         let bytes = read_child_no_follow(&directory, "agent-clients.json")?;
         let mut stored: Value = bytes
@@ -200,10 +205,15 @@ impl ConsentStore for ProfileConsent {
             .and_then(|bytes| serde_json::from_slice(bytes).ok())
             .unwrap_or_else(|| json!({}));
         if let Ok(previous) = serde_json::from_value::<Answer>(stored[key].clone()) {
-            return Ok(Recorded {
-                answer: previous,
-                fresh: false,
-            });
+            let explicit_reapproval = replace_declined
+                && answer == Answer::Added
+                && previous == Answer::Declined;
+            if !explicit_reapproval {
+                return Ok(Recorded {
+                    answer: previous,
+                    fresh: false,
+                });
+            }
         }
         stored[key] = serde_json::to_value(answer).unwrap_or_default();
         write_child_atomic_no_follow(
@@ -215,6 +225,18 @@ impl ConsentStore for ProfileConsent {
             answer,
             fresh: true,
         })
+    }
+
+    /// A later explicit Settings approval supersedes an earlier Cancel. The
+    /// file replacement itself remains atomic; Cancel still uses record_once
+    /// and never overwrites an existing approval.
+    fn record_explicit_add(&mut self, key: &str) -> pm_services::Result<Recorded> {
+        self.record(key, Answer::Added, true)
+    }
+}
+impl ConsentStore for ProfileConsent {
+    fn record_once(&mut self, key: &str, answer: Answer) -> pm_services::Result<Recorded> {
+        self.record(key, answer, false)
     }
 }
 
@@ -361,11 +383,20 @@ pub(crate) fn request(id: String, add: bool, window: &mut Window, cx: &mut Conte
                     } else {
                         Answer::Declined
                     };
-                    let recorded = RecordWork {
-                        ticket: pm_services::surfaces::Flight::default().start(),
-                        answer,
-                    }
-                    .run(&mut ProfileConsent(profile));
+                    let mut store = ProfileConsent(profile);
+                    let recorded = if accepted {
+                        pm_services::surfaces::client_consent::RecordReply {
+                            ticket: pm_services::surfaces::Flight::default().start(),
+                            result: store
+                                .record_explicit_add(pm_services::surfaces::client_consent::STORE_KEY),
+                        }
+                    } else {
+                        RecordWork {
+                            ticket: pm_services::surfaces::Flight::default().start(),
+                            answer,
+                        }
+                        .run(&mut store)
+                    };
                     if accepted {
                         match recorded.result {
                             Ok(recorded) if recorded.answer == Answer::Added => {}
@@ -516,5 +547,27 @@ mod tests {
         let vars = claude_cli_environment(&home, Some(config.as_os_str()));
         assert_eq!(vars["HOME"], home.display().to_string());
         assert_eq!(vars["CLAUDE_CONFIG_DIR"], config.display().to_string());
+    }
+
+    #[test]
+    fn explicit_settings_approval_replaces_cancel_but_cancel_never_replaces_approval() {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("agent-consent-test"));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = ProfileConsent(root.clone());
+        let first = store
+            .record_once(pm_services::surfaces::client_consent::STORE_KEY, Answer::Declined)
+            .unwrap();
+        assert!(first.fresh);
+        let approved = store
+            .record_explicit_add(pm_services::surfaces::client_consent::STORE_KEY)
+            .unwrap();
+        assert!(approved.fresh);
+        assert_eq!(approved.answer, Answer::Added);
+        let cancel = store
+            .record_once(pm_services::surfaces::client_consent::STORE_KEY, Answer::Declined)
+            .unwrap();
+        assert!(!cancel.fresh);
+        assert_eq!(cancel.answer, Answer::Added);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

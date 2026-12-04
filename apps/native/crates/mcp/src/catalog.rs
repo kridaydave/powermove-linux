@@ -141,6 +141,7 @@ pub fn served_tools() -> Vec<Value> {
         // not advertise tools whose only implementation is that missing engine.
         const ENGINE_BACKED: &[&str] = &[
             "render_frames",
+            "render_effect_lab",
             "probe_media",
             "sample_media_frames",
             "media_contact_sheet",

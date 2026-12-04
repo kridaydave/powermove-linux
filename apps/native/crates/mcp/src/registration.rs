@@ -736,6 +736,121 @@ fn codex_mentioned(text: &str) -> bool {
             .unwrap()
             .is_match(text)
 }
+#[cfg(target_os = "linux")]
+fn toml_hex(text: &str, digits: usize) -> Option<char> {
+    let value = u32::from_str_radix(text.get(..digits)?, 16).ok()?;
+    char::from_u32(value)
+}
+
+#[cfg(target_os = "linux")]
+fn toml_string_at(text: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(start)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut pos = start + 1;
+    let mut out = String::new();
+    while pos < text.len() {
+        let ch = text[pos..].chars().next()?;
+        pos += ch.len_utf8();
+        if quote == b'\'' {
+            if ch == '\'' {
+                return Some((out, pos));
+            }
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => return Some((out, pos)),
+            '\n' | '\r' => return None,
+            '\\' => {
+                let escaped = text[pos..].chars().next()?;
+                pos += escaped.len_utf8();
+                match escaped {
+                    'b' => out.push('\u{0008}'),
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'f' => out.push('\u{000c}'),
+                    'r' => out.push('\r'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'u' => {
+                        let c = toml_hex(&text[pos..], 4)?;
+                        pos += 4;
+                        out.push(c);
+                    }
+                    'U' => {
+                        let c = toml_hex(&text[pos..], 8)?;
+                        pos += 8;
+                        out.push(c);
+                    }
+                    _ => return None,
+                }
+            }
+            c if c < '\u{20}' => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn toml_space_comments(text: &str, mut pos: usize) -> usize {
+    loop {
+        while text.as_bytes().get(pos).is_some_and(u8::is_ascii_whitespace) {
+            pos += 1;
+        }
+        if text.as_bytes().get(pos) != Some(&b'#') {
+            return pos;
+        }
+        while pos < text.len() && text.as_bytes()[pos] != b'\n' {
+            pos += 1;
+        }
+    }
+}
+
+/// Parse the small TOML string-array form Codex uses for `args`. This is a
+/// real string parser, not whitespace normalization: brackets, spaces, quotes
+/// and escapes inside basic/literal strings round-trip exactly.
+#[cfg(target_os = "linux")]
+fn toml_string_array(text: &str) -> Option<Vec<String>> {
+    let mut pos = toml_space_comments(text, 0);
+    if text.as_bytes().get(pos) != Some(&b'[') {
+        return None;
+    }
+    pos += 1;
+    let mut out = Vec::new();
+    loop {
+        pos = toml_space_comments(text, pos);
+        match text.as_bytes().get(pos) {
+            Some(b']') => return Some(out),
+            Some(b'"') | Some(b'\'') => {
+                let (value, end) = toml_string_at(text, pos)?;
+                out.push(value);
+                pos = toml_space_comments(text, end);
+                match text.as_bytes().get(pos) {
+                    Some(b',') => pos += 1,
+                    Some(b']') => return Some(out),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn codex_args_own(body: &str, profile: &Path) -> bool {
+    let assignment = regex::Regex::new(r"(?m)^\s*args\s*=").unwrap().find(body);
+    assignment.is_some_and(|found| {
+        toml_string_array(&body[found.end()..]).is_some_and(|args| args == launch_args(profile))
+    })
+}
+
 fn codex_own(body: &str, executable: &Path, profile: &Path) -> bool {
     let Some(command) =
         regex::Regex::new(r#"(?m)^\s*command\s*=\s*("[^"\\]*(?:\\.[^"\\]*)*")\s*$"#)
@@ -747,39 +862,19 @@ fn codex_own(body: &str, executable: &Path, profile: &Path) -> bool {
     let Ok(command) = serde_json::from_str::<Value>(&command[1]) else {
         return false;
     };
-    let args_line = regex::Regex::new(r#"(?m)^\s*args\s*=\s*(\[[^\]]*\])\s*$"#)
-        .unwrap()
-        .captures(body)
-        .and_then(|c| c.get(1).map(|m| m.as_str()));
-    let compact = |text: &str| {
-        // TOML basic strings use JSON-style quoting here. Whitespace inside a
-        // quoted profile path is significant; whitespace outside the strings is not.
-        let mut out = String::new();
-        let mut quoted = false;
-        let mut escaped = false;
-        for c in text.chars() {
-            if escaped {
-                out.push(c);
-                escaped = false;
-            } else if quoted && c == '\\' {
-                out.push(c);
-                escaped = true;
-            } else if c == '"' {
-                quoted = !quoted;
-                out.push(c);
-            } else if quoted || !c.is_whitespace() {
-                out.push(c);
-            }
-        }
-        out
+    #[cfg(target_os = "macos")]
+    let args_match = {
+        let _ = profile;
+        regex::Regex::new(r#"(?m)^\s*args\s*=\s*\[\s*"--powermove-mcp"\s*,?\s*\]\s*$"#)
+            .unwrap()
+            .is_match(body)
     };
-    let expected_args = launch_args(profile)
-        .iter()
-        .map(|arg| serde_json::to_string(arg).unwrap())
-        .collect::<Vec<_>>()
-        .join(",");
+    #[cfg(target_os = "linux")]
+    let args_match = codex_args_own(body, profile);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let args_match = false;
     command_owned(&command, executable)
-        && args_line.is_some_and(|line| compact(line) == compact(&format!("[{expected_args}]")))
+        && args_match
         && body
             .lines()
             .skip(1)
@@ -1039,4 +1134,30 @@ mod tests {
         drop(restore);
         let _ = std::fs::remove_dir_all(root);
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_codex_args_parse_toml_strings_with_spaces_brackets_and_quotes() {
+        use std::path::Path;
+        let executable = Path::new("/tmp/powermove-synthetic");
+        for (profile, encoded) in [
+            ("/tmp/Edit [A]", "\"/tmp/Edit [A]\""),
+            ("/tmp/Edit [A]", "'/tmp/Edit [A]'"),
+            ("/tmp/quo\"te", "\"/tmp/quo\\\"te\""),
+        ] {
+            let body = format!(
+                "command = \"/tmp/powermove-synthetic\"\nargs = [ \"--powermove-mcp\", \"--profile\", {encoded}, ]\n"
+            );
+            assert!(
+                super::codex_own(&body, executable, Path::new(profile)),
+                "failed for {profile}: {body}"
+            );
+        }
+        let wrong = "command = \"/tmp/powermove-synthetic\"\nargs = [ \"--powermove-mcp\", \"--profile\", \"/tmp/Edit [B]\" ]\n";
+        assert!(!super::codex_own(
+            wrong,
+            executable,
+            Path::new("/tmp/Edit [A]")
+        ));
+    }
+
 }
