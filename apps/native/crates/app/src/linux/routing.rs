@@ -451,13 +451,6 @@ fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
     }
 }
 
-fn reject_open_when_attachment_failed(failure: Option<String>) -> Result<(), String> {
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
 fn route_open(
     invoker: Option<WeakEntity<Editor>>,
     source: SessionSource,
@@ -471,10 +464,31 @@ fn route_open(
         }
         return Ok(());
     }
-    let router = cx.global::<Router>();
-    reject_open_when_attachment_failed(project::attachment_failure(&router.profile))?;
+    let (kernel, profile, entries) = {
+        let router = cx.global::<Router>();
+        (
+            router.kernel.clone(),
+            router.profile.clone(),
+            router.windows.clone(),
+        )
+    };
+    if project::attachment_failure(&profile).is_some() {
+        let retry = project::attachment(&kernel, &profile);
+        if let Err(error) = retry.wait() {
+            return Err(error.to_string());
+        }
+        for entry in &entries {
+            let Some(editor) = entry.editor.upgrade() else {
+                continue;
+            };
+            let _ = editor.update(cx, |editor, cx| {
+                if matches!(editor.attachment, super::EditorAttachment::Failed(_)) {
+                    editor.attachment_ready(cx);
+                }
+            });
+        }
+    }
     let identity = project::source_identity(&source);
-    let entries = router.windows.clone();
     if let Some(identity) = &identity {
         for entry in &entries {
             let Some(editor) = entry.editor.upgrade() else {

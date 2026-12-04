@@ -47,14 +47,16 @@ enum AttachmentState {
 static ATTACHMENTS: OnceLock<Mutex<HashMap<PathBuf, Attachment>>> = OnceLock::new();
 
 impl Attachment {
-    fn start(kernel: KernelHandle, profile: PathBuf) -> Self {
-        let state = Arc::new((Mutex::new(AttachmentState::Pending), Condvar::new()));
+    fn attempt(
+        kernel: KernelHandle,
+        profile: PathBuf,
+        state: Arc<(Mutex<AttachmentState>, Condvar)>,
+    ) {
         let answer = kernel.shell(ShellCall::AttachLibrary {
             profile,
             format: DiskFormat::V1_3,
             electron_profile: None,
         });
-        let shared = state.clone();
         std::thread::Builder::new()
             .name("powermove-library-attach".into())
             .spawn(move || {
@@ -64,7 +66,7 @@ impl Attachment {
                     Some(Err(error)) => Err(error.to_string()),
                     None => Err("The project service stopped".to_owned()),
                 };
-                let (lock, ready) = &*shared;
+                let (lock, ready) = &*state;
                 *lock.lock().expect("attachment") = match result {
                     Ok(()) => AttachmentState::Ready,
                     Err(error) => AttachmentState::Failed(error),
@@ -72,7 +74,24 @@ impl Attachment {
                 ready.notify_all();
             })
             .expect("the library attachment thread starts");
+    }
+
+    fn start(kernel: KernelHandle, profile: PathBuf) -> Self {
+        let state = Arc::new((Mutex::new(AttachmentState::Pending), Condvar::new()));
+        Self::attempt(kernel, profile, state.clone());
         Self { state }
+    }
+
+    fn retry_if_failed(&self, kernel: &KernelHandle, profile: &Path) {
+        {
+            let (lock, _) = &*self.state;
+            let mut state = lock.lock().expect("attachment");
+            if !matches!(*state, AttachmentState::Failed(_)) {
+                return;
+            }
+            *state = AttachmentState::Pending;
+        }
+        Self::attempt(kernel.clone(), profile.to_path_buf(), self.state.clone());
     }
 
     pub fn wait(&self) -> Result<()> {
@@ -111,6 +130,8 @@ pub fn attachment(kernel: &KernelHandle, profile: &Path) -> Attachment {
     let attachments = ATTACHMENTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut attachments = attachments.lock().expect("attachments");
     if let Some(attachment) = attachments.get(profile).cloned() {
+        drop(attachments);
+        attachment.retry_if_failed(kernel, profile);
         return attachment;
     }
     let attachment = Attachment::start(kernel.clone(), profile.to_path_buf());
@@ -605,6 +626,46 @@ mod tests {
             .expect("attachments")
             .remove(&profile);
         assert_eq!(attachment_failure(&profile), None);
+    }
+
+    #[test]
+    fn a_failed_attachment_retries_after_the_profile_lock_clears() {
+        pollster::block_on(async {
+            let base = std::env::temp_dir().join(format!(
+                "pm-a8-attachment-retry-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let profile = base.join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            let blocker = pm_kernel::persistence::LibraryWriter::open(
+                &profile,
+                DiskFormat::V1_3,
+                None,
+            )
+            .unwrap_or_else(|decision| panic!("profile lock fixture opens: {decision:?}"));
+            let actor = pm_kernel::KernelActor::spawn(Default::default());
+            let kernel = actor.handle();
+
+            let first = attachment(&kernel, &profile);
+            assert!(first.wait().is_err());
+            assert!(attachment_failure(&profile).is_some());
+
+            drop(blocker);
+            let retry = attachment(&kernel, &profile);
+            retry.wait().unwrap();
+            assert_eq!(attachment_failure(&profile), None);
+
+            let (session, _, _) = open(&kernel, &profile, SessionSource::New(new_project()))
+                .await
+                .unwrap();
+            shell(&kernel, ShellCall::DeferClose(session)).await.unwrap();
+            actor.shutdown();
+            std::fs::remove_dir_all(&base).unwrap();
+        });
     }
 
     #[test]

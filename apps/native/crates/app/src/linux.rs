@@ -250,6 +250,15 @@ impl Editor {
         }
     }
 
+    fn attachment_ready(&mut self, cx: &mut Context<Self>) {
+        self.ready = true;
+        self.attachment = EditorAttachment::Ready;
+        self.status.clear();
+        self.mount_panels(false, cx);
+        self.load_recent(cx);
+        cx.notify();
+    }
+
     fn attach(&mut self, source: Option<SessionSource>, cx: &mut Context<Self>) {
         self.opening = source.is_some();
         self.opening_project = source
@@ -282,16 +291,11 @@ impl Editor {
             let result = waiting.await;
             let _ = this.update(cx, |editor, cx| match result {
                 Ok(()) => {
-                    editor.ready = true;
-                    editor.attachment = EditorAttachment::Ready;
-                    editor.status.clear();
-                    editor.mount_panels(false, cx);
-                    editor.load_recent(cx);
+                    editor.attachment_ready(cx);
                     let queued = editor.queued_open.take();
                     if let Some(source) = source.or(queued) {
                         editor.open(source, cx);
                     }
-                    cx.notify();
                 }
                 Err(error) => {
                     let error = error.to_string();
