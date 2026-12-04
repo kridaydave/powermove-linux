@@ -1,13 +1,16 @@
 //! Menu commands over the selected layers: plain plans over a publication, so
 //! they run and test without a window. The kernel validates at execution.
 pub(crate) use crate::layer_placement::{comp_number, expanded_layer_selection, place_on_top, shows_tracks, text_layer_duration, transform_roots};
+#[cfg(target_os = "macos")]
 use crate::dialogs::PrecomposeDraft;
+#[cfg(target_os = "macos")]
 use pm_kernel::commands::comps::PrecomposeMode;
 use pm_kernel::commands::content::ContentCommand;
 use pm_kernel::commands::groups::GroupCommand;
 use pm_kernel::commands::keyframes::{KeyframeCommand, SimplifyScope};
 use pm_kernel::commands::layers::{AddLayer, LayerPatch, ParentChange, Restack};
 use pm_kernel::commands::media::{CopiedMedia, MediaCommand};
+#[cfg(target_os = "macos")]
 use pm_kernel::commands::precompose::{can_leave_attributes, next_name};
 use pm_kernel::commands::properties::SetProperty;
 use pm_kernel::commands::text::{SplitMode, TextCommand};
@@ -187,13 +190,27 @@ pub fn set_clipboard(value: Clipboard) {
     *CLIPBOARD.lock().unwrap() = value;
 }
 
+#[cfg(target_os = "macos")]
+fn system_pasteboard_content(per_frame: bool) -> bool {
+    if per_frame {
+        crate::platform::has_pasteboard_content_per_frame()
+    } else {
+        crate::platform::has_pasteboard_content()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_pasteboard_content(_: bool) -> bool {
+    false
+}
+
 pub fn can_paste() -> bool {
-    has_copy() || crate::platform::has_pasteboard_content()
+    has_copy() || system_pasteboard_content(false)
 }
 
 /// `can_paste` for the menus' state, asked on every frame the window draws.
 pub fn can_paste_per_frame() -> bool {
-    has_copy() || crate::platform::has_pasteboard_content_per_frame()
+    has_copy() || system_pasteboard_content(true)
 }
 
 fn has_copy() -> bool {
@@ -1133,6 +1150,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
     rows
 }
 /// The command and arguments of the menu row at preorder position `index`.
+#[cfg(target_os = "macos")]
 pub fn layer_menu_choice(
     rows: &[serde_json::Value],
     index: usize,
@@ -2575,10 +2593,15 @@ const DOCUMENT: &[&str] = &[
 /// A command that acts on the project: asked for while one is still
 /// arriving, it waits for it (`Controller::command`) instead of finding none.
 pub fn waits_for_project(name: &str) -> bool {
-    DOCUMENT.contains(&name) || name == "export" || crate::keyframe_sheets::Kind::of(name).is_some()
+    #[cfg(target_os = "macos")]
+    let keyframe_sheet = crate::keyframe_sheets::Kind::of(name).is_some();
+    #[cfg(not(target_os = "macos"))]
+    let keyframe_sheet = false;
+    DOCUMENT.contains(&name) || name == "export" || keyframe_sheet
 }
 
 /// The sheet's starting state; Leave All Attributes needs one layer with a source.
+#[cfg(target_os = "macos")]
 pub fn precompose_draft(published: &Published) -> Option<PrecomposeDraft> {
     let selected = published.selection.layers();
     let first = layer(published, selected.first()?)?;
@@ -2594,6 +2617,7 @@ pub fn precompose_draft(published: &Published) -> Option<PrecomposeDraft> {
     })
 }
 
+#[cfg(target_os = "macos")]
 pub fn precompose_plan(published: &Published, draft: &PrecomposeDraft, time: f64) -> Plan {
     let leave = draft.leave && draft.can_leave;
     let layer_ids = published.selection.layers().to_vec();
@@ -2639,10 +2663,10 @@ pub fn precompose_plan(published: &Published, draft: &PrecomposeDraft, time: f64
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "commands_tests.rs"]
 pub(crate) mod commands_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "layer_commands_tests.rs"]
 mod tests;
 
