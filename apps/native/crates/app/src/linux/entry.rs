@@ -202,6 +202,7 @@ pub fn run() -> Result<()> {
         let error_out = window_error.clone();
         move |cx: &mut App| {
             cx.set_gpu_requirements(Box::new(engine::preview_device_requirements()));
+            super::agent_clients::init(profile.clone(), cx);
             if shared_workspace {
                 cx.set_global(routing::Router::new(
                     kernel.clone(),

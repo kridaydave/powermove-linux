@@ -1,5 +1,6 @@
 #[cfg(debug_assertions)]
 mod acceptance;
+mod agent_clients;
 mod agents;
 mod canvas_text;
 mod key_prompt;
@@ -537,6 +538,14 @@ impl Editor {
             nudge_write: false,
             layer_command_write: None,
             layer_command_replan: None,
+        }
+    }
+
+    fn update_agent_client_facts(&mut self, cx: &gpui::App) {
+        if let Some(application) = &self.panels.application {
+            application.runtime.update_facts(serde_json::json!({
+                "agentClients": agent_clients::fact(cx)
+            }));
         }
     }
 

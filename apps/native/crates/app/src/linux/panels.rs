@@ -794,6 +794,11 @@ impl Editor {
                 Err(error) => eprintln!("Panel {id} mount: {error}"),
             }
         }
+        if !project {
+            runtime.update_facts(json!({
+                "agentClients": super::agent_clients::fact(cx)
+            }));
+        }
         let runtime = Arc::new(runtime);
         if project {
             self.panels.queue_runtime.mount(&runtime);
@@ -953,6 +958,20 @@ impl Editor {
         }
     }
 
+    fn agent_client_request(&mut self, id: String, add: bool, cx: &mut Context<Self>) {
+        let Some(handle) = self.panels.windows.get("settings").cloned() else {
+            return;
+        };
+        let editor = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    super::agent_clients::request(id.clone(), add, window, cx)
+                })
+            });
+        });
+    }
+
     fn panel_request(
         &mut self,
         runtime: &Arc<Builtins>,
@@ -990,8 +1009,20 @@ impl Editor {
             }
             "project.effect" => self.project_panel_effect(&request.input, cx),
             "command" => {
-                self.panel_command(&request.input);
-                Ok(Value::Null)
+                let name = request.input["name"].as_str().unwrap_or_default();
+                if let Some(id) = name.strip_prefix("agentClientAdd.") {
+                    self.agent_client_request(id.to_owned(), true, cx);
+                    Ok(Value::Null)
+                } else if let Some(id) = name.strip_prefix("agentClientRemove.") {
+                    self.agent_client_request(id.to_owned(), false, cx);
+                    Ok(Value::Null)
+                } else if name == "agentClientsCopy" {
+                    cx.defer(super::agent_clients::copy_setup);
+                    Ok(Value::Null)
+                } else {
+                    self.panel_command(&request.input);
+                    Ok(Value::Null)
+                }
             }
             "viewer.action" => match request.input["kind"].as_str() {
                 Some("command") => {
