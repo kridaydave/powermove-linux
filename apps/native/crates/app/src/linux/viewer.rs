@@ -9,14 +9,18 @@ use gpui::{prelude::*, *};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::{
     OverlayLine,
-    linux_viewer::overlay::{Primitive, Renderer},
+    linux_viewer::{
+        PlaybackQuality,
+        overlay::{Primitive, Renderer},
+    },
+    policy,
 };
 use pm_kernel::{Caller, state::StateTransaction};
 use pm_panel_viewerchrome::{
     Action, Effect, Navigation, Point as Pan, Size as Extent, ViewModel, Viewport,
 };
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 pub(super) struct Viewer {
     pub canvas: Option<Entity<Canvas>>,
@@ -31,6 +35,10 @@ pub(super) struct Viewer {
     guides: bool,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
+    /// Auto's measured playback quality, and the frame clock its run
+    /// detection runs on.
+    quality: PlaybackQuality,
+    origin: Instant,
 }
 
 impl Default for Viewer {
@@ -48,7 +56,39 @@ impl Default for Viewer {
             guides: false,
             navigation: None,
             save_navigation: None,
+            quality: PlaybackQuality::new(policy::Quality::Auto),
+            origin: Instant::now(),
         }
+    }
+}
+
+impl Viewer {
+    /// The chrome's quality choice, as Auto's measurement applies it: choosing
+    /// Auto resets nothing, a fixed choice is always what it says.
+    pub(super) fn sync_quality(&mut self) {
+        let choice = match self.model.as_ref().map(|model| model.chrome.quality) {
+            Some(pm_panel_viewerchrome::state::Quality::Full) => policy::Quality::Full,
+            Some(pm_panel_viewerchrome::state::Quality::Half) => policy::Quality::Half,
+            Some(pm_panel_viewerchrome::state::Quality::Quarter) => policy::Quality::Quarter,
+            Some(pm_panel_viewerchrome::state::Quality::Auto) | None => policy::Quality::Auto,
+        };
+        self.quality.set(choice);
+    }
+    /// The render scale for a frame drawn now.
+    pub(super) fn scale(&self, playing: bool) -> f64 {
+        let moment = if playing {
+            policy::Moment::Playing
+        } else {
+            policy::Moment::Paused
+        };
+        self.quality.scale(moment)
+    }
+    /// A playing frame drawn at [`Self::scale`]`(true)` took `cost_ms`
+    /// against the composition's `content_ms` frame; whether the next one
+    /// draws at another scale.
+    pub(super) fn measure_play(&mut self, cost_ms: f64, content_ms: f64) -> bool {
+        let at = self.origin.elapsed().as_secs_f64();
+        self.quality.measure_play(cost_ms, content_ms, at)
     }
 }
 
