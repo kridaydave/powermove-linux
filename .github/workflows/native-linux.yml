@@ -56,7 +56,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             build-essential pkg-config clang libclang-dev cmake \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
+            libdbus-1-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
             libdav1d-dev libopenexr-dev libturbojpeg0-dev \
             libasound2-dev libfontconfig1-dev fonts-dejavu-core \
             libwayland-dev libxcb1-dev libxcb-xkb-dev \
