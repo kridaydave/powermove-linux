@@ -943,6 +943,49 @@ pub(super) fn read_fd_with_timeout_limit(
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn read_secure_fd_with_timeout_limit(
+    mut fd: filedescriptor::FileDescriptor,
+    timeout: Duration,
+    limit: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    fd.set_non_blocking(true)?;
+    let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    let mut chunk = zeroize::Zeroizing::new([0u8; 8192]);
+    loop {
+        let mut poll_fds = [filedescriptor::pollfd {
+            fd: fd.as_raw_fd(),
+            events: filedescriptor::POLLIN,
+            revents: 0,
+        }];
+        let ready = match filedescriptor::poll(&mut poll_fds, Some(timeout)) {
+            Ok(ready) => ready,
+            Err(filedescriptor::Error::Poll(err))
+                if err.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if ready == 0 {
+            anyhow::bail!("timed out waiting for data on pipe after {timeout:?}");
+        }
+        match fd.read(&mut *chunk) {
+            Ok(0) => return Ok(buffer),
+            Ok(len) => {
+                if len > limit.saturating_sub(buffer.len()) {
+                    anyhow::bail!("pipe data exceeds the {limit} byte limit");
+                }
+                buffer.extend_from_slice(&chunk[..len]);
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const DEFAULT_CURSOR_ICON_NAME: &str = "left_ptr";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1461,4 +1504,33 @@ mod tests {
             assert_eq!(bytes, payload);
         }
     }
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    mod read_secure_fd_with_timeout_limit {
+        use super::super::read_secure_fd_with_timeout_limit;
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        #[test]
+        fn reads_a_bounded_payload() {
+            let mut pipe = filedescriptor::Pipe::new().unwrap();
+            pipe.write.write_all(b"secure text").unwrap();
+            drop(pipe.write);
+
+            let bytes = read_secure_fd_with_timeout_limit(pipe.read, Duration::from_secs(1), 16)
+                .unwrap();
+            assert_eq!(bytes.as_slice(), b"secure text");
+        }
+
+        #[test]
+        fn rejects_a_payload_over_the_bound() {
+            let mut pipe = filedescriptor::Pipe::new().unwrap();
+            pipe.write.write_all(&[b'x'; 17]).unwrap();
+            drop(pipe.write);
+
+            let error = read_secure_fd_with_timeout_limit(pipe.read, Duration::from_secs(1), 16)
+                .unwrap_err();
+            assert!(error.to_string().contains("16 byte limit"), "{error}");
+        }
+    }
+
 }

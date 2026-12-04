@@ -339,6 +339,7 @@ pub(crate) struct WaylandClientState {
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    text_input_surface: Option<ObjectId>,
     pre_edit_text: Option<String>,
     ime_pre_edit: Option<Zeroizing<String>>,
     composing: bool,
@@ -576,10 +577,12 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let surface = {
             let state = client.borrow();
-            state
-                .keyboard_focused_window
-                .as_ref()
-                .map(|window| window.surface().id())
+            state.text_input_surface.clone().or_else(|| {
+                state
+                    .keyboard_focused_window
+                    .as_ref()
+                    .map(|window| window.surface().id())
+            })
         };
         if let Some(surface) = surface {
             self.enable_ime_for_surface(surface);
@@ -589,7 +592,8 @@ impl WaylandClientStatePtr {
     pub fn enable_ime_for_surface(&self, surface: ObjectId) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        if let Some(window) = get_window(&mut state, &surface) {
+        let window = get_window(&mut state, &surface);
+        if let Some(window) = &window {
             state.ime_password = window.text_input_password();
         }
         state.ime_enabled = Some(true);
@@ -609,7 +613,7 @@ impl WaylandClientStatePtr {
         };
         text_input.set_content_type(hint, purpose);
         let mut cursor_rectangle = None;
-        if let Some(window) = state.keyboard_focused_window.clone() {
+        if let Some(window) = window {
             drop(state);
             if let Some(area) = window.get_ime_area() {
                 let area = ImeCursorRectangle::from(area);
@@ -630,11 +634,7 @@ impl WaylandClientStatePtr {
     ) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        let focused = state
-            .keyboard_focused_window
-            .as_ref()
-            .is_some_and(|window| window.surface().id() == surface);
-        if !focused {
+        if state.text_input_surface.as_ref() != Some(&surface) {
             return;
         }
         state.ime_password = configuration.password;
@@ -716,6 +716,9 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        if state.text_input_surface.as_ref() == Some(surface_id) {
+            state.text_input_surface = None;
+        }
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -1008,6 +1011,7 @@ impl WaylandClient {
             data_device,
             primary_selection,
             text_input: None,
+            text_input_surface: None,
             pre_edit_text: None,
             ime_pre_edit: None,
             composing: false,
@@ -2003,7 +2007,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
-                        if let Some(mut compose) = state.compose_state.take() {
+                        let password_input = focused_window.text_input_password();
+                        if password_input {
+                            if let Some(compose) = state.compose_state.as_mut() {
+                                compose.reset();
+                            }
+                            state.pre_edit_text.take();
+                        }
+                        if !password_input && let Some(mut compose) = state.compose_state.take() {
                             compose.feed(keysym);
                             match compose.status() {
                                 xkb::Status::Composing => {
@@ -2123,16 +2134,26 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         match event {
             zwp_text_input_v3::Event::Enter { surface } => {
                 let surface = surface.id();
+                state.text_input_surface = Some(surface.clone());
                 drop(state);
                 this.enable_ime_for_surface(surface);
             }
-            zwp_text_input_v3::Event::Leave { .. } => {
+            zwp_text_input_v3::Event::Leave { surface } => {
+                let surface = surface.id();
+                if state.text_input_surface.as_ref() != Some(&surface) {
+                    return;
+                }
+                state.text_input_surface = None;
                 drop(state);
                 this.disable_ime();
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.composing = false;
-                let Some(window) = state.keyboard_focused_window.clone() else {
+                let Some(window) = state
+                    .text_input_surface
+                    .as_ref()
+                    .and_then(|surface| state.windows.get(surface).cloned())
+                else {
                     return;
                 };
 
@@ -2169,7 +2190,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             zwp_text_input_v3::Event::Done { serial } => {
                 let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
                 state.serial_tracker.update(SerialKind::InputMethod, serial);
-                let Some(window) = state.keyboard_focused_window.clone() else {
+                let Some(window) = state
+                    .text_input_surface
+                    .as_ref()
+                    .and_then(|surface| state.windows.get(surface).cloned())
+                else {
                     return;
                 };
 

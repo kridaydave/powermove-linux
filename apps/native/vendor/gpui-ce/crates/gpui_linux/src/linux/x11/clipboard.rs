@@ -49,6 +49,7 @@ use x11rb::{
 
 use gpui::{ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
+use zeroize::{Zeroize, Zeroizing};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -1019,19 +1020,60 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
-    pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
-        let image_entries = ImageFormat::iter()
-            .map(|format| (self.image_format_atom(format), format))
-            .collect::<Vec<_>>();
-
-        let text_format_atoms: &[Atom] = &[
+    fn text_format_atoms(&self) -> [Atom; 6] {
+        [
             self.inner.atoms.UTF8_STRING,
             self.inner.atoms.UTF8_MIME_0,
             self.inner.atoms.UTF8_MIME_1,
             self.inner.atoms.STRING,
             self.inner.atoms.TEXT,
             self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
+        ]
+    }
+
+    fn decode_text_zeroizing(&self, format: Atom, bytes: &[u8]) -> Result<Zeroizing<String>> {
+        if format == self.inner.atoms.STRING {
+            // ISO Latin-1 maps byte values directly onto Unicode scalar values.
+            Ok(Zeroizing::new(
+                bytes.iter().map(|byte| *byte as char).collect(),
+            ))
+        } else {
+            let text = std::str::from_utf8(bytes).map_err(|_| Error::ConversionFailure)?;
+            Ok(Zeroizing::new(text.to_owned()))
+        }
+    }
+
+    /// Text-only clipboard read for credential paste. Owned selection bytes are
+    /// borrowed in place rather than cloned into a `ClipboardItem`; external
+    /// selection bytes are wiped after decoding. The X11 wire/INCR accumulator
+    /// inside `read_single` remains the upstream plain-`Vec` path.
+    pub(crate) fn get_text_zeroizing(&self, selection: ClipboardKind) -> Result<Zeroizing<String>> {
+        let formats = self.text_format_atoms();
+        if self.inner.is_owner(selection)? {
+            let data = self.inner.selection_of(selection).data.read();
+            if let Some(data_list) = &*data {
+                for item in data_list {
+                    if formats.contains(&item.format) {
+                        return self.decode_text_zeroizing(item.format, &item.bytes);
+                    }
+                }
+            }
+            return Err(Error::ContentNotAvailable);
+        }
+
+        let mut result = self.inner.read(&formats, selection)?;
+        let text = self.decode_text_zeroizing(result.format, &result.bytes);
+        result.bytes.zeroize();
+        text
+    }
+
+    pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        let image_entries = ImageFormat::iter()
+            .map(|format| (self.image_format_atom(format), format))
+            .collect::<Vec<_>>();
+
+        let text_format_atoms = self.text_format_atoms();
+        let text_format_atoms: &[Atom] = &text_format_atoms;
 
         // image formats first, as they are more specific, and read will return the first
         // format that the contents can be converted to
