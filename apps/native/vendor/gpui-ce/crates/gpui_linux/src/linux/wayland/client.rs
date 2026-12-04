@@ -199,6 +199,20 @@ fn set_ime_cursor_rectangle_after_done(
     }
 }
 
+fn departing_text_input_window<'a, K, T>(
+    text_input_surface: &Option<K>,
+    departing: &K,
+    windows: &'a HashMap<K, T>,
+) -> Option<&'a T>
+where
+    K: Eq + Hash,
+{
+    if text_input_surface.as_ref() != Some(departing) {
+        return None;
+    }
+    windows.get(departing)
+}
+
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
 /// failed-present frames, so matching the output's actual refresh rate wouldn't be observable.
 const FRAME_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -657,6 +671,22 @@ impl WaylandClientStatePtr {
     pub fn disable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
+        state.ime_enabled = Some(false);
+        state.composing = false;
+        state.ime_pre_edit = None;
+        if let Some(text_input) = &state.text_input {
+            text_input.disable();
+            text_input.commit();
+        }
+    }
+
+    fn disable_ime_for_departing_surface(&self, surface: &ObjectId) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.text_input_surface.as_ref() != Some(surface) {
+            return;
+        }
+        state.text_input_surface = None;
         state.ime_enabled = Some(false);
         state.composing = false;
         state.ime_pre_edit = None;
@@ -2143,9 +2173,14 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 if state.text_input_surface.as_ref() != Some(&surface) {
                     return;
                 }
-                state.text_input_surface = None;
+                let departing_window =
+                    departing_text_input_window(&state.text_input_surface, &surface, &state.windows)
+                        .cloned();
                 drop(state);
-                this.disable_ime();
+                if let Some(window) = departing_window {
+                    window.handle_ime(ImeInput::UnmarkText);
+                }
+                this.disable_ime_for_departing_surface(&surface);
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.composing = false;
@@ -3233,6 +3268,20 @@ mod tests {
 
     fn ime_cursor_bounds(x: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(20.25)), size(px(1.0), px(18.75)))
+    }
+
+    #[test]
+    fn text_input_leave_uses_the_departing_surface_for_its_window() {
+        let mut windows = HashMap::default();
+        windows.insert(1u32, "departing");
+        windows.insert(2u32, "focused");
+
+        assert_eq!(
+            departing_text_input_window(&Some(1), &1, &windows),
+            Some(&"departing")
+        );
+        assert_eq!(departing_text_input_window(&Some(2), &1, &windows), None);
+        assert_eq!(departing_text_input_window(&None, &1, &windows), None);
     }
 
     #[test]
