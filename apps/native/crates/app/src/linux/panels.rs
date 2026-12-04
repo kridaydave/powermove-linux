@@ -650,6 +650,9 @@ async fn publish(
                     "time": update.time, "playhead": update.time, "playing": update.playing,
                     "looping": update.looping, "stage": update.stage,
                     "frameLoading": update.frame_loading, "frameFailed": update.frame_failed,
+                    // Settings › Agents › Other Agent Apps reads this: a
+                    // registration change moves it without a restart (B6).
+                    "agentClients": super::agent_clients::fact(),
                 }));
                 if let Some(media) = update.media.clone() {
                     let stamp = pm_panel_media::Stamp {
@@ -885,6 +888,39 @@ impl Editor {
                 .filter(|media| media.matches(&published.media)),
             profile: self.profile.clone(),
         });
+    }
+
+    /// Settings › Agents › Other Agent Apps after a registration change: the
+    /// application panel publishes again with the new facts, so its rows follow
+    /// the apps on disk without a restart (B6). Its mount has no project, so
+    /// this is the only publication it gets between one update and the next.
+    pub(super) fn publish_application(&mut self, cx: &mut Context<Self>) {
+        let Some(panels) = self.panels.application.as_ref() else {
+            return;
+        };
+        let runtime = panels.runtime.clone();
+        let Some(tokens) = self.panel_tokens() else {
+            return;
+        };
+        let width: f64 = self.viewer.stage.size.width.into();
+        let height: f64 = self.viewer.stage.size.height.into();
+        runtime.update_facts(json!({
+            "time": self.time, "playhead": self.time, "playing": self.playing.is_some(),
+            "looping": self.looping, "stage": [width, height],
+            "frameLoading": self.picture.is_none() && self.preview_error.is_none(),
+            "frameFailed": self.picture.is_none() && self.preview_error.is_some(),
+            "agentClients": super::agent_clients::fact(),
+        }));
+        // The publication is queued by `publish` itself; the drain below turns
+        // it into the rows. A failed panel reports through `take_errors`.
+        runtime.publish();
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |editor, cx| {
+                editor.drain_panels(false, &runtime, &tokens, cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn drain_panels(

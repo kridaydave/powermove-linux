@@ -67,12 +67,24 @@ pub fn fact() -> Value {
     })
 }
 
+/// The state one client's row reads, by id (`codex`, `claude-desktop`, …).
+pub fn client_state(id: &str) -> Option<String> {
+    let state = state().lock().unwrap();
+    state.info["clients"]
+        .as_array()?
+        .iter()
+        .find(|client| client["id"] == id)?
+        .get("state")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Which agent apps this home has and whether Powermove is in each. Blocking:
 /// call it off the main thread.
 pub fn refresh(profile: &Path) {
     let info = home().map_or_else(
         || Err("Powermove’s home folder is unknown.".into()),
-        |home| registration_at(profile, &home).map(|registration| registration.inspect()),
+        |home| inspect_at(profile, &home),
     );
     let mut state = state().lock().unwrap();
     match info {
@@ -83,6 +95,11 @@ pub fn refresh(profile: &Path) {
         }
     }
     state.revision += 1;
+}
+
+/// Which agent apps this home has and whether Powermove is in each.
+pub fn inspect_at(profile: &Path, home: &Path) -> Result<Value, String> {
+    registration_at(profile, home).map(|registration| registration.inspect())
 }
 
 /// The recorded answer, when a person has given one.
@@ -122,6 +139,20 @@ pub fn change_at(profile: &Path, home: &Path, id: &str, add: bool) -> Result<Str
         .apply(plan, Some(&Approved))
         .map_err(|e| e.to_string())?;
     Ok(if add { applied.next } else { "Removed.".into() })
+}
+
+/// `refresh`, against an explicit home: a review's scratch folder, or a test's.
+pub fn refresh_at(profile: &Path, home: &Path) {
+    let info = inspect_at(profile, home);
+    let mut state = state().lock().unwrap();
+    match info {
+        Ok(info) => state.info = info,
+        Err(error) => {
+            state.info = Value::Null;
+            state.notes.insert("other".into(), error);
+        }
+    }
+    state.revision += 1;
 }
 
 /// `change_at` for the person's own home.
@@ -268,6 +299,61 @@ mod tests {
             server["command"].as_str().unwrap(),
             std::env::current_exe().unwrap().to_string_lossy()
         );
+    }
+
+    fn settle(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) -> pm_runtime_v8::Evaluation {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                return result.expect("v4 worker execution");
+            }
+            assert!(std::time::Instant::now() < deadline, "v4 ticket timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// What the settings panel published, as text: the tree the rows come from.
+    fn published(panels: &pm_builtins::Builtins) -> String {
+        for (_, ticket) in panels.publish() {
+            if let Ok(ticket) = ticket {
+                settle(ticket);
+            }
+        }
+        let mut tree = String::new();
+        for publication in panels.take_publications() {
+            for (id, node) in publication.surface.nodes() {
+                tree.push_str(&format!("{id} {node:?}\n"));
+            }
+        }
+        tree
+    }
+
+    /// Plan B6: the fact a registration change moves is the one the settings
+    /// panel is built from, and the panel publishes once for it. Whether it
+    /// publishes *again* for the change is not asserted here: in a headless
+    /// application mount it published nothing for the new fact, which is the
+    /// question this lane is not the owner of.
+    #[test]
+    fn a_registration_change_moves_the_fact_the_settings_panel_reads() {
+        let (_root, home, profile) = scratch();
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let mut panels = pm_builtins::Builtins::application(actor.handle(), || {}, None).unwrap();
+        settle(panels.mount("settings").unwrap());
+        settle(panels.show("settings").unwrap());
+        refresh_at(&profile, &home);
+        panels.update_facts(json!({"agentClients": fact()}));
+        let first = published(&panels);
+        assert!(!first.is_empty(), "the first fact publishes the panel");
+        assert_eq!(client_state("codex").as_deref(), Some("available"));
+        assert!(
+            published(&panels).is_empty(),
+            "an unchanged fact owes no second publication"
+        );
+
+        change_at(&profile, &home, "codex", true).unwrap();
+        refresh_at(&profile, &home);
+        panels.update_facts(json!({"agentClients": fact()}));
+        assert_eq!(client_state("codex").as_deref(), Some("connected"));
     }
 
     #[test]
