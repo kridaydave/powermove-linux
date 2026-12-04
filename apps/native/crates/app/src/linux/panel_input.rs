@@ -90,23 +90,28 @@ impl Field {
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
-        let text = Zeroizing::new(text.replace(['\r', '\n'], " "));
         let start = range.start;
         if self.secure {
             // Never grow the secure allocation in place: reallocation copies the
-            // partial key and frees the old bytes before anything can wipe them.
-            // Build the edit in a fresh allocation and wipe the old one first.
+            // partial key and frees the old bytes before anything can wipe it.
+            // Normalize straight into the fresh allocation too, so no temporary
+            // plain `String` owns a partial key. Newlines are one byte, so the
+            // normalized insert length is the source length.
             let len = self.text.len() - (range.end - range.start) + text.len();
             let mut next = Zeroizing::new(String::with_capacity(len));
             next.push_str(&self.text[..range.start]);
-            next.push_str(&text);
+            for ch in text.chars() {
+                next.push(if ch == '\r' || ch == '\n' { ' ' } else { ch });
+            }
             next.push_str(&self.text[range.end..]);
             self.text.zeroize();
             self.text = next;
+            self.cursor = start + text.len();
         } else {
+            let text = text.replace(['\r', '\n'], " ");
             self.text.replace_range(range, &text);
+            self.cursor = start + text.len();
         }
-        self.cursor = start + text.len();
         self.anchor = self.cursor;
         start..self.cursor
     }
@@ -656,11 +661,11 @@ mod tests {
             app.read_from_clipboard().and_then(|item| item.text()),
             Some("sentinel".into())
         );
-        app.write_to_clipboard(ClipboardItem::new_string("pasted-key".into()));
+        app.write_to_clipboard(ClipboardItem::new_string("pasted\nkey".into()));
         field
             .update(&mut app, |field, window, cx| {
                 field.key(&ctrl("v"), window, cx);
-                assert_eq!(field.text.as_str(), "pasted-key");
+                assert_eq!(field.text.as_str(), "pasted key");
             })
             .unwrap();
     }

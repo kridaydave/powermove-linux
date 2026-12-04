@@ -5082,6 +5082,10 @@ fn a_linux_unavailable_codex_still_offers_the_openai_api_key_row() {
         .expect("the API-key row stays available");
     assert_eq!(key["action"], "providers.openai.key");
     assert_eq!(key["actionLabel"], "Add Key…");
+    assert_eq!(
+        key["detail"].as_str(),
+        Some("The saved key status couldn't be checked. Used by Codex.")
+    );
     let sign_in = rows
         .iter()
         .find(|row| row["id"] == "providers.openai")

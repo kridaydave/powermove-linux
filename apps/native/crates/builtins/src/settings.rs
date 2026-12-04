@@ -233,7 +233,7 @@ impl Backend {
                     row("openai-key", OPENAI, "API key"),
                     "providers.openai.key",
                     "Add Key…",
-                    format!("Not added. {both}"),
+                    format!("The saved key status couldn't be checked. {both}"),
                 ));
             }
             _ => {
