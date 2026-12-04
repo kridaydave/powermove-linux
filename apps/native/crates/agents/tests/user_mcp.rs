@@ -97,6 +97,24 @@ for line in sys.stdin:
             );
             thread::sleep(Duration::from_millis(5));
         };
+        let powermove = if provider == Provider::Claude {
+            let args = value.as_array().unwrap();
+            let pos = args.iter().position(|v| v == "--mcp-config").unwrap();
+            let config: Value = serde_json::from_str(args[pos + 1].as_str().unwrap()).unwrap();
+            config["mcpServers"]["powermove"].clone()
+        } else {
+            value["config"]["mcp_servers"]["powermove"].clone()
+        };
+        assert_eq!(powermove["command"], "/fixture/powermove");
+        let server_args = powermove["args"].as_array().unwrap();
+        assert_eq!(server_args[0], "--powermove-mcp");
+        assert_eq!(server_args[1], "--profile");
+        assert_eq!(server_args[2].as_str().unwrap(), env.profile.to_string_lossy());
+        assert_eq!(server_args[3], "--agent-run");
+        let grant = server_args[4].as_str().unwrap();
+        assert_eq!(grant.len(), 64);
+        assert!(grant.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(server_args.len(), 5);
         if provider == Provider::Claude {
             let args = value.as_array().unwrap();
             let pos = args.iter().position(|v| v == "--mcp-config").unwrap();
