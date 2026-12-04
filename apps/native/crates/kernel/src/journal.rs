@@ -285,9 +285,16 @@ impl Durability {
                                 shared.report(&t.project, e.to_string());
                             }
                         }
-                        // Forget rotated-away files once synced.
+                        // Forget rotated-away files once synced. A target
+                        // registered after this cycle's snapshot is live by
+                        // definition: it is not in `targets`, so the snapshot
+                        // does not add a strong reference for it, and counting
+                        // alone would mistake it for a rotated-away file.
                         shared.targets.lock().expect("targets").retain(|t| {
-                            Arc::strong_count(t) > 2 || t.dirty.load(Ordering::Acquire)
+                            let sampled = targets.iter().any(|sample| Arc::ptr_eq(sample, t));
+                            !sampled
+                                || Arc::strong_count(t) > 2
+                                || t.dirty.load(Ordering::Acquire)
                         });
                         if stop {
                             break;
