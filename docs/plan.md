@@ -23,13 +23,13 @@ validation hardware, not as guarantees.
 | A7 | landed | Export panel queue, formats, overwrite archiving and cancellation are in main. |
 | A8 | landed | Single-instance routing, multiwindow projects, dirty close/quit and session restore are in main; four correctness follow-ups are in review. |
 | A9 | landed | Atomic Linux project saves, recovery and the journal-barrier race fix are in main; retention/ownership hardening is in review. |
-| B1 | landed | XDG paths, Secret Service credentials and browser-owned provider sign-in are in main; Settings entry and agent runtime work remain open. |
+| B1 | landed | XDG paths, Secret Service credentials and browser-owned provider sign-in are in main; Settings entry and agent wiring remain open. |
 | B2 | landed | Desktop, MIME, AppStream and icon integration are in main. |
 | B3 | landed | Tarball/AppImage packaging is in main; Flatpak and Linux CI remain open. |
 | B4 | open | Screen recording through the ScreenCast portal is not started. |
 | B5 | open | Provider-key entry is unreachable from Linux Settings; sign-in polish remains. |
 | B6 | open | Linux stdio MCP launch and agent-client registration are not wired. |
-| B7 | open | Managed Codex/Claude runtime install remains macOS-only. |
+| B7 | landed | Managed Codex/Claude runtime install downloads, verifies and probes pinned Linux x86_64/aarch64 binaries; musl-linux desktop validation remains future work. |
 | C1 | open | Linux audio startup does not yet meet the strict one-buffer deadline. |
 | C2 | open | The old NVIDIA driver crash is unreproduced; keep diagnostics ready if it returns. |
 | C3 | landed | Persistent Vulkan pipeline and translated-shader caches are in main. |
@@ -441,25 +441,37 @@ B6 leftovers (shared code, also affects macOS):
 
 ### B7. Managed Codex/Claude runtime install on Linux
 
-Status: open.
+Status: landed.
 
-Current main: `pm-agents/src/runtime.rs` and
-`fixtures/runtime-pins.json` pin only macOS npm packages and Apple target
-triples. Linux users must provide `CODEX_BINARY` or `CLAUDE_BINARY` overrides.
+Done: `pm-agents/src/runtime.rs` and `fixtures/runtime-pins.json` pin the same
+reviewed runtime versions on Linux as on macOS: Codex 0.169.0 and Claude
+2.1.280, each for x86_64 and aarch64. The SHA-512 SRIs were computed from the
+exact versioned npm tarballs and cross-checked against the registry's versioned
+`dist.integrity`; no mutable tags are used. Claude uses upstream's glibc Linux
+packages. Upstream publishes musl libc variants for Claude, but those are not
+selected because the validated Linux desktop baseline is glibc; musl systems
+remain override/future-validation work. Codex publishes one Linux artifact per
+architecture, vendored under an `unknown-linux-musl` triple as a static binary,
+so that artifact is also the glibc-system artifact.
 
-Steps:
+The installer now selects npm package/version and Codex vendor triple by OS and
+architecture, validates registry OS/CPU metadata, extracts the Linux layouts,
+sets the executable bit, probes `--version`, and activates the tree with the
+same atomic symlink replacement and rollback behavior as macOS. A Linux
+`noexec` mount under the managed runtime directory fails before execution with
+an error directing the person to an executable profile/XDG data location.
+Managed installs live under the profile's `runtimes` directory; the default
+Linux profile is already under `pm-paths`' XDG data directory. Runtime
+credential homes remain isolated profile data and are not installer inputs.
+`CODEX_BINARY` and `CLAUDE_BINARY` overrides retain precedence.
 
-1. Review exact Linux x86_64/aarch64 npm artifacts for both runtimes and add
-   versioned pins with SHA-512 SRI. Do not use mutable tags.
-2. Extend architecture/triple selection, archive extraction, executable probe
-   and atomic activation in `pm-agents/src/runtime.rs` for Linux layouts.
-3. Keep runtime credential homes isolated and out of installer inputs.
-4. Test integrity mismatch rejection, partial-download recovery, activation
-   rollback, version discovery and launch in a fresh profile.
-
-Acceptance: a default Linux install can download and run both managed runtimes
-without overrides; compromised or truncated archives never execute; existing
-override binaries still win.
+Tests cover pin parsing/selection for every OS/architecture pair, registry
+OS/CPU/version/integrity substitution rejection, local-fixture extraction
+layouts, executable modes, failed-probe rollback, atomic candidate retention,
+and pruning without network access. An ignored network test downloads and runs
+the real Linux x64 pins. Both real x64 runtimes were also installed into an
+isolated temporary profile and reported `codex-cli 0.169.0` and
+`2.1.280 (Claude Code)` from `--version`.
 
 ## Phase C: Engine follow-ups
 

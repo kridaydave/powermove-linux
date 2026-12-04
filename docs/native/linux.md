@@ -98,10 +98,25 @@ their isolated profile homes; Powermove does not copy them into its own Secret
 Service items. The macOS Powermove-account and extension secret stores are not
 wired yet because those desktop modules are still macOS-only.
 
-The managed Codex/Claude runtime installer still has reviewed npm pins only for
-macOS binaries, so a default Linux install cannot yet download those runtimes.
-`CODEX_BINARY` and `CLAUDE_BINARY` overrides are honored first; with a Linux
-binary supplied there, the browser sign-in flow above is the intended path.
+When a provider sign-in needs a missing runtime, Linux downloads the same
+reviewed versions as macOS: Codex 0.169.0 or Claude 2.1.280 for the machine's
+x86_64 or aarch64 architecture. The installer checks the versioned npm
+release's OS/CPU metadata and exact SHA-512 SRI, extracts only the native
+runtime tree, probes the executable with `--version`, and atomically activates
+it under the profile's `runtimes` directory. The default profile is in the XDG
+data location above, so no runtime is written to the person's normal Codex or
+Claude homes. Runtime credential homes remain the isolated `codex-runtime` and
+`claude-runtime` profile directories and are never installer inputs.
+`CODEX_BINARY` and `CLAUDE_BINARY` overrides are still honored first.
+
+Claude's pinned Linux packages are upstream's glibc artifacts. Separate musl
+artifacts exist upstream but are not part of the validated glibc desktop
+baseline; musl systems should use the explicit binary overrides until they are
+validated. Codex publishes one static Linux binary per architecture under an
+`unknown-linux-musl` vendor triple, which also runs on glibc systems. If the
+profile's filesystem is mounted `noexec`, installation fails before execution
+with an error asking for a profile or `XDG_DATA_HOME` on an executable
+filesystem.
 
 The dock hosts the shared native timeline and canvas tools, plus the
 authored Viewer, Project, Properties, Effect Controls, Effects, Settings,
