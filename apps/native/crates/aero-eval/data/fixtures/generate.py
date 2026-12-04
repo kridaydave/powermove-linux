@@ -124,11 +124,14 @@ def hero_rows():
 # ---------------------------------------------------------------- projects
 
 TRANSFORM_CHANNELS = [
-    # `CHANNELS_3D` (`legacy/core/space-3d.ts`), in key order.
+    # The 3D half of a layer's transform bag as the kernel writes it
+    # (`kernel::commands::layers::CHANNELS_3D`): the nine defaults of
+    # `legacy/core/space-3d.ts`'s `CHANNELS_3D`, which keeps its own order, plus
+    # the two depth-of-field channels, which that constant does not carry.
     ('anchor.z', 0), ('dofBlur', 0), ('dofFocus', 0), ('orientation.x', 0),
     ('orientation.y', 0), ('orientation.z', 0), ('perspective', 50),
     ('position.z', 0), ('rotation.x', 0), ('rotation.y', 0), ('scale.z', 100),
-    # The planar channels `baseLayer` writes around them.
+    # The planar channels `baseLayer` writes around them (`legacy/model.ts`).
     ('anchor.x', 0), ('anchor.y', 0), ('opacity', 100), ('rotation', 0),
     ('scale.x', 100), ('scale.y', 100), ('skew', 0),
 ]
