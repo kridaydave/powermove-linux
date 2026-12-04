@@ -186,7 +186,7 @@ fn control(base: &str, knobs: Value) {
     let request = NetRequest {
         method: "POST",
         url: &format!("{base}/control"),
-        headers: &[("Content-Type".to_owned(), "application/json".to_owned())],
+        headers: &[("Content-Type", "application/json")],
         body: body.as_bytes(),
     };
     fetch(&Loopback, &request).unwrap();
