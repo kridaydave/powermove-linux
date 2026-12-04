@@ -7,6 +7,7 @@
 //! empty cache instead of a failure.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -182,11 +183,15 @@ fn decode_cache_file(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
-    let metadata = std::fs::metadata(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_CACHE_FILE_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
         return None;
     }
@@ -415,6 +420,26 @@ mod tests {
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0x80;
         assert_eq!(decode_cache_file(&corrupted), None);
+    }
+
+    #[test]
+    fn an_oversized_cache_file_falls_back_to_a_cold_compile() {
+        let root = std::env::temp_dir().join(format!(
+            "pm-pipeline-cache-oversized-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("cache.bin");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_CACHE_FILE_BYTES + 1)
+            .unwrap();
+        assert!(read_cache_file(&path).is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(target_os = "linux")]
