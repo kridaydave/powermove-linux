@@ -374,6 +374,10 @@ fn publish_posters(
     runtime.update_media(media.originals.clone(), media_with_posters(media, posters));
 }
 
+fn publish_media_update(changed: bool, posters_changed: bool) -> bool {
+    changed || posters_changed
+}
+
 fn finish_poster_state(
     posters: &mut BTreeMap<String, Poster>,
     queued: &mut BTreeMap<String, String>,
@@ -695,7 +699,9 @@ async fn publish(
                             originals: originals.clone(),
                         });
                     }
-                    if posters_changed && let Some(publication) = media_publication.as_ref() {
+                    if publish_media_update(changed, posters_changed)
+                        && let Some(publication) = media_publication.as_ref()
+                    {
                         publish_posters(&runtime, publication, &posters);
                     }
                 }
@@ -1601,13 +1607,12 @@ fn settings_navigation(
         )
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{
         POSTER_COMPLETIONS_BEFORE_UPDATE, MediaPublication, Poster, PosterDone, PosterWorkers,
         PublisherInput, finish_poster_state, media_with_posters, next_input, panel_transport,
-        pending_media_publication, plan_dropped_import, queue_poster_item,
+        pending_media_publication, plan_dropped_import, publish_media_update, queue_poster_item,
     };
     use std::path::Path;
 
@@ -1973,6 +1978,13 @@ mod tests {
         assert_eq!(runtime.state(&stamp, "asset").poster, None);
     }
 
+    #[test]
+    fn a_new_stamp_publishes_before_a_delayed_probe() {
+        assert!(publish_media_update(true, false));
+        assert!(publish_media_update(true, true));
+        assert!(publish_media_update(false, true));
+        assert!(!publish_media_update(false, false));
+    }
 
     #[test]
     fn a_pending_probe_publication_carries_current_posters_on_the_incoming_stamp() {
