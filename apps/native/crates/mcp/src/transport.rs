@@ -2,8 +2,12 @@
 //! loopback bridge ({id,method,name,arguments}, discovered by connection.json).
 use crate::{Automation, Error, McpSession, Result, catalog, failure};
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::{
-    fs::{DirBuilderExt, OpenOptionsExt},
+    fs::DirBuilderExt,
     net::{UnixListener, UnixStream},
 };
 use std::{
@@ -111,17 +115,225 @@ impl Listener {
     }
 }
 
-fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join("connection.lock"))?;
-    // Serialize recovery and publication across processes. The OS releases this
-    // lock on a crash; leave the lock file in place so all starters lock one inode.
-    lock.lock()?;
-    Ok(lock)
+/// The MCP publication directory. On Linux every descriptor file operation is
+/// relative to an already validated directory descriptor, so replacing the
+/// directory or one of its files with a symlink cannot redirect a client grant.
+struct DescriptorDirectory {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    directory: std::fs::File,
+}
+
+impl DescriptorDirectory {
+    fn open(path: &Path, create: bool) -> Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            if create {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
+            }
+            use std::os::unix::ffi::OsStrExt;
+            let path_c = std::ffi::CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| Error::invalid("Invalid MCP directory"))?;
+            let fd = unsafe {
+                libc::open(
+                    path_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                ) {
+                    return Err(Error::invalid(
+                        "Untrusted MCP directory: path is not a real directory",
+                    ));
+                }
+                return Err(error.into());
+            }
+            use std::os::fd::FromRawFd;
+            let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+            let metadata = directory.metadata()?;
+            let uid = unsafe { libc::geteuid() };
+            if metadata.uid() != uid {
+                return Err(Error::invalid(
+                    "Untrusted MCP directory: it is not owned by the current user",
+                ));
+            }
+            if metadata.mode() & 0o777 != 0o700 {
+                return Err(Error::invalid(
+                    "Untrusted MCP directory: its permissions must be 0700",
+                ));
+            }
+            return Ok(Some(Self {
+                path: path.to_path_buf(),
+                directory,
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if create {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
+            }
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            Ok(Some(Self {
+                path: path.to_path_buf(),
+            }))
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_at(&self, name: &str, flags: i32, mode: u32) -> std::io::Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let name = std::ffi::CString::new(name)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid name"))?;
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn lock(&self) -> std::io::Result<std::fs::File> {
+        #[cfg(target_os = "linux")]
+        let lock = self.open_at("connection.lock", libc::O_CREAT | libc::O_RDWR, 0o600)?;
+        #[cfg(not(target_os = "linux"))]
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.path("connection.lock"))?;
+        // Serialize recovery and publication across processes. The OS releases this
+        // lock on a crash; leave the lock file in place so all starters lock one inode.
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn create_temp(&self, name: &str) -> std::io::Result<std::fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            self.open_at(name, libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY, 0o600)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.path(name))
+        }
+    }
+
+    fn read_connection(&self) -> Result<Option<Vec<u8>>> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut file = match self.open_at("connection.json", libc::O_RDONLY, 0) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(Error::invalid(
+                        "Untrusted MCP descriptor: it must not be a symlink",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let metadata = file.metadata()?;
+            let uid = unsafe { libc::geteuid() };
+            if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+                return Err(Error::invalid(
+                    "Untrusted MCP descriptor: expected a private regular file owned by the current user",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            return Ok(Some(bytes));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match std::fs::read(self.path("connection.json")) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let from = std::ffi::CString::new(from).unwrap();
+            let to = std::ffi::CString::new(to).unwrap();
+            if unsafe {
+                libc::linkat(
+                    self.directory.as_raw_fd(),
+                    from.as_ptr(),
+                    self.directory.as_raw_fd(),
+                    to.as_ptr(),
+                    0,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::hard_link(self.path(from), self.path(to))
+        }
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let name = std::ffi::CString::new(name).unwrap();
+            if unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::remove_file(self.path(name))
+        }
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.directory.sync_all()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::File::open(&self.path)?.sync_all()
+        }
+    }
 }
 
 fn pid_is_dead(pid: i32) -> bool {
@@ -160,34 +372,32 @@ fn descriptor_is_stale(bytes: &[u8]) -> bool {
     pid.is_none()
 }
 
-fn recover_descriptor(file: &Path) -> Result<()> {
-    let bytes = match std::fs::read(file) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+fn recover_descriptor(directory: &DescriptorDirectory) -> Result<()> {
+    let bytes = match directory.read_connection()? {
+        Some(bytes) => bytes,
+        None => return Ok(()),
     };
     if !descriptor_is_stale(&bytes) {
         return Err(Error::invalid(
             "MCP descriptor already exists; stop its owner before starting another host",
         ));
     }
-    let directory = file.parent().expect("descriptor directory");
     let mut timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     loop {
-        let archive = directory.join(format!("connection.stale-{timestamp}.json"));
+        let archive = format!("connection.stale-{timestamp}.json");
         // N4: preserve the exact bytes, including corrupt records, and never
         // overwrite a prior archive even if the clock repeats or moves backwards.
-        match std::fs::hard_link(file, archive) {
+        match directory.link("connection.json", &archive) {
             Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => timestamp += 1,
             Err(e) => return Err(e.into()),
         }
     }
-    std::fs::File::open(directory)?.sync_all()?;
-    std::fs::remove_file(file)?;
+    directory.sync()?;
+    directory.remove("connection.json")?;
     Ok(())
 }
 
@@ -195,21 +405,18 @@ fn recover_descriptor(file: &Path) -> Result<()> {
 /// not evidence of a running app. Use the same publication lock and conservative
 /// PID/socket checks as server startup; uncertain owners are left untouched.
 pub fn has_running_host(profile: &Path) -> Result<bool> {
-    let directory = profile.join("mcp");
-    if !directory.try_exists()? {
+    let Some(directory) = DescriptorDirectory::open(&profile.join("mcp"), false)? else {
         return Ok(false);
-    }
-    let _publication = descriptor_lock(&directory)?;
-    let file = directory.join("connection.json");
-    let bytes = match std::fs::read(&file) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
+    };
+    let _publication = directory.lock()?;
+    let bytes = match directory.read_connection()? {
+        Some(bytes) => bytes,
+        None => return Ok(false),
     };
     if !descriptor_is_stale(&bytes) {
         return Ok(true);
     }
-    recover_descriptor(&file)?;
+    recover_descriptor(&directory)?;
     Ok(false)
 }
 
@@ -423,13 +630,19 @@ pub enum HandoffOutcome {
 }
 
 fn remove_own_descriptor(file: &Path, instance: &str) {
-    if let Ok(_publication) = descriptor_lock(file.parent().expect("descriptor directory"))
-        && std::fs::read(file)
+    let directory_path = file.parent().expect("descriptor directory");
+    let Ok(Some(directory)) = DescriptorDirectory::open(directory_path, false) else {
+        return;
+    };
+    if let Ok(_publication) = directory.lock()
+        && directory
+            .read_connection()
             .ok()
+            .flatten()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .is_some_and(|v| v["instanceId"] == instance)
     {
-        let _ = std::fs::remove_file(file);
+        let _ = directory.remove("connection.json");
     }
 }
 
@@ -686,14 +899,12 @@ impl LoopbackServer {
         let factory = Arc::new(factory);
         let token = random_hex()?;
         let instance = pm_kernel::new_id("mcp-instance");
-        let directory = profile.join("mcp");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
-        let file = directory.join("connection.json");
-        let _publication = descriptor_lock(&directory)?;
-        recover_descriptor(&file)?;
+        let directory_path = profile.join("mcp");
+        let directory =
+            DescriptorDirectory::open(&directory_path, true)?.expect("created MCP directory");
+        let file = directory.path("connection.json");
+        let _publication = directory.lock()?;
+        recover_descriptor(&directory)?;
         let mut descriptor = json!({
             "version": 1,
             "role": role.as_str(),
@@ -705,7 +916,7 @@ impl LoopbackServer {
             // A distinct name leaves a crashed instance's socket inert and
             // prevents shutdown from unlinking a replacement listener.
             let name = format!("{}.sock", std::process::id());
-            let path = directory.join(&name);
+            let path = directory.path(&name);
             if path.exists() {
                 return Err(Error::invalid("MCP socket path already exists"));
             }
@@ -720,20 +931,16 @@ impl LoopbackServer {
             descriptor["port"] = json!(listener.local_addr()?.port());
             (Listener::Tcp(listener), None)
         };
-        let temp = directory.join(format!("connection-{instance}.tmp"));
-        let mut fd = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let temp = format!("connection-{instance}.tmp");
+        let mut fd = directory.create_temp(&temp)?;
         fd.write_all(descriptor.to_string().as_bytes())?;
         fd.sync_all()?;
         // hard_link atomically refuses an existing descriptor (two starters).
-        if let Err(e) = std::fs::hard_link(&temp, &file) {
-            let _ = std::fs::remove_file(temp);
+        if let Err(e) = directory.link(&temp, "connection.json") {
+            let _ = directory.remove(&temp);
             return Err(e.into());
         }
-        std::fs::remove_file(temp)?;
+        directory.remove(&temp)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
@@ -948,22 +1155,18 @@ pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Re
 /// process), ask it to flush, release `store/library.lock`, and remove its
 /// descriptor so the GUI app can attach.
 pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
-    let directory = profile.join("mcp");
-    if !directory.try_exists()? {
+    let directory_path = profile.join("mcp");
+    let Some(directory) = DescriptorDirectory::open(&directory_path, false)? else {
         return Ok(HandoffOutcome::NoHeadlessHost);
-    }
+    };
     let descriptor: Value = {
-        let _publication = descriptor_lock(&directory)?;
-        let file = directory.join("connection.json");
-        let bytes = match std::fs::read(&file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(HandoffOutcome::NoHeadlessHost);
-            }
-            Err(e) => return Err(e.into()),
+        let _publication = directory.lock()?;
+        let bytes = match directory.read_connection()? {
+            Some(bytes) => bytes,
+            None => return Ok(HandoffOutcome::NoHeadlessHost),
         };
         if descriptor_is_stale(&bytes) {
-            recover_descriptor(&file)?;
+            recover_descriptor(&directory)?;
             return Ok(HandoffOutcome::NoHeadlessHost);
         }
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -983,14 +1186,16 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
                 if let Some(pid) = pid
                     && terminate_legacy_headless_mcp(pid, timeout.min(Duration::from_secs(2)))
                 {
-                    if let Ok(_pub_lock) = descriptor_lock(&directory)
-                        && std::fs::read(&file)
+                    if let Ok(_pub_lock) = directory.lock()
+                        && directory
+                            .read_connection()
                             .ok()
+                            .flatten()
                             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                             .and_then(|v| v["pid"].as_u64())
                             == Some(pid as u64)
                     {
-                        let _ = std::fs::remove_file(&file);
+                        let _ = directory.remove("connection.json");
                     }
                     return Ok(HandoffOutcome::HandedOff);
                 }
@@ -1013,7 +1218,7 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
         if !valid {
             return Err(Error::invalid("Invalid MCP socket name"));
         }
-        match at_socket(&directory.join(socket), |path| UnixStream::connect(path)) {
+        match at_socket(&directory.path(socket), |path| UnixStream::connect(path)) {
             Ok(stream) => Stream::Unix(stream),
             Err(e)
                 if matches!(
@@ -1089,9 +1294,13 @@ pub fn proxy_stdio(profile: &Path, agent_run: Option<String>) -> Result<()> {
     )
 }
 fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, BufReader<Stream>)> {
+    let directory = DescriptorDirectory::open(&profile.join("mcp"), false)?
+        .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
+    let bytes = directory
+        .read_connection()?
+        .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
     let descriptor: Value =
-        serde_json::from_slice(&std::fs::read(profile.join("mcp/connection.json"))?)
-            .map_err(|_| Error::invalid("Invalid MCP descriptor"))?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::invalid("Invalid MCP descriptor"))?;
     let token = descriptor["token"]
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1106,7 +1315,7 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
         if !valid {
             return Err(Error::invalid("Invalid MCP socket name"));
         }
-        Stream::Unix(at_socket(&profile.join("mcp").join(socket), |path| {
+        Stream::Unix(at_socket(&directory.path(socket), |path| {
             UnixStream::connect(path)
         })?)
     } else {
@@ -1304,5 +1513,67 @@ mod teardown_tests {
         assert!(bridge.channel.is_some());
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
         worker.join().unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_descriptor_security_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn profile() -> (tempfile::TempDir, PathBuf) {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        (temporary, profile)
+    }
+
+    #[test]
+    fn a_symlinked_mcp_directory_is_refused() {
+        let (_temporary, profile) = profile();
+        let real = profile.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&real, profile.join("mcp")).unwrap();
+
+        let error = has_running_host(&profile).unwrap_err();
+        assert!(
+            error.message.contains("not a real directory"),
+            "unexpected error: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_group_writable_mcp_directory_is_refused() {
+        let (_temporary, profile) = profile();
+        let directory = profile.join("mcp");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+        let error = has_running_host(&profile).unwrap_err();
+        assert!(
+            error.message.contains("permissions must be 0700"),
+            "unexpected error: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_symlinked_descriptor_is_refused() {
+        let (_temporary, profile) = profile();
+        let directory = profile.join("mcp");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside = profile.join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        symlink(&outside, directory.join("connection.json")).unwrap();
+
+        let error = has_running_host(&profile).unwrap_err();
+        assert!(
+            error.message.contains("must not be a symlink"),
+            "unexpected error: {}",
+            error.message
+        );
     }
 }
