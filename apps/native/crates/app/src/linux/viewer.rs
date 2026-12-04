@@ -89,6 +89,21 @@ pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
     editor.refresh_gizmo(cx);
 }
 
+#[cfg(test)]
+pub(super) fn mount_test_canvas(
+    editor: &mut Editor,
+    gizmo: Entity<GizmoSurface>,
+    cx: &mut Context<Editor>,
+) {
+    let owner = cx.entity().downgrade();
+    let canvas = cx.new(|_| Canvas {
+        owner,
+        gizmo,
+        overlays: Rc::new(RefCell::new(Overlay::default())),
+    });
+    editor.viewer.canvas = Some(canvas);
+}
+
 pub(super) struct Timecode(WeakEntity<Editor>);
 
 impl Render for Timecode {
@@ -429,7 +444,13 @@ impl Host for GizmoHost {
     }
     fn command(&self, name: &str, cx: &mut App) {
         let _ = self.owner.update(cx, |editor, cx| {
-            editor.viewer_command(name, &[], false, cx);
+            if matches!(name, "undo" | "contextUndo") {
+                editor.history(false, cx);
+            } else if matches!(name, "redo" | "contextRedo") {
+                editor.history(true, cx);
+            } else {
+                editor.viewer_command(name, &[], false, cx);
+            }
         });
     }
     fn drop_project_svg(&self, alt: bool, _: Option<[f64; 2]>, cx: &mut App) {

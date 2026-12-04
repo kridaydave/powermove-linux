@@ -973,6 +973,11 @@ impl GizmoSurface {
             return;
         };
         for event in input.take_events() {
+            if matches!(event, TextEvent::Key("documentUndo" | "documentRedo")) {
+                let redo = matches!(event, TextEvent::Key("documentRedo"));
+                self.host.command(if redo { "redo" } else { "undo" }, cx);
+                continue;
+            }
             let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
                 return;
             };
@@ -1116,9 +1121,9 @@ impl GizmoSurface {
             input.take_pending();
             #[cfg(target_os = "linux")]
             input.settle_composition();
+            let value = input.value().replace('\r', "");
             #[cfg(target_os = "linux")]
             input.release_focus(cx);
-            let value = input.value().replace('\r', "");
             if value != s.written {
                 s.written = value.clone();
                 s.push_text(value);
@@ -1143,6 +1148,23 @@ impl GizmoSurface {
             });
         }
         self.text_pump(cx);
+        self.refresh(cx);
+        cx.notify();
+        true
+    }
+
+    /// Detach an edit whose commit is no longer being awaited. No further
+    /// queued finish is sent; writes already accepted by the kernel remain
+    /// ordinary unsaved document edits.
+    #[cfg(target_os = "linux")]
+    pub fn abandon_text(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(mut session) = self.text.take() else {
+            return false;
+        };
+        if let Some(input) = session.input.take() {
+            input.release_focus(cx);
+        }
+        session.ticket.finish(false);
         self.refresh(cx);
         cx.notify();
         true

@@ -214,7 +214,7 @@ impl Integration for Bridge {
             {
                 return true;
             }
-            if quit_command(&command.name) && editor.finish_text_before_quit(cx) {
+            if quit_command(&command.name) && editor.finish_text_before_quit(window, cx) {
                 return true;
             }
             match command.name.as_str() {

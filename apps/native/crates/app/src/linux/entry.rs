@@ -210,14 +210,6 @@ pub fn run() -> Result<()> {
                         editor.attach(path.map(pm_kernel::session::SessionSource::File), cx);
                         editor
                     });
-                    let close_owner = editor.downgrade();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        close_owner
-                            .update(cx, |editor, cx| {
-                                !editor.finish_text_before_window_close(window, cx)
-                            })
-                            .unwrap_or(true)
-                    });
                     editor
                 })
                 .map(|_| ())

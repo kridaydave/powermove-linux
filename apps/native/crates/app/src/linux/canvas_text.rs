@@ -153,6 +153,14 @@ fn cancel_composition(state: &mut State) -> bool {
     }
 }
 
+fn document_key_after_commit(key: &str, shift: bool) -> Option<&'static str> {
+    match key {
+        "z" => Some(if shift { "documentRedo" } else { "documentUndo" }),
+        "y" => Some("documentRedo"),
+        _ => None,
+    }
+}
+
 fn accepts_key(state: &State) -> bool {
     state.marked.is_none() && state.active && !state.commit_requested
 }
@@ -289,6 +297,16 @@ impl CanvasText {
         let shared = self.state.clone();
         let mut state = shared.borrow_mut();
         if !accepts_key(&state) {
+            let document_key = if state.commit_requested && modifiers.secondary() && !modifiers.alt {
+                document_key_after_commit(&stroke.key, modifiers.shift)
+            } else {
+                None
+            };
+            if let Some(key) = document_key {
+                drop(state);
+                emit_event(&shared, TextEvent::Key(key));
+                cx.stop_propagation();
+            }
             return;
         }
         let mut emit_selection = false;
@@ -815,7 +833,7 @@ impl TextInput for CanvasTextInput {
 #[cfg(test)]
 mod tests {
     use super::{
-        Snapshot, State, accepts_key, cancel_composition, end_undo_group, external_replace,
+        Snapshot, State, accepts_key, cancel_composition, document_key_after_commit, end_undo_group, external_replace,
         insert_group, record_edit_undo, record_undo, replace, selection, settle_composition,
         snapshot, sync_focus, undo, vertical_key_name,
     };
@@ -1006,6 +1024,14 @@ mod tests {
         assert!(accepts_key(&state));
         state.commit_requested = true;
         assert!(!accepts_key(&state));
+    }
+
+    #[test]
+    fn commit_requested_still_maps_document_undo_and_redo() {
+        assert_eq!(document_key_after_commit("z", false), Some("documentUndo"));
+        assert_eq!(document_key_after_commit("z", true), Some("documentRedo"));
+        assert_eq!(document_key_after_commit("y", false), Some("documentRedo"));
+        assert_eq!(document_key_after_commit("x", false), None);
     }
 
 }

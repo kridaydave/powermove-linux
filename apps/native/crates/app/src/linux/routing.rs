@@ -351,6 +351,18 @@ pub fn open_from_editor(
     source: SessionSource,
     cx: &mut gpui::Context<Editor>,
 ) {
+    if editor.text_session_open(cx) {
+        let retry = source.clone();
+        if editor.finish_text_edits_then(cx, move |editor, outcome, cx| {
+            if outcome == super::TextFinishOutcome::Committed {
+                open_from_editor(editor, retry, cx);
+            } else {
+                editor.message("The text edit did not finish; the project was not opened", cx);
+            }
+        }) {
+            return;
+        }
+    }
     if cx.try_global::<Router>().is_none() {
         editor.open(source, cx);
         return;
@@ -730,6 +742,24 @@ pub fn request_quit(cx: &mut App) {
     let entries = cx.global::<Router>().windows.clone();
     if entries.is_empty() {
         cx.quit();
+        return;
+    }
+    let mut finishing_text = false;
+    for entry in &entries {
+        let Some(editor) = entry.editor.upgrade() else {
+            continue;
+        };
+        if !editor.read(cx).text_session_open(cx) {
+            continue;
+        }
+        finishing_text = true;
+        let _ = entry.handle.update(cx, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.finish_text_before_quit(window, cx);
+            })
+        });
+    }
+    if finishing_text {
         return;
     }
     for entry in &entries {

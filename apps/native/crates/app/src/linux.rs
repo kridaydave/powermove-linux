@@ -262,6 +262,21 @@ pub(super) enum CloseIntent {
     Quit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextFinishOutcome {
+    Committed,
+    Failed,
+    TimedOut,
+}
+
+#[derive(Clone, Copy)]
+enum TextLifecycleAction {
+    Close(CloseIntent),
+    Quit,
+}
+
+const TEXT_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy)]
 enum Pick {
     Project,
@@ -604,12 +619,12 @@ impl Editor {
             .and_then(|canvas| canvas.read(cx).gizmo.read(cx).text_edit_ticket())
     }
 
-    /// Commit the canvas text edit, then run `then`. Project close refuses an
-    /// open gesture, so replacement and window teardown wait for the commit.
+    /// Commit the canvas text edit, then run `then`. The wait is bounded so a
+    /// stalled kernel job cannot make a window impossible to close.
     fn finish_text_edits_then(
         &mut self,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, TextFinishOutcome, &mut Context<Self>) + 'static,
     ) -> bool {
         let Some(canvas) = &self.viewer.canvas else {
             return false;
@@ -622,25 +637,136 @@ impl Editor {
             gizmo.finish_text(true, cx);
         });
         cx.spawn(async move |this, cx| {
-            loop {
-                let settled = ticket.result().is_some()
-                    || this
-                        .update(cx, |editor, cx| !editor.text_session_open(cx))
-                        .unwrap_or(true);
-                if settled {
-                    break;
+            let deadline = Instant::now() + TEXT_FINISH_TIMEOUT;
+            let outcome = loop {
+                if let Some(committed) = ticket.result() {
+                    break if committed {
+                        TextFinishOutcome::Committed
+                    } else {
+                        TextFinishOutcome::Failed
+                    };
+                }
+                let gone = this
+                    .update(cx, |editor, cx| !editor.text_session_open(cx))
+                    .unwrap_or(true);
+                if gone {
+                    break TextFinishOutcome::Failed;
+                }
+                if Instant::now() >= deadline {
+                    break TextFinishOutcome::TimedOut;
                 }
                 cx.background_executor()
                     .timer(Duration::from_millis(25))
                     .await;
-            }
-            let _ = this.update(cx, |editor, cx| then(editor, cx));
+            };
+            let _ = this.update(cx, |editor, cx| then(editor, outcome, cx));
         })
         .detach();
         true
     }
 
-    fn finish_text_before_window_close(
+    fn defer_with_window(
+        &mut self,
+        handle: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let editor = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, move |_, window, cx| {
+                let _ = editor.update(cx, |editor, cx| then(editor, window, cx));
+            });
+        });
+    }
+
+    fn continue_lifecycle_after_text(
+        &mut self,
+        action: TextLifecycleAction,
+        handle: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.defer_with_window(handle, cx, move |editor, window, cx| {
+            editor.request_close(
+                match action {
+                    TextLifecycleAction::Close(intent) => intent,
+                    TextLifecycleAction::Quit => CloseIntent::Quit,
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn prompt_text_finish_timeout(
+        &mut self,
+        action: TextLifecycleAction,
+        handle: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let noun = match action {
+            TextLifecycleAction::Close(_) => "closing",
+            TextLifecycleAction::Quit => "quitting",
+        };
+        let answer = handle.update(cx, |_, window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                "The text edit is taking too long to finish.",
+                Some("Retry to wait for it again, or proceed without finishing this text gesture."),
+                &["Retry", "Proceed", "Cancel"],
+                cx,
+            )
+        });
+        let Ok(answer) = answer else {
+            self.message("The text edit is still finishing; try again in a moment", cx);
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await.ok();
+            let _ = this.update(cx, |editor, cx| match answer {
+                Some(0) => editor.continue_lifecycle_after_text(action, handle, cx),
+                Some(1) => {
+                    if let Some(gizmo) = editor
+                        .viewer
+                        .canvas
+                        .as_ref()
+                        .map(|canvas| canvas.read(cx).gizmo.clone())
+                    {
+                        gizmo.update(cx, |gizmo, cx| {
+                            gizmo.abandon_text(cx);
+                        });
+                    }
+                    editor.continue_lifecycle_after_text(action, handle, cx);
+                }
+                _ => editor.message(format!("Cancelled {noun} while the text edit finishes"), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn finish_text_before_close(
+        &mut self,
+        intent: CloseIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.text_session_open(cx) {
+            return false;
+        }
+        let handle = window.window_handle();
+        self.finish_text_edits_then(cx, move |editor, outcome, cx| {
+            if outcome == TextFinishOutcome::TimedOut {
+                editor.prompt_text_finish_timeout(TextLifecycleAction::Close(intent), handle.clone(), cx);
+            } else {
+                editor.continue_lifecycle_after_text(
+                    TextLifecycleAction::Close(intent),
+                    handle,
+                    cx,
+                );
+            }
+        })
+    }
+
+    fn finish_text_before_quit(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -649,16 +775,13 @@ impl Editor {
             return false;
         }
         let handle = window.window_handle();
-        self.finish_text_edits_then(cx, move |_, cx| {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        self.finish_text_edits_then(cx, move |editor, outcome, cx| {
+            if outcome == TextFinishOutcome::TimedOut {
+                editor.prompt_text_finish_timeout(TextLifecycleAction::Quit, handle.clone(), cx);
+            } else {
+                editor.continue_lifecycle_after_text(TextLifecycleAction::Quit, handle, cx);
+            }
         })
-    }
-
-    fn finish_text_before_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.text_session_open(cx) {
-            return false;
-        }
-        self.finish_text_edits_then(cx, |_, cx| cx.quit())
     }
 
     fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -704,7 +827,13 @@ impl Editor {
 
     fn request_close(&mut self, intent: CloseIntent, window: &mut Window, cx: &mut Context<Self>) {
         if intent == CloseIntent::Quit {
+            if self.finish_text_before_quit(window, cx) {
+                return;
+            }
             routing::request_quit(cx);
+            return;
+        }
+        if self.finish_text_before_close(intent, window, cx) {
             return;
         }
         if routing::refuse_individual_close(cx) {
@@ -905,6 +1034,18 @@ impl Editor {
             self.message(error, cx);
             return;
         }
+        if self.text_session_open(cx) {
+            let retry = source.clone();
+            if self.finish_text_edits_then(cx, move |editor, outcome, cx| {
+                if outcome == TextFinishOutcome::Committed {
+                    editor.open(retry, cx);
+                } else {
+                    editor.message("The text edit did not finish; the project was not opened", cx);
+                }
+            }) {
+                return;
+            }
+        }
         if !self.ready {
             if self.queued_open.is_none() {
                 self.opening_project = project::source_identity(&source);
@@ -1095,6 +1236,18 @@ impl Editor {
     }
 
     fn open_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.text_session_open(cx) {
+            let retry = path.clone();
+            if self.finish_text_edits_then(cx, move |editor, outcome, cx| {
+                if outcome == TextFinishOutcome::Committed {
+                    editor.open_project_path(retry, cx);
+                } else {
+                    editor.message("The text edit did not finish; the project was not opened", cx);
+                }
+            }) {
+                return;
+            }
+        }
         if cx.try_global::<routing::Router>().is_some() {
             cx.defer(move |cx| {
                 let _ = routing::open_external(path, None, cx);
@@ -1102,6 +1255,16 @@ impl Editor {
         } else {
             self.open(SessionSource::File(project::absolute_file_path(&path)), cx);
         }
+    }
+
+    /// Project drops are asynchronous user input, not open work in the drop
+    /// callback itself. Deferral also lets routed single-instance delivery run
+    /// through the ordinary open path.
+    fn open_dropped_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let editor = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = editor.update(cx, |editor, cx| editor.open_project_path(path, cx));
+        });
     }
 
     fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
@@ -1371,7 +1534,7 @@ impl Editor {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pmv"))
         {
             let path = path.to_owned();
-            self.open_project_path(path, cx);
+            self.open_dropped_project(path, cx);
         } else {
             self.import(path.to_owned(), cx);
         }
@@ -1385,7 +1548,7 @@ impl Editor {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("pmv"))
         });
         if let Some(path) = projects.first() {
-            self.open(SessionSource::File(path.clone()), cx);
+            self.open_dropped_project(path.clone(), cx);
         } else if !media.is_empty() {
             self.import_files(
                 media,
@@ -2736,7 +2899,11 @@ impl Editor {
                     self.message(format!("Could not open a window: {error:#}"), cx);
                 }
             }
-            "quit" | pm_shell::menu::QUIT_ACTION => routing::request_quit(cx),
+            "quit" | pm_shell::menu::QUIT_ACTION => {
+                if !self.finish_text_before_quit(window, cx) {
+                    routing::request_quit(cx);
+                }
+            }
             "closeWindow" => self.request_close(CloseIntent::Window, window, cx),
             "closeTab" => self.request_close(CloseIntent::Project, window, cx),
             "save" => self.choose_destination(Destination::Project, cx),
@@ -2814,7 +2981,119 @@ mod view;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gizmo::{GizmoSurface, Host, Navigate, Tool, ViewFrame, text::{TextEvent, TextInput}};
+    use gpui::{AppContext as _, Bounds, Pixels};
     use pm_kernel::{KernelActor, KernelConfig};
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct LifecycleInput {
+        value: RefCell<String>,
+        events: RefCell<Vec<TextEvent>>,
+        wake: RefCell<Option<Rc<dyn Fn()>>>,
+        focused: Cell<bool>,
+    }
+
+    impl LifecycleInput {
+        fn send(&self, event: TextEvent) {
+            self.events.borrow_mut().push(event);
+            if let Some(wake) = self.wake.borrow().clone() {
+                wake();
+            }
+        }
+        fn type_text(&self, text: &str) {
+            self.value.borrow_mut().push_str(text);
+            self.send(TextEvent::Changed(self.value.borrow().clone()));
+        }
+        fn key(&self, key: &'static str) {
+            self.send(TextEvent::Key(key));
+        }
+    }
+
+    impl TextInput for LifecycleInput {
+        fn value(&self) -> String {
+            self.value.borrow().clone()
+        }
+        fn selection(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn set_selection(&self, _: usize, _: usize) {}
+        fn replace_value(&self, value: &str) {
+            *self.value.borrow_mut() = value.into();
+        }
+        fn composing(&self) -> bool {
+            false
+        }
+        fn focused(&self) -> bool {
+            self.focused.get()
+        }
+        fn focus(&self) {
+            self.focused.set(true);
+        }
+        fn set_font(&self, _: &str, _: f64) {}
+        fn misspelled(&self) -> Vec<(usize, usize)> {
+            Vec::new()
+        }
+        fn context_menu(&self, _: (usize, usize)) {}
+        fn place(&self, _: Bounds<Pixels>, _: Bounds<Pixels>) {}
+        fn stage_caret(&self, _: Option<(Bounds<Pixels>, Bounds<Pixels>)>) {}
+        fn stage_input_rect(&self, _: Option<Bounds<Pixels>>) {}
+        fn marked_range(&self) -> Option<(usize, usize)> {
+            None
+        }
+        fn take_events(&self) -> Vec<TextEvent> {
+            std::mem::take(&mut *self.events.borrow_mut())
+        }
+        fn on_event(&self, wake: Rc<dyn Fn()>) {
+            *self.wake.borrow_mut() = Some(wake);
+        }
+        fn take_pending(&self) {}
+    }
+
+    #[derive(Default)]
+    struct LifecycleHost {
+        input: RefCell<Option<Rc<LifecycleInput>>>,
+        commands: RefCell<Vec<String>>,
+    }
+
+    impl Host for LifecycleHost {
+        fn time(&self, _: &App) -> f64 {
+            0.
+        }
+        fn playing(&self, _: &App) -> bool {
+            false
+        }
+        fn frame(&self, _: Bounds<Pixels>, _: &App) -> Option<ViewFrame> {
+            None
+        }
+        fn tool(&self, _: &App) -> Tool {
+            Tool::Text
+        }
+        fn overlay(
+            &self,
+            _: Vec<pm_engine_service::OverlayLine>,
+            _: Option<crate::gizmo_layer::Placement>,
+            _: &mut App,
+        ) {
+        }
+        fn navigate(&self, _: Navigate, _: &mut App) {}
+        fn layer_menu(&self, _: Option<String>, _: &mut Window, _: &mut App) {}
+        fn report(&self, _: String, _: &mut App) {}
+        fn command(&self, name: &str, _: &mut App) {
+            self.commands.borrow_mut().push(name.into());
+        }
+        fn text_input(
+            &self,
+            initial: &str,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<Rc<dyn TextInput>> {
+            let input = Rc::new(LifecycleInput::default());
+            *input.value.borrow_mut() = initial.into();
+            *self.input.borrow_mut() = Some(input.clone());
+            Some(input)
+        }
+    }
 
     #[test]
     fn failed_attachment_clears_reservations_and_rejects_opens() {
@@ -3182,6 +3461,100 @@ mod tests {
             assert!(expanded.contains(id), "missing {id}");
         }
         assert!(!expanded.contains("outside"));
+    }
+
+    #[gpui::test]
+    fn a_window_close_waits_for_the_text_finish_ticket(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let (session, published, _) = pollster::block_on(project::open(
+            &kernel,
+            &profile,
+            SessionSource::New(project::new_project()),
+        ))
+        .unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        let host = Rc::new(LifecycleHost::default());
+        let gizmo = cx.new(|_| {
+            GizmoSurface::new(
+                kernel.clone(),
+                session.project.clone(),
+                pm_shell::scale().clone(),
+                host.clone(),
+            )
+        });
+        let editor = cx.new(|cx| Editor::new(kernel.clone(), profile, fonts, audio, cx));
+        cx.update(|cx| {
+            editor.update(cx, |editor, cx| {
+                editor.ready = true;
+                editor.attachment = EditorAttachment::Ready;
+                editor.session = Some(session.clone());
+                editor.adopt(published.clone(), cx);
+                viewer::mount_test_canvas(editor, gizmo.clone(), cx);
+            });
+        });
+        let window = cx.add_window(|_, _| gpui::EmptyView);
+        window
+            .update(cx, |_, window, cx| {
+                gizmo.update(cx, |gizmo, cx| {
+                    gizmo.new_text([100., 100.], None, window, cx)
+                });
+            })
+            .unwrap();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if host.input.borrow().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let input = host.input.borrow().clone().expect("text input");
+        input.type_text("Hello");
+        input.key("commit");
+        input.key("documentUndo");
+        input.key("documentRedo");
+        // The input's own event drain sees the undo keys behind the commit,
+        // before the kernel's finish jobs have completed.
+        cx.run_until_parked();
+        assert!(
+            host.commands.borrow().iter().any(|command| command == "undo"),
+            "document undo was forwarded while the commit drained"
+        );
+        assert!(
+            host.commands.borrow().iter().any(|command| command == "redo"),
+            "document redo was forwarded while the commit drained"
+        );
+        let ticket = cx.update(|cx| {
+            editor.read(cx).text_edit_ticket(cx).expect("finish ticket")
+        });
+
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.request_close(CloseIntent::Window, window, cx)
+                })
+            })
+            .unwrap();
+        assert!(
+            ticket.result().is_none(),
+            "close did not jump ahead of the text finish"
+        );
+
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if ticket.result().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ticket.result(), Some(true));
+        cx.run_until_parked();
+        actor.shutdown();
     }
 
     #[test]
