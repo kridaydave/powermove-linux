@@ -400,6 +400,9 @@ B5 leftovers (shared code, also affects macOS):
 - X11 secure paste is text-only and avoids `ClipboardItem` copies, but the
   upstream selection/INCR accumulator still uses plain `Vec<u8>` internally;
   returned selection bytes are wiped after zeroizing UTF-8/Latin-1 decoding.
+- X11 wire/INCR clipboard buffers are not zeroized.
+- The app-owned Wayland clipboard shortcut bypasses the bounded secure read.
+- Pending XIM callbacks can still reach a password window.
 
 ### B6. Linux MCP stdio and agent-client registration
 
