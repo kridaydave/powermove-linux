@@ -56,18 +56,60 @@ impl KeyPrompt {
         window.remove_window();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_save(&mut self, result: Result<(), String>, cx: &mut Context<Self>) -> bool {
+        self.saving = false;
+        self.wipe_field(cx);
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn finish_when_ready(
+        &mut self,
+        write: impl Future<Output = Result<(), String>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.window;
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let close = this
+                .update(cx, |prompt, cx| prompt.finish_save(result, cx))
+                .unwrap_or(false);
+            if close {
+                let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+            }
+        })
+        .detach();
+    }
+
+    fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
-        let key = Zeroizing::new(self.field.read(cx).text.trim().to_owned());
+        let source = self.field.read(cx).text.trim();
+        let mut key = Zeroizing::new(String::with_capacity(source.len()));
+        key.push_str(source);
         self.wipe_field(cx);
         match self.kind {
             Kind::OpenAi => {
                 // Codex saves the key in its own operating-system credential
-                // store on the account worker.
-                self.accounts.connect_openai_key_zeroizing(key);
-                window.remove_window();
+                // store on the account worker. The job owns and wipes the key;
+                // this window stays vetoed until that completion arrives.
+                self.saving = true;
+                self.error = None;
+                cx.notify();
+                let completion = self.accounts.connect_openai_key_zeroizing(key);
+                let write = cx.background_executor().spawn(async move {
+                    completion.recv().unwrap_or_else(|_| {
+                        Err("Codex couldn’t sign in with that API key.".into())
+                    })
+                });
+                self.finish_when_ready(write, cx);
             }
             Kind::Anthropic => {
                 self.saving = true;
@@ -77,28 +119,7 @@ impl KeyPrompt {
                 let write = cx
                     .background_executor()
                     .spawn(async move { accounts.set_anthropic_key_zeroizing(key) });
-                let handle = self.window;
-                cx.spawn(async move |this, cx| {
-                    let result = write.await;
-                    let close = this
-                        .update(cx, |prompt, cx| {
-                            prompt.saving = false;
-                            prompt.wipe_field(cx);
-                            match result {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    prompt.error = Some(error);
-                                    cx.notify();
-                                    false
-                                }
-                            }
-                        })
-                        .unwrap_or(false);
-                    if close {
-                        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
-                    }
-                })
-                .detach();
+                self.finish_when_ready(write, cx);
             }
         }
     }
@@ -386,6 +407,31 @@ mod tests {
             .unwrap();
         assert!(visual.simulate_close());
         assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn openai_failure_leaves_the_prompt_open_with_a_sanitized_error() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::OpenAi, accounts);
+        put(&field, &window, &mut app, "sk-openai-failure-test");
+        window
+            .update(&mut app, |prompt, _, cx| {
+                prompt.saving = true;
+                prompt.wipe_field(cx);
+                let close = prompt.finish_save(
+                    Err("Codex couldn’t sign in with that API key.".into()),
+                    cx,
+                );
+                assert!(!close);
+                assert!(!prompt.saving);
+                assert_eq!(
+                    prompt.error.as_deref(),
+                    Some("Codex couldn’t sign in with that API key.")
+                );
+                assert!(prompt.field.read(cx).text.is_empty());
+            })
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]

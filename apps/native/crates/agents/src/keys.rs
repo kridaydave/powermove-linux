@@ -96,6 +96,14 @@ pub fn anthropic_key(
 pub fn valid_key(key: &str) -> bool {
     (8..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
 }
+/// OpenAI keys need no JSON escaping and contain no whitespace or punctuation
+/// beyond the key alphabet Codex expects.
+pub fn valid_openai_key(key: &str) -> bool {
+    valid_key(key)
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 /// GET `/models` with the Anthropic key: the models Claude Code can run on
 /// it (ids in the server's order), each with its levels.
@@ -162,6 +170,9 @@ mod tests {
         assert_eq!(mask("sk-ant-api03-abcdefa1b2"), "sk-…a1b2");
         assert_eq!(mask("short"), "••••");
         assert!(valid_key("sk-ant-fake-abcdef12") && !valid_key("two words here"));
+        assert!(valid_openai_key("sk-test_fake-abcdef12"));
+        assert!(!valid_openai_key("sk-test\"escaped"));
+        assert!(!valid_openai_key("sk-test spaces"));
     }
 
     /// One table decides Claude Code's levels on an Anthropic key.

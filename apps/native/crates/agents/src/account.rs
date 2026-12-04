@@ -179,8 +179,6 @@ pub struct Accounts {
 #[derive(Default)]
 struct Keys {
     anthropic: KeyState,
-    /// A key waiting for Codex to save it (`connect_openai_key`).
-    pending_openai: Option<Zeroizing<String>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
@@ -190,13 +188,40 @@ pub struct KeyState {
     pub detail: Option<String>,
     pub checking: bool,
 }
+struct KeyLogin {
+    key: Zeroizing<String>,
+    completion: mpsc::Sender<Result<(), String>>,
+}
+impl KeyLogin {
+    fn finish(self, result: Result<(), String>) {
+        let Self { key, completion } = self;
+        drop(key);
+        let _ = completion.send(result);
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
+enum JobKind {
+    Refresh,
+    Connect,
+    Disconnect,
+    /// Sign Codex in with the OpenAI API key this job owns.
+    ConnectKey,
+}
 enum Job {
     Refresh,
     Connect,
     Disconnect,
-    /// Sign Codex in with the pending OpenAI API key.
-    ConnectKey,
+    ConnectKey(KeyLogin),
+}
+impl Job {
+    fn kind(&self) -> JobKind {
+        match self {
+            Self::Refresh => JobKind::Refresh,
+            Self::Connect => JobKind::Connect,
+            Self::Disconnect => JobKind::Disconnect,
+            Self::ConnectKey(_) => JobKind::ConnectKey,
+        }
+    }
 }
 impl Accounts {
     pub fn new(
@@ -260,13 +285,20 @@ impl Accounts {
     }
     /// OpenAI's second way in: Codex saves `key` in the shared Keychain item.
     pub fn connect_openai_key(self: &Arc<Self>, key: String) {
-        self.connect_openai_key_zeroizing(Zeroizing::new(key));
+        let _ = self.connect_openai_key_zeroizing(Zeroizing::new(key));
     }
-    /// The zeroizing form secure fields use: the pending handoff never keeps a
-    /// plain key in `Accounts` after the worker takes it.
-    pub fn connect_openai_key_zeroizing(self: &Arc<Self>, key: Zeroizing<String>) {
-        self.keys.lock().unwrap().pending_openai = Some(key);
-        self.start(Provider::Chatgpt, Job::ConnectKey);
+    /// The zeroizing form secure fields use. The queued job owns the key until
+    /// it is handed to Codex or wiped; the receiver reports that completion.
+    pub fn connect_openai_key_zeroizing(
+        self: &Arc<Self>,
+        key: Zeroizing<String>,
+    ) -> mpsc::Receiver<Result<(), String>> {
+        let (completion, result) = mpsc::channel();
+        self.start(
+            Provider::Chatgpt,
+            Job::ConnectKey(KeyLogin { key, completion }),
+        );
+        result
     }
     pub fn anthropic(&self) -> KeyState {
         self.keys.lock().unwrap().anthropic.clone()
@@ -426,7 +458,10 @@ impl Accounts {
             }
             if slot.worker {
                 // Runs once the current worker finishes; a refresh then is redundant.
-                if job != Job::Refresh && slot.next != Some(Job::Disconnect) {
+                if !matches!(job, Job::Refresh) && !matches!(slot.next, Some(Job::Disconnect)) {
+                    if let Some(Job::ConnectKey(replaced)) = slot.next.take() {
+                        replaced.finish(Err("That API-key sign-in was replaced.".into()));
+                    }
                     slot.next = Some(job);
                 }
                 return;
@@ -435,7 +470,7 @@ impl Accounts {
             slot.cancel = Arc::default();
             slot.cancel.clone()
         };
-        if matches!(job, Job::Connect | Job::ConnectKey) {
+        if matches!(job, Job::Connect | Job::ConnectKey(_)) {
             self.publish(provider, Status::of(State::Checking, None));
         }
         let this = self.clone();
@@ -467,7 +502,7 @@ impl Accounts {
     fn run(&self, provider: Provider, job: Job, cancel: &AtomicBool) -> Status {
         let result = match provider {
             Provider::Chatgpt => self.chatgpt(job, cancel),
-            Provider::Claude => self.claude(job, cancel, MODELS),
+            Provider::Claude => self.claude(job.kind(), cancel, MODELS),
             Provider::Compatible | Provider::Aero => Ok(Status::of(State::Disconnected, None)),
         };
         result.unwrap_or_else(|detail| Status::of(State::Unavailable, Some(detail)))
@@ -493,19 +528,19 @@ impl Accounts {
         &self,
         provider: Provider,
         runtime: Runtime,
-        job: Job,
+        job: JobKind,
         cancel: &AtomicBool,
     ) -> Result<PathBuf, Status> {
         if let Some(binary) = self.environment.binary(runtime) {
             return Ok(binary);
         }
         match job {
-            Job::Refresh => return Err(Status::of(State::Disconnected, None)),
-            Job::Disconnect => {
+            JobKind::Refresh => return Err(Status::of(State::Disconnected, None)),
+            JobKind::Disconnect => {
                 self.set_models(provider, vec![]);
                 return Err(Status::of(State::Disconnected, None));
             }
-            Job::Connect | Job::ConnectKey => {}
+            JobKind::Connect | JobKind::ConnectKey => {}
         }
         let label = match runtime {
             Runtime::Codex => "ChatGPT",
@@ -556,6 +591,31 @@ impl Accounts {
         }
     }
     fn chatgpt(&self, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
+        let (kind, key_login) = match job {
+            Job::ConnectKey(login) => (JobKind::ConnectKey, Some(login)),
+            job => (job.kind(), None),
+        };
+        let key = key_login.as_ref().map(|login| login.key.as_str());
+        let result = self.chatgpt_work(kind, key, cancel);
+        if let Some(login) = key_login {
+            let success = matches!(
+                &result,
+                Ok(status) if status.state == State::Connected && status.api_key
+            );
+            login.finish(if success {
+                Ok(())
+            } else {
+                Err("Codex couldn’t sign in with that API key.".into())
+            });
+        }
+        result
+    }
+    fn chatgpt_work(
+        &self,
+        job: JobKind,
+        key: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Status, String> {
         let binary = match self.ensure_runtime(Provider::Chatgpt, Runtime::Codex, job, cancel) {
             Ok(binary) => binary,
             Err(status) => return Ok(status),
@@ -573,8 +633,8 @@ impl Accounts {
         )?;
         peer.notify("initialized", json!({}))?;
         match job {
-            Job::Refresh => {}
-            Job::Disconnect => {
+            JobKind::Refresh => {}
+            JobKind::Disconnect => {
                 peer.request("account/logout", json!({}), REQUEST)?;
                 // Signed out only once Codex itself says so (P1-4): live runs
                 // on the old sign-in stop when the identity generation moves.
@@ -590,18 +650,19 @@ impl Accounts {
                 self.set_models(Provider::Chatgpt, vec![]);
                 return Ok(Status::of(State::Disconnected, None));
             }
-            Job::ConnectKey => {
-                let Some(key) = self.keys.lock().unwrap().pending_openai.take() else {
+            JobKind::ConnectKey => {
+                let Some(key) = key else {
                     return chatgpt_status(&mut peer);
                 };
-                if !crate::keys::valid_key(key.trim()) {
+                let key = key.trim();
+                if !crate::keys::valid_openai_key(key) {
                     return Ok(Status::of(State::Disconnected, Some("That doesn’t look like an API key.".into())));
                 }
-                peer.request_api_key_login(key.trim(), REQUEST).map_err(|_| {
+                peer.request_api_key_login(key, REQUEST).map_err(|_| {
                     "Codex couldn’t sign in with that API key.".to_owned()
                 })?;
             }
-            Job::Connect => {
+            JobKind::Connect => {
                 let status = chatgpt_status(&mut peer)?;
                 if status.state != State::Disconnected {
                     return Ok(status);
@@ -659,7 +720,7 @@ impl Accounts {
         }
         let mut status = chatgpt_status(&mut peer)?;
         // A new sign-in or key is a new identity: turns on the old one end.
-        if matches!(job, Job::Connect | Job::ConnectKey)
+        if matches!(job, JobKind::Connect | JobKind::ConnectKey)
             && status.state == State::Connected
             && self.environment.provider_keys()
         {
@@ -683,7 +744,7 @@ impl Accounts {
     }
     fn claude(
         &self,
-        job: Job,
+        job: JobKind,
         cancel: &AtomicBool,
         discovery_timeout: Duration,
     ) -> Result<Status, String> {
@@ -692,7 +753,7 @@ impl Accounts {
             Err(status) => return Ok(status),
         };
         let vars = self.environment.claude_vars()?;
-        if job == Job::Disconnect {
+        if job == JobKind::Disconnect {
             let (code, output) = run(&binary, &["auth", "logout"], &vars, REQUEST, cancel)?;
             if code != Some(0) {
                 // Still signed in: say so rather than show a sign-out that didn't happen.
@@ -709,7 +770,7 @@ impl Accounts {
             return Ok(Status::of(State::Disconnected, None));
         }
         let mut status = claude_status(&binary, &vars, cancel)?;
-        if job == Job::Connect && status.state == State::Disconnected {
+        if job == JobKind::Connect && status.state == State::Disconnected {
             self.publish(
                 Provider::Claude,
                 Status::of(
@@ -1231,9 +1292,45 @@ impl Peer {
         self.write(&json!({"method":method,"id":id,"params":params}))?;
         self.response(id, wait)
     }
+    /// Read an API-key login response without copying an echoed key or peer
+    /// error text out of the received line. `IgnoredAny` skips nested strings.
+    fn response_api_key_login(&mut self, id: u64, wait: Duration) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct LoginResponse {
+            #[serde(default)]
+            id: Option<u64>,
+            #[serde(default)]
+            error: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            result: Option<serde::de::IgnoredAny>,
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .map_err(|_| "The agent runtime stopped responding.".to_owned())?;
+            let line = Zeroizing::new(line);
+            let message = serde_json::from_str::<LoginResponse>(&line).unwrap_or(LoginResponse {
+                id: None,
+                error: None,
+                result: None,
+            });
+            if message.id != Some(id) {
+                continue;
+            }
+            return if message.error.is_some() {
+                Err("Codex couldn’t sign in with that API key.".to_owned())
+            } else {
+                let _ = message.result;
+                Ok(())
+            };
+        }
+    }
     /// Serialize an API-key login straight from the borrowed key into a
     /// zeroizing byte buffer: no serde `Value` or display `String` owns it.
-    fn request_api_key_login(&mut self, key: &str, wait: Duration) -> Result<Value, String> {
+    fn request_api_key_login(&mut self, key: &str, wait: Duration) -> Result<(), String> {
         #[derive(serde::Serialize)]
         struct Params<'a> {
             #[serde(rename = "type")]
@@ -1249,7 +1346,7 @@ impl Peer {
         }
         let id = self.next;
         self.next += 1;
-        let mut message = Zeroizing::new(Vec::with_capacity(key.len() + 96));
+        let mut message = Zeroizing::new(Vec::with_capacity(key.len().saturating_mul(6) + 128));
         serde_json::to_writer(
             &mut *message,
             &Login {
@@ -1263,7 +1360,7 @@ impl Peer {
         )
         .map_err(|_| "The agent runtime stopped responding.".to_owned())?;
         self.write_bytes(&message)?;
-        self.response(id, wait)
+        self.response_api_key_login(id, wait)
     }
 }
 impl Drop for Peer {
@@ -1581,7 +1678,7 @@ esac
             } else {
                 MODELS
             };
-            let status = accounts.claude(Job::Refresh, &cancel, timeout).unwrap();
+            let status = accounts.claude(JobKind::Refresh, &cancel, timeout).unwrap();
             assert_eq!(accounts.models(provider), good, "{answer}");
             assert_eq!(status.state, State::Connected);
             let detail = status.detail.unwrap();
@@ -1832,8 +1929,16 @@ for line in sys.stdin:
             Arc::new(|| {}),
         );
         let key = "sk-test-not-a-real-key";
-        accounts.keys.lock().unwrap().pending_openai = Some(Zeroizing::new(key.to_owned()));
-        let status = accounts.run(Provider::Chatgpt, Job::ConnectKey, &AtomicBool::new(false));
+        let (completion, result) = mpsc::channel();
+        let status = accounts.run(
+            Provider::Chatgpt,
+            Job::ConnectKey(KeyLogin {
+                key: Zeroizing::new(key.to_owned()),
+                completion,
+            }),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result.recv_timeout(REQUEST), Ok(Err(_))));
         assert_eq!(status.state, State::Unavailable);
         assert_eq!(
             status.detail.as_deref(),
