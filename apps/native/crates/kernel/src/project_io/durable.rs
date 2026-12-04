@@ -2311,6 +2311,81 @@ fn retained_hash(_: &Path) -> RetainedHash {
     RetainedHash::Absent
 }
 
+/// The extended attribute a replaced version moved into the backups carries
+/// on Linux until its file and both affected folders are synced. While it is
+/// there the moved file is not a backup generation: the pre-save copy is.
+#[cfg(target_os = "linux")]
+const UNCONFIRMED_BACKUP: &str = "com.powermove.backup-unconfirmed";
+
+#[cfg(target_os = "linux")]
+fn mark_backup_unconfirmed(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let name = std::ffi::CString::new(xattr_name(UNCONFIRMED_BACKUP))?;
+    // SAFETY: valid C strings and a buffer of the stated length.
+    let rc = unsafe {
+        libc::lsetxattr(c_path.as_ptr(), name.as_ptr(), b"1".as_ptr().cast(), 1, 0)
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The mark itself must be durable before the inode can be renamed into
+    // the backups: a later failure to sync the file must never expose it as
+    // a generation without the mark.
+    File::open(path)?.sync_all()
+}
+
+#[cfg(target_os = "linux")]
+fn clear_backup_unconfirmed(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let name = std::ffi::CString::new(xattr_name(UNCONFIRMED_BACKUP))?;
+    // SAFETY: valid C strings.
+    let rc = unsafe { libc::lremovexattr(path.as_ptr(), name.as_ptr()) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENODATA) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Whether `path` is still an unconfirmed moved backup. An attribute that
+/// cannot be read is treated as unconfirmed: cleanup never spends the copy
+/// of record on a file it cannot classify.
+#[cfg(target_os = "linux")]
+fn backup_unconfirmed(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(path), Ok(name)) = (
+        std::ffi::CString::new(path.as_os_str().as_bytes()),
+        std::ffi::CString::new(xattr_name(UNCONFIRMED_BACKUP)),
+    ) else {
+        return true;
+    };
+    // SAFETY: valid C strings; a null buffer only asks whether the attribute
+    // is there, and every answer other than its absence keeps the file out
+    // of the generations.
+    let n = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    if n >= 0 {
+        return true;
+    }
+    // A filesystem without user attributes cannot hold the mark: a move
+    // there never entered the backups (marking it fails first), so an
+    // ordinary copied backup is still a generation.
+    !matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ENODATA) | Some(libc::ENOTSUP)
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn backup_unconfirmed(_: &Path) -> bool {
+    false
+}
+
 /// The extended attribute a file a save is copying into a name carries
 /// until the copy is complete and verified: the private name of the file
 /// it is a copy of, which names the save's transaction. It is what makes an
@@ -2458,10 +2533,14 @@ fn finish_backup_move(displaced: &Path, copy: &Path, folder: &Path, to: &Path) -
     let source = displaced.parent().unwrap_or(Path::new("."));
     let source_dir = sync_backup_move_path(source);
     let durable = marked.is_ok() && backup_dir.is_ok() && source_dir.is_ok();
-    if durable {
+    // Only once the moved file and both affected folders are durable may it
+    // become a generation. The attribute removal is synced before the copy
+    // of record goes, so a crash cannot bring back a state with neither.
+    if durable && clear_backup_unconfirmed(to).is_ok() && sync_backup_move_path(to).is_ok() {
         let _ = fs::remove_file(copy);
+        return true;
     }
-    durable
+    false
 }
 
 /// Moves `displaced`, the version a save replaced, into the backups in
@@ -2480,6 +2559,8 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
         return None;
     }
     set_retained_hash(displaced, hash).ok()?;
+    #[cfg(target_os = "linux")]
+    mark_backup_unconfirmed(displaced).ok()?;
     let stamp = name.split_once(".pmv")?.0;
     for collision in key.collision + 1..key.collision + 100 {
         let to = folder.join(format!("{stamp}.pmv-{collision}"));
@@ -3371,7 +3452,10 @@ fn open_backups(policy: &BackupPolicy, create: bool) -> Result<Option<Dir>, Proj
 
 /// A folder's backups (regular files with the app's exact names), newest
 /// first in save order, with their sizes.
-fn generations(dir: &Dir) -> Result<Vec<(BackupKey, OsString, u64)>, std::io::Error> {
+fn generations(
+    dir: &Dir,
+    folder: &Path,
+) -> Result<Vec<(BackupKey, OsString, u64)>, std::io::Error> {
     let mut found: Vec<_> = dir
         .entries()?
         .into_iter()
@@ -3380,6 +3464,9 @@ fn generations(dir: &Dir) -> Result<Vec<(BackupKey, OsString, u64)>, std::io::Er
                 return None;
             };
             let key = backup_key(name.to_str()?)?;
+            if backup_unconfirmed(&folder.join(&name)) {
+                return None;
+            }
             Some((key, name, size))
         })
         .collect();
@@ -3392,7 +3479,7 @@ pub fn list_backups(policy: &BackupPolicy) -> Result<Vec<PathBuf>, ProjectIoErro
     let Some(dir) = open_backups(policy, false)? else {
         return Ok(Vec::new());
     };
-    let found = generations(&dir).map_err(|e| io_err(&policy.directory, e))?;
+    let found = generations(&dir, &policy.directory).map_err(|e| io_err(&policy.directory, e))?;
     Ok(found
         .into_iter()
         .map(|(_, name, _)| policy.directory.join(name))
@@ -3450,7 +3537,7 @@ pub fn tidy_backups(
         }
         let mut days = std::collections::BTreeSet::new();
         let index = directories.len();
-        let mut versions: Vec<_> = generations(&dir)
+        let mut versions: Vec<_> = generations(&dir, &path)
             .map_err(|e| io_err(&path, e))?
             .into_iter()
             .map(|(key, name, size)| (key, name, size, index))
@@ -3554,7 +3641,7 @@ pub(crate) fn backup(policy: &BackupPolicy, destination: &Path) -> Result<PathBu
     let dir = open_backups(policy, true)?
         .ok_or_else(|| io_err(&policy.directory, std::io::ErrorKind::NotFound.into()))?;
     let source = File::open(destination).map_err(|e| io_err(destination, e))?;
-    let newest = generations(&dir)
+    let newest = generations(&dir, &policy.directory)
         .map_err(|e| io_err(&policy.directory, e))?
         .first()
         .map(|(key, _, _)| key.millis);
@@ -3677,7 +3764,7 @@ pub(crate) fn retain(
             rename_back(&captured, &own);
         }
     }
-    for (index, (_, name, size)) in generations(&dir)
+    for (index, (_, name, size)) in generations(&dir, &policy.directory)
         .map_err(folder_err)?
         .into_iter()
         .enumerate()
@@ -3807,7 +3894,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn an_unproven_backup_move_keeps_the_pre_save_copy_as_backup_of_record() {
+    fn an_unproven_backup_move_stays_outside_the_generations() {
         for failing in 0..3 {
             let dir = tempfile::tempdir().unwrap();
             let source = dir.path().join("source");
@@ -3834,12 +3921,41 @@ mod tests {
             let policy = BackupPolicy {
                 directory: backups,
                 max_versions: 1,
-                max_bytes: u64::MAX,
+                max_bytes: 1,
                 min_versions: 1,
             };
-            retain(&policy, Some(&backup), &PublishHooks::default()).unwrap();
-            assert!(copy.is_file(), "sync failure {failing}: the copy is protected");
+            assert_eq!(
+                list_backups(&policy).unwrap(),
+                vec![copy.clone()],
+                "sync failure {failing}: the unconfirmed move is not a generation"
+            );
+            tidy_backups(dir.path(), std::time::SystemTime::now(), 1, || true).unwrap();
+            assert!(copy.is_file(), "sync failure {failing}: profile cleanup");
+            retain(&policy, None, &PublishHooks::default()).unwrap();
+            assert!(copy.is_file(), "sync failure {failing}: save retention");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_confirmed_backup_move_replaces_the_pre_save_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&backups).unwrap();
+        let displaced = source.join("displaced.pmv");
+        let stamp = backup_stamp(1_000);
+        let copy = backups.join(format!("{stamp}.pmv"));
+        let moved = backups.join(format!("{stamp}.pmv-1"));
+        std::fs::write(&displaced, b"replaced").unwrap();
+        std::fs::write(&copy, b"replaced").unwrap();
+        let hash = hash_file(&displaced).unwrap();
+        let backup = into_backups(&displaced, &copy, &hash).unwrap();
+        assert_eq!(backup, moved);
+        assert!(!copy.exists());
+        let policy = BackupPolicy::new(backups);
+        assert_eq!(list_backups(&policy).unwrap(), vec![backup]);
     }
 
     #[cfg(target_os = "linux")]
