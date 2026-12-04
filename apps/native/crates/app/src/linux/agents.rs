@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 /// The environment the Agent panel and Settings › Accounts use on Linux.
 ///
-/// The provider-keys door follows the same development switch as macOS. With
-/// it off no Secret Service item is read merely to present account status;
-/// ChatGPT/Claude's own runtime sign-in remains available either way.
+/// Settings › Providers' own keys use the Secret Service independently of
+/// Aero, which Linux does not attach. Runtime sign-in remains available either
+/// way.
 pub fn environment(
     profile: PathBuf,
 ) -> (
@@ -27,16 +27,10 @@ pub fn environment(
     environment.keychain_prefix = "com.powermove.native".into();
     let net: Arc<dyn Net> = Arc::new(ReqwestNet);
     environment.net = Some(Reroute::from_env(&environment.vars, net));
-    let switch = cfg!(feature = "aero-trial")
-        || (cfg!(debug_assertions)
-            && (environment.vars.get("PM_AERO_DEV").is_some_and(|value| value == "1")
-                || profile.join("aero-dev").is_file()));
-    if switch {
-        environment.secrets = match keychain_mode(&environment.vars) {
-            KeychainMode::Real => Some(Arc::new(SecretService)),
-            KeychainMode::Fake(store) => Some(Arc::new(store)),
-            KeychainMode::Refused(why) => Some(Arc::new(pm_agents::edge::RefusedKeychain(why))),
-        };
-    }
+    environment.secrets = match keychain_mode(&environment.vars) {
+        KeychainMode::Real => Some(Arc::new(SecretService)),
+        KeychainMode::Fake(store) => Some(Arc::new(store)),
+        KeychainMode::Refused(why) => Some(Arc::new(pm_agents::edge::RefusedKeychain(why))),
+    };
     (environment, Arc::new(pm_agents::account::open_in_browser))
 }

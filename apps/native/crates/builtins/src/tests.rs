@@ -4987,6 +4987,94 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
     backend.native.agent_link.close();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_provider_rows_do_not_require_aero() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            secrets: Some(std::sync::Arc::new(pm_agents::edge::MemorySecrets::default())),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while accounts.status(pm_agents::Provider::Chatgpt).state != pm_agents::account::State::Disconnected {
+        assert!(Instant::now() < deadline, "Codex never settled signed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let rows = backend.account_rows();
+    for id in [
+        "providers.openai",
+        "providers.openai-key",
+        "providers.claude",
+        "providers.anthropic-key",
+    ] {
+        assert!(rows.iter().any(|row| row["id"] == id), "{id}");
+    }
+    assert!(rows.iter().all(|row| row["id"] != "providers.powermove"));
+    backend.native.agent_link.close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_keyring_read_error_is_an_error_not_an_absent_key() {
+    #[derive(Debug)]
+    struct Locked;
+    impl pm_agents::edge::Secrets for Locked {
+        fn read(&self, _: &str, _: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+            Err("the Secret Service is locked".into())
+        }
+        fn write(&self, _: &str, _: &str, _: &[u8]) -> std::result::Result<(), String> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str, _: &str) -> std::result::Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            secrets: Some(std::sync::Arc::new(Locked)),
+            net: Some(std::sync::Arc::new(pm_agents::edge::Loopback)),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while accounts.anthropic().detail.is_none() {
+        assert!(Instant::now() < deadline, "the keyring read never failed");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let rows = backend.account_rows();
+    let key = rows
+        .iter()
+        .find(|row| row["id"] == "providers.anthropic-key")
+        .unwrap();
+    assert_eq!(key["detail"], "Error.");
+    assert!(
+        key["error"].as_str().unwrap().contains("locked"),
+        "{key}"
+    );
+    assert!(!key["error"].as_str().unwrap().contains("Not added"));
+    backend.native.agent_link.close();
+}
+
 #[test]
 fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
     let actor = actor();

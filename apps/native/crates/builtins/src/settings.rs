@@ -100,12 +100,15 @@ impl Backend {
         {
             remember["binding"] = fields["account.remember"].clone();
         }
-        let powermove = self
-            .native
-            .agent_link
-            .environment()
-            .is_some_and(|env| env.aero.is_some());
-        if powermove {
+        let environment = self.native.agent_link.environment();
+        let powermove = environment.as_ref().is_some_and(|env| env.aero.is_some());
+        #[cfg(target_os = "linux")]
+        let linux_provider_keys = environment
+            .as_ref()
+            .is_some_and(|env| env.provider_keys());
+        #[cfg(not(target_os = "linux"))]
+        let linux_provider_keys = false;
+        if powermove || linux_provider_keys {
             // Settings › Providers replaces the agent account rows.
             rows.extend(self.providers_rows());
             rows.push(notification_row());
@@ -195,17 +198,36 @@ impl Backend {
                     ));
                 }
             }
-            Some((State::Connecting, status)) => rows.push(action(
-                row("openai", OPENAI, "Sign in with ChatGPT"),
-                "providers.openai.sign-out",
-                "Cancel",
-                status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
-            )),
+            Some((State::Connecting, status)) => {
+                rows.push(action(
+                    row("openai", OPENAI, "Sign in with ChatGPT"),
+                    "providers.openai.sign-out",
+                    "Cancel",
+                    status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                ));
+                if let Some(url) = &status.copy_url {
+                    let mut copy = action(
+                        row("openai-copy-url", OPENAI, "Sign-in URL"),
+                        "providers.openai.copy-url",
+                        "Copy",
+                        "Copies the sign-in URL so you can open it in your browser.".into(),
+                    );
+                    copy["target"] = json!(url);
+                    rows.push(copy);
+                }
+            }
             Some((State::Checking, _)) => {
                 let mut r = row("openai", OPENAI, "OpenAI");
                 r["value"] = json!("Checking…");
                 rows.push(r);
             }
+            #[cfg(target_os = "linux")]
+            Some((State::Unavailable, status)) => rows.push(action(
+                row("openai", OPENAI, "Sign in with ChatGPT"),
+                "providers.openai.sign-in",
+                "Sign In…",
+                status.detail.clone().unwrap_or_else(|| format!("Sign-in unavailable. {both}")),
+            )),
             _ => {
                 let detail = openai.and_then(|s| s.detail).map_or_else(
                     || format!("Signed out. {both}"),
@@ -284,6 +306,8 @@ impl Backend {
                             if key.models.len() == 1 { "model" } else { "models" }
                         ),
                     };
+                    #[cfg(target_os = "linux")]
+                    let detail = format!("Added. {detail}");
                     let mut r = action(
                         row("anthropic-key", ANTHROPIC, "API key"),
                         "providers.anthropic.remove",
@@ -295,17 +319,27 @@ impl Backend {
                 }
                 None => {
                     #[cfg(target_os = "linux")]
-                    let detail = key.detail.as_deref().map_or_else(
-                        || format!("Not added. {used}"),
-                        |problem| format!("Not added. {problem}"),
-                    );
+                    {
+                        let mut r = action(
+                            row("anthropic-key", ANTHROPIC, "API key"),
+                            "providers.anthropic.key",
+                            "Add Key…",
+                            key.detail.as_ref().map_or_else(
+                                || format!("Not added. {used}"),
+                                |_| "Error.".into(),
+                            ),
+                        );
+                        if let Some(problem) = &key.detail {
+                            r["error"] = json!(problem);
+                        }
+                        r
+                    }
                     #[cfg(not(target_os = "linux"))]
-                    let detail = format!("Not added. {used}");
                     action(
                         row("anthropic-key", ANTHROPIC, "API key"),
                         "providers.anthropic.key",
                         "Add Key…",
-                        detail,
+                        format!("Not added. {used}"),
                     )
                 }
             });
@@ -1238,6 +1272,22 @@ impl Backend {
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
+                    "providers.openai.copy-url" => {
+                        let url = self
+                            .native
+                            .settings_targets
+                            .back()
+                            .and_then(|(revision, rows)| {
+                                (*revision == self.native.settings_sequence)
+                                    .then(|| rows["providers.openai-copy-url"]["target"].as_str())
+                                    .flatten()
+                            })
+                            .ok_or("The sign-in URL is no longer available")?;
+                        self.native.platform.push((
+                            "command".into(),
+                            json!({"name":"copyText","args":[url]}),
+                        ));
+                    }
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {
                         let which = if kind == "providers.openai.key" { "openai" } else { "anthropic" };

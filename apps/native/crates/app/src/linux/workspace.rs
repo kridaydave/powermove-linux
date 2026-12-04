@@ -234,6 +234,12 @@ impl Integration for Bridge {
                     editor.request_close(super::CloseIntent::Project, window, cx);
                     return true;
                 }
+                "copyText" => {
+                    if let Some(text) = command.args.first().and_then(|value| value.as_str()) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+                    }
+                    return true;
+                }
                 "providerKey.openai" | "providerKey.anthropic" => {
                     let kind = if command.name == "providerKey.openai" {
                         super::key_prompt::Kind::OpenAi
