@@ -90,7 +90,7 @@ impl Field {
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
-        let text = text.replace(['\r', '\n'], " ");
+        let text = Zeroizing::new(text.replace(['\r', '\n'], " "));
         let start = range.start;
         self.text.replace_range(range, &text);
         self.cursor = start + text.len();
@@ -191,6 +191,7 @@ impl Field {
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = Zeroizing::new(text);
                         self.replace(self.selection(), &text);
                         self.edited(cx);
                     }
@@ -267,7 +268,10 @@ impl EntityInputHandler for Field {
         let bytes = self.from_utf16(range);
         *adjusted = Some(self.to_utf16(bytes.clone()));
         if self.secure {
-            return None;
+            let mask = self.public_text();
+            let start = bytes.start.min(mask.len());
+            let end = bytes.end.min(mask.len()).max(start);
+            return Some(mask[start..end].to_owned());
         }
         self.text.get(bytes).map(str::to_owned)
     }
@@ -291,6 +295,13 @@ impl EntityInputHandler for Field {
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.marked.take().is_some() {
             self.edited(cx);
+        }
+    }
+
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = item.text() {
+            let text = Zeroizing::new(text);
+            self.replace_text_in_range(None, &text, window, cx);
         }
     }
 
@@ -354,6 +365,17 @@ impl EntityInputHandler for Field {
             bounds.origin + point(a.min(b), px(0.)),
             size((a - b).abs().max(px(1.)), bounds.size.height),
         ))
+    }
+
+    fn text_input_configuration(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> TextInputConfiguration {
+        TextInputConfiguration {
+            password: self.secure,
+            ..Default::default()
+        }
     }
 
     fn character_index_for_point(
@@ -635,9 +657,14 @@ mod tests {
         field
             .update(&mut app, |field, window, cx| {
                 let mut adjusted = None;
-                assert_eq!(field.text_for_range(0..14, &mut adjusted, window, cx), None);
+                assert_eq!(
+                    field.text_for_range(0..14, &mut adjusted, window, cx),
+                    Some("**************".into())
+                );
                 assert_eq!(adjusted, Some(0..14));
+                assert!(field.text_input_configuration(window, cx).password);
                 field.secure = false;
+                assert!(!field.text_input_configuration(window, cx).password);
                 assert_eq!(
                     field.text_for_range(0..14, &mut adjusted, window, cx),
                     Some("sk-test-secret".into())

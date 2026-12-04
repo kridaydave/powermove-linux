@@ -110,7 +110,8 @@ use gpui::{
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformInput,
     PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollWheelEvent, SharedString,
-    Size, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, profiler, px, size,
+    Size, TextInputConfiguration, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point,
+    profiler, px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -380,6 +381,7 @@ pub(crate) struct WaylandClientState {
     event_loop: Option<EventLoop<'static, WaylandClientStatePtr>>,
     pub common: LinuxCommon,
     ime_enabled: Option<bool>,
+    ime_password: bool,
     pub(crate) icon_sizes: BTreeSet<i32>,
 }
 
@@ -579,7 +581,15 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        let (hint, purpose) = if state.ime_password {
+            (
+                ContentHint::HiddenText.union(ContentHint::SensitiveData),
+                ContentPurpose::Password,
+            )
+        } else {
+            (ContentHint::None, ContentPurpose::Normal)
+        };
+        text_input.set_content_type(hint, purpose);
         let mut cursor_rectangle = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
@@ -593,6 +603,26 @@ impl WaylandClientStatePtr {
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
+    }
+
+    pub fn set_text_input_configuration(&self, configuration: TextInputConfiguration) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        state.ime_password = configuration.password;
+        if state.ime_enabled == Some(true)
+            && let Some(text_input) = state.text_input.clone()
+        {
+            let (hint, purpose) = if configuration.password {
+                (
+                    ContentHint::HiddenText.union(ContentHint::SensitiveData),
+                    ContentPurpose::Password,
+                )
+            } else {
+                (ContentHint::None, ContentPurpose::Normal)
+            };
+            text_input.set_content_type(hint, purpose);
+            text_input.commit();
+        }
     }
 
     pub fn disable_ime(&self) {
@@ -1006,6 +1036,7 @@ impl WaylandClient {
             startup_activation_token,
             event_loop: Some(event_loop),
             ime_enabled: None,
+            ime_password: false,
             icon_sizes: BTreeSet::default(),
         }));
 

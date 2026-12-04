@@ -3,6 +3,7 @@ use super::panel_input::Field;
 use gpui::{prelude::*, *};
 use pm_agents::account::Accounts;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -26,7 +27,9 @@ impl KeyPrompt {
     }
 
     fn cancel(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss(window, cx);
+        if !self.saving {
+            self.dismiss(window, cx);
+        }
     }
 
     fn wipe_field(&mut self, cx: &mut Context<Self>) {
@@ -42,13 +45,13 @@ impl KeyPrompt {
         if self.saving {
             return;
         }
-        let key = self.field.read(cx).text.trim().to_owned();
+        let key = Zeroizing::new(self.field.read(cx).text.trim().to_owned());
+        self.wipe_field(cx);
         match self.kind {
             Kind::OpenAi => {
                 // Codex saves the key in its own operating-system credential
                 // store on the account worker.
-                self.accounts.connect_openai_key(key);
-                self.wipe_field(cx);
+                self.accounts.connect_openai_key_zeroizing(key);
                 window.remove_window();
             }
             Kind::Anthropic => {
@@ -58,7 +61,7 @@ impl KeyPrompt {
                 let accounts = self.accounts.clone();
                 let write = cx
                     .background_executor()
-                    .spawn(async move { accounts.set_anthropic_key(key) });
+                    .spawn(async move { accounts.set_anthropic_key_zeroizing(key) });
                 let handle = self.window;
                 cx.spawn(async move |this, cx| {
                     let result = write.await;
@@ -181,7 +184,14 @@ impl Render for KeyPrompt {
                             .flex()
                             .justify_end()
                             .gap(px(tokens.space.sm))
-                            .child(button("cancel", "Cancel", true, tokens, cx, KeyPrompt::cancel))
+                            .child(button(
+                                "cancel",
+                                "Cancel",
+                                !self.saving,
+                                tokens,
+                                cx,
+                                KeyPrompt::cancel,
+                            ))
                             .child(button(
                                 "save",
                                 if self.saving { "Saving…" } else { "Save" },
@@ -325,6 +335,24 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn cancel_is_inert_while_a_save_is_in_flight() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::Anthropic, accounts);
+        put(&field, &window, &mut app, "sk-ant-cancel-test");
+        window
+            .update(&mut app, |prompt, window, cx| {
+                prompt.saving = true;
+                prompt.cancel(&ClickEvent::default(), window, cx);
+                assert!(!prompt.field.read(cx).text.is_empty());
+                prompt.saving = false;
+                prompt.dismiss(window, cx);
+            })
+            .unwrap();
+        assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
     fn save_writes_off_the_ui_thread_and_wipes_the_key_buffer() {
         let mut app = TestAppContext::single();
         let (accounts, secrets) = accounts();
@@ -339,7 +367,7 @@ mod tests {
             .update(&mut app, |prompt, window, cx| {
                 prompt.submit(window, cx);
                 assert!(prompt.saving);
-                assert_eq!(prompt.field.read(cx).text.as_str(), "sk-ant-save-test");
+                assert!(prompt.field.read(cx).text.is_empty());
             })
             .unwrap();
         app.run_until_parked();
