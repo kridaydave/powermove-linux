@@ -1425,6 +1425,19 @@ fn ownership_uncertain(record: &Record) -> bool {
     record.owner.is_legacy_linux()
 }
 
+/// Whether this record may belong to a writer still at work: confirmed
+/// active, or a legacy hostname-only writer whose live process number cannot
+/// prove which machine it belongs to.
+fn writer_active_or_uncertain_alive(record: &Record) -> bool {
+    match held_by_another(record) {
+        Some(Undecided::Active) => true,
+        Some(Undecided::Elsewhere) => {
+            ownership_uncertain(record) && record.owner.is_alive_here()
+        }
+        _ => false,
+    }
+}
+
 /// Whether `record` is a save of this Mac that stopped while it was
 /// copying a file under the project's name (its last step there is the
 /// placement, never that it was done): a file whose first bytes are still
@@ -2046,6 +2059,14 @@ fn use_leftover_now(
     // and the person explicitly chose a version recovery proved by hash. The
     // partial copy itself is preserved below rather than taken back.
     let uncertain = ownership_uncertain(record);
+    // The legacy exception is never enough when any record for this path may
+    // still have a writer at work, whatever lock root that writer used.
+    if uncertain && records.iter().any(writer_active_or_uncertain_alive) {
+        return Err(ProjectIoError::Invalid(
+            "This project is being saved right now by another copy of Powermove on this Mac."
+                .into(),
+        ));
+    }
     if head_held_back(destination) && !copying_here(record) && !uncertain {
         return Err(ProjectIoError::StillCopying);
     }
@@ -2069,7 +2090,11 @@ fn use_leftover_now(
                 .into(),
         )
     };
-    if version(record).is_none() && !unproven {
+    if uncertain && unproven {
+        return Err(unidentified());
+    }
+    let unproven_allowed = unproven && !uncertain;
+    if version(record).is_none() && !unproven_allowed {
         return Err(unidentified());
     }
     let mut tx =
@@ -2101,14 +2126,19 @@ fn use_leftover_now(
         match tx.keep(unreadable.clone(), "unreadable") {
             Ok(kept) => left.push(LeftAside::Kept(kept)),
             Err(_) => {
-                // Still under the record's private name, which it names.
-                tx.retain(&unreadable, None);
+                // Its only copy must never enter automatic pruning. Recovery
+                // stops here, with the file still under the private name the
+                // record already names.
+                return Err(ProjectIoError::Invalid(
+                    "The file under the project's name could not be kept beside it, so recovery stopped before anything else was changed."
+                        .into(),
+                ));
             }
         }
     }
     // Proven again at the last moment: it is placed as the bytes read now.
     let expected = version(record);
-    if expected.is_none() && !unproven {
+    if expected.is_none() && !unproven_allowed {
         return Err(unidentified());
     }
     tx.step("chosen")?;
@@ -2305,6 +2335,105 @@ mod tests {
                 && fs::read(entry.path()).is_ok_and(|bytes| bytes == partial)
         });
         assert!(preserved, "the partial copy's bytes were kept");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_uncertain_owner_rejects_an_unproven_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("cut.pmv");
+        let old = b"the saved version";
+        let new = b"abcdeREST-OF-NEW-VERSION";
+        let (staged, _) = write_legacy_mid_copy_record(&destination, old, new);
+        let partial = b"\0\0\0\0\0REST-OF-NEW";
+        fs::write(&destination, partial).unwrap();
+        let hooks = PublishHooks::default();
+        assert!(use_leftover(&destination, &staged, true, &test_host(&hooks)).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), partial);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_uncertain_owner_is_refused_while_any_record_may_be_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("cut.pmv");
+        let old = b"the saved version";
+        let new = b"the unfinished version";
+        let (staged, _) = write_legacy_mid_copy_record(&destination, old, new);
+        let legacy_record = private_name(
+            &destination,
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            RECORD,
+        );
+        let text = fs::read_to_string(&legacy_record).unwrap();
+        let first = text.lines().next().unwrap();
+        let json = first.split_once(' ').unwrap().1;
+        let Value::Object(mut begin) = parse(json).unwrap() else {
+            panic!("begin line")
+        };
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        let owner = Owner {
+            pid: child.id(),
+            started: started_of(child.id()).unwrap(),
+            ..Owner::this(None)
+        };
+        begin.insert("owner", owner.to_value());
+        let second_uuid = "1f8fad5b-d9cb-469f-a165-70867728950e";
+        let second_record = private_name(&destination, second_uuid, RECORD);
+        let mut second_text = String::new();
+        let old_uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        for raw in text.lines() {
+            let json = raw.split_once(' ').unwrap().1;
+            let mut value = parse(json).unwrap();
+            if raw == first {
+                value = Value::Object(begin.clone());
+            }
+            let renamed = to_canonical_string(&value).replace(old_uuid, second_uuid);
+            second_text.push_str(&line(&parse(&renamed).unwrap()));
+        }
+        fs::write(&second_record, second_text).unwrap();
+        let hooks = PublishHooks::default();
+        assert!(use_leftover(&destination, &staged, false, &test_host(&hooks)).is_err());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_stops_rather_than_prune_the_only_partial_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("cut.pmv");
+        let old = b"the saved version";
+        let new = b"the unfinished version";
+        let (staged, _) = write_legacy_mid_copy_record(&destination, old, new);
+        let partial = b"\0\0\0\0\0REST-OF-NEW";
+        fs::write(&destination, partial).unwrap();
+        let stamp = super::super::durable::local_stamp();
+        for n in 1..=50 {
+            let mut name = format!("cut (unreadable {stamp}");
+            if n > 1 {
+                name.push_str(&format!(" {n}"));
+            }
+            name.push_str(").pmv");
+            fs::write(dir.path().join(name), b"occupied").unwrap();
+        }
+        let hooks = PublishHooks::default();
+        assert!(use_leftover(&destination, &staged, false, &test_host(&hooks)).is_err());
+        let captured = private_name(
+            &destination,
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            PARTIAL,
+        );
+        assert_eq!(fs::read(&captured).unwrap(), partial);
+        let record = private_name(
+            &destination,
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            RECORD,
+        );
+        assert!(!fs::read_to_string(record).unwrap().contains("\"step\":\"retained\""));
     }
 
     #[test]
