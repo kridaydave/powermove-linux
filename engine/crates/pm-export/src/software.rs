@@ -298,9 +298,10 @@ fn regional_means_match(
     if width == 0 || height == 0 {
         return false;
     }
-    const GRID: usize = 4;
-    let grid_x = width.min(GRID);
-    let grid_y = height.min(GRID);
+    const GRID_X: usize = 8;
+    const GRID_Y: usize = 4;
+    let grid_x = width.min(GRID_X);
+    let grid_y = height.min(GRID_Y);
     for gy in 0..grid_y {
         let y0 = gy * height / grid_y;
         let y1 = (gy + 1) * height / grid_y;
@@ -1769,6 +1770,20 @@ mod tests {
         }
         assert_eq!(channel_mean(half[..w * h].iter().copied()), 40.0);
         assert!(!tagged_nv12_frame(&half, w, h));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tagged_probe_rejects_alternating_luma_bands_with_the_same_mean() {
+        let (w, h) = (64, 64);
+        let mut banded = tagged_nv12_input(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                banded[y * w + x] = if (x / 8) % 2 == 0 { 16 } else { 64 };
+            }
+        }
+        assert_eq!(channel_mean(banded[..w * h].iter().copied()), 40.0);
+        assert!(!tagged_nv12_frame(&banded, w, h));
     }
 
     #[cfg(target_os = "linux")]
