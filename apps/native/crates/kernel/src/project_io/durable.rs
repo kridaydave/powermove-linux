@@ -2090,6 +2090,17 @@ fn replace_aside(
     Ok(published)
 }
 
+#[cfg(target_os = "linux")]
+fn judged_for_retirement(version: FileVersion) -> FileVersion {
+    version
+}
+
+#[cfg(not(target_os = "linux"))]
+fn judged_for_retirement(mut version: FileVersion) -> FileVersion {
+    version.held = None;
+    version
+}
+
 /// Whether `displaced`, the file a save took from the project's path, is
 /// the version it could replace: read now, with exactly `expected`'s bytes.
 /// By its bytes, not its file number, where the file was renamed (a
@@ -2107,6 +2118,7 @@ fn judged(displaced: &Path, expected: &FileVersion, same_file: bool) -> Option<F
                     || (d.stat.same_identity(&expected.stat)
                         && d.stat.same_permissions(&expected.stat)))
         })
+        .map(judged_for_retirement)
 }
 
 /// What a publication left on disk besides the published file.
