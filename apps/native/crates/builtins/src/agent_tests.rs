@@ -870,6 +870,38 @@ fn signing_in_from_settings_opens_the_browser_and_connects_the_panel() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
+    // The store, not an environment variable, decides which honest message the
+    // panel carries: a runner has no Secret Service and a desktop does. Probing
+    // it keeps a locked keyring on the arm it belongs to instead of letting the
+    // test pick the softer assertion.
+    #[cfg(target_os = "linux")]
+    let store = pm_agents::edge::Secrets::read(
+        &pm_agents::edge::SecretService,
+        "powermove-agent-tests",
+        "probe",
+    )
+    .is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let store = true;
+    if !store {
+        // With no store the panel says why it could not start, rather than
+        // offering a sign-in it cannot complete. Both halves are exact; the
+        // keyring's own text rides after the colon and is the store's words.
+        let detail = read(&accounts).1;
+        let (prefix, error) = detail
+            .split_once(" and try again: ")
+            .unwrap_or_else(|| panic!("{detail}"));
+        assert_eq!(
+            prefix,
+            "The desktop Secret Service is unavailable or locked. Start or unlock a Secret Service provider (for example GNOME Keyring or KWallet)"
+        );
+        assert!(!error.is_empty(), "{detail}");
+        let text = panel.text();
+        assert!(text.contains("ChatGPT couldn\u{2019}t start"), "{text}");
+        assert!(text.contains(&detail), "{text}");
+        assert!(!text.contains("Connect ChatGPT"), "{text}");
+        return;
+    }
     assert_eq!(read(&accounts).1, "Sign in to ChatGPT in Settings.");
     assert!(panel.text().contains("Connect ChatGPT"));
     let backend = |panel: &Agent| {

@@ -43,7 +43,99 @@ use pm_kernel::{
     },
 };
 use pm_model::{Map, Value};
-use std::{collections::VecDeque, rc::Rc};
+use std::{
+    collections::VecDeque,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+#[cfg(target_os = "linux")]
+fn vertical_selection(
+    selection: (usize, usize),
+    next: usize,
+    extend: bool,
+    down: bool,
+) -> (usize, usize) {
+    if extend {
+        (selection.0, next)
+    } else if selection.0 != selection.1 {
+        let edge = if down {
+            selection.0.max(selection.1)
+        } else {
+            selection.0.min(selection.1)
+        };
+        (edge, edge)
+    } else {
+        (next, next)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn extended_anchor(selection: (usize, usize), _: usize) -> usize {
+    selection.0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn extended_anchor(selection: (usize, usize), index: usize) -> usize {
+    if index < selection.0 {
+        selection.1
+    } else {
+        selection.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextEditState {
+    Editing,
+    Finishing,
+    Committed,
+    Failed,
+}
+
+#[derive(Clone)]
+pub struct TextEditTicket {
+    id: u64,
+    state: Arc<Mutex<TextEditState>>,
+}
+
+impl TextEditTicket {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            state: Arc::new(Mutex::new(TextEditState::Editing)),
+        }
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn result(&self) -> Option<bool> {
+        match *self.state.lock().expect("text edit state") {
+            TextEditState::Committed => Some(true),
+            TextEditState::Failed => Some(false),
+            _ => None,
+        }
+    }
+    fn terminal(&self) -> bool {
+        self.result().is_some()
+    }
+    fn request_finish(&self) {
+        let mut state = self.state.lock().expect("text edit state");
+        if matches!(*state, TextEditState::Editing) {
+            *state = TextEditState::Finishing;
+        }
+    }
+    fn finish(&self, committed: bool) {
+        *self.state.lock().expect("text edit state") = if committed {
+            TextEditState::Committed
+        } else {
+            TextEditState::Failed
+        };
+    }
+}
 
 /// The native editor a session types into. The host makes it; tests fake it.
 pub trait TextInput {
@@ -72,6 +164,20 @@ pub trait TextInput {
     /// in the window, or held while it took the keyboard) reach it now, in
     /// order: read before the edit ends, its value holds every key typed.
     fn take_pending(&self);
+    /// The hidden GPUI input, while a session is active (Linux only).
+    #[cfg(target_os = "linux")]
+    fn element(&self) -> Option<AnyElement> {
+        None
+    }
+    /// Stop the hidden input from reclaiming or holding the keyboard (Linux only).
+    #[cfg(target_os = "linux")]
+    fn release_focus(&self, _cx: &mut App) {}
+    #[cfg(target_os = "linux")]
+    fn commit_requested(&self) -> bool {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    fn settle_composition(&self) {}
 }
 
 /// A press this close to the frame (display points) still edits.
@@ -569,10 +675,27 @@ pub struct TextSession {
     refocus: bool,
     finishing: bool,
     reading: u64,
+    ticket: TextEditTicket,
+    failed: bool,
 }
 impl TextSession {
+    #[cfg(target_os = "linux")]
+    pub fn input_element(&self) -> Option<AnyElement> {
+        self.input.as_ref().and_then(|input| input.element())
+    }
     pub fn active(&self) -> bool {
         !self.finishing
+    }
+    pub fn ticket(&self) -> TextEditTicket {
+        self.ticket.clone()
+    }
+    #[cfg(target_os = "linux")]
+    pub fn finishing(&self) -> bool {
+        !self.active()
+            || self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.commit_requested())
     }
     /// Composition point → the text's local space.
     fn local(&self, at: [f64; 2]) -> Option<[f64; 2]> {
@@ -601,6 +724,16 @@ impl GizmoSurface {
     pub fn text_session(&self) -> Option<&TextSession> {
         self.text.as_ref().filter(|s| s.active())
     }
+    #[cfg(target_os = "linux")]
+    pub fn text_edit_ticket(&self) -> Option<TextEditTicket> {
+        self.text.as_ref().map(TextSession::ticket)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn text_input_value_for_test(&self) -> Option<String> {
+        self.text
+            .as_ref()
+            .and_then(|session| session.input.as_ref().map(|input| input.value()))
+    }
     /// Begins editing `layer` (existing text). The pose is read first so the
     /// editor starts with the layer's own text.
     pub fn edit_text(
@@ -610,7 +743,7 @@ impl GizmoSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text.is_some() {
+        if self.text.is_some() || !self.host.text_start_allowed(cx) {
             return;
         }
         let time = self.host.time(cx);
@@ -654,7 +787,7 @@ impl GizmoSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text.is_some() {
+        if self.text.is_some() || !self.host.text_start_allowed(cx) {
             return;
         }
         let time = self.host.time(cx);
@@ -690,7 +823,7 @@ impl GizmoSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text.is_some() {
+        if self.text.is_some() || !self.host.text_start_allowed(cx) {
             return;
         }
         let input = self.host.text_input(&initial, window, cx);
@@ -753,6 +886,8 @@ impl GizmoSurface {
             refocus: false,
             finishing: false,
             reading: 0,
+            ticket: TextEditTicket::new(),
+            failed: false,
         };
         if let Some(label) = label {
             session.jobs.push_back(Job::Begin(label));
@@ -844,6 +979,17 @@ impl GizmoSurface {
             return;
         };
         for event in input.take_events() {
+            if matches!(event, TextEvent::Key("documentUndo" | "documentRedo")) {
+                let redo = matches!(event, TextEvent::Key("documentRedo"));
+                #[cfg(target_os = "linux")]
+                {
+                    let host = self.host.clone();
+                    cx.defer(move |cx| host.command(if redo { "redo" } else { "undo" }, cx));
+                }
+                #[cfg(not(target_os = "linux"))]
+                self.host.command(if redo { "redo" } else { "undo" }, cx);
+                continue;
+            }
             let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
                 return;
             };
@@ -918,12 +1064,23 @@ impl GizmoSurface {
                 let (start, end) = s.selection;
                 let down = key.ends_with("own");
                 let extend = key.starts_with("shift");
-                // The anchor is the end the caret did not move from.
+                // The anchor is the end the caret did not move from. Linux's
+                // input keeps that order; macOS reports only a sorted range.
+                #[cfg(target_os = "linux")]
+                let focus = if extend {
+                    end
+                } else if down {
+                    start.max(end)
+                } else {
+                    start.min(end)
+                };
+                #[cfg(not(target_os = "linux"))]
                 let (anchor, focus) = if s.dragging.is_none() && extend && start != end {
                     if down { (start, end) } else { (end, start) }
                 } else {
                     (start, end)
                 };
+                #[cfg(not(target_os = "linux"))]
                 let focus = if extend {
                     focus
                 } else if down {
@@ -937,6 +1094,12 @@ impl GizmoSurface {
                     .layout
                     .vertical(focus, down, sticky)
                     .unwrap_or(if down { pose.layout.length } else { 0 });
+                #[cfg(target_os = "linux")]
+                {
+                    let (anchor, caret) = vertical_selection((start, end), next, extend, down);
+                    input.set_selection(anchor, caret);
+                }
+                #[cfg(not(target_os = "linux"))]
                 if extend {
                     input.set_selection(anchor.min(next), anchor.max(next));
                 } else if start != end {
@@ -963,11 +1126,16 @@ impl GizmoSurface {
             return false;
         };
         s.finishing = true;
+        s.ticket.request_finish();
         if let Some(input) = s.input.take() {
             // Fast typing ended by Escape, Command-Return, a click or another
             // tool: the last keys may still be on their way. They count.
             input.take_pending();
+            #[cfg(target_os = "linux")]
+            input.settle_composition();
             let value = input.value().replace('\r', "");
+            #[cfg(target_os = "linux")]
+            input.release_focus(cx);
             if value != s.written {
                 s.written = value.clone();
                 s.push_text(value);
@@ -991,6 +1159,26 @@ impl GizmoSurface {
                 }
             });
         }
+        self.text_pump(cx);
+        self.refresh(cx);
+        cx.notify();
+        true
+    }
+
+    /// Detach the keyboard from an edit whose commit is no longer being
+    /// awaited. The session stays until its queued finish reaches the kernel:
+    /// dropping it here would strand the open gesture the finish cancels or
+    /// commits.
+    #[cfg(target_os = "linux")]
+    pub fn abandon_text(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.text.as_mut() else {
+            return false;
+        };
+        if let Some(input) = session.input.take() {
+            input.release_focus(cx);
+        }
+        session.finishing = true;
+        session.ticket.request_finish();
         self.text_pump(cx);
         self.refresh(cx);
         cx.notify();
@@ -1023,10 +1211,13 @@ impl GizmoSurface {
             _ => {
                 let (start, end) = input.selection();
                 let anchor = if event.modifiers.shift {
-                    if index < start { end } else { start }
+                    extended_anchor((start, end), index)
                 } else {
                     index
                 };
+                #[cfg(target_os = "linux")]
+                input.set_selection(anchor, index);
+                #[cfg(not(target_os = "linux"))]
                 input.set_selection(anchor.min(index), anchor.max(index));
                 s.dragging = Some(anchor);
             }
@@ -1041,6 +1232,9 @@ impl GizmoSurface {
             return false;
         };
         if let (Some(index), Some(input)) = (s.index_at(at), s.input.clone()) {
+            #[cfg(target_os = "linux")]
+            input.set_selection(anchor, index);
+            #[cfg(not(target_os = "linux"))]
             input.set_selection(anchor.min(index), anchor.max(index));
         }
         true
@@ -1058,8 +1252,8 @@ impl GizmoSurface {
         }
         if let (Some(input), Some(index)) = (s.input.clone(), s.index_at(at)) {
             let (start, end) = s.selection;
-            let word = if start != end && (start..=end).contains(&index) {
-                (start, end)
+            let word = if start != end && (start.min(end)..=start.max(end)).contains(&index) {
+                (start.min(end), start.max(end))
             } else {
                 word_range(&input.value(), index)
             };
@@ -1076,6 +1270,9 @@ impl GizmoSurface {
         }
         let Some(job) = s.jobs.pop_front() else {
             if s.finishing {
+                if !s.ticket.terminal() {
+                    s.ticket.finish(!s.failed);
+                }
                 self.text = None;
                 cx.notify();
             }
@@ -1097,11 +1294,17 @@ impl GizmoSurface {
             let _ = this.update(cx, |g, cx| {
                 let Some(s) = g.text.as_mut() else { return };
                 s.busy = false;
+                let ticket = s.ticket.clone();
+                let mut outcome = None;
                 match result {
                     Ok(JobOutcome::Began(id)) => s.gesture = Some(id),
                     Ok(JobOutcome::Wrote(revision)) => s.last_write_revision = Some(revision),
                     Ok(JobOutcome::Done) => {}
                     Err(error) => {
+                        s.failed = true;
+                        if finishing_job {
+                            outcome = Some(false);
+                        }
                         // A refused step ends the session rather than typing
                         // into nothing.
                         g.host.report(error, cx);
@@ -1109,6 +1312,12 @@ impl GizmoSurface {
                             g.finish_text(true, cx);
                         }
                     }
+                }
+                if finishing_job && outcome.is_none() {
+                    outcome = g.text.as_ref().map(|s| !s.failed);
+                }
+                if let Some(committed) = outcome {
+                    ticket.finish(committed);
                 }
                 if !finishing_job {
                     g.text_reread(cx);
@@ -1165,7 +1374,7 @@ impl GizmoSurface {
         }
         let (start, end) = s.selection;
         let wash = rgba((t.colors.accent << 8) | 0x4D);
-        for r in layout.selection_rects(start, end) {
+        for r in layout.selection_rects(start.min(end), start.max(end)) {
             fill(quad(r), wash, window);
         }
         let underline = |a: usize, b: usize, color: Rgba, window: &mut Window| {
@@ -1226,7 +1435,11 @@ impl GizmoSurface {
                 )
             });
             input.stage_caret(caret.map(|c| (c, self.bounds)));
-            if start == end && !upright {
+            #[cfg(target_os = "linux")]
+            let draw_caret = start == end;
+            #[cfg(not(target_os = "linux"))]
+            let draw_caret = start == end && !upright;
+            if draw_caret {
                 let width = 1.5 * unit;
                 let rect = Rect {
                     x: c.x - width / 2.,
@@ -1366,6 +1579,76 @@ enum JobOutcome {
     Wrote(u64),
     Done,
 }
+#[allow(clippy::too_many_arguments)]
+async fn finish_job(
+    kernel: &pm_kernel::KernelHandle,
+    project: &str,
+    gesture: u64,
+    layer: &str,
+    text: String,
+    fresh: bool,
+    rename: bool,
+    time: f64,
+) -> Result<(), String> {
+    let step = |commands: Vec<Command>| -> Call {
+        GestureCall::Step {
+            gesture,
+            body: WriteBody::Commands(commands),
+            replace: false,
+        }
+        .into()
+    };
+    if text.trim().is_empty() {
+        call(kernel, project, GestureCall::Cancel { gesture }.into()).await?;
+        if !fresh {
+            let delete = Call::Transact {
+                label: Some("Delete Empty Text".into()),
+                body: WriteBody::Commands(vec![
+                    LayerCommand::Delete {
+                        layer_ids: vec![layer.into()],
+                    }
+                    .into(),
+                ]),
+                expected_revision: None,
+            };
+            call(kernel, project, delete).await?;
+        }
+        return Ok(());
+    }
+    if fresh {
+        // Best-effort exact vertical centering from measured text
+        // bounds; if fonts are unavailable (e.g. headless tests or a
+        // missing font), keep the size/2 anchor set at layer creation
+        // without aborting the commit or rename.
+        let _ = call(
+            kernel,
+            project,
+            step(vec![
+                pm_kernel::TransformCommand::CenterAnchorVertical {
+                    layer_ids: vec![layer.into()],
+                    time,
+                }
+                .into(),
+            ]),
+        )
+        .await;
+    }
+    if rename {
+        let patch = LayerPatch {
+            name: Some(first_line(&text)),
+            ..Default::default()
+        };
+        let rename = LayerCommand::Set {
+            layer_id: layer.into(),
+            patch,
+        }
+        .into();
+        call(kernel, project, step(vec![rename])).await?;
+    }
+    call(kernel, project, GestureCall::Commit { gesture }.into()).await?;
+    Ok(())
+}
+
 async fn run_job(
     kernel: &pm_kernel::KernelHandle,
     project: &str,
@@ -1429,58 +1712,12 @@ async fn run_job(
             let Some(gesture) = gesture else {
                 return Ok(JobOutcome::Done);
             };
-            if text.trim().is_empty() {
-                call(kernel, project, GestureCall::Cancel { gesture }.into()).await?;
-                if !fresh {
-                    let delete = Call::Transact {
-                        label: Some("Delete Empty Text".into()),
-                        body: WriteBody::Commands(vec![
-                            LayerCommand::Delete {
-                                layer_ids: vec![layer.into()],
-                            }
-                            .into(),
-                        ]),
-                        expected_revision: None,
-                    };
-                    call(kernel, project, delete).await?;
-                }
-                return Ok(JobOutcome::Done);
+            let result = finish_job(kernel, project, gesture, layer, text, fresh, rename, time).await;
+            if let Err(error) = result {
+                #[cfg(target_os = "linux")]
+                let _ = call(kernel, project, GestureCall::Cancel { gesture }.into()).await;
+                return Err(error);
             }
-            if fresh {
-                // Best-effort exact vertical centering from measured text
-                // bounds; if fonts are unavailable (e.g. headless tests or a
-                // missing font), keep the size/2 anchor set at layer creation
-                // without aborting the commit or rename.
-                let _ = call(
-                    kernel,
-                    project,
-                    step(
-                        gesture,
-                        vec![
-                            pm_kernel::TransformCommand::CenterAnchorVertical {
-                                layer_ids: vec![layer.into()],
-                                time,
-                            }
-                            .into(),
-                        ],
-                        false,
-                    ),
-                )
-                .await;
-            }
-            if rename {
-                let patch = LayerPatch {
-                    name: Some(first_line(&text)),
-                    ..Default::default()
-                };
-                let rename = LayerCommand::Set {
-                    layer_id: layer.into(),
-                    patch,
-                }
-                .into();
-                call(kernel, project, step(gesture, vec![rename], false)).await?;
-            }
-            call(kernel, project, GestureCall::Commit { gesture }.into()).await?;
             Ok(JobOutcome::Done)
         }
     }
@@ -1690,6 +1927,65 @@ pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>>
     Some(Rc::new(NativeInput(slot)))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod linux_finish_tests {
+    use super::{Job, JobOutcome, TextEditTicket, run_job};
+    use pm_kernel::{KernelActor, KernelConfig, OpenSource};
+
+    #[test]
+    fn a_text_edit_ticket_reports_only_terminal_results() {
+        let ticket = TextEditTicket::new();
+        assert_eq!(ticket.result(), None);
+        ticket.request_finish();
+        assert_eq!(ticket.result(), None);
+        ticket.finish(false);
+        assert_eq!(ticket.result(), Some(false));
+    }
+
+    #[test]
+    fn a_faulted_finish_job_answers_with_an_error() {
+        pollster::block_on(async {
+            let actor = KernelActor::spawn(KernelConfig::default());
+            let kernel = actor.handle();
+            let project = pm_model::json::parse(
+                r##"{"id":"faulttext","name":"Fixture","compId":"C","compName":"Main","w":200,"h":100,"fps":30,"dur":2,"assets":{},"comps":{},"layers":[]}"##,
+            )
+            .unwrap();
+            kernel
+                .open("faulttext", OpenSource::Untitled(project))
+                .await
+                .unwrap()
+                .unwrap();
+            let began = run_job(&kernel, "faulttext", None, "layer", Job::Begin("Edit Text"))
+                .await
+                .unwrap();
+            let JobOutcome::Began(gesture) = began else {
+                panic!("the text gesture began");
+            };
+            assert!(kernel.published("faulttext").unwrap().entry.is_some());
+            kernel.arm_fault(pm_kernel::fault_injection::Stage::BeforePublish, "faulttext");
+            let result = run_job(
+                &kernel,
+                "faulttext",
+                Some(gesture),
+                "layer",
+                Job::Finish {
+                    text: "text".into(),
+                    fresh: false,
+                    rename: false,
+                    time: 0.,
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            let published = kernel.published("faulttext").unwrap();
+            assert!(published.fault.is_some());
+            assert!(published.entry.is_some());
+            actor.shutdown();
+        });
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     // Not a glob: gpui's own `test` attribute would shadow the standard one.
@@ -1837,5 +2133,17 @@ mod tests {
         assert_eq!(first_line("\n  Hello  \nthere"), "Hello");
         let long = "x".repeat(50);
         assert_eq!(first_line(&long).chars().count(), 40);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::vertical_selection;
+
+    #[test]
+    fn shift_down_then_shift_up_shrinks_the_selection_back() {
+        let extended = vertical_selection((1, 1), 4, true, true);
+        assert_eq!(extended, (1, 4));
+        assert_eq!(vertical_selection(extended, 1, true, false), (1, 1));
     }
 }

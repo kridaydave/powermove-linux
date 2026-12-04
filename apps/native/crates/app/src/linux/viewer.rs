@@ -18,22 +18,44 @@ use pm_panel_viewerchrome::{
 use serde_json::Value;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-#[derive(Default)]
 pub(super) struct Viewer {
     pub canvas: Option<Entity<Canvas>>,
     pub clock: Option<Entity<Timecode>>,
     pub model: Option<ViewModel>,
     pub stage: Bounds<Pixels>,
     pub tool: String,
+    shape_variant: String,
+    rulers: bool,
+    grid: bool,
+    safe_areas: bool,
+    guides: bool,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
 }
 
-pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
-    let (Some(published), Some(host)) = (&editor.published, &editor.panels.host) else {
+impl Default for Viewer {
+    fn default() -> Self {
+        Self {
+            canvas: None,
+            clock: None,
+            model: None,
+            stage: Bounds::default(),
+            tool: String::new(),
+            shape_variant: "rect".into(),
+            rulers: false,
+            grid: false,
+            safe_areas: false,
+            guides: false,
+            navigation: None,
+            save_navigation: None,
+        }
+    }
+}
+
+fn mount_with_tokens(editor: &mut Editor, tokens: pm_design::Tokens, cx: &mut Context<Editor>) {
+    let Some(published) = &editor.published else {
         return;
     };
-    let tokens = host.borrow().tokens().clone();
     let owner = cx.entity().downgrade();
     let kernel = editor.kernel.clone();
     let project = published.project.clone();
@@ -66,6 +88,45 @@ pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
     editor.refresh_gizmo(cx);
 }
 
+pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(host) = &editor.panels.host else {
+        return;
+    };
+    let tokens = host.borrow().tokens().clone();
+    mount_with_tokens(editor, tokens, cx);
+}
+
+#[cfg(test)]
+pub(super) fn mount_test_real_canvas(
+    editor: &mut Editor,
+    cx: &mut Context<Editor>,
+) -> Entity<GizmoSurface> {
+    mount_with_tokens(editor, pm_shell::scale().clone(), cx);
+    editor
+        .viewer
+        .canvas
+        .as_ref()
+        .expect("the real viewer canvas mounted")
+        .read(cx)
+        .gizmo
+        .clone()
+}
+
+#[cfg(test)]
+pub(super) fn mount_test_canvas(
+    editor: &mut Editor,
+    gizmo: Entity<GizmoSurface>,
+    cx: &mut Context<Editor>,
+) {
+    let owner = cx.entity().downgrade();
+    let canvas = cx.new(|_| Canvas {
+        owner,
+        gizmo,
+        overlays: Rc::new(RefCell::new(Overlay::default())),
+    });
+    editor.viewer.canvas = Some(canvas);
+}
+
 pub(super) struct Timecode(WeakEntity<Editor>);
 
 impl Render for Timecode {
@@ -84,7 +145,7 @@ impl Render for Timecode {
 
 pub(super) struct Canvas {
     owner: WeakEntity<Editor>,
-    gizmo: Entity<GizmoSurface>,
+    pub(super) gizmo: Entity<GizmoSurface>,
     overlays: Rc<RefCell<Overlay>>,
 }
 
@@ -142,10 +203,12 @@ impl Render for Canvas {
                         }
                         // Artifacts exported by the engine never see this pass.
                         if let Some(gpu) = gpu
-                            && let Some(texture) =
-                                overlays
-                                    .borrow_mut()
-                                    .texture(&gpu, bounds, window.scale_factor())
+                            && let Some(texture) = overlays.borrow_mut().texture(
+                                &gpu,
+                                frame,
+                                bounds,
+                                window.scale_factor(),
+                            )
                         {
                             let size = size(
                                 DevicePixels(texture.width() as i32),
@@ -164,8 +227,10 @@ impl Render for Canvas {
 #[derive(Default)]
 struct Overlay {
     lines: Vec<OverlayLine>,
+    static_lines: Vec<OverlayLine>,
     marks: Vec<Mark>,
-    placement: Option<Placement>,
+    selection: bool,
+    rendered_placement: Option<Placement>,
     cached: Option<Arc<wgpu::Texture>>,
     gpu: Option<WgpuContextHandle>,
     renderer: Option<Renderer>,
@@ -174,18 +239,67 @@ struct Overlay {
     dirty: bool,
 }
 
+fn frame_placement(frame: ViewFrame, bounds: Bounds<Pixels>) -> Placement {
+    Placement {
+        origin: [
+            f64::from(f32::from(frame.origin.x - bounds.origin.x)),
+            f64::from(f32::from(frame.origin.y - bounds.origin.y)),
+        ],
+        size: [frame.size[0] * frame.scale, frame.size[1] * frame.scale],
+        view: [
+            f64::from(f32::from(bounds.size.width)),
+            f64::from(f32::from(bounds.size.height)),
+        ],
+    }
+}
+
 impl Overlay {
+    fn set_overlay(
+        &mut self,
+        lines: Vec<OverlayLine>,
+        static_lines: Vec<OverlayLine>,
+        selection: bool,
+    ) {
+        if self.lines != lines || self.static_lines != static_lines || self.selection != selection {
+            self.lines = lines;
+            self.static_lines = static_lines;
+            self.selection = selection;
+            self.dirty = true;
+        }
+    }
+
+    /// The static chrome lines and the live selection geometry, placed by the
+    /// frame being painted now rather than by one retained from an earlier refresh.
+    fn plan(
+        &self,
+        frame: ViewFrame,
+        bounds: Bounds<Pixels>,
+    ) -> Option<(Placement, Vec<OverlayLine>, Vec<Mark>)> {
+        let mut lines = self.static_lines.clone();
+        let marks = if self.selection {
+            lines.extend(self.lines.iter().copied());
+            self.marks.clone()
+        } else {
+            Vec::new()
+        };
+        if lines.is_empty() && marks.is_empty() {
+            return None;
+        }
+        Some((frame_placement(frame, bounds), lines, marks))
+    }
+
     fn texture(
         &mut self,
         gpu: &WgpuContextHandle,
+        frame: ViewFrame,
         bounds: Bounds<Pixels>,
         scale: f32,
     ) -> Option<Arc<wgpu::Texture>> {
-        let at = self.placement?;
-        if self.lines.is_empty() && self.marks.is_empty() {
+        let Some((at, lines, marks)) = self.plan(frame, bounds) else {
             self.cached = None;
+            self.rendered_placement = None;
             return None;
-        }
+        };
         let size = [f32::from(bounds.size.width), f32::from(bounds.size.height)]
             .map(|points| (points * scale).round() as u32);
         if self.gpu.as_ref().is_none_or(|old| !old.is_same_device(gpu)) {
@@ -193,50 +307,52 @@ impl Overlay {
             self.renderer = Some(Renderer::new(gpu.device()));
             self.dirty = true;
         }
-        if self.dirty || self.size != size || self.scale != scale {
+        if self.dirty
+            || self.size != size
+            || self.scale != scale
+            || self.rendered_placement != Some(at)
+        {
             self.dirty = false;
             self.size = size;
             self.scale = scale;
+            self.rendered_placement = Some(at);
             let place = |[x, y]: [f32; 2]| {
                 [
                     (at.origin[0] as f32 + x * at.size[0] as f32) * scale,
                     (at.origin[1] as f32 + y * at.size[1] as f32) * scale,
                 ]
             };
-            let marks = |under| {
-                self.marks
-                    .iter()
-                    .filter(move |m| m.under == under)
-                    .map(|mark| {
-                        let center = place(mark.at);
-                        let stroke = mark.stroke.unwrap_or_default();
-                        let fill = mark.fill.unwrap_or_default();
-                        let width = mark.width * scale;
-                        match mark.shape {
-                            Shape::Square | Shape::Circle => Primitive::Mark {
-                                center,
-                                radius: mark.size * scale / 2.,
-                                circle: mark.shape == Shape::Circle,
-                                fill,
-                                stroke,
-                                width,
-                            },
-                            Shape::To(to) => Primitive::Line {
-                                from: center,
-                                to: place(to),
-                                width,
-                                color: stroke,
-                            },
-                            Shape::Arrow(direction) => Primitive::Arrow {
-                                tip: center,
-                                direction,
-                                length: mark.size * scale,
-                                color: fill,
-                            },
-                        }
-                    })
+            let mark_primitives = |under| {
+                marks.iter().filter(move |m| m.under == under).map(|mark| {
+                    let center = place(mark.at);
+                    let stroke = mark.stroke.unwrap_or_default();
+                    let fill = mark.fill.unwrap_or_default();
+                    let width = mark.width * scale;
+                    match mark.shape {
+                        Shape::Square | Shape::Circle => Primitive::Mark {
+                            center,
+                            radius: mark.size * scale / 2.,
+                            circle: mark.shape == Shape::Circle,
+                            fill,
+                            stroke,
+                            width,
+                        },
+                        Shape::To(to) => Primitive::Line {
+                            from: center,
+                            to: place(to),
+                            width,
+                            color: stroke,
+                        },
+                        Shape::Arrow(direction) => Primitive::Arrow {
+                            tip: center,
+                            direction,
+                            length: mark.size * scale,
+                            color: fill,
+                        },
+                    }
+                })
             };
-            let lines = self.lines.iter().map(|line| {
+            let lines = lines.iter().map(|line| {
                 let [x1, y1, x2, y2] = line.ends;
                 Primitive::Line {
                     from: place([x1, y1]),
@@ -249,7 +365,9 @@ impl Overlay {
                 gpu.device(),
                 gpu.queue(),
                 size,
-                marks(true).chain(lines).chain(marks(false)),
+                mark_primitives(true)
+                    .chain(lines)
+                    .chain(mark_primitives(false)),
             );
         }
         self.cached.clone()
@@ -282,13 +400,16 @@ impl Host for GizmoHost {
             .and_then(|e| tool(&e.read(cx).viewer.tool))
             .unwrap_or(Tool::Select)
     }
+    fn shape_variant(&self, cx: &App) -> String {
+        self.owner.upgrade().map_or_else(
+            || "rect".into(),
+            |e| e.read(cx).viewer.shape_variant.clone(),
+        )
+    }
     fn overlay(&self, lines: Vec<OverlayLine>, at: Option<Placement>, cx: &mut App) {
+        let static_lines = self.static_lines(cx);
         let mut overlay = self.overlays.borrow_mut();
-        if overlay.lines != lines || overlay.placement != at {
-            overlay.lines = lines;
-            overlay.placement = at;
-            overlay.dirty = true;
-        }
+        overlay.set_overlay(lines, static_lines, at.is_some());
         if overlay.dirty {
             let canvas = self.canvas.clone();
             cx.defer(move |cx| {
@@ -309,12 +430,10 @@ impl Host for GizmoHost {
             .update(cx, |editor, cx| editor.navigate_viewer(change, cx));
     }
     fn focus_canvas(&self, window: &mut Window, cx: &mut App) {
-        window.blur(cx);
-        if let Some(editor) = self.owner.upgrade()
-            && let Some(host) = &editor.read(cx).panels.host
-        {
-            host.borrow_mut().focus_canvas();
-        }
+        Self::focus_owner_editor(&self.owner, window, cx);
+    }
+    fn text_start_allowed(&self, cx: &App) -> bool {
+        !super::routing::quitting(cx)
     }
     fn layer_menu(&self, layer: Option<String>, window: &mut Window, cx: &mut App) {
         use pm_shell::MenuEntry;
@@ -346,7 +465,13 @@ impl Host for GizmoHost {
     }
     fn command(&self, name: &str, cx: &mut App) {
         let _ = self.owner.update(cx, |editor, cx| {
-            editor.viewer_command(name, cx);
+            if matches!(name, "undo" | "contextUndo") {
+                editor.history(false, cx);
+            } else if matches!(name, "redo" | "contextRedo") {
+                editor.history(true, cx);
+            } else {
+                editor.viewer_command(name, &[], false, cx);
+            }
         });
     }
     fn drop_project_svg(&self, alt: bool, _: Option<[f64; 2]>, cx: &mut App) {
@@ -384,6 +509,23 @@ impl Host for GizmoHost {
         let editor = self.owner.upgrade()?;
         editor.read(cx).effect_visible(layer, effect)
     }
+    fn text_input(
+        &self,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Rc<dyn crate::gizmo::text::TextInput>> {
+        let owner = self.owner.clone();
+        let restore_focus = Rc::new(move |window: &mut Window, cx: &mut App| {
+            GizmoHost::focus_owner_editor(&owner, window, cx);
+        });
+        Some(Rc::new(crate::linux::canvas_text::CanvasTextInput::new(
+            initial,
+            window,
+            cx,
+            Some(restore_focus),
+        )))
+    }
 }
 
 fn tool(id: &str) -> Option<Tool> {
@@ -398,15 +540,96 @@ fn tool(id: &str) -> Option<Tool> {
         "toolEditPoints" => Tool::EditPoints,
         "toolBend" => Tool::Bend,
         "toolCut" => Tool::Cut,
+        "toolText" => Tool::Text,
         _ => return None,
     })
 }
 
+
+fn static_overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
+    let mut lines = Vec::new();
+    let mut rect = |scale: f32| {
+        let (a, b) = ((1. - scale) / 2., (1. + scale) / 2.);
+        for ends in [[a, a, b, a], [b, a, b, b], [b, b, a, b], [a, b, a, a]] {
+            lines.push(OverlayLine {
+                ends,
+                color: [0.75, 0.75, 0.75, 0.7],
+            });
+        }
+    };
+    if safe {
+        rect(0.93);
+        rect(0.90);
+    }
+    if guides {
+        let color = [0.05, 0.35, 1.0, 0.7];
+        for third in [1. / 3., 2. / 3.] {
+            lines.push(OverlayLine {
+                ends: [third, 0., third, 1.],
+                color,
+            });
+            lines.push(OverlayLine {
+                ends: [0., third, 1., third],
+                color,
+            });
+        }
+        lines.push(OverlayLine {
+            ends: [0.48, 0.5, 0.52, 0.5],
+            color,
+        });
+        lines.push(OverlayLine {
+            ends: [0.5, 0.48, 0.5, 0.52],
+            color,
+        });
+    }
+    lines
+}
+
+impl GizmoHost {
+    fn focus_owner_editor(owner: &WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
+        let Some(entity) = owner.upgrade() else {
+            window.blur(cx);
+            return;
+        };
+        let (shell, focus, host) = {
+            let editor = entity.read(cx);
+            (
+                editor.shell.clone(),
+                editor.focus.clone(),
+                editor.panels.host.clone(),
+            )
+        };
+        if let Some(shell) = shell.and_then(|shell| shell.upgrade()) {
+            let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+        } else {
+            window.focus(&focus, cx);
+            if let Some(host) = host {
+                host.borrow_mut().focus_canvas();
+            }
+        }
+    }
+
+    /// Static composition overlays owned by the viewer chrome. They use the
+    /// same normalized geometry and colours as the macOS viewer.
+    fn static_lines(&self, cx: &App) -> Vec<OverlayLine> {
+        let Some(owner) = self.owner.upgrade() else {
+            return Vec::new();
+        };
+        let editor = owner.read(cx);
+        static_overlay_lines(editor.viewer.safe_areas, editor.viewer.guides)
+    }
+}
+
 impl Viewer {
     fn viewport(&self, model: &ViewModel, bounds: Bounds<Pixels>) -> Option<Viewport> {
+        let ruler = if self.rulers {
+            f64::from(pm_shell::scale().metrics.viewer_ruler)
+        } else {
+            0.
+        };
         let stage = Extent {
-            width: f64::from(bounds.size.width),
-            height: f64::from(bounds.size.height),
+            width: (f64::from(bounds.size.width) - ruler).max(1.),
+            height: (f64::from(bounds.size.height) - ruler).max(1.),
         };
         let inset = f64::from(pm_shell::scale().metrics.inset);
         model
@@ -425,8 +648,13 @@ impl Viewer {
         let viewport = self.viewport(model, bounds)?;
         let navigation = self.navigation.unwrap_or(model.chrome.navigation);
         let origin = navigation.origin(viewport).ok()?;
+        let ruler = if self.rulers {
+            px(pm_shell::scale().metrics.viewer_ruler)
+        } else {
+            px(0.)
+        };
         Some(ViewFrame {
-            origin: bounds.origin + point(px(origin.x as f32), px(origin.y as f32)),
+            origin: bounds.origin + point(px(origin.x as f32) + ruler, px(origin.y as f32) + ruler),
             scale: navigation.shown(viewport).ok()?,
             size: [model.size.width, model.size.height],
         })
@@ -477,10 +705,18 @@ impl Editor {
                         gizmo.cancel(cx);
                     })
                 });
-                self.viewer_command("toolSelect", cx)
+                self.viewer_command("toolSelect", &[], false, cx)
             }
             _ => false,
         }
+    }
+
+    pub(super) fn edit_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = &self.viewer.canvas else {
+            return false;
+        };
+        let gizmo = canvas.read(cx).gizmo.clone();
+        crate::gizmo::text::edit_selected_text_after(gizmo, window, cx)
     }
 
     pub(super) fn refresh_gizmo(&self, cx: &mut Context<Self>) {
@@ -514,18 +750,96 @@ impl Editor {
                         | "viewer.zoom.in"
                         | "viewer.zoom.out"
                         | "toggleLayerControls"
+                        | "viewer.safeAreas"
+                        | "viewer.rulers"
+                        | "viewer.grid"
+                        | "viewer.clearGuides"
+                        | "viewer.lockGuides"
+                        | "viewer.snapping"
+                        | "viewer.guides"
                 ))
     }
 
-    pub(super) fn viewer_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn viewer_command(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        shortcut: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.viewer_available(name) {
             return false;
         }
         if tool(name).is_some() {
+            const VARIANTS: [&str; 5] = ["rect", "rounded", "ellipse", "polygon", "star"];
+            if name == "toolShape" {
+                // The segment menu names a variant; Q again on the Shape tool
+                // cycles them; a toolbar click keeps the current one.
+                if let Some(variant) = args.first().and_then(Value::as_str)
+                    && VARIANTS.contains(&variant)
+                {
+                    self.viewer.shape_variant = variant.into();
+                } else if shortcut && self.viewer.tool == name {
+                    let index = VARIANTS
+                        .iter()
+                        .position(|v| *v == self.viewer.shape_variant)
+                        .unwrap_or(0);
+                    self.viewer.shape_variant = VARIANTS[(index + 1) % VARIANTS.len()].into();
+                }
+            }
             self.viewer.tool = name.to_owned();
             self.refresh_gizmo(cx);
             cx.notify();
             return true;
+        }
+        match name {
+            "viewer.safeAreas" | "viewer.guides" => {
+                if name == "viewer.safeAreas" {
+                    self.viewer.safe_areas = !self.viewer.safe_areas;
+                } else {
+                    self.viewer.guides = !self.viewer.guides;
+                }
+                self.refresh_gizmo(cx);
+                cx.notify();
+                return true;
+            }
+            "viewer.rulers" | "viewer.grid" => {
+                if name == "viewer.rulers" {
+                    self.viewer.rulers = !self.viewer.rulers;
+                } else {
+                    self.viewer.grid = !self.viewer.grid;
+                }
+                let (rulers, grid) = (self.viewer.rulers, self.viewer.grid);
+                if let Some(canvas) = &self.viewer.canvas {
+                    let gizmo = canvas.read(cx).gizmo.clone();
+                    cx.defer(move |cx| {
+                        gizmo.update(cx, |gizmo, cx| gizmo.set_rulers(rulers, grid, cx))
+                    });
+                }
+                cx.notify();
+                return true;
+            }
+            "viewer.snapping" | "viewer.lockGuides" | "viewer.clearGuides" => {
+                let Some(canvas) = &self.viewer.canvas else {
+                    return false;
+                };
+                let gizmo = canvas.read(cx).gizmo.clone();
+                let clear = name == "viewer.clearGuides";
+                let lock = name == "viewer.lockGuides";
+                cx.defer(move |cx| {
+                    gizmo.update(cx, |gizmo, cx| {
+                        if clear {
+                            gizmo.clear_guides(cx);
+                        } else if lock {
+                            gizmo.toggle_guides_locked(cx);
+                        } else {
+                            gizmo.toggle_snapping(cx);
+                        }
+                    })
+                });
+                return true;
+            }
+            _ => {}
         }
         let Some(model) = self.viewer.model.as_ref() else {
             return false;
@@ -574,7 +888,12 @@ impl Editor {
                 },
             ),
             Navigate::Zoom { factor, at } => {
-                let at = at - stage.origin;
+                let ruler = if self.viewer.rulers {
+                    pm_shell::scale().metrics.viewer_ruler
+                } else {
+                    0.
+                };
+                let at = at - stage.origin - point(px(ruler), px(ruler));
                 nav.zoom_at(
                     viewport,
                     Pan {
@@ -632,5 +951,52 @@ impl Editor {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Overlay, static_overlay_lines};
+    use crate::gizmo::ViewFrame;
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn guides_enabled_during_playback_draw_from_the_current_frame() {
+        let mut overlay = Overlay::default();
+        overlay.set_overlay(vec![], static_overlay_lines(false, true), false);
+        assert_eq!(overlay.rendered_placement, None);
+        let frame = ViewFrame {
+            origin: point(px(30.), px(40.)),
+            scale: 2.,
+            size: [640., 360.],
+        };
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
+        let (placement, lines, marks) = overlay.plan(frame, bounds).unwrap();
+        assert_eq!(placement.origin, [20., 20.]);
+        assert_eq!(placement.size, [1280., 720.]);
+        assert_eq!(placement.view, [800., 600.]);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0].ends, [1. / 3., 0., 1. / 3., 1.]);
+        assert!(marks.is_empty());
+    }
+
+    #[test]
+    fn linux_static_overlays_match_the_macos_normalized_geometry() {
+        assert!(static_overlay_lines(false, false).is_empty());
+        let safe = static_overlay_lines(true, false);
+        assert_eq!(safe.len(), 8);
+        for (actual, expected) in [
+            (safe[0].ends, [0.035, 0.035, 0.965, 0.035]),
+            (safe[4].ends, [0.05, 0.05, 0.95, 0.05]),
+        ] {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6);
+            }
+        }
+        let guides = static_overlay_lines(false, true);
+        assert_eq!(guides.len(), 6);
+        assert_eq!(guides[0].ends, [1. / 3., 0., 1. / 3., 1.]);
+        assert_eq!(guides[4].ends, [0.48, 0.5, 0.52, 0.5]);
+        assert_eq!(guides[5].ends, [0.5, 0.48, 0.5, 0.52]);
     }
 }

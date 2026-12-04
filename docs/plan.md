@@ -17,7 +17,7 @@ validation hardware, not as guarantees.
 | A1 | landed | `pm-shell` and `pm-builtins` Linux test parity. |
 | A2 | landed | Timeline, viewer-chrome and Linux-enabled engine-service targets pass. |
 | A3 | landed | `pm-acceptance` passes; keyboard desktop-driver coverage is in place, with a large blocked inventory still available for expansion. |
-| A4 | in progress | Main has the basic viewer overlay; shape tools, canvas text/IME, rulers/guides and preview quality are in final review on a branch. |
+| A4 | landed | Shape tools, canvas text/IME, rulers/grid/guides/safe areas and fixed preview quality are in main; channel modes, adaptive Auto quality and platform verification follow. |
 | A5 | landed | Main has media drops, thumbnails and in-process layer/keyframe clipboard; keyboard layer navigation, Paste state and poster publication fixes are in review. |
 | A6 | landed | Properties scrolling, number scrubbing and workspace persistence are in main; pointer-driven layout verification remains manual. |
 | A7 | landed | Export panel queue, formats, overwrite archiving and cancellation are in main. |
@@ -135,40 +135,30 @@ Remaining work:
 
 ### A4. Viewer overlays and on-canvas tools
 
-Status: in progress.
+Status: landed.
 
-On main: transform marks, bounds and the anchor draw in the WGSL pass at
-`apps/native/crates/engine-service/src/linux_viewer/overlay.wgsl`; path detail
-and effect handles use the shared GPUI canvas; layer move and mask vertex
-editing are verified.
+Done: shape variants use the shared shape/pen tool behavior; Linux canvas text
+editing uses a hidden GPUI input that owns focus only while editing and follows
+the Wayland IME preedit/commit path; finish tickets tie document undo to the
+text edit being committed; quit, window close and project replacement finish
+canvas text before dirty-state planning or routing; rulers, grid, guides and
+safe areas are available; Full/Half/Quarter preview quality choices are wired
+through viewer chrome.
 
-In review, not in main: shape variants, Linux canvas text input through the
-platform IME path, rulers/grid/guides/safe areas, and fixed preview-quality
-choices. Final review fixes are still underway, so do not describe these as
-landed until they merge.
+Follow-ups:
 
-Still open after that work: viewer channel display modes, measured adaptive
-Auto quality, gradient colour popovers, 3D picking/presentation parity, X11 and
-real-IME verification, manual snapping and ruler-guide dragging.
+- Viewer channel display modes.
+- Measured adaptive Auto quality instead of only fixed quality choices.
+- Gradient colour popovers through the shared colour UI.
+- 3D picking/presentation parity.
+- X11 verification and verification with real fcitx/ibus input methods.
+- Manual pointer-only flows: placing a text layer, a snapping drag, and a
+  ruler-guide drag.
 
-Steps:
-
-1. Finish the review branch in `apps/native/crates/app/src/linux/viewer.rs`,
-   `apps/native/crates/app/src/linux/canvas_text.rs` (when present),
-   `apps/native/crates/app/src/text_edit.rs`, `apps/native/crates/app/src/snap.rs`,
-   `apps/native/crates/app/src/gizmo*.rs`, `apps/native/crates/app/src/shape_tool.rs`
-   and `apps/native/crates/engine-service/src/linux_viewer.rs`.
-2. Add hit-testing and command-routing tests for every overlay and tool.
-3. Implement channel display modes and measured Auto quality rather than fixed
-   quality only.
-4. Wire gradient popovers through the shared colour UI instead of a Linux-only
-   shortcut.
-5. Verify Wayland and X11, real fcitx/ibus composition, canvas caret/selection,
-   snapping during drag, rulers/guides/safe areas and shape/pen gestures.
-
-Acceptance: each overlay has a test or an explicit manual-matrix row, screenshots
-are stored outside the repository, and no overlay path bypasses the shared
-macOS tool implementation without a documented reason.
+Acceptance for the follow-ups: each overlay has a test or an explicit
+manual-matrix row, screenshots are stored outside the repository, and no
+overlay path bypasses the shared macOS tool implementation without a
+documented reason.
 
 ### A5. Input polish
 
@@ -258,6 +248,8 @@ and rechecking dirty windows during the quit race.
 
 Still open for parity: native project tab groups, window geometry restoration,
 onboarding/account services, and the rest of the macOS session command surface.
+One correctness follow-up remains: an activation-only launch can mark failed
+editors ready and clear their error while the library is unavailable.
 
 Steps:
 
@@ -543,6 +535,10 @@ Open hardening in `engine/crates/pm-export/src/software.rs`:
 - The probe validates whole-frame means plus a 4×4 regional grid. Extend the
   regional validation to the planned 8×4 grid or document why the coarser grid
   is sufficient.
+- Bound concurrent probes per GPU when the driver leaves ffmpeg in D-state.
+- Add a per-plane mean-absolute-error check so 8-px bands at 1920 width are
+  rejected.
+- Pass the caller's absolute deadline through every probe stage.
 
 Acceptance: the hanging-probe test proves callers are not blocked and no child
 is left behind, a regional-corruption fixture is rejected, valid NVENC/VA-API

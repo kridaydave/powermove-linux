@@ -184,6 +184,10 @@ impl Editor {
     }
 }
 
+fn quit_command(command: &str) -> bool {
+    matches!(command, "quit" | pm_shell::menu::QUIT_ACTION)
+}
+
 struct Bridge(Entity<Editor>, Entity<pm_shell::welcome_view::WelcomeView>);
 
 impl Bridge {
@@ -195,6 +199,10 @@ impl Bridge {
 impl Integration for Bridge {
     fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
         cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
+        let shell = cx.entity().downgrade();
+        let _ = self.0.update(cx, |editor, _| {
+            editor.shell = Some(shell);
+        });
     }
 
     fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool {
@@ -204,10 +212,13 @@ impl Integration for Bridge {
         }
         self.0.update(cx, |editor, cx| {
             if editor.vector_command(&command.name, &command.args, cx)
-                || editor.viewer_command(&command.name, cx)
+                || editor.viewer_command(&command.name, &command.args, command.token.is_some(), cx)
                 || editor.timeline_effect(&command.name, &command.args, cx)
                 || editor.transport_command(&command.name, &command.args, cx)
             {
+                return true;
+            }
+            if quit_command(&command.name) && editor.finish_text_before_quit(window, cx) {
                 return true;
             }
             match command.name.as_str() {
@@ -393,5 +404,15 @@ impl Integration for Bridge {
 
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
         self.0.update(cx, |editor, cx| editor.drop_files(paths, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quit_commands_are_both_routed() {
+        assert!(super::quit_command("quit"));
+        assert!(super::quit_command(pm_shell::menu::QUIT_ACTION));
+        assert!(!super::quit_command("closeWindow"));
     }
 }

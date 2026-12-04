@@ -197,7 +197,7 @@ pub fn run() -> Result<()> {
             } else {
                 cx.open_window(options, |window, cx| {
                     window.set_window_title("Powermove");
-                    cx.new(|cx| {
+                    let editor = cx.new(|cx| {
                         let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
                         window.focus(&editor.focus, cx);
                         routing::install_close_interceptor(window, cx.entity().downgrade(), cx);
@@ -209,7 +209,8 @@ pub fn run() -> Result<()> {
                         .detach();
                         editor.attach(path.map(pm_kernel::session::SessionSource::File), cx);
                         editor
-                    })
+                    });
+                    editor
                 })
                 .map(|_| ())
             };
