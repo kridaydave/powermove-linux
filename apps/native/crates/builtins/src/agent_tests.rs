@@ -887,6 +887,53 @@ fn signing_in_from_settings_opens_the_browser_and_connects_the_panel() {
     assert!(panel.text().contains("Connect ChatGPT"));
     panel.panels.close();
 }
+/// Plan B6: the settings rows are built from the `agentClients` fact the app
+/// produces, so a registration change that moves it renders the row where the
+/// window reads it — available to connected — asserted on the snapshot rather
+/// than the headless tree, which carries no row either way.
+#[test]
+fn the_settings_row_follows_the_agent_client_fact() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", true).unwrap();
+    let fact = |revision: u64, state: &str| {
+        json!({"agentClients":{"revision":revision,"clients":[
+            {"id":"codex","name":"Codex","detail":"Your ChatGPT plan, in the Codex app or CLI.",
+             "state":state,"custom":false,"configPath":"/scratch/home/.codex/config.toml"}],
+            "notes":{},"busy":null}})
+    };
+    let row = |backend: &mut data::Backend| {
+        let mut publication = backend.settings_snapshot().unwrap();
+        publication["rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "agents.codex")
+            .cloned()
+            .unwrap_or_else(|| panic!("Codex keeps a row; saw {publication}"))
+    };
+
+    backend.native.facts = fact(1, "available");
+    let before = row(&mut backend);
+    assert_eq!(before["action"], "agents.add", "{before}");
+    assert_eq!(before["actionLabel"], "Add Powermove", "{before}");
+    // The rebuild reads the state the publish evaluates and the publish moves
+    // no facts, so the same snapshot gives the same row: this is the published
+    // reading, not a second one taken beside it.
+    assert_eq!(row(&mut backend), before);
+
+    backend.native.facts = fact(2, "connected");
+    let after = row(&mut backend);
+    assert_eq!(after["action"], "agents.remove", "{after}");
+    assert_eq!(after["actionLabel"], "Remove", "{after}");
+    assert_ne!(before, after, "the row follows the fact");
+    backend.native.agent_link.close();
+}
+
 #[test]
 fn missing_runtime_reports_no_connection_and_keeps_the_draft() {
     let root = tempfile::tempdir().unwrap();
