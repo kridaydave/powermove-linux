@@ -190,7 +190,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let source = include_bytes!("../../mcp/fixtures/media-native-catalog.json");
     assert_eq!(
         replay::sha256(source),
-        "efcb76e37c4072ecf7a28971dc1b901fa9d7b021da64bab632ccab65fa40dd22"
+        "acbb3f2803752fc3f7325ea6b020bc92cd714c9c6906883e1072a7572917b686"
     );
     let source: Value = serde_json::from_slice(source).unwrap();
     for replacement in source["tools"].as_array().unwrap() {
@@ -246,7 +246,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let source = include_bytes!("../../mcp/fixtures/native-tools.json");
     assert_eq!(
         replay::sha256(source),
-        "d2b688edbcd209ce98e043be1fd85120c7ec84d6e192ee35e383dfbd287387ad"
+        "0a34ef06ba08d9bceca5c45bd10477ede6ff06e32e7abd0008584069062c65a2"
     );
     let source: Value = serde_json::from_slice(source).unwrap();
     catalog["tools"]
@@ -256,7 +256,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let source = include_bytes!("../../mcp/fixtures/mcp-speed-catalog.json");
     assert_eq!(
         replay::sha256(source),
-        "f323b586ad772c8acf483bc5f3fc2c34eb47def0f862e88a4b4d0fde0f493d1d"
+        "9910e2ed610a5850961db5cbccf9f4ce131c7b1468c388d3295e108b7f052df3"
     );
     let speed: Value = serde_json::from_slice(source).unwrap();
     let tools = catalog["tools"].as_array_mut().unwrap();
@@ -275,11 +275,9 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
                 "description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
             });
         }
-        if tool["name"] == "apply_commands" {
+        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
             let description = tool["description"].as_str().unwrap();
-            tool["description"] = json!(format!(
-                "{description} Use add_marker only when requested or when a few sparse structural cues would help."
-            ));
+            tool["description"] = json!(format!("{description}{suffix}"));
         }
         if tool["name"] == "render_frames" {
             tool["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
@@ -292,6 +290,13 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
         }
     }
     tools.extend(speed["tools"].as_array().unwrap().iter().cloned());
+    tools.push(json!({
+        "name": "update_svg_from_file",
+        "description": "Refresh a linked SVG group from its original file. Matching SVG IDs keep their animation. Removed elements remain hidden.",
+        "inputSchema": {"type": "object", "properties": {
+            "layerId": {"type": "string", "minLength": 1, "description": "The linked SVG group's layer ID."}
+        }, "required": ["layerId"], "additionalProperties": false}
+    }));
     let lab = include_bytes!("../../mcp/fixtures/effect-lab-native-tool.json");
     assert_eq!(
         replay::sha256(lab),
