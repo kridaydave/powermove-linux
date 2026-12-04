@@ -53,6 +53,35 @@ fn launch_path(arg: &OsStr) -> Result<PathBuf> {
     Ok(PathBuf::from(arg))
 }
 
+fn mcp_server_worker(
+    attachment: project::Attachment,
+    profile: std::path::PathBuf,
+    tools: crate::mcp::Tools,
+    server_out: std::sync::Arc<std::sync::Mutex<Option<pm_mcp::transport::LoopbackServer>>>,
+) {
+    loop {
+        if attachment.wait().is_ok() {
+            if server_out.lock().unwrap().is_some() {
+                return;
+            }
+            match pm_mcp::transport::LoopbackServer::start_with(&profile, {
+                let tools = tools.clone();
+                move || tools.connect()
+            }) {
+                Ok(server) => {
+                    let mut slot = server_out.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(server);
+                    }
+                    return;
+                }
+                Err(error) => eprintln!("MCP server did not start: {error}"),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(debug_assertions)]
@@ -119,11 +148,12 @@ pub fn run() -> Result<()> {
     });
     let kernel = actor.handle();
     let mcp_host = crate::mcp::Host::new(kernel.clone(), profile.clone());
-    let mcp_tools = crate::mcp::Tools::new(mcp_host, profile.join("exports"));
+    let mcp_tools = crate::mcp::Tools::new(mcp_host.clone(), profile.join("exports"));
     mcp_tools.keep_for_stills();
     {
         let mut automation = mcp_tools.automation.lock().unwrap();
-        automation.agent_workspace = Some(std::sync::Arc::new(pm_agents::launch::grants::workspace));
+        automation.agent_workspace =
+            Some(std::sync::Arc::new(pm_agents::launch::grants::workspace));
         automation.agent_grants = Some(std::sync::Arc::new(|token: &str| {
             pm_agents::launch::grants::resolve(token).map(|(run, access)| {
                 let access = if access == pm_agents::Access::Editor {
@@ -146,17 +176,7 @@ pub fn run() -> Result<()> {
         let server_profile = profile.clone();
         std::thread::Builder::new()
             .name("powermove-mcp-server".into())
-            .spawn(move || {
-                if attachment.wait().is_err() {
-                    return;
-                }
-                match pm_mcp::transport::LoopbackServer::start_with(&server_profile, move || {
-                    tools.connect()
-                }) {
-                    Ok(server) => *server_out.lock().unwrap() = Some(server),
-                    Err(error) => eprintln!("MCP server did not start: {error}"),
-                }
-            })
+            .spawn(move || mcp_server_worker(attachment, server_profile, tools, server_out))
             .context("Could not start the MCP server worker")?;
     }
     let audio = audio::Audio::new()?;
@@ -209,6 +229,7 @@ pub fn run() -> Result<()> {
                     profile.clone(),
                     fonts.clone(),
                     audio.clone(),
+                    mcp_host.clone(),
                 ));
                 cx.on_window_closed(|cx, id| routing::window_closed(id, cx))
                     .detach();
@@ -246,12 +267,9 @@ pub fn run() -> Result<()> {
                         let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
                         window.focus(&editor.focus, cx);
                         routing::install_close_interceptor(window, cx.entity().downgrade(), cx);
-                        cx.observe_window_activation(window, |editor, window, cx| {
-                            if !window.is_window_active() {
-                                editor.nudge_focus_lost(cx);
-                            }
-                        })
-                        .detach();
+                        let key = window.window_handle().window_id().as_u64();
+                        let changes = mcp_host.attach_window(key);
+                        editor.install_mcp(mcp_host.clone(), key, changes, window, cx);
                         editor.attach(path.map(pm_kernel::session::SessionSource::File), cx);
                         editor
                     });
@@ -441,5 +459,55 @@ mod launch_path_tests {
     #[test]
     fn launch_paths_refuse_non_file_uris() {
         assert!(launch_path(OsStr::new("https://example.com/example.pmv")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_listener_starts_after_a_retried_library_attachment() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let blocker = pm_kernel::persistence::LibraryWriter::open(
+            &profile,
+            pm_kernel::persistence::DiskFormat::V1_3,
+            None,
+        )
+        .unwrap_or_else(|decision| panic!("profile lock fixture opens: {decision:?}"));
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let attachment = project::attachment(&kernel, &profile);
+        assert!(attachment.wait().is_err());
+
+        let host = crate::mcp::Host::new(kernel.clone(), profile.clone());
+        let tools = crate::mcp::Tools::new(host, profile.join("exports"));
+        let server_out = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_out = server_out.clone();
+        let worker_profile = profile.clone();
+        let worker = std::thread::spawn(move || {
+            mcp_server_worker(attachment, worker_profile, tools, worker_out)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(server_out.lock().unwrap().is_none());
+
+        drop(blocker);
+        let retry = project::attachment(&kernel, &profile);
+        retry.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while server_out.lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MCP listener did not start after attachment retry"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(mut server) = server_out.lock().unwrap().take() {
+            server.shutdown();
+        }
+        worker.join().unwrap();
+        actor.shutdown();
     }
 }

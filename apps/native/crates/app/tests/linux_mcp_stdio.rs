@@ -30,10 +30,7 @@ fn attach(actor: &KernelActor, profile: &Path) {
         .wait()
         .expect("kernel actor answers")
         .expect("library attach is accepted");
-    assert!(matches!(
-        reply,
-        ShellReply::Library(OpenDecision::Writable)
-    ));
+    assert!(matches!(reply, ShellReply::Library(OpenDecision::Writable)));
 }
 
 struct RunningHost {
@@ -185,14 +182,85 @@ fn call_list_projects(client: &mut StdioMcp, id: u64) -> Value {
 }
 
 #[test]
-fn stdio_launch_proxies_to_the_running_host_and_enforces_grant_lifetime() {
-    let host = RunningHost::new();
-    let grant = pm_agents::launch::grants::issue(
-        "linux-stdio-fixture",
-        pm_agents::Access::Editor,
-        None,
+fn gui_mode_window_binding_places_projects_and_start_session_can_save() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        backup_root: Some(profile.join("backups")),
+        ..Default::default()
+    });
+    attach(&actor, &profile);
+    let host = Host::new(actor.handle(), profile.clone());
+    let _window_changes = host.attach_window(1);
+    host.activate_window(1);
+    let model = pm_model::json::parse(
+        r##"{"name":"GUI Bound","compId":"main","compName":"Composition","w":1280,"h":720,"fps":30,"dur":5,"bg":"#22242B","work":[0,5],"layers":[],"assets":{},"comps":{}}"##,
     )
     .unwrap();
+    let opened = host
+        .open(
+            "gui-bound".into(),
+            pm_kernel::session::SessionSource::New(model),
+        )
+        .unwrap();
+    assert_eq!(opened["projectId"], "gui-bound");
+    let placed = host
+        .claim_placed(1)
+        .expect("MCP placed the project in the window");
+    host.bind_window(1, Some(placed));
+
+    let automation = Arc::new(Mutex::new(Automation::attached(
+        host.clone(),
+        profile.join("exports"),
+    )));
+    let mut session = McpSession::new(automation);
+    let started = session.call(
+        "start_session",
+        json!({"prompt":"GUI window binding fixture"}),
+    );
+    assert_ne!(
+        started["isError"], true,
+        "start_session did not see the GUI window project: {started}"
+    );
+    let started: Value =
+        serde_json::from_str(started["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(started["projectId"], "gui-bound");
+    let saved = session.call("save_project", json!({}));
+    assert_ne!(
+        saved["isError"], true,
+        "save_project did not reach the bound GUI session: {saved}"
+    );
+    drop(session);
+    actor.shutdown();
+}
+
+#[test]
+fn linux_tool_catalog_does_not_advertise_missing_engine_tools() {
+    let tools = pm_mcp::catalog::served_tools();
+    for name in [
+        "render_frames",
+        "probe_media",
+        "sample_media_frames",
+        "media_contact_sheet",
+        "media_waveform",
+        "export_video",
+        "transcribe_media",
+    ] {
+        assert!(
+            !tools.iter().any(|tool| tool["name"] == name),
+            "{name} is advertised without a Linux engine"
+        );
+    }
+    assert!(tools.iter().any(|tool| tool["name"] == "list_projects"));
+}
+
+#[test]
+fn stdio_launch_proxies_to_the_running_host_and_enforces_grant_lifetime() {
+    let host = RunningHost::new();
+    let grant =
+        pm_agents::launch::grants::issue("linux-stdio-fixture", pm_agents::Access::Editor, None)
+            .unwrap();
     let mut client = StdioMcp::spawn(&host.profile, Some(grant.token()));
     initialize(&mut client);
     let tools = client.request(2, "tools/list", json!({}));
@@ -254,7 +322,8 @@ fn stdio_launch_starts_an_isolated_headless_host_per_profile() {
     let second_descriptor = second_profile.join("mcp/connection.json");
     assert!(first_descriptor.exists());
     assert!(second_descriptor.exists());
-    let first_owner: Value = serde_json::from_slice(&std::fs::read(&first_descriptor).unwrap()).unwrap();
+    let first_owner: Value =
+        serde_json::from_slice(&std::fs::read(&first_descriptor).unwrap()).unwrap();
     let second_owner: Value =
         serde_json::from_slice(&std::fs::read(&second_descriptor).unwrap()).unwrap();
     assert_ne!(first_owner["instanceId"], second_owner["instanceId"]);
@@ -350,7 +419,10 @@ fn fake_provider_environment(
     }
 }
 
-fn fake_provider_request(provider: pm_agents::Provider, workspace: &Path) -> pm_agents::launch::Request {
+fn fake_provider_request(
+    provider: pm_agents::Provider,
+    workspace: &Path,
+) -> pm_agents::launch::Request {
     pm_agents::launch::Request {
         run: format!("linux-{provider:?}-mcp-fixture"),
         provider,
@@ -376,7 +448,10 @@ fn wait_for_capture(path: &Path) -> Value {
         {
             return value;
         }
-        assert!(Instant::now() < deadline, "fake provider wrote no MCP evidence");
+        assert!(
+            Instant::now() < deadline,
+            "fake provider wrote no MCP evidence"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -390,11 +465,9 @@ fn fake_codex_and_claude_runs_reach_tools_with_their_launch_grants() {
         let capture = root.path().join("capture.json");
         write_fake_provider(&fake);
         let environment = fake_provider_environment(root.path(), &host.profile, &fake, &capture);
-        let handle = pm_agents::launch::launch(
-            &environment,
-            fake_provider_request(provider, root.path()),
-        )
-        .unwrap();
+        let handle =
+            pm_agents::launch::launch(&environment, fake_provider_request(provider, root.path()))
+                .unwrap();
         let evidence = wait_for_capture(&capture);
         assert_eq!(evidence["initialized"], true, "{provider:?} initialize");
         assert_eq!(evidence["hasListProjects"], true, "{provider:?} tools/list");
@@ -402,7 +475,10 @@ fn fake_codex_and_claude_runs_reach_tools_with_their_launch_grants() {
             evidence["callRejected"], false,
             "{provider:?} valid launch grant was rejected: {evidence}"
         );
-        assert_eq!(evidence["serverArgCount"], 5, "{provider:?} exact MCP argv shape");
+        assert_eq!(
+            evidence["serverArgCount"], 5,
+            "{provider:?} exact MCP argv shape"
+        );
         drop(handle);
     }
 }
@@ -416,20 +492,26 @@ fn gui_handoff_replaces_the_headless_owner_and_stdio_continues_as_a_proxy() {
     assert_ne!(call_list_projects(&mut client, 2)["isError"], true);
     assert!(profile.join("mcp/connection.json").exists());
 
-    let outcome = pm_mcp::transport::request_headless_handoff(&profile, Duration::from_secs(5))
-        .unwrap();
-    assert_eq!(
-        outcome,
-        pm_mcp::transport::HandoffOutcome::HandedOff
-    );
+    let outcome =
+        pm_mcp::transport::request_headless_handoff(&profile, Duration::from_secs(5)).unwrap();
+    assert_eq!(outcome, pm_mcp::transport::HandoffOutcome::HandedOff);
     assert!(!profile.join("mcp/connection.json").exists());
 
     let host = RunningHost::in_root(root, profile.clone());
     assert!(profile.join("mcp/connection.json").exists());
-    let proxied = call_list_projects(&mut client, 3);
+    let reset = call_list_projects(&mut client, 3);
+    assert_eq!(reset["isError"], true);
+    assert!(
+        reset["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("session reset"),
+        "handoff did not surface the server-side session reset: {reset}"
+    );
+    let proxied = call_list_projects(&mut client, 4);
     assert_ne!(
         proxied["isError"], true,
-        "stdio did not continue after handoff: {proxied}"
+        "stdio did not continue after the reset notice: {proxied}"
     );
     client.close();
     drop(host);

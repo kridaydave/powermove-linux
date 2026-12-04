@@ -14,6 +14,7 @@ pub(super) fn open(
     profile: PathBuf,
     fonts: pm_render::text::host::RenderFonts,
     audio: audio::Audio,
+    mcp: Arc<crate::mcp::Host>,
     source: Option<SessionSource>,
     cx: &mut App,
 ) -> anyhow::Result<(gpui::WindowHandle<pm_shell::view::Editor>, Entity<Editor>)> {
@@ -21,11 +22,14 @@ pub(super) fn open(
     let installed = controller.clone();
     let window = pm_shell::linux::open_integrated(
         options,
-        move |host, _, cx| {
+        move |host, window, cx| {
             let tokens = host.borrow().tokens().clone();
+            let key = window.window_handle().window_id().as_u64();
+            let changes = mcp.attach_window(key);
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
                 editor.panels.host = Some(host);
+                editor.install_mcp(mcp.clone(), key, changes, window, cx);
                 editor.attach(source, cx);
                 editor
             });
@@ -132,11 +136,15 @@ impl Editor {
     }
 
     pub(super) fn write_workspace(&self, write: pm_shell::workspace::Write) {
-        use pm_kernel::{WorkspaceCall, state::{StateOp, StateTransaction}};
+        use pm_kernel::{
+            WorkspaceCall,
+            state::{StateOp, StateTransaction},
+        };
         use pm_shell::workspace::Write;
         let ops = match write {
             Write::Active { before, after } => {
-                let (Some(expected), Some(next)) = (workspace_model(&before), workspace_model(&after))
+                let (Some(expected), Some(next)) =
+                    (workspace_model(&before), workspace_model(&after))
                 else {
                     return;
                 };
@@ -382,8 +390,7 @@ impl Integration for Bridge {
     }
 
     fn recent(&self, cx: &App) -> Vec<(String, String)> {
-        super::routing::shared_recents(cx)
-            .unwrap_or_else(|| self.0.read(cx).recent.clone())
+        super::routing::shared_recents(cx).unwrap_or_else(|| self.0.read(cx).recent.clone())
     }
 
     fn workspaces(&self, cx: &App) -> Option<Rc<pm_shell::workspace::Store>> {

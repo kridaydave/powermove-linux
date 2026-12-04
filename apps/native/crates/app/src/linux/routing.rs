@@ -6,11 +6,14 @@ use gpui::{
 };
 use pm_kernel::{
     KernelHandle,
-    session::{CloseExpectation, SaveExpectation, SessionDestination, SessionSource},
+    session::{
+        CloseExpectation, SaveExpectation, SessionDestination, SessionHandle, SessionSource,
+    },
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -84,7 +87,8 @@ impl QuitDecisionTracker {
         revision: CoveredRevision,
     ) -> DecisionProgress {
         if decision == QuitDecision::Cancel {
-            self.decisions.insert(key, CoveredDecision { decision, revision });
+            self.decisions
+                .insert(key, CoveredDecision { decision, revision });
             return DecisionProgress::Cancelled;
         }
         if self.pending.front().copied() == Some(key) {
@@ -98,7 +102,8 @@ impl QuitDecisionTracker {
         } else {
             self.pending.retain(|pending| *pending != key);
         }
-        self.decisions.insert(key, CoveredDecision { decision, revision });
+        self.decisions
+            .insert(key, CoveredDecision { decision, revision });
         if self.pending.is_empty() {
             DecisionProgress::Ready
         } else {
@@ -134,8 +139,6 @@ impl QuitDecisionTracker {
             DecisionProgress::Waiting
         })
     }
-
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,10 +211,7 @@ enum QuitClosePlan {
     Close(Vec<PlannedQuitClose>),
 }
 
-fn plan_quit_closes(
-    windows: &[QuitWindowState],
-    tracker: &QuitDecisionTracker,
-) -> QuitClosePlan {
+fn plan_quit_closes(windows: &[QuitWindowState], tracker: &QuitDecisionTracker) -> QuitClosePlan {
     let mut prompt = Vec::new();
     let mut closes = Vec::new();
     for window in windows {
@@ -251,6 +251,7 @@ pub struct Router {
     profile: PathBuf,
     fonts: pm_render::text::host::RenderFonts,
     audio: audio::Audio,
+    mcp: Arc<crate::mcp::Host>,
     windows: Vec<WindowEntry>,
     next_window: u64,
     quit: Option<QuitState>,
@@ -267,12 +268,14 @@ impl Router {
         profile: PathBuf,
         fonts: pm_render::text::host::RenderFonts,
         audio: audio::Audio,
+        mcp: Arc<crate::mcp::Host>,
     ) -> Self {
         Self {
             kernel,
             profile,
             fonts,
             audio,
+            mcp,
             windows: Vec::new(),
             next_window: 1,
             quit: None,
@@ -437,12 +440,9 @@ fn editor_matches(editor: &Editor, identity: &project::ProjectIdentity) -> bool 
                     .published
                     .as_ref()
                     .is_some_and(|published| published.project == *id)
-                || editor
-                    .published
-                    .as_ref()
-                    .is_some_and(|published| {
-                        published_identity(published).as_ref() == Some(identity)
-                    })
+                || editor.published.as_ref().is_some_and(|published| {
+                    published_identity(published).as_ref() == Some(identity)
+                })
         }
     }
 }
@@ -479,7 +479,6 @@ fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
         Ok(())
     }
 }
-
 
 pub fn publish_agent_client_facts(cx: &mut App) {
     for editor in super::agent_client_editors() {
@@ -628,20 +627,18 @@ pub fn install_close_interceptor(window: &mut Window, editor: WeakEntity<Editor>
     });
 }
 
-pub fn open_window(
-    source: Option<SessionSource>,
-    cx: &mut App,
-) -> anyhow::Result<AnyWindowHandle> {
+pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     if quitting(cx) {
         return Err(anyhow::anyhow!("Powermove is quitting"));
     }
-    let (kernel, profile, fonts, audio) = {
+    let (kernel, profile, fonts, audio, mcp) = {
         let router = cx.global::<Router>();
         (
             router.kernel.clone(),
             router.profile.clone(),
             router.fonts.clone(),
             router.audio.clone(),
+            router.mcp.clone(),
         )
     };
     let bounds = Bounds::centered(None, size(px(1190.), px(770.)), cx);
@@ -650,7 +647,8 @@ pub fn open_window(
         app_id: Some(pm_shell::linux::APP_ID.into()),
         ..Default::default()
     };
-    let (window, editor) = workspace::open(options, kernel, profile, fonts, audio, source, cx)?;
+    let (window, editor) =
+        workspace::open(options, kernel, profile, fonts, audio, mcp, source, cx)?;
     let weak = editor.downgrade();
     let _ = window.update(cx, |_, window, cx| {
         install_close_interceptor(window, weak.clone(), cx)
@@ -665,6 +663,56 @@ pub fn open_window(
         editor: weak,
     });
     Ok(handle)
+}
+
+/// Open a project MCP has already opened in a fresh workspace window.
+pub fn open_mcp_session(session: SessionHandle, cx: &mut App) {
+    let Ok(handle) = open_window(None, cx) else {
+        let Some(kernel) = cx
+            .try_global::<Router>()
+            .map(|router| router.kernel.clone())
+        else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let _ = kernel
+                .shell(pm_kernel::session::ShellCall::DeferClose(session))
+                .wait();
+        });
+        return;
+    };
+    let id = handle.window_id();
+    let mut adopted = false;
+    if let Some(editor) = cx
+        .try_global::<Router>()
+        .and_then(|router| {
+            router
+                .windows
+                .iter()
+                .find(|entry| entry.handle.window_id() == id)
+                .cloned()
+        })
+        .and_then(|entry| entry.editor.upgrade())
+    {
+        editor.update(cx, |editor, cx| {
+            editor.adopt_mcp_session(session.clone(), cx);
+        });
+        adopted = true;
+    }
+    if !adopted {
+        let kernel = cx
+            .try_global::<Router>()
+            .map(|router| router.kernel.clone());
+        if let Some(kernel) = kernel {
+            std::thread::spawn(move || {
+                let _ = kernel
+                    .shell(pm_kernel::session::ShellCall::DeferClose(session))
+                    .wait();
+            });
+        }
+        return;
+    }
+    activate_handle(&handle, None, cx);
 }
 
 pub fn window_closed(id: WindowId, cx: &mut App) {
@@ -1053,12 +1101,9 @@ fn dirty_for_quit(editor: &Editor) -> bool {
 }
 
 fn continue_quit_decisions(cx: &mut App) {
-    let ready = cx.try_global::<Router>().is_some_and(|router| {
-        router
-            .quit
-            .as_ref()
-            .is_some_and(QuitState::ready_to_save)
-    });
+    let ready = cx
+        .try_global::<Router>()
+        .is_some_and(|router| router.quit.as_ref().is_some_and(QuitState::ready_to_save));
     if ready {
         begin_quit_saves(cx);
     }
@@ -1620,7 +1665,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_single_window_close_mismatch_reprompts_after_the_close_turn(cx: &mut gpui::TestAppContext) {
+    fn a_single_window_close_mismatch_reprompts_after_the_close_turn(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use gpui::AppContext as _;
 
         cx.executor().allow_parking();
@@ -1642,6 +1689,7 @@ mod tests {
             profile.clone(),
             fonts.clone(),
             audio.clone(),
+            crate::mcp::Host::new(kernel.clone(), profile.clone()),
         ));
         let editor = cx.new(|cx| {
             Editor::new(
@@ -1726,7 +1774,11 @@ mod tests {
 
     fn bare_editor_fixture(
         cx: &mut gpui::TestAppContext,
-    ) -> (gpui::Entity<Editor>, pm_kernel::KernelActor, tempfile::TempDir) {
+    ) -> (
+        gpui::Entity<Editor>,
+        pm_kernel::KernelActor,
+        tempfile::TempDir,
+    ) {
         use gpui::AppContext as _;
 
         let temporary = tempfile::tempdir().unwrap();
@@ -1740,6 +1792,7 @@ mod tests {
             profile.clone(),
             fonts.clone(),
             audio.clone(),
+            crate::mcp::Host::new(kernel.clone(), profile.clone()),
         ));
         let editor = cx.new(|cx| Editor::new(kernel, profile, fonts, audio, cx));
         (editor, actor, temporary)

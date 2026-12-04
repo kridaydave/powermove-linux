@@ -3,12 +3,12 @@ mod acceptance;
 mod agent_clients;
 mod agents;
 mod canvas_text;
-mod key_prompt;
 mod engine;
-pub(crate) mod mcp_host;
-mod export;
 pub(crate) mod entry;
+mod export;
 mod instance;
+mod key_prompt;
+pub(crate) mod mcp_host;
 mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
@@ -46,7 +46,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-
 
 thread_local! {
     static AGENT_CLIENT_EDITORS: RefCell<Vec<gpui::WeakEntity<Editor>>> =
@@ -274,6 +273,7 @@ struct Editor {
     nudge_write: bool,
     layer_command_write: Option<LayerCommandIntent>,
     layer_command_replan: Option<LayerCommandIntent>,
+    mcp: Option<(Arc<crate::mcp::Host>, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -428,9 +428,7 @@ fn layer_plan_request(
     published: &Published,
 ) -> Option<Request> {
     if let Some(call) = crate::layer_commands::transaction(plan, Some(published.revision())) {
-        return Some(
-            Request::new(Caller::native(), call).with_document(published.snapshot.doc_id),
-        );
+        return Some(Request::new(Caller::native(), call).with_document(published.snapshot.doc_id));
     }
     let ids = plan.select.clone()?;
     Some(
@@ -557,6 +555,116 @@ impl Editor {
             nudge_write: false,
             layer_command_write: None,
             layer_command_replan: None,
+            mcp: None,
+        }
+    }
+
+    /// Bind this editor window to the GUI MCP host. Project placement and
+    /// focus then mean the same thing to stdio MCP clients as they do on macOS.
+    pub(super) fn install_mcp(
+        &mut self,
+        host: Arc<crate::mcp::Host>,
+        key: u64,
+        changes: async_channel::Receiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp = Some((host.clone(), key));
+        cx.on_release(move |_, _| host.detach_window(key)).detach();
+        cx.observe_window_activation(window, |editor, window, cx| {
+            if window.is_window_active() {
+                editor.activate_mcp_window();
+            } else {
+                editor.nudge_focus_lost(cx);
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                if this.update(cx, |editor, cx| editor.follow_mcp(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.activate_mcp_window();
+        self.follow_mcp(cx);
+    }
+
+    fn activate_mcp_window(&mut self) {
+        if let Some((host, key)) = &self.mcp {
+            host.activate_window(*key);
+        }
+    }
+
+    fn bind_mcp_current(&mut self) {
+        if let Some((host, key)) = &self.mcp {
+            host.bind_window(*key, self.session.clone());
+        }
+    }
+
+    fn retry_mcp_follow(&self, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(Duration::from_millis(50)).await;
+            let _ = this.update(cx, |editor, cx| editor.follow_mcp(cx));
+        })
+        .detach();
+    }
+
+    /// Adopt the project MCP placed in this window. In the shared workspace an
+    /// occupied window keeps its project: the MCP project moves to a fresh
+    /// window, preserving the one-project-per-window invariant.
+    fn follow_mcp(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.opening || self.closing {
+            self.retry_mcp_follow(cx);
+            return;
+        }
+        let Some((host, key)) = self.mcp.clone() else {
+            return;
+        };
+        let Some(session) = host.claim_placed(key) else {
+            return;
+        };
+        if self.session.is_some() && !self.simple_editor {
+            host.bind_window(key, self.session.clone());
+            cx.defer(move |cx| routing::open_mcp_session(session, cx));
+            return;
+        }
+        self.adopt_mcp_session(session, cx);
+    }
+
+    pub(super) fn adopt_mcp_session(&mut self, session: SessionHandle, cx: &mut Context<Self>) {
+        let Some(published) = self.kernel.published(&session.project) else {
+            self.bind_mcp_current();
+            return;
+        };
+        let previous = self
+            .session
+            .clone()
+            .filter(|previous| previous.project != session.project);
+        self.session = Some(session);
+        self.timeline_surface = None;
+        self.timeline_menu = None;
+        self.gesture_snapshot = None;
+        self.viewer = viewer::Viewer::default();
+        self.time = 0.;
+        self.media = None;
+        self.inspector = None;
+        self.picture = None;
+        self.preview_error = None;
+        self.adopt(published, cx);
+        timeline::mount(self, cx);
+        viewer::mount(self, cx);
+        self.mount_panels(true, cx);
+        self.load_recent(cx);
+        cx.defer(routing::persist_windows);
+        if let Some(previous) = previous {
+            let kernel = self.kernel.clone();
+            cx.spawn(async move |_, _| {
+                let _ = project::shell(&kernel, ShellCall::DeferClose(previous)).await;
+            })
+            .detach();
         }
     }
 
@@ -890,7 +998,9 @@ impl Editor {
             SessionDestination::File(path) => session_store::StoredProject::File {
                 path: project::absolute_file_path(path),
             },
-            SessionDestination::Library(id) => session_store::StoredProject::Library { id: id.clone() },
+            SessionDestination::Library(id) => {
+                session_store::StoredProject::Library { id: id.clone() }
+            }
         };
         Some(session_store::StoredWindow { project })
     }
@@ -1094,11 +1204,13 @@ impl Editor {
         self.time = 0.;
         self.playing = None;
         self.status.clear();
+        self.bind_mcp_current();
         if let Some(host) = &self.panels.host {
             host.borrow()
                 .set_document_metadata("Powermove", "", false, None);
         }
         cx.notify();
+        self.follow_mcp(cx);
     }
 
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
@@ -1145,11 +1257,12 @@ impl Editor {
         let profile = self.profile.clone();
         let previous = self.session.clone();
         let recovery_source = match &source {
-            SessionSource::Library { profile, project: id } => {
-                project::library_project_file(profile, id)
-                    .map(SessionSource::File)
-                    .unwrap_or_else(|| source.clone())
-            }
+            SessionSource::Library {
+                profile,
+                project: id,
+            } => project::library_project_file(profile, id)
+                .map(SessionSource::File)
+                .unwrap_or_else(|| source.clone()),
             _ => source.clone(),
         };
         cx.spawn(async move |this, cx| {
@@ -1166,10 +1279,7 @@ impl Editor {
                 }
                 (result, _) => result,
             };
-            let orphaned = result
-                .as_ref()
-                .ok()
-                .map(|(session, _, _)| session.clone());
+            let orphaned = result.as_ref().ok().map(|(session, _, _)| session.clone());
             let updated = this.update(cx, |editor, cx| {
                 editor.busy = false;
                 editor.opening = false;
@@ -1193,6 +1303,7 @@ impl Editor {
                         editor.message(notice.unwrap_or_default(), cx);
                         editor.load_recent(cx);
                         cx.defer(routing::persist_windows);
+                        editor.follow_mcp(cx);
                     }
                     Err(error) => editor.report_open_failure(recovery_source.clone(), error, cx),
                 }
@@ -1501,19 +1612,10 @@ impl Editor {
         .detach();
     }
 
-    fn save_for_quit(
-        &mut self,
-        key: u64,
-        expectation: SaveExpectation,
-        cx: &mut Context<Self>,
-    ) {
+    fn save_for_quit(&mut self, key: u64, expectation: SaveExpectation, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone().filter(|_| !self.busy) else {
             cx.defer(move |cx| {
-                routing::quit_save_finished(
-                    key,
-                    routing::QuitSaveOutcome::Failed,
-                    cx,
-                )
+                routing::quit_save_finished(key, routing::QuitSaveOutcome::Failed, cx)
             });
             return;
         };
@@ -1749,6 +1851,7 @@ impl Editor {
         self.disabled_commands = disabled_commands(&published);
         let quality_changed = old_quality != self.viewer.model.as_ref().map(preview_quality);
         self.published = Some(published);
+        self.bind_mcp_current();
         if end_nudge_burst {
             self.request_nudge_close(true, cx);
         }
@@ -2019,11 +2122,9 @@ impl Editor {
         if self.time + frame >= self.timeline.index.duration {
             self.time = 0.;
         }
-        self.play_run = self.audio.play(
-            published.snapshot.clone(),
-            media,
-            engine::ticks(self.time),
-        );
+        self.play_run =
+            self.audio
+                .play(published.snapshot.clone(), media, engine::ticks(self.time));
         self.playing = Some((Instant::now(), self.time));
         self.publish_panels();
         let executor = cx.background_executor().clone();
@@ -2239,10 +2340,9 @@ impl Editor {
             label: "Nudge Selection".into(),
             expected_revision: published.revision(),
         };
-        let pending = self.kernel.call(
-            &session.project,
-            Request::new(Caller::native(), squash),
-        );
+        let pending = self
+            .kernel
+            .call(&session.project, Request::new(Caller::native(), squash));
         cx.spawn(async move |_, _| {
             let _ = pending.await;
         })
@@ -2754,13 +2854,14 @@ impl Editor {
         );
         if expanded.is_empty()
             || cut
-                && layer_infos.iter().any(|layer| {
-                    expanded.contains(layer.id.as_str()) && layer.effectively_locked
-                })
+                && layer_infos
+                    .iter()
+                    .any(|layer| expanded.contains(layer.id.as_str()) && layer.effectively_locked)
         {
             return;
         }
-        let Some(comp) = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
+        let Some(comp) =
+            pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
         else {
             return;
         };
@@ -3244,13 +3345,7 @@ mod tests {
         let mut commands = Vec::new();
         for (index, id) in ["back", "front"].into_iter().enumerate() {
             let (_, pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(mut add))) =
-                project::add_layer(
-                    "solid",
-                    Some(id.into()),
-                    0.,
-                    Some(5.),
-                    Default::default(),
-                )
+                project::add_layer("solid", Some(id.into()), 0., Some(5.), Default::default())
             else {
                 unreachable!()
             };
@@ -3897,10 +3992,13 @@ mod tests {
             });
             let kernel = actor.handle();
             project::attachment(&kernel, &profile).wait().unwrap();
-            let (session, opened, _) =
-                project::open(&kernel, &profile, SessionSource::New(project::new_project()))
-                    .await
-                    .unwrap();
+            let (session, opened, _) = project::open(
+                &kernel,
+                &profile,
+                SessionSource::New(project::new_project()),
+            )
+            .await
+            .unwrap();
             let (solid, add) = project::add_layer("solid", None, 0., None, Default::default());
             let changed = apply(
                 &kernel,
