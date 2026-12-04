@@ -138,8 +138,8 @@ hevc_vt $NTSC24 3840x2160 p010le 48 uhd-hevc-main10.mov -b:v 40M -g 24
 
 # Interlaced MXF. XDCAM HD422-style long-GOP MPEG-2 4:2:2, 1080i59.94 top field
 # first, in OP1a with index tables (B frames: temporal offsets in the index).
-ff -f lavfi -i "$(src $NTSC30 1920x1080 yuv422p)" -frames:v 45 -c:v mpeg2video -pix_fmt yuv422p \
-  -flags +ilme+ildct -field_order tt -g 15 -bf 2 -b:v 50M -minrate 50M -maxrate 50M -bufsize 17825792 \
+ff -f lavfi -i "$(src $NTSC30 1920x1080 yuv422p)" -frames:v 45 -vf setfield=tff -c:v mpeg2video -pix_fmt yuv422p \
+  -flags +ilme+ildct -g 15 -bf 2 -b:v 50M -minrate 50M -maxrate 50M -bufsize 17825792 \
   -field_order tt mxf-xdcam422-1080i-tff.mxf
 # DNxHD 1080i50, intra, in MXF OP1a (constant edit-unit size). FFmpeg's DNxHD
 # encoder writes top field first whatever -top says; DV below covers bottom first.
