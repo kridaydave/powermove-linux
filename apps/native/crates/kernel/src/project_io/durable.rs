@@ -3960,6 +3960,30 @@ fn confirm_pending_backups(dir: &Dir, folder: &Path) {
     }
 }
 
+pub fn confirm_backup_moves(root: &Path) -> Result<Vec<PathBuf>, ProjectIoError> {
+    let Some(directory) = Dir::open(root).map_err(|e| backup_dir_err(root, e))? else {
+        return Ok(Vec::new());
+    };
+    let mut unconfirmed = Vec::new();
+    for (project, kind) in directory.entries().map_err(|e| io_err(root, e))? {
+        if !matches!(kind, Kind::Dir) {
+            continue;
+        }
+        let Some(dir) = directory
+            .sub(&project, false)
+            .map_err(|e| io_err(root, e))?
+        else {
+            continue;
+        };
+        let path = root.join(&project);
+        #[cfg(target_os = "linux")]
+        confirm_pending_backups(&dir, &path);
+        let scan = scan_backups(&dir, &path).map_err(|e| io_err(&path, e))?;
+        unconfirmed.extend(scan.unconfirmed.iter().map(|entry| entry.path(&path)));
+    }
+    Ok(unconfirmed)
+}
+
 /// Backups of the policy's directory, newest first in save order.
 pub fn list_backups(policy: &BackupPolicy) -> Result<Vec<PathBuf>, ProjectIoError> {
     let Some(dir) = open_backups(policy, false)? else {

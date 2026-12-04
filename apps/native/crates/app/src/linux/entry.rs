@@ -5,18 +5,10 @@ use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use pm_kernel::{KernelActor, KernelConfig};
 use std::{ffi::OsStr, path::PathBuf};
 
-const BACKUP_LIMIT: u64 = 2_000_000_000;
-
 fn backup_maintenance(profile: &std::path::Path) {
-    match pm_kernel::project_io::tidy_backups(
-        &profile.join("backups"),
-        std::time::SystemTime::now(),
-        BACKUP_LIMIT,
-        || true,
-    ) {
-        Ok(report) if !report.unconfirmed_backups.is_empty() => {
-            let paths: Vec<String> = report
-                .unconfirmed_backups
+    match pm_kernel::project_io::confirm_backup_moves(&profile.join("backups")) {
+        Ok(paths) if !paths.is_empty() => {
+            let paths: Vec<String> = paths
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect();
@@ -346,6 +338,22 @@ mod tests {
             Err("The launch request expired while waiting for the project library".into())
         );
         assert!(!routed);
+    }
+
+    #[test]
+    fn startup_backup_maintenance_never_deletes_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("backups").join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let backups: Vec<PathBuf> = (0..12)
+            .map(|index| {
+                let backup = project.join(format!("2026-10-31T23-38-05-{index:03}Z.pmv"));
+                std::fs::write(&backup, b"backup").unwrap();
+                backup
+            })
+            .collect();
+        backup_maintenance(dir.path());
+        assert!(backups.iter().all(|backup| backup.is_file()));
     }
 
     #[test]
