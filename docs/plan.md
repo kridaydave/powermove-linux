@@ -393,6 +393,14 @@ Acceptance: the key entry is reachable from Linux Settings, no secret appears
 in logs or reusable memory after paste, every failure has a sanitized visible
 error, and cancellation semantics are explicit.
 
+B5 leftovers (shared code, also affects macOS):
+
+- Claude launches still inherit `ANTHROPIC_API_KEY` in their environment; this
+  pre-existing shared behavior is unchanged on macOS and Linux.
+- X11 secure paste is text-only and avoids `ClipboardItem` copies, but the
+  upstream selection/INCR accumulator still uses plain `Vec<u8>` internally;
+  returned selection bytes are wiped after zeroizing UTF-8/Latin-1 decoding.
+
 ### B6. Linux MCP stdio and agent-client registration
 
 Status: open.
