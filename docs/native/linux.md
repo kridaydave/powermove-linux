@@ -244,12 +244,11 @@ fi
 ```
 
 The desktop entry passes `%u`; the Linux launcher accepts a local path or a
-`file://` URI. Opening a `.pmv` while Powermove is already running currently
-starts another process because Linux does not yet have the macOS multiwindow
-activation/routing service. That second process cannot take the profile lock,
-so close the running editor or open the project from within it until
-single-instance routing lands. `xdg-open` and the OpenURI portal behavior for
-links and revealing files come from GPUI's Linux platform layer.
+`file://` URI. Opening a `.pmv` while Powermove is already running is forwarded
+to the running instance through the per-profile single-instance routing
+service, which focuses an existing window or opens another project window.
+`xdg-open` and the OpenURI portal behavior for links and revealing files come
+from GPUI's Linux platform layer.
 
 Sparkle is not built or enabled on Linux. These packages have no automatic
 updater; replace the tarball/AppImage with a newer artifact or use a future
@@ -438,7 +437,7 @@ handles and the anchor. The shared GPUI canvas draws vector and effect
 control details alongside it.
 
 Apple-specific onboarding, native project tab groups and window geometry
-restoration, canvas text editing, gradient colour popovers, HDR/EDR, scopes,
-the disk render cache, WebKit compatibility, some account services, updates,
-ScreenCaptureKit, Quick Look, haptics, and Seatbelt remain pending. The Linux
-build of Aero core reports that it is unavailable.
+restoration, gradient colour popovers, HDR/EDR, scopes, the disk render cache,
+WebKit compatibility, some account services, updates, ScreenCaptureKit,
+Quick Look, haptics, and Seatbelt remain pending. The Linux build of Aero core
+reports that it is unavailable.
