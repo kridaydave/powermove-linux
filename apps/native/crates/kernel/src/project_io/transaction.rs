@@ -1402,6 +1402,12 @@ pub enum Undecided {
 /// a folder is on a local disk does not say no other machine writes it (a
 /// sync client does), and nothing read here says that machine has stopped.
 fn held_by_another(record: &Record) -> Option<Undecided> {
+    // A legacy Linux record names only a hostname, which two machines can
+    // share: a missing PID here proves nothing, and a present one may be a
+    // coincidence. Its ownership is uncertain.
+    if record.owner.is_legacy_linux() {
+        return Some(Undecided::Elsewhere);
+    }
     if record.owner.is_alive_here() && !record.owner.is_this_process() {
         Some(Undecided::Active)
     } else if !record.owner.is_here() {
@@ -2282,6 +2288,38 @@ mod tests {
         child.wait().unwrap();
         let dead = Owner { pid, ..legacy };
         assert!(!dead.is_alive_here());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_hostname_only_records_are_uncertain_whoever_has_the_pid() {
+        for pid in [std::process::id(), i32::MAX as u32] {
+            let owner = Owner {
+                host: computer_name(),
+                boot: String::new(),
+                started: 1,
+                pid,
+                ..Owner::this(None)
+            };
+            let record = Record {
+                path: PathBuf::from("/job/.cut.pmv.0f8fad5b-d9cb-469f-a165-70867728950e.save"),
+                owner,
+                at: 0,
+                exchange: false,
+                old: None,
+                new: "new".into(),
+                size: 0,
+                staged: PathBuf::from("/job/.cut.pmv.0f8fad5b-d9cb-469f-a165-70867728950e.tmp"),
+                aside: PathBuf::from("/job/.cut.pmv.0f8fad5b-d9cb-469f-a165-70867728950e.aside"),
+                retained: Vec::new(),
+                steps: Vec::new(),
+            };
+            assert_eq!(
+                held_by_another(&record),
+                Some(Undecided::Elsewhere),
+                "pid {pid}: a shared hostname cannot confirm ownership"
+            );
+        }
     }
 
     #[test]
