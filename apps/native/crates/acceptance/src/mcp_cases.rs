@@ -176,8 +176,40 @@ pub fn manage() -> Check {
     Ok(())
 }
 
+/// `validate_effect` spends a real shader through the `pm-glsl-compiler`
+/// helper, which `cargo test` does not build. A lane without it (a fresh
+/// box, a runner that skipped the workflow's helper step) says which variable
+/// supplies it and stops, instead of reporting the missing helper as a
+/// product failure.
+fn glsl_compiler() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("POWERMOVE_GLSL_COMPILER") {
+        return Some(path.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let dir = if dir.file_name().is_some_and(|name| name == "deps") {
+        dir.parent()?
+    } else {
+        dir
+    };
+    let path = dir.join("pm-glsl-compiler");
+    path.is_file().then_some(path)
+}
+
 /// Effect admission compiles the shader without registering it or editing the project.
 pub fn validate_effect() -> Check {
+    let Some(_compiler) = glsl_compiler() else {
+        // libtest captures `eprintln!` on a passing test; write to the
+        // descriptor so the reason is visible in the suite's output.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "skipped validate_effect: pm-glsl-compiler is not built; build it with \
+                 `cargo build -p pm-glsl --bin pm-glsl-compiler` or set POWERMOVE_GLSL_COMPILER\n"
+            ),
+        );
+        return Ok(());
+    };
     static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = Fixture::new()?;
