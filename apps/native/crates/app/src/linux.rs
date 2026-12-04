@@ -327,6 +327,13 @@ impl Editor {
         .detach();
     }
 
+    fn current_published(&self) -> Option<Arc<Published>> {
+        self.session
+            .as_ref()
+            .and_then(|session| self.kernel.published(&session.project))
+            .or_else(|| self.published.clone())
+    }
+
     fn stored_project(&self) -> Option<session_store::StoredWindow> {
         let published = self.published.as_ref()?;
         let project = match &published.session.as_ref()?.destination {
@@ -402,13 +409,12 @@ impl Editor {
         }
         self.pause();
         self.closing = true;
-        let revision = self
-            .published
-            .as_ref()
-            .map(|published| routing::CoveredRevision::of(published))
+        let published = self.current_published();
+        let revision = published
+            .as_deref()
+            .map(routing::CoveredRevision::of)
             .unwrap_or_else(routing::CoveredRevision::unknown);
-        let name = self
-            .published
+        let name = published
             .as_ref()
             .and_then(|published| published.snapshot.root())
             .and_then(|root| root.get("name"))

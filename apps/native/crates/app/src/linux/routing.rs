@@ -73,6 +73,15 @@ impl QuitDecisionTracker {
         }
     }
 
+    fn ask(&mut self, key: u64) -> bool {
+        if self.decisions.contains_key(&key) || self.pending.iter().any(|pending| *pending == key)
+        {
+            return false;
+        }
+        self.pending.push_back(key);
+        true
+    }
+
     fn decide(
         &mut self,
         key: u64,
@@ -145,6 +154,21 @@ struct QuitState {
     stage: QuitStage,
     saves: VecDeque<u64>,
     active_save: Option<u64>,
+}
+
+impl QuitState {
+    fn require_dirty_decisions(&mut self, keys: Vec<u64>) -> bool {
+        let mut required = false;
+        for key in keys {
+            required |= self.tracker.ask(key);
+        }
+        if required {
+            self.stage = QuitStage::Collecting;
+            self.saves.clear();
+            self.active_save = None;
+        }
+        required
+    }
 }
 
 pub struct Router {
@@ -615,13 +639,7 @@ pub fn request_quit(cx: &mut App) {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
-        let editor = editor.read(cx);
-        if editor.session.is_some()
-            && editor
-                .published
-                .as_ref()
-                .is_some_and(|published| published.dirty)
-        {
+        if dirty_for_quit(editor.read(cx)) {
             dirty.push(entry.key);
         }
     }
@@ -691,7 +709,17 @@ pub(super) fn quit_decision(
 }
 
 fn current_revision(editor: &Editor) -> Option<CoveredRevision> {
-    editor.published.as_deref().map(CoveredRevision::of)
+    editor
+        .current_published()
+        .as_deref()
+        .map(CoveredRevision::of)
+}
+
+fn dirty_for_quit(editor: &Editor) -> bool {
+    editor.session.is_some()
+        && editor
+            .current_published()
+            .is_some_and(|published| published.dirty)
 }
 
 fn quit_decisions_hold(cx: &App) -> bool {
@@ -815,6 +843,30 @@ fn finish_quit_saves(cx: &mut App) {
     if !abort_unless_quit_decisions_hold(cx) {
         return;
     }
+    let entries = cx.global::<Router>().windows.clone();
+    let dirty = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .editor
+                .upgrade()
+                .is_some_and(|editor| dirty_for_quit(editor.read(cx)))
+        })
+        .map(|entry| entry.key)
+        .collect::<Vec<_>>();
+    if !dirty.is_empty() {
+        let required = {
+            let router = cx.global_mut::<Router>();
+            router
+                .quit
+                .as_mut()
+                .is_some_and(|quit| quit.require_dirty_decisions(dirty))
+        };
+        if required {
+            ask_next_quit_decision(cx);
+            return;
+        }
+    }
     persist_windows_for_quit(cx);
     let entries = {
         let router = cx.global_mut::<Router>();
@@ -833,6 +885,19 @@ fn finish_quit_saves(cx: &mut App) {
             forget(entry.handle, cx);
             continue;
         };
+        if dirty_for_quit(editor.read(cx)) {
+            let required = {
+                let router = cx.global_mut::<Router>();
+                router
+                    .quit
+                    .as_mut()
+                    .is_some_and(|quit| quit.require_dirty_decisions(vec![entry.key]))
+            };
+            if required {
+                ask_next_quit_decision(cx);
+                return;
+            }
+        }
         let discard = cx
             .global::<Router>()
             .quit
@@ -1075,6 +1140,33 @@ mod tests {
             Err(error)
         );
         assert_eq!(reject_open_when_attachment_failed(None), Ok(()));
+    }
+
+    #[test]
+    fn a_window_that_turns_dirty_rejoins_the_quit_decisions_before_closing() {
+        let mut tracker = QuitDecisionTracker::start([10]);
+        assert_eq!(
+            tracker.decide(10, QuitDecision::Save, revision(1, 3)),
+            DecisionProgress::Ready
+        );
+        let mut quit = QuitState {
+            tracker,
+            stage: QuitStage::Closing,
+            saves: VecDeque::new(),
+            active_save: None,
+        };
+
+        assert!(quit.require_dirty_decisions(vec![20]));
+        assert_eq!(quit.stage, QuitStage::Collecting);
+        assert_eq!(quit.tracker.pending.front().copied(), Some(20));
+        assert_eq!(quit.tracker.decisions[&10].decision, QuitDecision::Save);
+        assert!(!quit.require_dirty_decisions(vec![20]));
+        assert!(!quit.require_dirty_decisions(vec![10]));
+        assert_eq!(quit.tracker.pending.len(), 1);
+        assert_eq!(
+            quit.tracker.decide(20, QuitDecision::DontSave, revision(2, 4)),
+            DecisionProgress::Ready
+        );
     }
 
     #[test]
