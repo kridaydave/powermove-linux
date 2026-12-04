@@ -11,7 +11,11 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 /// Thumbnail width in pixels: twice the narrowest column (`thumbnail_min`).
@@ -305,7 +309,7 @@ impl Thumbs {
     }
 }
 
-fn key_file(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
+fn source_key(item: &Item) -> Option<String> {
     let meta = std::fs::metadata(&item.path).ok()?;
     let modified = meta
         .modified()
@@ -318,9 +322,18 @@ fn key_file(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
     hash.update(&modified.to_le_bytes());
     hash.update(item.kind.as_bytes());
     let digest = hash.finalize().to_hex()[..32].to_owned();
-    let file = dir.join(format!("{digest}.png"));
-    let key = format!("thumb/{digest}");
-    Some((key, file))
+    Some(format!("thumb/{digest}"))
+}
+
+/// The identity of the bytes `item` is read from when a job is queued.
+pub(crate) fn item_source_key(item: &Item) -> Option<String> {
+    source_key(item)
+}
+
+fn key_file(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
+    let key = source_key(item)?;
+    let digest = key.strip_prefix("thumb/")?.to_owned();
+    Some((key, dir.join(format!("{digest}.png"))))
 }
 
 /// The cached thumbnail for `item`, without starting its potentially slow
@@ -330,8 +343,25 @@ pub(crate) fn cached(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
     file.is_file().then_some((key, file))
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+}
+
 /// Makes `item`'s thumbnail under `dir` (or finds it made): its key and file.
 pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, PathBuf)> {
+    make_cancellable(dir, item, ffmpeg, None)
+}
+
+/// [`make`], stopping before or inside a child decoder when `cancel` is set.
+pub(crate) fn make_cancellable(
+    dir: &Path,
+    item: &Item,
+    ffmpeg: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Option<(String, PathBuf)> {
+    if is_cancelled(cancel) {
+        return None;
+    }
     let (key, file) = key_file(dir, item)?;
     if file.is_file() {
         return Some((key, file));
@@ -346,12 +376,18 @@ pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, P
                 let first = (sequence.first..=sequence.last)
                     .map(|n| sequence.file(n))
                     .find(|f| f.is_file())?;
-                stacked(&still(&first, ffmpeg)?)
+                stacked(&still(&first, ffmpeg, cancel)?)
             }
-            _ if item.kind == "video" => frame(&item.path, item.at.unwrap_or(0.), ffmpeg)?,
-            _ => still(&item.path, ffmpeg)?,
+            _ if item.kind == "video" => {
+                frame(&item.path, item.at.unwrap_or(0.), ffmpeg, cancel)?
+            }
+            _ => still(&item.path, ffmpeg, cancel)?,
         },
     };
+    if is_cancelled(cancel) {
+        let _ = std::fs::remove_file(&staged);
+        return None;
+    }
     write_png(&staged, &rgba)?;
     std::fs::rename(&staged, &file).ok()?;
     Some((key, file))
@@ -420,7 +456,7 @@ fn svg_rgba(path: &Path, max_edge: u32) -> Option<(usize, usize, Vec<u8>)> {
 
 /// A still through resvg (SVG), ImageIO's thumbnail reader (every format the
 /// app reads there), else FFmpeg (DPX).
-fn still(path: &Path, ffmpeg: Option<&Path>) -> Option<Picture> {
+fn still(path: &Path, ffmpeg: Option<&Path>, cancel: Option<&AtomicBool>) -> Option<Picture> {
     if let Some((w, h, rgba)) = svg_rgba(path, WIDTH) {
         return Some(fitted(w, h, &rgba));
     }
@@ -435,13 +471,16 @@ fn still(path: &Path, ffmpeg: Option<&Path>) -> Option<Picture> {
                 .collect();
             Some(fitted(w, h, &rgba))
         }
-        Err(_) => frame(path, 0., ffmpeg),
+        Err(_) => frame(path, 0., ffmpeg, cancel),
     }
 }
 
 /// A frame through FFmpeg, scaled to fit.
-fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>) -> Option<Picture> {
-    let out = std::process::Command::new(ffmpeg?)
+fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>, cancel: Option<&AtomicBool>) -> Option<Picture> {
+    if is_cancelled(cancel) {
+        return None;
+    }
+    let mut child = std::process::Command::new(ffmpeg?)
         .args(["-v", "error", "-ss", &format!("{at:.3}"), "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf"])
@@ -449,19 +488,47 @@ fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>) -> Option<Picture> {
             "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease"
         ))
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    });
+    let status = loop {
+        if is_cancelled(cancel) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let stdout = reader.join().ok()??;
+    if !status.success() || stdout.is_empty() {
         return None;
     }
     // The scaled size from the byte count and the aspect FFmpeg kept.
-    let pixels = out.stdout.len() / 4;
+    let pixels = stdout.len() / 4;
     let probe = pm_media::probe::probe(path).ok()?;
     let video = probe.probe.video.as_ref()?;
     let aspect = video.width as f64 / video.height.max(1) as f64;
     let w = ((pixels as f64 * aspect).sqrt().round() as usize).max(1);
     let h = pixels / w;
-    (w * h == pixels).then(|| fitted(w, h, &out.stdout))
+    (w * h == pixels).then(|| fitted(w, h, &stdout))
 }
 
 /// The first frame with two edges of the frames behind it (a sequence).

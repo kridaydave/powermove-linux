@@ -62,7 +62,8 @@ pub(super) struct Mounted {
     pub(super) runtime: Arc<Builtins>,
     views: BTreeMap<String, Entity<PanelView>>,
     _wake: Task<()>,
-    publish: async_channel::Sender<PanelEvent>,
+    publish: async_channel::Sender<PanelUpdate>,
+    _poster_workers: PosterWorkers,
     _publisher: Task<()>,
 }
 
@@ -182,82 +183,203 @@ fn linux_ffmpeg() -> Option<PathBuf> {
 struct PosterJob {
     generation: u64,
     item: crate::media_thumbs::Item,
+    source: String,
     dir: PathBuf,
     ffmpeg: Option<PathBuf>,
+    /// Keeps the resolved owner of `item.path` alive while the job waits and runs.
+    _media: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 struct PosterDone {
     generation: u64,
     asset: String,
+    source: String,
     made: Option<(String, PathBuf)>,
 }
 
-enum PanelEvent {
-    Update(PanelUpdate),
-    Poster(PosterDone),
+struct MediaObserveRequest {
+    serial: u64,
+    generation: u64,
+    stamp: pm_panel_media::Stamp,
+    snapshot: pm_kernel::Snapshot,
+    originals: BTreeMap<String, PathBuf>,
 }
 
-struct MediaPublication {
+struct MediaObserved {
+    serial: u64,
     generation: u64,
     stamp: pm_panel_media::Stamp,
     originals: BTreeMap<String, PathBuf>,
+    result: Result<pm_panel_media::readiness::ObservedRuntime, String>,
+}
+
+enum PublisherEvent {
+    Poster(PosterDone),
+    Media(MediaObserved),
+}
+
+struct Poster {
+    source: String,
+    key: String,
+}
+
+struct MediaPublication {
+    stamp: pm_panel_media::Stamp,
+    originals: BTreeMap<String, PathBuf>,
     observed: pm_panel_media::readiness::ObservedRuntime,
-    thumbnails: PathBuf,
-    ffmpeg: Option<PathBuf>,
 }
 
-fn poster_workers(events: async_channel::Sender<PanelEvent>) -> async_channel::Sender<PosterJob> {
-    let (jobs, pending) = async_channel::bounded::<PosterJob>(64);
-    for worker in 0..crate::media_thumbs::AT_ONCE {
-        let pending = pending.clone();
-        let events = events.clone();
-        let spawn = std::thread::Builder::new()
-            .name(format!("panel poster {worker}"))
-            .spawn(move || {
-                while let Ok(job) = pending.recv_blocking() {
-                    let made = crate::media_thumbs::make(&job.dir, &job.item, job.ffmpeg.as_deref());
-                    if events
-                        .force_send(PanelEvent::Poster(PosterDone {
-                            generation: job.generation,
-                            asset: job.item.asset,
-                            made,
-                        }))
-                        .is_err()
-                    {
-                        break;
+struct PosterWorkers {
+    jobs: async_channel::Sender<PosterJob>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl PosterWorkers {
+    fn new(events: async_channel::Sender<PublisherEvent>) -> Self {
+        let (jobs, pending) = async_channel::bounded::<PosterJob>(64);
+        let workers = Self {
+            jobs,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        for worker in 0..crate::media_thumbs::AT_ONCE {
+            let pending = pending.clone();
+            let events = events.clone();
+            let cancel = workers.cancel.clone();
+            let spawn = std::thread::Builder::new()
+                .name(format!("panel poster {worker}"))
+                .spawn(move || {
+                    while let Ok(job) = pending.recv_blocking() {
+                        if cancel.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let made = crate::media_thumbs::make_cancellable(
+                            &job.dir,
+                            &job.item,
+                            job.ffmpeg.as_deref(),
+                            Some(cancel.as_ref()),
+                        );
+                        if events
+                            .send_blocking(PublisherEvent::Poster(PosterDone {
+                                generation: job.generation,
+                                asset: job.item.asset.clone(),
+                                source: job.source.clone(),
+                                made,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            });
-        if let Err(error) = spawn {
-            eprintln!("Panel poster worker {worker}: {error}");
+                });
+            if let Err(error) = spawn {
+                eprintln!("Panel poster worker {worker}: {error}");
+            }
         }
+        workers
     }
-    jobs
+
+    fn sender(&self) -> async_channel::Sender<PosterJob> {
+        self.jobs.clone()
+    }
 }
 
-fn poster_list(posters: &BTreeMap<String, String>) -> Vec<(String, String)> {
+impl Drop for PosterWorkers {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.jobs.close();
+    }
+}
+
+fn observe_worker(events: async_channel::Sender<PublisherEvent>) -> async_channel::Sender<MediaObserveRequest> {
+    let (requests, pending) = async_channel::bounded::<MediaObserveRequest>(1);
+    let spawn = std::thread::Builder::new()
+        .name("panel media observe".into())
+        .spawn(move || {
+            let probes = pm_builtins::delivery::MediaProbes::default();
+            while let Ok(mut request) = pending.recv_blocking() {
+                while let Ok(newer) = pending.try_recv() {
+                    request = newer;
+                }
+                let result = pm_builtins::delivery::observe_media(
+                    &request.stamp.project,
+                    &request.snapshot,
+                    &request.originals,
+                    &BTreeMap::new(),
+                    &probes,
+                );
+                if events
+                    .send_blocking(PublisherEvent::Media(MediaObserved {
+                        serial: request.serial,
+                        generation: request.generation,
+                        stamp: request.stamp,
+                        originals: request.originals,
+                        result,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    if let Err(error) = spawn {
+        eprintln!("Panel media observer: {error}");
+    }
+    requests
+}
+
+fn poster_list(posters: &BTreeMap<String, Poster>) -> Vec<(String, String)> {
     posters
         .iter()
-        .map(|(asset, key)| (asset.clone(), key.clone()))
+        .map(|(asset, poster)| (asset.clone(), poster.key.clone()))
         .collect()
+}
+
+fn finish_poster_state(
+    posters: &mut BTreeMap<String, Poster>,
+    queued: &mut BTreeMap<String, String>,
+    failed: &mut HashSet<(String, String)>,
+    done: PosterDone,
+) -> Option<Option<(String, PathBuf)>> {
+    if queued.get(&done.asset) != Some(&done.source) {
+        return None;
+    }
+    queued.remove(&done.asset);
+    let Some((key, file)) = done.made else {
+        failed.insert((done.asset, done.source));
+        return Some(None);
+    };
+    posters.insert(
+        done.asset,
+        Poster {
+            source: done.source,
+            key: key.clone(),
+        },
+    );
+    Some(Some((key, file)))
 }
 
 fn finish_poster(
     runtime: &Builtins,
+    generation: u64,
     media: &mut Option<MediaPublication>,
-    posters: &mut BTreeMap<String, String>,
+    posters: &mut BTreeMap<String, Poster>,
+    queued: &mut BTreeMap<String, String>,
+    failed: &mut HashSet<(String, String)>,
     done: PosterDone,
-) -> bool {
-    let Some(media) = media.as_ref() else {
-        return false;
+) -> (bool, bool) {
+    if generation != done.generation {
+        return (false, true);
+    }
+    let Some(made) = finish_poster_state(posters, queued, failed, done) else {
+        return (false, true);
     };
-    if media.generation != done.generation {
-        return false;
-    }
-    if let Some((key, file)) = done.made {
-        crate::media_thumbs::register(&key, file);
-        posters.insert(done.asset, key);
-    }
+    let Some((key, file)) = made else {
+        return (false, true);
+    };
+    crate::media_thumbs::register(&key, file);
+    let Some(media) = media.as_ref() else {
+        return (false, true);
+    };
     runtime.update_media(
         media.originals.clone(),
         media
@@ -265,44 +387,80 @@ fn finish_poster(
             .clone()
             .with_posters(media.stamp.clone(), poster_list(posters)),
     );
-    true
+    (true, true)
 }
 
 fn pump_poster_jobs(
     jobs: &async_channel::Sender<PosterJob>,
-    generation: u64,
-    thumbnails: &Path,
-    ffmpeg: &Option<PathBuf>,
-    waiting: &mut VecDeque<crate::media_thumbs::Item>,
-    queued: &mut HashSet<String>,
+    waiting: &mut VecDeque<PosterJob>,
 ) {
-    while let Some(item) = waiting.pop_front() {
-        let asset = item.asset.clone();
-        match jobs.try_send(PosterJob {
-            generation,
-            item,
-            dir: thumbnails.to_owned(),
-            ffmpeg: ffmpeg.clone(),
-        }) {
-            Ok(()) => {
-                queued.insert(asset);
-            }
+    while let Some(job) = waiting.pop_front() {
+        match jobs.try_send(job) {
+            Ok(()) => {}
             Err(error) => {
-                waiting.push_front(error.into_inner().item);
+                waiting.push_front(error.into_inner());
                 break;
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn queue_poster_item(
+    id: String,
+    item: crate::media_thumbs::Item,
+    source: String,
+    generation: u64,
+    thumbnails: &Path,
+    ffmpeg: &Option<PathBuf>,
+    media: Arc<dyn std::any::Any + Send + Sync>,
+    posters: &mut BTreeMap<String, Poster>,
+    waiting: &mut VecDeque<PosterJob>,
+    queued: &mut BTreeMap<String, String>,
+    failed: &mut HashSet<(String, String)>,
+) {
+    if posters
+        .get(&id)
+        .is_some_and(|poster| poster.source == source)
+    {
+        return;
+    }
+    posters.remove(&id);
+    if queued.get(&id) == Some(&source) {
+        return;
+    }
+    waiting.retain(|job| job.item.asset != id);
+    queued.remove(&id);
+    if failed.contains(&(id.clone(), source.clone())) {
+        return;
+    }
+    if let Some((key, file)) = crate::media_thumbs::cached(thumbnails, &item) {
+        crate::media_thumbs::register(&key, file);
+        posters.insert(id, Poster { source, key });
+    } else {
+        queued.insert(id.clone(), source.clone());
+        waiting.push_back(PosterJob {
+            generation,
+            item,
+            source,
+            dir: thumbnails.to_owned(),
+            ffmpeg: ffmpeg.clone(),
+            _media: media,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn queue_posters(
     jobs: &async_channel::Sender<PosterJob>,
     update: &PanelUpdate,
+    media: &Arc<engine::Media>,
     originals: &BTreeMap<String, PathBuf>,
     generation: u64,
-    posters: &mut BTreeMap<String, String>,
-    waiting: &mut VecDeque<crate::media_thumbs::Item>,
-    queued: &mut HashSet<String>,
+    posters: &mut BTreeMap<String, Poster>,
+    waiting: &mut VecDeque<PosterJob>,
+    queued: &mut BTreeMap<String, String>,
+    failed: &mut HashSet<(String, String)>,
 ) {
     let Some(assets) = update
         .published
@@ -319,26 +477,76 @@ fn queue_posters(
     let ffmpeg = linux_ffmpeg();
     let thumbnails = update.profile.join("media-cache/media-thumbnails");
     let mut items = Vec::new();
+    let mut current = HashSet::new();
     for (id, record) in assets.iter() {
         let Some(id) = id.as_str() else { continue };
-        if posters.contains_key(id) || queued.contains(id) {
-            continue;
-        }
         let Some(path) = originals.get(id).cloned() else {
             continue;
         };
         let Some(item) = crate::media_thumbs::item_of(id, record, path) else {
             continue;
         };
-        if let Some((key, file)) = crate::media_thumbs::cached(&thumbnails, &item) {
-            crate::media_thumbs::register(&key, file);
-            posters.insert(id.to_owned(), key);
-        } else {
-            items.push(item);
-        }
+        let Some(source) = crate::media_thumbs::item_source_key(&item) else {
+            continue;
+        };
+        current.insert(id.to_owned());
+        items.push((id.to_owned(), item, source));
     }
-    *waiting = items.into();
-    pump_poster_jobs(jobs, generation, &thumbnails, &ffmpeg, waiting, queued);
+    posters.retain(|asset, _| current.contains(asset));
+    queued.retain(|asset, _| current.contains(asset));
+    waiting.retain(|job| current.contains(&job.item.asset));
+    failed.retain(|(asset, _)| current.contains(asset));
+    for (id, item, source) in items {
+        queue_poster_item(
+            id,
+            item,
+            source,
+            generation,
+            &thumbnails,
+            &ffmpeg,
+            media.clone(),
+            posters,
+            waiting,
+            queued,
+            failed,
+        );
+    }
+    pump_poster_jobs(jobs, waiting);
+}
+
+fn panel_transport<T, U>() -> (
+    async_channel::Sender<T>,
+    async_channel::Receiver<T>,
+    async_channel::Sender<U>,
+    async_channel::Receiver<U>,
+) {
+    let (updates, update_receiver) = async_channel::bounded(1);
+    let (events, event_receiver) = async_channel::unbounded();
+    (updates, update_receiver, events, event_receiver)
+}
+
+enum PublisherInput {
+    Update(Result<PanelUpdate, async_channel::RecvError>),
+    Event(Result<PublisherEvent, async_channel::RecvError>),
+}
+
+async fn next_input(
+    updates: &async_channel::Receiver<PanelUpdate>,
+    events: &async_channel::Receiver<PublisherEvent>,
+) -> PublisherInput {
+    use std::{future::Future, task::Poll};
+    let mut update = Box::pin(updates.recv());
+    let mut event = Box::pin(events.recv());
+    std::future::poll_fn(move |cx| {
+        if let Poll::Ready(event) = Future::poll(event.as_mut(), cx) {
+            return Poll::Ready(PublisherInput::Event(event));
+        }
+        if let Poll::Ready(update) = Future::poll(update.as_mut(), cx) {
+            return Poll::Ready(PublisherInput::Update(update));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 async fn publish_now(runtime: &Builtins) {
@@ -354,20 +562,27 @@ async fn publish_now(runtime: &Builtins) {
 
 async fn publish(
     runtime: Arc<Builtins>,
-    requests: async_channel::Receiver<PanelEvent>,
-    events: async_channel::Sender<PanelEvent>,
+    updates: async_channel::Receiver<PanelUpdate>,
+    events: async_channel::Receiver<PublisherEvent>,
+    event_sender: async_channel::Sender<PublisherEvent>,
+    poster_jobs: async_channel::Sender<PosterJob>,
 ) {
-    let probes = pm_builtins::delivery::MediaProbes::default();
-    let poster_jobs = poster_workers(events);
+    let observe_requests = observe_worker(event_sender.clone());
+    let _event_sender = event_sender;
     let mut media_publication = None;
     let mut posters = BTreeMap::new();
     let mut waiting = VecDeque::new();
-    let mut queued = HashSet::new();
+    let mut queued = BTreeMap::new();
+    let mut failed = HashSet::new();
     let mut document = None;
     let mut generation = 0u64;
-    while let Ok(event) = requests.recv().await {
-        let publish = match event {
-            PanelEvent::Update(update) => {
+    let mut probe_serial = 0u64;
+    let mut latest_media: Option<Arc<engine::Media>> = None;
+    let mut latest_revision = None;
+    loop {
+        let mut publish = false;
+        match next_input(&updates, &events).await {
+            PublisherInput::Update(Ok(update)) => {
                 runtime.update_facts(json!({
                     "time": update.time, "playhead": update.time, "playing": update.playing,
                     "looping": update.looping, "stage": update.stage,
@@ -387,59 +602,77 @@ async fn publish(
                         posters.clear();
                         waiting.clear();
                         queued.clear();
+                        failed.clear();
+                        latest_media = None;
+                        latest_revision = None;
                     }
                     let originals = &media.paths.paths;
                     queue_posters(
                         &poster_jobs,
                         &update,
+                        &media,
                         originals,
                         generation,
                         &mut posters,
                         &mut waiting,
                         &mut queued,
+                        &mut failed,
                     );
-                    let result = pm_builtins::delivery::observe_media(
-                        &stamp.project,
-                        &update.published.snapshot,
-                        originals,
-                        &BTreeMap::new(),
-                        &probes,
-                    );
-                    match result {
-                        Ok(observed) => {
+                    let changed = latest_media.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &media))
+                        || latest_revision != Some(stamp.revision);
+                    if changed {
+                        probe_serial += 1;
+                        media_publication = None;
+                        latest_media = Some(media.clone());
+                        latest_revision = Some(stamp.revision);
+                        let _ = observe_requests.force_send(MediaObserveRequest {
+                            serial: probe_serial,
+                            generation,
+                            stamp,
+                            snapshot: update.published.snapshot.clone(),
+                            originals: originals.clone(),
+                        });
+                    }
+                }
+                publish = true;
+            }
+            PublisherInput::Event(Ok(PublisherEvent::Poster(done))) => {
+                let (update_media, finished) = finish_poster(
+                    &runtime,
+                    generation,
+                    &mut media_publication,
+                    &mut posters,
+                    &mut queued,
+                    &mut failed,
+                    done,
+                );
+                if finished {
+                    pump_poster_jobs(&poster_jobs, &mut waiting);
+                }
+                publish = update_media;
+            }
+            PublisherInput::Event(Ok(PublisherEvent::Media(observed))) => {
+                if observed.serial == probe_serial && observed.generation == generation {
+                    match observed.result {
+                        Ok(observed_runtime) => {
                             media_publication = Some(MediaPublication {
-                                generation,
-                                stamp: stamp.clone(),
-                                originals: originals.clone(),
-                                observed: observed.clone(),
-                                thumbnails: update.profile.join("media-cache/media-thumbnails"),
-                                ffmpeg: linux_ffmpeg(),
+                                stamp: observed.stamp.clone(),
+                                originals: observed.originals.clone(),
+                                observed: observed_runtime.clone(),
                             });
                             runtime.update_media(
-                                originals.clone(),
-                                observed.with_posters(stamp, poster_list(&posters)),
+                                observed.originals,
+                                observed_runtime
+                                    .with_posters(observed.stamp, poster_list(&posters)),
                             );
+                            publish = true;
                         }
                         Err(error) => eprintln!("Project media: {error}"),
                     }
                 }
-                true
             }
-            PanelEvent::Poster(done) => {
-                let finished = finish_poster(&runtime, &mut media_publication, &mut posters, done);
-                if finished && let Some(media) = media_publication.as_ref() {
-                    pump_poster_jobs(
-                        &poster_jobs,
-                        media.generation,
-                        &media.thumbnails,
-                        &media.ffmpeg,
-                        &mut waiting,
-                        &mut queued,
-                    );
-                }
-                finished
-            }
-        };
+            PublisherInput::Update(Err(_)) | PublisherInput::Event(Err(_)) => break,
+        }
         if publish {
             publish_now(&runtime).await;
         }
@@ -511,13 +744,22 @@ impl Editor {
                 }
             }
         });
-        let (send, updates) = async_channel::bounded(256);
-        let publisher = cx.background_spawn(publish(runtime.clone(), updates, send.clone()));
+        let (send, updates, events, publisher_events) = panel_transport();
+        let poster_workers = PosterWorkers::new(events.clone());
+        let poster_jobs = poster_workers.sender();
+        let publisher = cx.background_spawn(publish(
+            runtime.clone(),
+            updates,
+            publisher_events,
+            events,
+            poster_jobs,
+        ));
         let mounted = Mounted {
             runtime,
             views: BTreeMap::new(),
             _wake: task,
             publish: send,
+            _poster_workers: poster_workers,
             _publisher: publisher,
         };
         if project {
@@ -557,7 +799,7 @@ impl Editor {
         let (Some(panels), Some(published)) = (&self.panels.project, &self.published) else {
             return;
         };
-        let _ = panels.publish.force_send(PanelEvent::Update(PanelUpdate {
+        let _ = panels.publish.force_send(PanelUpdate {
             published: published.clone(),
             time: self.time,
             playing: self.playing.is_some(),
@@ -573,7 +815,7 @@ impl Editor {
                 .clone()
                 .filter(|media| media.matches(&published.media)),
             profile: self.profile.clone(),
-        }));
+        });
     }
 
     fn drain_panels(
@@ -1299,7 +1541,10 @@ fn settings_navigation(
 
 #[cfg(test)]
 mod tests {
-    use super::plan_dropped_import;
+    use super::{
+        PosterDone, PosterWorkers, finish_poster_state, panel_transport, plan_dropped_import,
+        queue_poster_item,
+    };
     use std::path::Path;
 
     fn write(path: &Path) {
@@ -1365,6 +1610,187 @@ mod tests {
 
         assert_eq!(plan.files, vec![first, second]);
         assert!(plan.sequence.is_none());
+    }
+
+
+    #[test]
+    fn panel_updates_coalesce_while_poster_completions_are_reliable() {
+        let (send_updates, updates, send_events, events) = panel_transport::<u8, u32>();
+
+        for update in 0..32 {
+            send_updates.force_send(update).unwrap();
+        }
+        for completion in 0..512u32 {
+            send_events.try_send(completion).unwrap();
+        }
+
+        assert_eq!(updates.try_recv(), Ok(31));
+        assert!(updates.try_recv().is_err());
+        for completion in 0..512u32 {
+            assert_eq!(events.try_recv(), Ok(completion));
+        }
+    }
+
+    #[test]
+    fn a_replaced_source_supersedes_its_old_poster_completion() {
+        let temporary = tempfile::tempdir().unwrap();
+        let media = temporary.path().join("poster.png");
+        write(&media);
+        let item = crate::media_thumbs::Item {
+            asset: "asset".into(),
+            kind: "image".into(),
+            path: media.clone(),
+            at: None,
+        };
+        let first_source = crate::media_thumbs::item_source_key(&item).unwrap();
+        let mut posters = std::collections::BTreeMap::new();
+        let mut waiting = std::collections::VecDeque::new();
+        let mut queued = std::collections::BTreeMap::new();
+        let mut failed = std::collections::HashSet::new();
+        let owner = std::sync::Arc::new(());
+        let cache = temporary.path().join("cache");
+
+        queue_poster_item(
+            item.asset.clone(),
+            crate::media_thumbs::Item {
+                asset: item.asset.clone(),
+                kind: item.kind.clone(),
+                path: item.path.clone(),
+                at: item.at,
+            },
+            first_source.clone(),
+            1,
+            &cache,
+            &None,
+            owner.clone(),
+            &mut posters,
+            &mut waiting,
+            &mut queued,
+            &mut failed,
+        );
+        assert_eq!(waiting.len(), 1);
+        let first_job = waiting.pop_front().unwrap();
+        assert_eq!(first_job.source, first_source);
+        assert_eq!(queued.get("asset"), Some(&first_source));
+
+        std::fs::write(&media, b"replacement").unwrap();
+        let second_source = crate::media_thumbs::item_source_key(&item).unwrap();
+        assert_ne!(first_source, second_source);
+        queue_poster_item(
+            item.asset.clone(),
+            crate::media_thumbs::Item {
+                asset: item.asset.clone(),
+                kind: item.kind.clone(),
+                path: item.path.clone(),
+                at: item.at,
+            },
+            second_source.clone(),
+            1,
+            &cache,
+            &None,
+            owner,
+            &mut posters,
+            &mut waiting,
+            &mut queued,
+            &mut failed,
+        );
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(queued.get("asset"), Some(&second_source));
+
+        let stale_file = temporary.path().join("stale.png");
+        write(&stale_file);
+        assert_eq!(
+            finish_poster_state(
+                &mut posters,
+                &mut queued,
+                &mut failed,
+                PosterDone {
+                    generation: 1,
+                    asset: "asset".into(),
+                    source: first_source,
+                    made: Some(("thumb/stale".into(), stale_file)),
+                },
+            ),
+            None,
+        );
+        assert!(posters.is_empty());
+        assert_eq!(queued.get("asset"), Some(&second_source));
+
+        let fresh_file = temporary.path().join("fresh.png");
+        write(&fresh_file);
+        let outcome = finish_poster_state(
+            &mut posters,
+            &mut queued,
+            &mut failed,
+            PosterDone {
+                generation: 1,
+                asset: "asset".into(),
+                source: second_source.clone(),
+                made: Some(("thumb/fresh".into(), fresh_file)),
+            },
+        );
+        assert!(matches!(outcome, Some(Some(_))));
+        assert_eq!(posters["asset"].source, second_source);
+        assert_eq!(posters["asset"].key, "thumb/fresh");
+    }
+
+    #[test]
+    fn dropping_poster_workers_kills_and_reaps_an_ffmpeg_child() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temporary = tempfile::tempdir().unwrap();
+        let fake_ffmpeg = temporary.path().join("ffmpeg");
+        let pid_file = temporary.path().join("ffmpeg.pid");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!("#!/bin/sh\necho $$ > {}\nexec sleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let video = temporary.path().join("clip.mov");
+        write(&video);
+        let (events, _events) = async_channel::unbounded();
+        let workers = PosterWorkers::new(events);
+        workers
+            .sender()
+            .try_send(super::PosterJob {
+                generation: 1,
+                item: crate::media_thumbs::Item {
+                    asset: "asset".into(),
+                    kind: "video".into(),
+                    path: video,
+                    at: Some(0.),
+                },
+                source: "source".into(),
+                dir: temporary.path().join("cache"),
+                ffmpeg: Some(fake_ffmpeg),
+                _media: std::sync::Arc::new(()),
+            })
+            .unwrap();
+
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                pid = text.trim().parse::<u32>().ok();
+                if pid.is_some() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pid = pid.expect("fake ffmpeg did not start");
+        drop(workers);
+
+        let process = format!("/proc/{pid}");
+        for _ in 0..100 {
+            if !Path::new(&process).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new(&process).exists(),
+            "ffmpeg child survived poster worker teardown"
+        );
     }
 
     #[test]
