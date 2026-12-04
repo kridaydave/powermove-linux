@@ -422,14 +422,6 @@ fn layer_plan_request(
     )
 }
 
-fn preview_quality(model: &pm_panel_viewerchrome::ViewModel) -> f64 {
-    if model.chrome.quality == pm_panel_viewerchrome::state::Quality::Auto {
-        model.chrome.effective_quality
-    } else {
-        model.chrome.quality.scale()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueuedUndo {
     document: u64,
@@ -1668,7 +1660,7 @@ impl Editor {
                 || old.snapshot.open_comp() != published.snapshot.open_comp()
                 || !old.media.shares_entries_with(&published.media)
         });
-        let old_quality = self.viewer.model.as_ref().map(preview_quality);
+        let old_quality = self.viewer.scale(self.playing.is_some());
         let same_project = self
             .published
             .as_ref()
@@ -1707,8 +1699,9 @@ impl Editor {
                 pm_panel_viewerchrome::ViewModel::read(&published, self.kernel.state().revision)
                     .ok();
         }
+        self.viewer.sync_quality();
         self.disabled_commands = disabled_commands(&published);
-        let quality_changed = old_quality != self.viewer.model.as_ref().map(preview_quality);
+        let quality_changed = old_quality != self.viewer.scale(self.playing.is_some());
         self.published = Some(published);
         if end_nudge_burst {
             self.request_nudge_close(true, cx);
@@ -1740,7 +1733,8 @@ impl Editor {
         };
         self.preview_requested = false;
         self.preview_running = true;
-        let quality_scale = self.viewer.model.as_ref().map(preview_quality).unwrap_or(1.0);
+        let playing = self.playing.is_some();
+        let quality_scale = self.viewer.scale(playing);
         let stamp = (
             published.snapshot.doc_id,
             published.revision(),
@@ -1749,7 +1743,6 @@ impl Editor {
         );
         let table = published.media.clone();
         let time = self.time;
-        let playing = self.playing.is_some();
         let play_run = self.play_run;
         let media = self.media.clone().filter(|media| media.matches(&table));
         let preview = self.preview.clone();
@@ -1788,15 +1781,16 @@ impl Editor {
                 playing,
                 quality_scale,
             );
+            let cost_ms = started.elapsed().as_secs_f64() * 1000.;
             if trace {
                 eprintln!(
                     "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={} new_ms={new_ms:.3} prewarm_ms={prewarm_ms:.3} media_ms={media_ms:.3} total_ms={:.3}",
-                    started.elapsed().as_secs_f64() * 1000.,
+                    cost_ms,
                     rendered.is_ok(),
                     phase.elapsed().as_secs_f64() * 1000.
                 );
             }
-            Ok::<_, anyhow::Error>((rendered, media))
+            Ok::<_, anyhow::Error>((rendered, media, cost_ms))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -1810,12 +1804,12 @@ impl Editor {
                             p.snapshot.doc_id,
                             p.revision(),
                             p.snapshot.open_comp(),
-                            editor.viewer.model.as_ref().map(preview_quality).unwrap_or(1.0),
+                            editor.viewer.scale(playing),
                         ) == stamp
                     });
                 if current && Arc::ptr_eq(&editor.preview, &preview) {
                     match result {
-                        Ok((rendered, media)) => {
+                        Ok((rendered, media, cost_ms)) => {
                             let changed = !editor.media.as_ref().is_some_and(|old| Arc::ptr_eq(old, &media));
                             editor.media = Some(media);
                             if changed {
@@ -1830,6 +1824,17 @@ impl Editor {
                                     Ok((image, failure)) => {
                                         editor.picture = Some(image);
                                         editor.preview_error = failure;
+                                        // Auto's pace: a played frame's cost
+                                        // against the composition's own
+                                        // content frame. A scale it changes
+                                        // draws the next frame at once.
+                                        let content_ms =
+                                            1000. / editor.timeline.index.fps.max(1.);
+                                        if playing
+                                            && editor.viewer.measure_play(cost_ms, content_ms)
+                                        {
+                                            editor.preview_requested = true;
+                                        }
                                         if trace && playing {
                                             let host = pm_audio::clock::host_now_us();
                                             let audio = match editor.audio.time(play_run) {

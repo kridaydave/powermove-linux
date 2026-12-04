@@ -1,5 +1,6 @@
-//! SDR preview on the window renderer's wgpu device and queue.
-use crate::Snapshot;
+//! SDR preview on the window renderer's wgpu device and queue; Auto's
+//! measured playback quality ([`PlaybackQuality`]).
+use crate::{Snapshot, policy};
 use anyhow::{Context as _, Result, bail};
 use pm_export::render::{self, MediaPaths};
 use pm_gpu::target::Target;
@@ -31,6 +32,44 @@ fn preview_size(width: u32, height: u32, quality_scale: f64) -> pm_protocol::com
         (f64::from(size.width) * quality_scale).round().max(2.0) as u32,
         (f64::from(size.height) * quality_scale).round().max(2.0) as u32,
     )
+}
+
+/// Auto's measured playback quality on Linux: the shared
+/// [`policy::AutoQuality`] applied to the chrome's choice. The viewer loop
+/// feeds a played frame's cost here and draws the next frame at
+/// [`PlaybackQuality::scale`].
+#[derive(Debug, Default)]
+pub struct PlaybackQuality {
+    choice: policy::Quality,
+    auto: policy::AutoQuality,
+}
+impl PlaybackQuality {
+    /// `choice` is the chrome's quality (`Auto`, `Full`, `½`, `¼`); a fixed
+    /// one stands as what it says.
+    pub fn new(choice: policy::Quality) -> Self {
+        Self {
+            choice,
+            auto: policy::AutoQuality::default(),
+        }
+    }
+    pub fn set(&mut self, choice: policy::Quality) {
+        self.choice = choice;
+    }
+    /// The render scale for a frame at `moment`: Auto is exact except while
+    /// playback misses its run's content frame.
+    pub fn scale(&self, moment: policy::Moment) -> f64 {
+        self.choice.scale(&self.auto, moment)
+    }
+    /// A playing frame drawn at [`Self::scale`]`(Moment::Playing)` took
+    /// `cost_ms` against a `content_ms` content frame, `at_s` seconds into
+    /// this viewer's clock: whether the next playing frame draws at another
+    /// scale. The GPU's own share is not timed on this path, so Auto comes
+    /// back to full late rather than early.
+    pub fn measure_play(&mut self, cost_ms: f64, content_ms: f64, at_s: f64) -> bool {
+        let before = self.scale(policy::Moment::Playing);
+        self.auto.record_play(cost_ms, 0., content_ms, before, at_s);
+        self.scale(policy::Moment::Playing) != before
+    }
 }
 
 impl Preview {
@@ -182,8 +221,55 @@ pub mod overlay;
 
 #[cfg(test)]
 mod tests {
-    use super::preview_size;
+    use super::{PlaybackQuality, preview_size};
+    use crate::policy::{self, Moment};
     use pm_protocol::common::Size;
+
+    /// Auto's playback rule on Linux: a run of full frames that keeps
+    /// missing its content frame plays at half, a run of cheap reduced
+    /// frames comes back to full, a stop is exact, and a fixed choice never
+    /// moves. The counts are the run's own, so the loops ask for the change
+    /// rather than assume where it lands.
+    #[test]
+    fn auto_playback_goes_to_half_when_frames_miss_their_content_frame() {
+        let content = 1000. / 24.;
+        let mut at = 0.;
+        let play = |quality: &mut PlaybackQuality, cost: f64, at: &mut f64| {
+            *at += content / 1000.;
+            quality.measure_play(cost, content, *at)
+        };
+        let mut auto = PlaybackQuality::new(policy::Quality::Auto);
+        let mut late = 1;
+        while auto.scale(Moment::Playing) == 1. && late < 40 {
+            play(&mut auto, 120., &mut at);
+            assert!(
+                late > 1 || auto.scale(Moment::Playing) == 1.,
+                "one late frame is a hitch, not a pace"
+            );
+            late += 1;
+        }
+        assert_eq!(
+            auto.scale(Moment::Playing),
+            policy::AUTO_FLOOR,
+            "a slow run plays at half"
+        );
+        assert_eq!(auto.scale(Moment::Paused), 1., "a stop is exact");
+        let mut cheap = 1;
+        while auto.scale(Moment::Playing) < 1. && cheap < 120 {
+            play(&mut auto, 4., &mut at);
+            assert!(
+                cheap > 1 || auto.scale(Moment::Playing) < 1.,
+                "one cheap frame does not bring it back"
+            );
+            cheap += 1;
+        }
+        assert_eq!(auto.scale(Moment::Playing), 1., "cheap reduced frames");
+        let mut fixed = PlaybackQuality::new(policy::Quality::Quarter);
+        for _ in 0..40 {
+            play(&mut fixed, 120., &mut at);
+        }
+        assert_eq!(fixed.scale(Moment::Playing), 0.25, "a fixed quality stays");
+    }
 
     #[test]
     fn linux_preview_quality_scales_the_capped_still_size() {
