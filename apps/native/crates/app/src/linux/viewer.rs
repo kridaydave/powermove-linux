@@ -107,7 +107,7 @@ impl Render for Timecode {
 
 pub(super) struct Canvas {
     owner: WeakEntity<Editor>,
-    gizmo: Entity<GizmoSurface>,
+    pub(super) gizmo: Entity<GizmoSurface>,
     overlays: Rc<RefCell<Overlay>>,
 }
 
@@ -165,10 +165,12 @@ impl Render for Canvas {
                         }
                         // Artifacts exported by the engine never see this pass.
                         if let Some(gpu) = gpu
-                            && let Some(texture) =
-                                overlays
-                                    .borrow_mut()
-                                    .texture(&gpu, bounds, window.scale_factor())
+                            && let Some(texture) = overlays.borrow_mut().texture(
+                                &gpu,
+                                frame,
+                                bounds,
+                                window.scale_factor(),
+                            )
                         {
                             let size = size(
                                 DevicePixels(texture.width() as i32),
@@ -187,8 +189,10 @@ impl Render for Canvas {
 #[derive(Default)]
 struct Overlay {
     lines: Vec<OverlayLine>,
+    static_lines: Vec<OverlayLine>,
     marks: Vec<Mark>,
-    placement: Option<Placement>,
+    selection: bool,
+    rendered_placement: Option<Placement>,
     cached: Option<Arc<wgpu::Texture>>,
     gpu: Option<WgpuContextHandle>,
     renderer: Option<Renderer>,
@@ -197,18 +201,67 @@ struct Overlay {
     dirty: bool,
 }
 
+fn frame_placement(frame: ViewFrame, bounds: Bounds<Pixels>) -> Placement {
+    Placement {
+        origin: [
+            f64::from(f32::from(frame.origin.x - bounds.origin.x)),
+            f64::from(f32::from(frame.origin.y - bounds.origin.y)),
+        ],
+        size: [frame.size[0] * frame.scale, frame.size[1] * frame.scale],
+        view: [
+            f64::from(f32::from(bounds.size.width)),
+            f64::from(f32::from(bounds.size.height)),
+        ],
+    }
+}
+
 impl Overlay {
+    fn set_overlay(
+        &mut self,
+        lines: Vec<OverlayLine>,
+        static_lines: Vec<OverlayLine>,
+        selection: bool,
+    ) {
+        if self.lines != lines || self.static_lines != static_lines || self.selection != selection {
+            self.lines = lines;
+            self.static_lines = static_lines;
+            self.selection = selection;
+            self.dirty = true;
+        }
+    }
+
+    /// The static chrome lines and the live selection geometry, placed by the
+    /// frame being painted now rather than by one retained from an earlier refresh.
+    fn plan(
+        &self,
+        frame: ViewFrame,
+        bounds: Bounds<Pixels>,
+    ) -> Option<(Placement, Vec<OverlayLine>, Vec<Mark>)> {
+        let mut lines = self.static_lines.clone();
+        let marks = if self.selection {
+            lines.extend(self.lines.iter().copied());
+            self.marks.clone()
+        } else {
+            Vec::new()
+        };
+        if lines.is_empty() && marks.is_empty() {
+            return None;
+        }
+        Some((frame_placement(frame, bounds), lines, marks))
+    }
+
     fn texture(
         &mut self,
         gpu: &WgpuContextHandle,
+        frame: ViewFrame,
         bounds: Bounds<Pixels>,
         scale: f32,
     ) -> Option<Arc<wgpu::Texture>> {
-        let at = self.placement?;
-        if self.lines.is_empty() && self.marks.is_empty() {
+        let Some((at, lines, marks)) = self.plan(frame, bounds) else {
             self.cached = None;
+            self.rendered_placement = None;
             return None;
-        }
+        };
         let size = [f32::from(bounds.size.width), f32::from(bounds.size.height)]
             .map(|points| (points * scale).round() as u32);
         if self.gpu.as_ref().is_none_or(|old| !old.is_same_device(gpu)) {
@@ -216,50 +269,52 @@ impl Overlay {
             self.renderer = Some(Renderer::new(gpu.device()));
             self.dirty = true;
         }
-        if self.dirty || self.size != size || self.scale != scale {
+        if self.dirty
+            || self.size != size
+            || self.scale != scale
+            || self.rendered_placement != Some(at)
+        {
             self.dirty = false;
             self.size = size;
             self.scale = scale;
+            self.rendered_placement = Some(at);
             let place = |[x, y]: [f32; 2]| {
                 [
                     (at.origin[0] as f32 + x * at.size[0] as f32) * scale,
                     (at.origin[1] as f32 + y * at.size[1] as f32) * scale,
                 ]
             };
-            let marks = |under| {
-                self.marks
-                    .iter()
-                    .filter(move |m| m.under == under)
-                    .map(|mark| {
-                        let center = place(mark.at);
-                        let stroke = mark.stroke.unwrap_or_default();
-                        let fill = mark.fill.unwrap_or_default();
-                        let width = mark.width * scale;
-                        match mark.shape {
-                            Shape::Square | Shape::Circle => Primitive::Mark {
-                                center,
-                                radius: mark.size * scale / 2.,
-                                circle: mark.shape == Shape::Circle,
-                                fill,
-                                stroke,
-                                width,
-                            },
-                            Shape::To(to) => Primitive::Line {
-                                from: center,
-                                to: place(to),
-                                width,
-                                color: stroke,
-                            },
-                            Shape::Arrow(direction) => Primitive::Arrow {
-                                tip: center,
-                                direction,
-                                length: mark.size * scale,
-                                color: fill,
-                            },
-                        }
-                    })
+            let mark_primitives = |under| {
+                marks.iter().filter(move |m| m.under == under).map(|mark| {
+                    let center = place(mark.at);
+                    let stroke = mark.stroke.unwrap_or_default();
+                    let fill = mark.fill.unwrap_or_default();
+                    let width = mark.width * scale;
+                    match mark.shape {
+                        Shape::Square | Shape::Circle => Primitive::Mark {
+                            center,
+                            radius: mark.size * scale / 2.,
+                            circle: mark.shape == Shape::Circle,
+                            fill,
+                            stroke,
+                            width,
+                        },
+                        Shape::To(to) => Primitive::Line {
+                            from: center,
+                            to: place(to),
+                            width,
+                            color: stroke,
+                        },
+                        Shape::Arrow(direction) => Primitive::Arrow {
+                            tip: center,
+                            direction,
+                            length: mark.size * scale,
+                            color: fill,
+                        },
+                    }
+                })
             };
-            let lines = self.lines.iter().map(|line| {
+            let lines = lines.iter().map(|line| {
                 let [x1, y1, x2, y2] = line.ends;
                 Primitive::Line {
                     from: place([x1, y1]),
@@ -272,7 +327,9 @@ impl Overlay {
                 gpu.device(),
                 gpu.queue(),
                 size,
-                marks(true).chain(lines).chain(marks(false)),
+                mark_primitives(true)
+                    .chain(lines)
+                    .chain(mark_primitives(false)),
             );
         }
         self.cached.clone()
@@ -312,17 +369,9 @@ impl Host for GizmoHost {
         )
     }
     fn overlay(&self, lines: Vec<OverlayLine>, at: Option<Placement>, cx: &mut App) {
-        let lines = self.static_overlays(lines, cx);
+        let static_lines = self.static_lines(cx);
         let mut overlay = self.overlays.borrow_mut();
-        // Playback hides the dynamic selection overlay with `(empty, None)`.
-        // Static guides and safe areas belong to the viewer chrome, not the
-        // selection, so they keep the composition placement they already had.
-        let at = at.or_else(|| (!lines.is_empty()).then_some(overlay.placement).flatten());
-        if overlay.lines != lines || overlay.placement != at {
-            overlay.lines = lines;
-            overlay.placement = at;
-            overlay.dirty = true;
-        }
+        overlay.set_overlay(lines, static_lines, at.is_some());
         if overlay.dirty {
             let canvas = self.canvas.clone();
             cx.defer(move |cx| {
@@ -490,14 +539,12 @@ fn static_overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
 impl GizmoHost {
     /// Static composition overlays owned by the viewer chrome. They use the
     /// same normalized geometry and colours as the macOS viewer.
-    fn static_overlays(&self, mut lines: Vec<OverlayLine>, cx: &App) -> Vec<OverlayLine> {
+    fn static_lines(&self, cx: &App) -> Vec<OverlayLine> {
         let Some(owner) = self.owner.upgrade() else {
-            return lines;
+            return Vec::new();
         };
         let editor = owner.read(cx);
-        let mut statics = static_overlay_lines(editor.viewer.safe_areas, editor.viewer.guides);
-        statics.append(&mut lines);
-        statics
+        static_overlay_lines(editor.viewer.safe_areas, editor.viewer.guides)
     }
 }
 
@@ -837,7 +884,29 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::static_overlay_lines;
+    use super::{Overlay, static_overlay_lines};
+    use crate::gizmo::ViewFrame;
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn guides_enabled_during_playback_draw_from_the_current_frame() {
+        let mut overlay = Overlay::default();
+        overlay.set_overlay(vec![], static_overlay_lines(false, true), false);
+        assert_eq!(overlay.rendered_placement, None);
+        let frame = ViewFrame {
+            origin: point(px(30.), px(40.)),
+            scale: 2.,
+            size: [640., 360.],
+        };
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
+        let (placement, lines, marks) = overlay.plan(frame, bounds).unwrap();
+        assert_eq!(placement.origin, [20., 20.]);
+        assert_eq!(placement.size, [1280., 720.]);
+        assert_eq!(placement.view, [800., 600.]);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0].ends, [1. / 3., 0., 1. / 3., 1.]);
+        assert!(marks.is_empty());
+    }
 
     #[test]
     fn linux_static_overlays_match_the_macos_normalized_geometry() {
