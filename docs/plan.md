@@ -99,9 +99,10 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
   3,135. `cargo test --locked -p pm-acceptance` passes. The one baseline
   failure was the pinned Studio3D camera comparison: native deliberately
   defaults an omitted camera x/y to 0, while explicit layer positions such as
-  (3, 2, 6) still compare exactly. Concurrent full-inventory runs are
-  serialized inside the acceptance harness because they otherwise compete for
-  the production two-slot GLSL compiler pool. The Linux desktop driver
+  (3, 2, 6) still compare exactly. Only the effect-admission check is
+  serialized: `validate_effect` holds an in-process mutex for that check's
+  compiler admissions. Full-inventory acceptance runs are not locked as a
+  whole. The Linux desktop driver
   (`crates/acceptance/src/desktop.rs`, `crates/app/src/linux/acceptance.rs`)
   runs 58 normal and held-key cases and the group-split end-to-end case
   against the real controller. It checks GPUI command receipts and the
