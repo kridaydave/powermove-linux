@@ -653,6 +653,13 @@ impl Editor {
         })
     }
 
+    fn finish_text_before_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.text_session_open(cx) {
+            return false;
+        }
+        self.finish_text_edits_then(cx, |_, cx| cx.quit())
+    }
+
     fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.status = message.into();
         cx.notify();
