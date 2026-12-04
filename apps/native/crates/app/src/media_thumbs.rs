@@ -475,19 +475,41 @@ fn still(path: &Path, ffmpeg: Option<&Path>, cancel: Option<&AtomicBool>) -> Opt
     }
 }
 
+fn frame_picture(path: &Path, stdout: &[u8]) -> Option<Picture> {
+    // The scaled size from the byte count and the aspect FFmpeg kept.
+    let pixels = stdout.len() / 4;
+    let probe = pm_media::probe::probe(path).ok()?;
+    let video = probe.probe.video.as_ref()?;
+    let aspect = video.width as f64 / video.height.max(1) as f64;
+    let w = ((pixels as f64 * aspect).sqrt().round() as usize).max(1);
+    let h = pixels / w;
+    (w * h == pixels).then(|| fitted(w, h, stdout))
+}
+
 /// A frame through FFmpeg, scaled to fit.
 fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>, cancel: Option<&AtomicBool>) -> Option<Picture> {
-    if is_cancelled(cancel) {
-        return None;
-    }
-    let mut child = std::process::Command::new(ffmpeg?)
+    let ffmpeg = ffmpeg?;
+    let mut command = std::process::Command::new(ffmpeg);
+    command
         .args(["-v", "error", "-ss", &format!("{at:.3}"), "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf"])
         .arg(format!(
             "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease"
         ))
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+    if cancel.is_none() {
+        let out = command.output().ok()?;
+        if !out.status.success() || out.stdout.is_empty() {
+            return None;
+        }
+        return frame_picture(path, &out.stdout);
+    }
+    if is_cancelled(cancel) {
+        return None;
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -521,14 +543,7 @@ fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>, cancel: Option<&AtomicBool
     if !status.success() || stdout.is_empty() {
         return None;
     }
-    // The scaled size from the byte count and the aspect FFmpeg kept.
-    let pixels = stdout.len() / 4;
-    let probe = pm_media::probe::probe(path).ok()?;
-    let video = probe.probe.video.as_ref()?;
-    let aspect = video.width as f64 / video.height.max(1) as f64;
-    let w = ((pixels as f64 * aspect).sqrt().round() as usize).max(1);
-    let h = pixels / w;
-    (w * h == pixels).then(|| fitted(w, h, &stdout))
+    frame_picture(path, &stdout)
 }
 
 /// The first frame with two edges of the frames behind it (a sequence).
