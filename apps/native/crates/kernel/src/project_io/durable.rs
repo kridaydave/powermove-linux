@@ -2050,8 +2050,8 @@ fn replace_aside(
         None => {
             // The version that landed stays under the name. This save's
             // file and the one it moved aside are kept, each as what it is.
-            if judged(&aside, expected, false) {
-                retire(aside, &expected.hash, tx, host);
+            if let Some(verified) = judged(&aside, expected, false) {
+                retire(aside, &verified, tx, host);
             } else {
                 let _ = tx.keep(aside, "other version");
             }
@@ -2079,8 +2079,8 @@ fn replace_aside(
         installed: Some(installed),
         ..Default::default()
     };
-    if judged(&aside, expected, false) {
-        published.backup = retire(aside, &expected.hash, tx, host);
+    if let Some(verified) = judged(&aside, expected, false) {
+        published.backup = retire(aside, &verified, tx, host);
     } else {
         published.displaced = Some(
             tx.keep(aside, "other version")
@@ -2097,11 +2097,11 @@ fn replace_aside(
 /// file and permissions too, where an exchange handed it back untouched. A
 /// file with exactly the bytes the session read holds nothing it did not
 /// read.
-fn judged(displaced: &Path, expected: &FileVersion, same_file: bool) -> bool {
+fn judged(displaced: &Path, expected: &FileVersion, same_file: bool) -> Option<FileVersion> {
     FileVersion::read(displaced)
         .ok()
         .flatten()
-        .is_some_and(|d| {
+        .filter(|d| {
             d.hash == expected.hash
                 && (!same_file
                     || (d.stat.same_identity(&expected.stat)
@@ -2418,11 +2418,6 @@ fn clear_backup_unconfirmed(file: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn reinstate_backup_unconfirmed(file: &File) {
-    let _ = set_file_xattr(file, UNCONFIRMED_BACKUP, b"1");
-}
-
-#[cfg(target_os = "linux")]
 fn forget_backup_move_metadata(file: &File) {
     let _ = remove_file_xattr(file, BACKUP_SOURCE_DIR);
     let _ = remove_file_xattr(file, BACKUP_COPY_NAME);
@@ -2445,6 +2440,21 @@ fn backup_move_copy(file: &File) -> Option<OsString> {
         .ok()
         .flatten()
         .map(std::ffi::OsString::from_vec)
+}
+
+#[cfg(target_os = "linux")]
+fn backup_move_details(file: &File) -> (bool, Option<OsString>) {
+    use std::os::unix::ffi::OsStringExt;
+    let unsupported = |e: &io::Error| e.raw_os_error() == Some(libc::ENOTSUP);
+    let source = match file_xattr(file, BACKUP_SOURCE_DIR) {
+        Ok(value) => value.is_some(),
+        Err(e) => !unsupported(&e),
+    };
+    let (copy_present, copy) = match file_xattr(file, BACKUP_COPY_NAME) {
+        Ok(value) => (value.is_some(), value.map(std::ffi::OsString::from_vec)),
+        Err(e) => (!unsupported(&e), None),
+    };
+    (source || copy_present, copy)
 }
 
 /// Whether `path` is still an unconfirmed moved backup. An attribute that
@@ -2660,11 +2670,11 @@ fn single_component(name: &OsStr) -> bool {
 }
 
 /// Confirms a moved backup through the descriptor that has identified its
-/// inode all along. A staged move is published only after the file and both
-/// folders sync, the publication rename is synced, the mark is cleared, and
-/// the cleared mark is synced again. Every failure leaves either the hidden
-/// name or the unconfirmed mark in place, so the pre-save copy remains the
-/// generation of record.
+/// inode all along. The file and both folders sync while the move is still
+/// staged, the mark is cleared and that final file sync succeeds, and only
+/// then is the generation name published and its folder synced. Every failure
+/// before publication leaves the excluded name in place, so the pre-save copy
+/// remains the generation of record.
 #[cfg(target_os = "linux")]
 fn confirm_backup_move(
     file: &File,
@@ -2679,72 +2689,81 @@ fn confirm_backup_move(
     if sync_backup_move_file(file, current).is_err()
         || sync_backup_move_path(folder).is_err()
         || sync_backup_move_path(&source).is_err()
+        || !file_is_at(file, current)
     {
+        return false;
+    }
+    if clear_backup_unconfirmed(file).is_err() || sync_backup_move_file(file, visible).is_err() {
         return false;
     }
     if publish {
         // A sync client may have replaced the inode after it was marked.
-        // Never publish by path alone: the name being moved must still be
-        // the descriptor's inode immediately before the rename, and the
-        // published name must be that inode immediately after it.
+        // Never publish by path alone: the staged name must still be the
+        // descriptor's inode, and the published name must be that inode. The
+        // staged link stays until the published name is durable, so a client
+        // that replaces either name cannot make the inode disappear unobserved.
         if !file_is_at(file, current) {
             return false;
         }
-        match sys::renamex(current, visible, sys::RENAME_EXCL) {
+        match fs::hard_link(current, visible) {
             Ok(()) => {}
             Err(e)
                 if e.kind() == io::ErrorKind::AlreadyExists && file_is_at(file, visible) => {}
             Err(_) => return false,
         }
         if !file_is_at(file, visible) {
-            // Whatever was published instead is not a generation. Putting it
-            // back under the excluded name is best effort; even where that
-            // fails it was never marked as a confirmed backup.
-            let _ = sys::renamex(visible, current, sys::RENAME_EXCL);
             return false;
         }
     }
     if sync_backup_move_path(folder).is_err() {
-        if publish {
-            let _ = sys::renamex(visible, current, sys::RENAME_EXCL);
-        }
         return false;
     }
-    if clear_backup_unconfirmed(file).is_err() {
-        return false;
-    }
-    if sync_backup_move_file(file, visible).is_err() {
-        // The publication itself is already durable, but the clearer may not
-        // be. Prefer the excluded hidden name; where even that rename fails,
-        // reinstating the mark is the last line of defence. The pre-save copy
-        // is not pruned either way.
-        if let Some(name) = visible.file_name() {
-            let hidden = visible.with_file_name(hidden_backup_name(name));
-            let _ = sys::renamex(visible, &hidden, sys::RENAME_EXCL);
-        }
-        reinstate_backup_unconfirmed(file);
-        return false;
-    }
-    if publish && current != visible && file_is_at(file, current) {
-        // A hard-link-like state can only come from outside intervention.
-        // The hidden alias is not part of retention and goes best effort.
-        let _ = fs::remove_file(current);
-    }
-    true
+    file_is_at(file, visible)
 }
 
 #[cfg(target_os = "linux")]
-fn prune_backup_copy(file: &File, folder: &Path, fallback: Option<&OsStr>) {
-    let name = backup_move_copy(file).or_else(|| fallback.map(OsStr::to_os_string));
-    if let Some(name) = name.filter(|name| {
-        single_component(name) && name.to_str().is_some_and(is_backup_name)
-    }) {
-        let copy = folder.join(&name);
-        if fs::remove_file(&copy).is_ok() {
-            let _ = sync_backup_move_path(folder);
+fn prune_backup_copy(file: &File, folder: &Path, fallback: Option<&OsStr>) -> bool {
+    let Some(name) = backup_move_copy(file)
+        .or_else(|| fallback.map(OsStr::to_os_string))
+        .filter(|name| single_component(name) && name.to_str().is_some_and(is_backup_name))
+    else {
+        return false;
+    };
+    let copy = folder.join(&name);
+    match fs::remove_file(&copy) {
+        Ok(()) => sync_backup_move_path(folder).is_ok(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_staged_backup_move(
+    file: &File,
+    current: &Path,
+    visible: &Path,
+    folder: &Path,
+    publish: bool,
+    fallback_copy: Option<&OsStr>,
+) -> bool {
+    if !confirm_backup_move(file, current, visible, folder, publish)
+        || !file_is_at(file, visible)
+        || !prune_backup_copy(file, folder, fallback_copy)
+    {
+        return false;
+    }
+    let mut forget = true;
+    if publish && current != visible && file_is_at(file, current) {
+        if fs::remove_file(current).is_err() {
+            forget = false;
+        } else if sync_backup_move_path(folder).is_err() {
+            forget = false;
         }
     }
-    forget_backup_move_metadata(file);
+    if forget {
+        forget_backup_move_metadata(file);
+    }
+    true
 }
 
 #[cfg(target_os = "linux")]
@@ -2755,12 +2774,8 @@ fn finish_backup_move(
     hidden: &Path,
     to: &Path,
 ) -> bool {
-    if !confirm_backup_move(file, hidden, to, folder, true) {
-        return false;
-    }
-    // The copy of record goes only after the final sync above succeeded.
-    prune_backup_copy(file, folder, copy.file_name());
-    true
+    // The copy of record goes only after publication is durable.
+    finish_staged_backup_move(file, hidden, to, folder, true, copy.file_name())
 }
 
 #[cfg(target_os = "linux")]
@@ -2781,7 +2796,12 @@ fn absolute_folder(path: &Path) -> PathBuf {
 /// proven durable; until then the copy, still synced in the backups, is the
 /// backup of record. `None` when the displaced file stays where it is.
 #[cfg(target_os = "macos")]
-fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
+fn into_backups(
+    displaced: &Path,
+    copy: &Path,
+    hash: &str,
+    _verified: &FileVersion,
+) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let folder = copy.parent()?;
     let name = copy.file_name()?.to_str()?;
@@ -2809,18 +2829,26 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
 /// after the move is durable. The descriptor opened before the first rename
 /// is the identity every later step is checked against.
 #[cfg(target_os = "linux")]
-fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
+fn into_backups(
+    displaced: &Path,
+    copy: &Path,
+    hash: &str,
+    verified: &FileVersion,
+) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let folder = copy.parent()?;
     let name = copy.file_name()?.to_str()?;
     let key = backup_key(name)?;
-    if fs::metadata(displaced).ok()?.dev() != fs::metadata(folder).ok()?.dev() {
+    let held = verified.held.as_ref()?.file();
+    if held.metadata().ok()?.dev() != fs::metadata(folder).ok()?.dev() {
         return None;
     }
-    let held = File::open(displaced).ok()?;
-    set_retained_hash_file(&held, hash).ok()?;
+    if !file_is_at(held, displaced) {
+        return None;
+    }
+    set_retained_hash_file(held, hash).ok()?;
     let source = absolute_folder(displaced.parent().unwrap_or(Path::new(".")));
-    mark_backup_unconfirmed(&held, &source, copy.file_name()?).ok()?;
+    mark_backup_unconfirmed(held, &source, copy.file_name()?).ok()?;
     let stamp = name.split_once(".pmv")?.0;
     for collision in key.collision + 1..key.collision + 100 {
         let visible_name = format!("{stamp}.pmv-{collision}");
@@ -2837,14 +2865,18 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
         }
         match sys::renamex(displaced, &hidden, sys::RENAME_EXCL) {
             Ok(()) => {
-                if !file_is_at(&held, &hidden) {
+                if !file_is_at(held, &hidden) {
                     // The path named a replacement, not the inode that was
-                    // marked and verified. The excluded name keeps that
-                    // replacement out of retention; the synced pre-save copy
-                    // remains the backup of record.
-                    return Some(copy.to_owned());
+                    // marked and verified. Put that replacement back where it
+                    // was found so normal retention keeps it; where even that
+                    // is impossible, the excluded name still keeps its bytes.
+                    return if sys::renamex(&hidden, displaced, sys::RENAME_EXCL).is_ok() {
+                        None
+                    } else {
+                        Some(copy.to_owned())
+                    };
                 }
-                let durable = finish_backup_move(&held, copy, folder, &hidden, &to);
+                let durable = finish_backup_move(held, copy, folder, &hidden, &to);
                 return Some(if durable { to } else { copy.to_owned() });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -2854,7 +2886,7 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
     None
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn into_backups(_: &Path, _: &Path, _: &str) -> Option<PathBuf> {
+fn into_backups(_: &Path, _: &Path, _: &str, _: &FileVersion) -> Option<PathBuf> {
     None
 }
 
@@ -2869,13 +2901,18 @@ fn into_backups(_: &Path, _: &Path, _: &str) -> Option<PathBuf> {
 /// Either way it is only ever removed by a later save's retention pass,
 /// which reads it again first and keeps a changed one as "other version"
 /// ([`retain`], [`transaction::prune_retained`]).
-fn retire(displaced: PathBuf, hash: &str, tx: &mut Transaction, host: &Host) -> Option<PathBuf> {
+fn retire(
+    displaced: PathBuf,
+    verified: &FileVersion,
+    tx: &mut Transaction,
+    host: &Host,
+) -> Option<PathBuf> {
     if let Some(hook) = &host.hooks.after_judged {
         hook(&displaced);
     }
     if let Some(moved) = host
         .backup
-        .and_then(|copy| into_backups(&displaced, copy, hash))
+        .and_then(|copy| into_backups(&displaced, copy, &verified.hash, verified))
     {
         return Some(moved);
     }
@@ -2885,7 +2922,7 @@ fn retire(displaced: PathBuf, hash: &str, tx: &mut Transaction, host: &Host) -> 
     } else {
         displaced
     };
-    tx.retain(&beside, Some(hash));
+    tx.retain(&beside, Some(&verified.hash));
     None
 }
 
@@ -3027,8 +3064,8 @@ fn publish_now(
             }
             // `temp.path` names the displaced file: the version we were
             // allowed to replace (retained), or one to keep beside.
-            if judged(&temp.path, expected, true) {
-                published.backup = retire(temp.keep(), &expected.hash, &mut tx, host);
+            if let Some(verified) = judged(&temp.path, expected, true) {
+                published.backup = retire(temp.keep(), &verified, &mut tx, host);
             } else {
                 let kept = tx.keep(temp.keep(), "other version");
                 published.displaced = Some(kept.unwrap_or_else(|private| private));
@@ -3744,8 +3781,10 @@ struct UnconfirmedBackup {
     /// The generation name the inode takes once confirmed.
     visible: OsString,
     /// The excluded name it is still staged under (`None`: already published,
-    /// but its unconfirmed mark is still present).
+    /// but its move metadata is still present).
     staged: Option<OsString>,
+    /// The pre-save copy this move replaces, while the move is unfinished.
+    copy: Option<OsString>,
 }
 
 impl UnconfirmedBackup {
@@ -3770,22 +3809,34 @@ fn scan_backups(dir: &Dir, folder: &Path) -> Result<BackupScan, std::io::Error> 
         #[cfg(target_os = "linux")]
         {
             if let Some(visible) = confirmed_backup_name(&name) {
+                let copy = dir
+                    .open_file_readonly(&name)
+                    .ok()
+                    .and_then(|file| backup_move_details(&file).1);
                 scan.unconfirmed_bytes = scan.unconfirmed_bytes.saturating_add(size);
                 scan.unconfirmed.push(UnconfirmedBackup {
                     visible,
                     staged: Some(name),
+                    copy,
                 });
                 continue;
             }
-            if backup_key(name.to_str().unwrap_or_default()).is_some()
-                && backup_unconfirmed(&folder.join(&name))
-            {
-                scan.unconfirmed_bytes = scan.unconfirmed_bytes.saturating_add(size);
-                scan.unconfirmed.push(UnconfirmedBackup {
-                    visible: name,
-                    staged: None,
-                });
-                continue;
+            if backup_key(name.to_str().unwrap_or_default()).is_some() {
+                let details = dir
+                    .open_file_readonly(&name)
+                    .ok()
+                    .map(|file| backup_move_details(&file));
+                if backup_unconfirmed(&folder.join(&name))
+                    || details.as_ref().is_none_or(|details| details.0)
+                {
+                    scan.unconfirmed_bytes = scan.unconfirmed_bytes.saturating_add(size);
+                    scan.unconfirmed.push(UnconfirmedBackup {
+                        visible: name,
+                        staged: None,
+                        copy: details.and_then(|details| details.1),
+                    });
+                    continue;
+                }
             }
         }
         let Some(key) = backup_key(name.to_str().unwrap_or_default()) else {
@@ -3806,6 +3857,17 @@ fn generations(
     folder: &Path,
 ) -> Result<Vec<(BackupKey, OsString, u64)>, std::io::Error> {
     Ok(scan_backups(dir, folder)?.generations)
+}
+
+fn pinned_backup_copies(scan: &BackupScan) -> std::collections::HashSet<OsString> {
+    scan.unconfirmed
+        .iter()
+        .filter_map(|entry| entry.copy.clone())
+        .filter(|name| {
+            name.to_str().is_some_and(is_backup_name)
+                && Path::new(name).file_name() == Some(name.as_os_str())
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -3838,11 +3900,7 @@ fn confirm_pending_backups(dir: &Dir, folder: &Path) {
         let visible = folder.join(&pending.visible);
         let confirmed = dir.open_file_readonly(&name).ok().is_some_and(|file| {
             let publishing = pending.staged.is_some();
-            if !confirm_backup_move(&file, &current, &visible, folder, publishing) {
-                return false;
-            }
-            prune_backup_copy(&file, folder, None);
-            true
+            finish_staged_backup_move(&file, &current, &visible, folder, publishing, None)
         });
         if !confirmed {
             note_unconfirmed_backup(&pending.path(folder));
@@ -3927,6 +3985,7 @@ pub fn tidy_backups(
         let scan = scan_backups(&dir, &path).map_err(|e| io_err(&path, e))?;
         total = total.saturating_add(scan.unconfirmed_bytes);
         unconfirmed_backups.extend(scan.unconfirmed.iter().map(|entry| entry.path(&path)));
+        let pinned = pinned_backup_copies(&scan);
         let mut versions: Vec<_> = scan
             .generations
             .into_iter()
@@ -3955,7 +4014,7 @@ pub fn tidy_backups(
             total = total.saturating_add(bytes);
             let day = key.millis.div_euclid(DAY);
             let daily = ((today - 6)..=today).contains(&day) && days.insert(day);
-            if rank > 0 {
+            if rank > 0 && !pinned.contains(&name) {
                 candidates.push(Candidate {
                     key,
                     directory,
@@ -4161,9 +4220,10 @@ pub(crate) fn retain(
     confirm_pending_backups(&dir, &policy.directory);
     let scan = scan_backups(&dir, &policy.directory).map_err(folder_err)?;
     bytes = bytes.saturating_add(scan.unconfirmed_bytes);
+    let pinned = pinned_backup_copies(&scan);
     for (index, (_, name, size)) in scan.generations.into_iter().enumerate() {
         bytes = bytes.saturating_add(size);
-        if Some(name.as_os_str()) == keep {
+        if Some(name.as_os_str()) == keep || pinned.contains(&name) {
             continue;
         }
         if index >= policy.min_versions
@@ -4273,6 +4333,14 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    static BACKUP_MOVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    fn verified_version(path: &Path) -> FileVersion {
+        FileVersion::read(path).unwrap().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_rename_denied_by_a_sandbox_uses_the_hard_link_fallback() {
         let dir = tempfile::tempdir().unwrap();
@@ -4288,6 +4356,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unproven_backup_move_stays_outside_the_generations() {
+        let _serial = BACKUP_MOVE_TEST_LOCK.lock().unwrap();
         for failing in 0..4 {
             let dir = tempfile::tempdir().unwrap();
             let source = dir.path().join("source");
@@ -4309,9 +4378,10 @@ mod tests {
             };
             test_hooks::fail_backup_move_sync(&failing_path);
             let hash = hash_file(&displaced).unwrap();
-            let backup = into_backups(&displaced, &copy, &hash).unwrap();
+            let backup =
+                into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
             assert_eq!(backup, copy);
-            assert!((hidden.is_file() || moved.is_file()) && !displaced.exists());
+            assert!(hidden.is_file() && !moved.exists() && !displaced.exists());
             let policy = BackupPolicy {
                 directory: backups.clone(),
                 max_versions: 1,
@@ -4357,15 +4427,86 @@ mod tests {
         std::fs::write(&replacement, b"a sync client's replacement").unwrap();
         test_hooks::replace_before_backup_move(&displaced, &replacement);
         let hash = hash_file(&displaced).unwrap();
-        let backup = into_backups(&displaced, &copy, &hash).unwrap();
-        assert_eq!(backup, copy);
+        let backup = into_backups(&displaced, &copy, &hash, &verified_version(&displaced));
+        assert!(backup.is_none());
         assert!(!moved.exists());
+        assert!(!backups
+            .join(format!(".pm-unconfirmed-{stamp}.pmv-1"))
+            .exists());
         assert_eq!(
-            fs::read(backups.join(format!(".pm-unconfirmed-{stamp}.pmv-1"))).unwrap(),
+            fs::read(&displaced).unwrap(),
             b"a sync client's replacement"
         );
+        assert_eq!(retained_hash(&displaced), RetainedHash::Absent);
         let policy = BackupPolicy::new(backups);
         assert_eq!(list_backups(&policy).unwrap(), vec![copy]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backup_replaced_after_verification_is_never_marked_or_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&backups).unwrap();
+        let displaced = source.join("displaced.pmv");
+        let stamp = backup_stamp(1_000);
+        let copy = backups.join(format!("{stamp}.pmv"));
+        let replacement = source.join("replacement");
+        std::fs::write(&displaced, b"replaced").unwrap();
+        std::fs::write(&copy, b"replaced").unwrap();
+        std::fs::write(&replacement, b"a sync client's replacement").unwrap();
+        let expected = verified_version(&displaced);
+        let verified = judged(&displaced, &expected, false).unwrap();
+        fs::rename(&replacement, &displaced).unwrap();
+        let backup = into_backups(&displaced, &copy, &expected.hash, &verified);
+        assert!(backup.is_none());
+        assert_eq!(
+            fs::read(&displaced).unwrap(),
+            b"a sync client's replacement"
+        );
+        assert_eq!(retained_hash(&displaced), RetainedHash::Absent);
+        assert!(fs::read_dir(&backups).unwrap().flatten().all(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(UNCONFIRMED_BACKUP_PREFIX)
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unconfirmed_move_pins_its_pre_save_copy_in_both_cleanup_passes() {
+        let _serial = BACKUP_MOVE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&backups).unwrap();
+        let displaced = source.join("displaced.pmv");
+        let stamp = backup_stamp(1_000);
+        let copy = backups.join(format!("{stamp}.pmv"));
+        let newer = backups.join(format!("{}.pmv", backup_stamp(2_000)));
+        std::fs::write(&displaced, b"replaced").unwrap();
+        std::fs::write(&copy, b"replaced").unwrap();
+        test_hooks::fail_backup_move_sync(&backups);
+        let hash = hash_file(&displaced).unwrap();
+        let backup =
+            into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
+        assert_eq!(backup, copy);
+        std::fs::write(&newer, b"newer").unwrap();
+        let policy = BackupPolicy {
+            directory: backups.clone(),
+            max_versions: 1,
+            max_bytes: 1,
+            min_versions: 1,
+        };
+        retain(&policy, Some(&newer), &PublishHooks::default()).unwrap();
+        assert!(copy.is_file(), "save retention cannot evict the pinned copy");
+        tidy_backups(dir.path(), std::time::SystemTime::now(), 1, || true).unwrap();
+        assert!(copy.is_file(), "profile cleanup cannot evict the pinned copy");
+        test_hooks::clear_backup_move_sync_errors();
     }
 
     #[cfg(target_os = "linux")]
@@ -4383,9 +4524,13 @@ mod tests {
         std::fs::write(&displaced, b"replaced").unwrap();
         std::fs::write(&copy, b"replaced").unwrap();
         let hash = hash_file(&displaced).unwrap();
-        let backup = into_backups(&displaced, &copy, &hash).unwrap();
+        let backup =
+            into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
         assert_eq!(backup, moved);
         assert!(!copy.exists());
+        assert!(!backups
+            .join(format!(".pm-unconfirmed-{stamp}.pmv-1"))
+            .exists());
         let policy = BackupPolicy::new(backups);
         assert_eq!(list_backups(&policy).unwrap(), vec![backup]);
     }
