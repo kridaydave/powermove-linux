@@ -2457,6 +2457,19 @@ fn backup_move_details(file: &File) -> (bool, Option<OsString>) {
     (source || copy_present, copy)
 }
 
+#[cfg(target_os = "linux")]
+fn retained_hash_file(file: &File) -> Option<String> {
+    let value = file_xattr(file, RETAINED_HASH).ok().flatten()?;
+    if value.len() != 64
+        || !value
+            .iter()
+            .all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    String::from_utf8(value).ok()
+}
+
 /// Whether `path` is still an unconfirmed moved backup. An attribute that
 /// cannot be read is treated as unconfirmed: cleanup never spends the copy
 /// of record on a file it cannot classify.
@@ -2722,7 +2735,31 @@ fn confirm_backup_move(
 }
 
 #[cfg(target_os = "linux")]
-fn prune_backup_copy(file: &File, folder: &Path, fallback: Option<&OsStr>) -> bool {
+fn backup_move_content_matches(file: &File, path: &Path) -> bool {
+    let Some(expected) = retained_hash_file(file) else {
+        return false;
+    };
+    let Ok(before) = file.metadata() else {
+        return false;
+    };
+    let before = stat_of(&before);
+    let Ok(hash) = hash_reader(file, path) else {
+        return false;
+    };
+    let matches = hex(&hash.finalize()) == expected;
+    let Ok(after) = file.metadata() else {
+        return false;
+    };
+    matches && before.same_file(&stat_of(&after))
+}
+
+#[cfg(target_os = "linux")]
+fn prune_backup_copy(
+    file: &File,
+    folder: &Path,
+    fallback: Option<&OsStr>,
+    verify_held: bool,
+) -> bool {
     let Some(name) = backup_move_copy(file)
         .or_else(|| fallback.map(OsStr::to_os_string))
         .filter(|name| single_component(name) && name.to_str().is_some_and(is_backup_name))
@@ -2730,6 +2767,9 @@ fn prune_backup_copy(file: &File, folder: &Path, fallback: Option<&OsStr>) -> bo
         return false;
     };
     let copy = folder.join(&name);
+    if verify_held && !backup_move_content_matches(file, &copy) {
+        return false;
+    }
     match fs::remove_file(&copy) {
         Ok(()) => sync_backup_move_path(folder).is_ok(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -2748,7 +2788,7 @@ fn finish_staged_backup_move(
 ) -> bool {
     if !confirm_backup_move(file, current, visible, folder, publish)
         || !file_is_at(file, visible)
-        || !prune_backup_copy(file, folder, fallback_copy)
+        || !prune_backup_copy(file, folder, fallback_copy, fallback_copy.is_none())
     {
         return false;
     }
@@ -4407,6 +4447,48 @@ mod tests {
                 "sync failure {failing}: copy pruned after confirmation"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_changed_backup_inode_keeps_the_pre_save_copy() {
+        use std::io::Write as _;
+        let _serial = BACKUP_MOVE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&backups).unwrap();
+        let displaced = source.join("displaced.pmv");
+        let stamp = backup_stamp(1_000);
+        let copy = backups.join(format!("{stamp}.pmv"));
+        let moved = backups.join(format!("{stamp}.pmv-1"));
+        let hidden = backups.join(format!(".pm-unconfirmed-{stamp}.pmv-1"));
+        std::fs::write(&displaced, b"replaced").unwrap();
+        std::fs::write(&copy, b"replaced").unwrap();
+        test_hooks::fail_backup_move_sync(&backups);
+        let hash = hash_file(&displaced).unwrap();
+        let backup =
+            into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
+        assert_eq!(backup, copy);
+        assert!(hidden.is_file());
+        let mut writer = OpenOptions::new().write(true).open(&hidden).unwrap();
+        writer.write_all(b"mutated!").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        test_hooks::clear_backup_move_sync_errors();
+        tidy_backups(dir.path(), std::time::SystemTime::now(), 1, || true).unwrap();
+        assert!(copy.is_file(), "the intact pre-save copy remains");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"replaced");
+        let changed = if hidden.is_file() {
+            std::fs::read(&hidden).unwrap()
+        } else {
+            assert!(moved.is_file(), "the changed backup inode remains");
+            std::fs::read(&moved).unwrap()
+        };
+        assert_eq!(changed, b"mutated!");
+        let policy = BackupPolicy::new(backups);
+        assert_eq!(list_backups(&policy).unwrap(), vec![copy]);
     }
 
     #[cfg(target_os = "linux")]
