@@ -40,7 +40,24 @@ pub fn background_worker() {
 
 pub const PROCESS_SLOTS: usize = 2;
 pub const MAX_FRAME: usize = 64 << 20;
-pub const MAX_RESIDENT_BYTES: u64 = 1 << 30;
+/// Resident bytes a worker may hold before the monitor reads it as runaway.
+/// The reading is VmRSS, and a worker's own translation thread is spawned with
+/// `TRANSLATION_STACK` of stack, so touched stack pages are already part of it:
+/// a budget equal to the stack leaves the compile no heap at all. It was
+/// exactly that, 1 GiB, and the builtins effect suite's
+/// `pm.history.v120.gradient.1` crossed it on the ubuntu-26.04 runner (KRI-22,
+/// run 47175596707 job 144500441466) — a failure the local box never saw, so
+/// the runner's own peak is still unmeasured.
+///
+/// The budget is now the stack plus a 256 MiB heap allowance: the stack stays
+/// the fixed ceiling it always was, the guard stays within a quarter of it, and
+/// a worker that compiles without end still trips. On this tree the heaviest
+/// shipped effect (that same e07 test, one compile per run, cold pipeline cache)
+/// peaks at 11,828 kB and 11,992 kB resident over two runs — poopmachine, Arch,
+/// x86_64, Rust 1.96.1, debug, FFmpeg 9.0.2 — so the allowance is twenty-one
+/// times a measured compile. The failure message reports the reading that
+/// tripped it, so a runner that still fails names its number.
+pub const MAX_RESIDENT_BYTES: u64 = crate::cache::TRANSLATION_STACK as u64 + (256 << 20);
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -151,7 +168,8 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
             return Err(Failure::new(
                 FailureStage::CompilerResources,
                 format!(
-                    "GLSL compiler exceeded {resident_limit} resident bytes; worker killed and reaped"
+                    "GLSL compiler exceeded {resident_limit} resident bytes (holding {}); worker killed and reaped",
+                    info[1]
                 ),
             ));
         }
@@ -195,7 +213,7 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
             return Err(Failure::new(
                 FailureStage::CompilerResources,
                 format!(
-                    "GLSL compiler exceeded {resident_limit} resident bytes; worker killed and reaped"
+                    "GLSL compiler exceeded {resident_limit} resident bytes (holding {resident}); worker killed and reaped"
                 ),
             ));
         }
