@@ -243,7 +243,12 @@ fn same_file_path(left: &Path, right: &Path) -> bool {
     left == right || absolute_file_path(left) == absolute_file_path(right)
 }
 
-fn library_file_entry(profile: &Path, path: &Path) -> Option<String> {
+struct LibraryFileEntry {
+    id: String,
+    recorded: PathBuf,
+}
+
+fn library_file_entry(profile: &Path, path: &Path) -> Option<LibraryFileEntry> {
     let store = pm_kernel::library::LibraryStore::open(profile);
     for row in store.projects().ok()? {
         let Some(meta) = store
@@ -253,8 +258,14 @@ fn library_file_entry(profile: &Path, path: &Path) -> Option<String> {
         else {
             continue;
         };
-        if metadata_file_path(&meta).is_some_and(|recorded| same_file_path(&recorded, path)) {
-            return Some(row.id);
+        let Some(recorded) = metadata_file_path(&meta) else {
+            continue;
+        };
+        if same_file_path(&recorded, path) {
+            return Some(LibraryFileEntry {
+                id: row.id,
+                recorded,
+            });
         }
     }
     None
@@ -272,20 +283,31 @@ fn id_available_for_file(
     !store.dir().join(format!("project.{id}.json")).exists()
 }
 
-pub fn file_open_id(profile: &Path, path: &Path) -> String {
+struct FileOpen {
+    id: String,
+    path: PathBuf,
+}
+
+fn file_open(profile: &Path, path: &Path) -> FileOpen {
     let path = absolute_file_path(path);
-    if let Some(id) = library_file_entry(profile, &path) {
-        return id;
+    if let Some(entry) = library_file_entry(profile, &path) {
+        return FileOpen {
+            id: entry.id,
+            path: entry.recorded,
+        };
     }
     let store = pm_kernel::library::LibraryStore::open(profile);
     let stable = stable_file_id(&path);
     if id_available_for_file(&store, &stable, &path) {
-        return stable;
+        return FileOpen { id: stable, path };
     }
     for suffix in 1u32.. {
         let candidate = format!("{stable}-o{suffix}");
         if id_available_for_file(&store, &candidate, &path) {
-            return candidate;
+            return FileOpen {
+                id: candidate,
+                path,
+            };
         }
     }
     unreachable!("a finite project id suffix is always available")
@@ -296,18 +318,18 @@ pub async fn open(
     profile: &Path,
     source: SessionSource,
 ) -> Result<(SessionHandle, Arc<Published>, Option<String>)> {
-    let source = match source {
-        SessionSource::File(path) => SessionSource::File(absolute_file_path(&path)),
-        source => source,
+    let (id, source) = match source {
+        SessionSource::File(path) => {
+            let open = file_open(profile, &path);
+            (open.id, SessionSource::File(open.path))
+        }
+        SessionSource::Library { ref project, .. } => (project.clone(), source),
+        SessionSource::New(_) => (pm_kernel::new_id("P"), source),
     };
     match shell(
         kernel,
         ShellCall::Open {
-            id: match &source {
-                SessionSource::File(path) => file_open_id(profile, path),
-                SessionSource::Library { project, .. } => project.clone(),
-                SessionSource::New(_) => pm_kernel::new_id("P"),
-            },
+            id,
             source,
             electron_profile: None,
         },
@@ -839,6 +861,67 @@ mod tests {
             shell(&kernel, ShellCall::DeferClose(reopened_session))
                 .await
                 .unwrap();
+            actor.shutdown();
+            std::fs::remove_dir_all(&base).unwrap();
+        });
+    }
+
+    #[test]
+    fn legacy_symlink_file_rows_reopen_from_symlink_and_canonical_spellings() {
+        pollster::block_on(async {
+            let base = std::env::temp_dir().join(format!(
+                "pm-a8-legacy-link-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let real = base.join("real");
+            std::fs::create_dir_all(&real).unwrap();
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let profile = base.join("profile");
+            let actor = pm_kernel::KernelActor::spawn(Default::default());
+            let kernel = actor.handle();
+            attach(&kernel, &profile);
+
+            let (session, _, _) = open(&kernel, &profile, SessionSource::New(new_project()))
+                .await
+                .unwrap();
+            let row = session.project.clone();
+            let linked = link.join("legacy.pmv");
+            // Rows written before Save As was canonicalized recorded the spelling
+            // the person chose, here one through a symlinked folder.
+            let saved = kernel
+                .shell(ShellCall::SaveAs {
+                    session: session.clone(),
+                    path: linked.clone(),
+                    replace: false,
+                })
+                .wait()
+                .expect("kernel answers")
+                .expect("legacy save completes");
+            assert!(matches!(saved, ShellReply::Saved { .. }));
+            shell(&kernel, ShellCall::DeferClose(session)).await.unwrap();
+
+            let canonical = real.canonicalize().unwrap().join("legacy.pmv");
+            for spelling in [linked.clone(), canonical] {
+                let (reopened_session, reopened, _) =
+                    open(&kernel, &profile, SessionSource::File(spelling))
+                        .await
+                        .unwrap();
+                assert_eq!(reopened_session.project, row);
+                assert_eq!(
+                    reopened.session.as_ref().map(|session| &session.destination),
+                    Some(&pm_kernel::session::SessionDestination::File(
+                        linked.clone()
+                    ))
+                );
+                shell(&kernel, ShellCall::DeferClose(reopened_session))
+                    .await
+                    .unwrap();
+            }
             actor.shutdown();
             std::fs::remove_dir_all(&base).unwrap();
         });
