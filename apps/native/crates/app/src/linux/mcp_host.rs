@@ -1,9 +1,7 @@
 //! Linux `--powermove-mcp` process mode and its adaptive headless host.
 use anyhow::{Context as _, Result, bail, ensure};
-use pm_mcp::{
-    Automation, McpSession,
-    transport::{self, HandoffHandler, LoopbackServer, ToolConnection},
-};
+use pm_kernel::{KernelActor, KernelConfig};
+use pm_mcp::transport::{self, HandoffHandler, LoopbackServer, ToolConnection};
 use serde_json::Value;
 use std::{
     path::PathBuf,
@@ -73,21 +71,23 @@ enum Mode {
 }
 
 struct Headless {
-    automation: Arc<Mutex<Automation>>,
-    connection: McpSession,
+    actor: KernelActor,
+    tools: crate::mcp::Tools,
+    connection: crate::mcp::Connection,
+    _fonts: super::engine::Fonts,
 }
 impl Headless {
-    fn shutdown(mut self) -> pm_mcp::Result<()> {
-        let mut result = self.connection.disconnect();
-        let closed = self
-            .automation
-            .lock()
-            .map_err(|_| pm_mcp::Error::invalid("MCP automation lock poisoned"))?
-            .close_headless();
-        if result.is_ok() {
-            result = closed;
-        }
-        result
+    fn shutdown(mut self, drain_exports: bool) -> pm_mcp::Result<()> {
+        let _ = self.connection.disconnect();
+        let export_jobs = self.tools.automation.lock().unwrap().export_jobs.clone();
+        let drained = if drain_exports {
+            export_jobs.drain(export_jobs.limit)
+        } else {
+            Ok(())
+        };
+        let closed = self.tools.automation.lock().unwrap().close_headless();
+        self.actor.shutdown();
+        drained.and(closed)
     }
 }
 
@@ -109,38 +109,55 @@ impl AdaptiveSession {
     }
 
     fn start_headless(&self) -> anyhow::Result<(Headless, LoopbackServer)> {
-        let automation = Arc::new(Mutex::new(Automation::new(
-            self.profile.clone(),
-            self.profile.join("exports"),
-        )?));
-        let handoff = HeadlessHandoff {
-            automation: automation.clone(),
-            mode: self.mode.clone(),
-        };
-        let factory = {
-            let automation = automation.clone();
-            move || McpSession::new(automation.clone())
-        };
-        let server = match LoopbackServer::start_headless_with(&self.profile, factory, handoff) {
-            Ok(server) => server,
-            Err(error) => {
-                if let Ok(mut automation) = automation.lock() {
-                    let _ = automation.close_headless();
+        let fonts = super::engine::Fonts::start()?;
+        let actor = KernelActor::spawn(KernelConfig {
+            journal_root: Some(self.profile.join("journals")),
+            backup_root: Some(self.profile.join("backups")),
+            text: Some(fonts.kernel()),
+            ..Default::default()
+        });
+        let init = (|| -> anyhow::Result<(crate::mcp::Tools, LoopbackServer)> {
+            let host = crate::mcp::Host::new(actor.handle(), self.profile.clone());
+            crate::mcp::attach(&host.kernel, &self.profile)?;
+            let tools = crate::mcp::Tools::new(host, self.profile.join("exports"));
+            let export_jobs = tools.automation.lock().unwrap().export_jobs.clone();
+            let handoff = HeadlessHandoff {
+                export_jobs,
+                mode: self.mode.clone(),
+            };
+            let shared = tools.clone();
+            let server = LoopbackServer::start_headless_with(
+                &self.profile,
+                move || shared.connect(),
+                handoff,
+            )?;
+            Ok((tools, server))
+        })();
+        match init {
+            Ok((tools, server)) => {
+                let mut connection = tools.connect();
+                if let Some(run) = self.agent_run.as_deref() {
+                    ToolConnection::bind_agent_run(&mut connection, run);
                 }
-                return Err(error.into());
+                Ok((
+                    Headless {
+                        actor,
+                        tools,
+                        connection,
+                        _fonts: fonts,
+                    },
+                    server,
+                ))
             }
-        };
-        let mut connection = McpSession::new(automation.clone());
-        if let Some(run) = self.agent_run.as_deref() {
-            connection.bind_agent_run(run);
+            Err(error) => {
+                let _ = actor
+                    .handle()
+                    .shell(pm_kernel::session::ShellCall::ReleaseLibrary)
+                    .wait();
+                actor.shutdown();
+                Err(error)
+            }
         }
-        Ok((
-            Headless {
-                automation,
-                connection,
-            },
-            server,
-        ))
     }
 
     fn ensure_attached(&mut self, mode: &mut Mode) -> pm_mcp::Result<()> {
@@ -232,7 +249,7 @@ impl ToolConnection for AdaptiveSession {
         match current {
             Mode::Idle | Mode::HandedOff => Ok(()),
             Mode::Proxy(mut bridge) => bridge.disconnect(),
-            Mode::Headless(headless) => headless.shutdown(),
+            Mode::Headless(headless) => headless.shutdown(true),
         }
     }
 }
@@ -244,17 +261,13 @@ impl Drop for AdaptiveSession {
 }
 
 struct HeadlessHandoff {
-    automation: Arc<Mutex<Automation>>,
+    export_jobs: Arc<pm_mcp::export_jobs::ExportJobs>,
     mode: Arc<Mutex<Mode>>,
 }
 
 impl HandoffHandler for HeadlessHandoff {
     fn check(&self) -> pm_mcp::Result<()> {
-        let automation = self
-            .automation
-            .lock()
-            .map_err(|_| pm_mcp::Error::invalid("MCP automation lock poisoned"))?;
-        if automation.export_jobs.has_running() {
+        if self.export_jobs.has_running() {
             return Err(pm_mcp::Error::conflict(
                 "The MCP host has running export jobs",
             ));
@@ -265,7 +278,7 @@ impl HandoffHandler for HeadlessHandoff {
     fn release(&self) -> pm_mcp::Result<()> {
         let mut mode = self.mode.lock().unwrap();
         match std::mem::replace(&mut *mode, Mode::HandedOff) {
-            Mode::Headless(headless) => headless.shutdown(),
+            Mode::Headless(headless) => headless.shutdown(false),
             other => {
                 *mode = other;
                 Ok(())
