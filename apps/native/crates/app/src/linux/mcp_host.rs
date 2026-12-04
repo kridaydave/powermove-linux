@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The launch arguments an agent provider receives. This mode is intentionally
@@ -97,6 +97,20 @@ struct AdaptiveSession {
     mode: Arc<Mutex<Mode>>,
     owned_servers: Vec<LoopbackServer>,
     pending_reset: bool,
+    reservation_wait_started: Option<Instant>,
+}
+
+fn bounded_reservation_wait(
+    stored_remaining: Duration,
+    first_seen: Instant,
+    now: Instant,
+) -> Option<Duration> {
+    let deadline = first_seen + transport::HANDOFF_RESERVATION_WAIT_BUDGET;
+    let budget = deadline.saturating_duration_since(now);
+    if budget.is_zero() || stored_remaining.is_zero() {
+        return None;
+    }
+    Some(stored_remaining.min(budget))
 }
 
 impl AdaptiveSession {
@@ -107,6 +121,7 @@ impl AdaptiveSession {
             mode: Arc::new(Mutex::new(Mode::Idle)),
             owned_servers: Vec::new(),
             pending_reset: false,
+            reservation_wait_started: None,
         }
     }
 
@@ -208,27 +223,37 @@ impl AdaptiveSession {
                 }
                 Mode::Idle => {}
             }
+            // A live owner always wins over a stale or forged transfer
+            // reservation: the reservation only orders the descriptor gap.
+            if transport::has_running_host(&self.profile)? {
+                self.reservation_wait_started = None;
+                *mode = Mode::Proxy(self.open_proxy()?);
+                return Ok(());
+            }
             #[cfg(target_os = "linux")]
-            if let Some(remaining) = transport::handoff_reservation_remaining(&self.profile)? {
+            if let Some(stored) = transport::handoff_reservation_remaining(&self.profile)? {
                 // The GUI asked the former owner to yield. Its descriptor is
                 // removed before it publishes the replacement, but the transfer
                 // is reserved: wait rather than racing the library lock and
-                // becoming an unintended headless owner.
-                if wait_for_running_host(
-                    &self.profile,
-                    remaining + Duration::from_millis(100),
-                )? {
+                // becoming an unintended headless owner. The budget is monotonic
+                // per client, so rewriting or forging the stored expiry cannot
+                // extend the wait.
+                let first_seen = *self
+                    .reservation_wait_started
+                    .get_or_insert_with(Instant::now);
+                if let Some(remaining) =
+                    bounded_reservation_wait(stored, first_seen, Instant::now())
+                    && wait_for_running_host(&self.profile, remaining)?
+                {
+                    self.reservation_wait_started = None;
                     *mode = Mode::Proxy(self.open_proxy()?);
                     return Ok(());
                 }
             }
-            if transport::has_running_host(&self.profile)? {
-                *mode = Mode::Proxy(self.open_proxy()?);
-                return Ok(());
-            }
             match self.start_headless() {
                 Ok((headless, server)) => {
                     self.owned_servers.push(server);
+                    self.reservation_wait_started = None;
                     *mode = Mode::Headless(headless);
                     Ok(())
                 }
@@ -245,6 +270,7 @@ impl AdaptiveSession {
             self.pending_reset = true;
         }
         outcome?;
+        self.reservation_wait_started = None;
         if self.pending_reset {
             self.pending_reset = false;
             return Err(pm_mcp::Error::invalid(
@@ -348,5 +374,44 @@ fn wait_for_running_host(profile: &std::path::Path, timeout: Duration) -> pm_mcp
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_far_future_reservation_expires_at_the_clients_monotonic_budget() {
+        let first_seen = Instant::now();
+        assert_eq!(
+            bounded_reservation_wait(
+                Duration::from_secs(3_600),
+                first_seen,
+                first_seen + transport::HANDOFF_RESERVATION_WAIT_BUDGET
+                    + Duration::from_millis(1),
+            ),
+            None
+        );
+        let just_before = first_seen + transport::HANDOFF_RESERVATION_WAIT_BUDGET
+            - Duration::from_millis(1);
+        assert_eq!(
+            bounded_reservation_wait(Duration::from_secs(3_600), first_seen, just_before),
+            Some(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn a_rewritten_reservation_does_not_restart_the_clients_budget() {
+        let first_seen = Instant::now();
+        let later = first_seen + transport::HANDOFF_RESERVATION_WAIT_BUDGET;
+        assert_eq!(
+            bounded_reservation_wait(
+                transport::HANDOFF_RESERVATION_WAIT_BUDGET,
+                first_seen,
+                later,
+            ),
+            None
+        );
     }
 }

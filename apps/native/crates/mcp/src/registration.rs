@@ -817,7 +817,7 @@ fn toml_space_comments(text: &str, mut pos: usize) -> usize {
 /// real string parser, not whitespace normalization: brackets, spaces, quotes
 /// and escapes inside basic/literal strings round-trip exactly.
 #[cfg(target_os = "linux")]
-fn toml_string_array(text: &str) -> Option<Vec<String>> {
+fn toml_string_array(text: &str) -> Option<(Vec<String>, usize)> {
     let mut pos = toml_space_comments(text, 0);
     if text.as_bytes().get(pos) != Some(&b'[') {
         return None;
@@ -827,14 +827,14 @@ fn toml_string_array(text: &str) -> Option<Vec<String>> {
     loop {
         pos = toml_space_comments(text, pos);
         match text.as_bytes().get(pos) {
-            Some(b']') => return Some(out),
+            Some(b']') => return Some((out, pos + 1)),
             Some(b'"') | Some(b'\'') => {
                 let (value, end) = toml_string_at(text, pos)?;
                 out.push(value);
                 pos = toml_space_comments(text, end);
                 match text.as_bytes().get(pos) {
                     Some(b',') => pos += 1,
-                    Some(b']') => return Some(out),
+                    Some(b']') => return Some((out, pos + 1)),
                     _ => return None,
                 }
             }
@@ -844,11 +844,21 @@ fn toml_string_array(text: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn codex_args_own(body: &str, profile: &Path) -> bool {
-    let assignment = regex::Regex::new(r"(?m)^\s*args\s*=").unwrap().find(body);
-    assignment.is_some_and(|found| {
-        toml_string_array(&body[found.end()..]).is_some_and(|args| args == launch_args(profile))
-    })
+fn codex_args_assignment(body: &str, profile: &Path) -> Option<std::ops::Range<usize>> {
+    let found = regex::Regex::new(r"(?m)^\s*args\s*=").unwrap().find(body)?;
+    let (args, end) = toml_string_array(&body[found.end()..])?;
+    (args == launch_args(profile)).then_some(found.end()..found.end() + end)
+}
+
+#[cfg(target_os = "linux")]
+fn mask_codex_args_array(body: &str, range: std::ops::Range<usize>) -> String {
+    let mut bytes = body.as_bytes().to_vec();
+    for byte in &mut bytes[range] {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(bytes).expect("ASCII masking keeps TOML UTF-8 valid")
 }
 
 fn codex_own(body: &str, executable: &Path, profile: &Path) -> bool {
@@ -870,12 +880,20 @@ fn codex_own(body: &str, executable: &Path, profile: &Path) -> bool {
             .is_match(body)
     };
     #[cfg(target_os = "linux")]
-    let args_match = codex_args_own(body, profile);
+    let (args_match, validation_body) = {
+        let range = codex_args_assignment(body, profile);
+        (
+            range.is_some(),
+            range.map_or_else(|| body.to_owned(), |range| mask_codex_args_array(body, range)),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let validation_body = body.to_owned();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let args_match = false;
     command_owned(&command, executable)
         && args_match
-        && body
+        && validation_body
             .lines()
             .skip(1)
             .map(str::trim)
@@ -1150,6 +1168,15 @@ mod tests {
             assert!(
                 super::codex_own(&body, executable, Path::new(profile)),
                 "failed for {profile}: {body}"
+            );
+        }
+        for body in [
+            "command = \"/tmp/powermove-synthetic\"\nargs = [\n  \"--powermove-mcp\",\n  \"--profile\",\n  \"/tmp/Edit [A]\",\n]\n",
+            "command = \"/tmp/powermove-synthetic\"\nargs = [\n  \"--powermove-mcp\", \"--profile\",\n  '/tmp/Edit [A]'\n]\n",
+        ] {
+            assert!(
+                super::codex_own(body, executable, Path::new("/tmp/Edit [A]")),
+                "multiline args should classify ownership: {body}"
             );
         }
         let wrong = "command = \"/tmp/powermove-synthetic\"\nargs = [ \"--powermove-mcp\", \"--profile\", \"/tmp/Edit [B]\" ]\n";

@@ -623,17 +623,29 @@ impl Editor {
         let Some((host, key)) = self.mcp.clone() else {
             return;
         };
-        if self.session.is_some() && self.simple_editor && host.placed(key).is_some() {
+        if self.session.is_some() && self.simple_editor && let Some(placement) = host.placed(key) {
             // A one-window editor may replace its project only through the same
             // close flow as a person: clean projects close directly, dirty ones
             // ask Save / Don't Save / Cancel first. The placement stays in the
             // host until that close succeeds and clear_project follows it.
-            let editor = cx.entity();
-            if let Some(handle) = cx.windows().into_iter().next() {
-                let _ = handle.update(cx, move |_, window, cx| {
-                    editor.update(cx, |editor, cx| {
-                        editor.request_close(CloseIntent::Project, window, cx)
-                    });
+            // This notification already runs inside this editor's lease, so the
+            // close must wait for the next update turn rather than re-entering it.
+            let handle = cx.windows().into_iter().find(|handle| {
+                handle
+                    .update(cx, |_, window, _| {
+                        window.window_handle().window_id().as_u64() == key
+                    })
+                    .unwrap_or(false)
+            });
+            if let Some(handle) = handle {
+                self.defer_with_window(handle, cx, move |editor, window, cx| {
+                    if window.window_handle().window_id().as_u64() == key
+                        && editor.session.is_some()
+                        && editor.simple_editor
+                        && host.placed(key).as_ref() == Some(&placement)
+                    {
+                        editor.request_close(CloseIntent::Project, window, cx);
+                    }
                 });
             }
             return;
@@ -3851,6 +3863,71 @@ mod tests {
             cx.run_until_parked();
         }
         assert!(host.placed(first_key).is_none());
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn simple_editor_mcp_replacement_close_is_deferred_out_of_the_editor_update(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = opened_editor(cx);
+        let host = crate::mcp::Host::new(fixture.kernel.clone(), fixture.profile.clone());
+        let editor_slot = Rc::new(RefCell::new(None));
+        let editor_out = editor_slot.clone();
+        let kernel = fixture.kernel.clone();
+        let profile = fixture.profile.clone();
+        let fonts = fixture.fonts.clone();
+        let audio = fixture.audio.clone();
+        let host_for_window = host.clone();
+        let session = fixture.session.clone();
+        let window = cx.add_window(move |window, cx| {
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                let key = window.window_handle().window_id().as_u64();
+                let changes = host_for_window.attach_window(key);
+                editor.install_mcp(host_for_window.clone(), key, changes, window, cx);
+                editor.session = Some(session);
+                editor
+            });
+            *editor_out.borrow_mut() = Some(editor.clone());
+            EditorWindowRoot(editor)
+        });
+        let key = window.window_id().as_u64();
+        host.open(
+            "simple-editor-mcp-placement".into(),
+            SessionSource::New(project::new_project()),
+        )
+        .unwrap();
+        assert!(host.placed(key).is_some());
+        let editor = editor_slot.borrow().clone().expect("editor entity");
+
+        // This is the MCP notification shape: follow_mcp runs while the editor
+        // entity is already leased. Before deferral, re-entering that lease to
+        // request the close panicked here.
+        cx.update(|cx| {
+            editor.update(cx, |editor, cx| editor.follow_mcp(cx));
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            cx.run_until_parked();
+            let adopted = cx.update(|cx| {
+                editor
+                    .read(cx)
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.project == "simple-editor-mcp-placement")
+            });
+            if adopted {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deferred close did not adopt the MCP replacement"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.placed(key).is_none());
         fixture.actor.shutdown();
     }
 

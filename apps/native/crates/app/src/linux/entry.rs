@@ -53,6 +53,16 @@ fn launch_path(arg: &OsStr) -> Result<PathBuf> {
     Ok(PathBuf::from(arg))
 }
 
+fn permanent_mcp_directory_error(error: &pm_mcp::Error) -> bool {
+    if error.code == "invalid_arguments" && error.message.starts_with("Untrusted MCP directory") {
+        return true;
+    }
+    error.code == "io_error"
+        && [libc::EPERM, libc::EACCES, libc::ENOTDIR, libc::ELOOP]
+            .iter()
+            .any(|errno| error.message.ends_with(&format!("(os error {errno})")))
+}
+
 fn mcp_server_worker(
     attachment: project::Attachment,
     profile: std::path::PathBuf,
@@ -81,9 +91,7 @@ fn mcp_server_worker(
                         eprintln!("MCP server did not start: {error}");
                         logged = true;
                     }
-                    if error.code == "invalid_arguments"
-                        && error.message.starts_with("Untrusted MCP directory")
-                    {
+                    if permanent_mcp_directory_error(&error) {
                         return;
                     }
                 }
@@ -447,6 +455,19 @@ mod tests {
         let uri = url::Url::from_file_path(&target).unwrap();
         let absolute = parse_project_argument(std::path::Path::new(uri.as_str())).unwrap();
         assert_eq!(absolute, project::absolute_file_path(&target));
+    }
+
+    #[test]
+    fn permanent_mcp_directory_io_errors_are_not_retried() {
+        for errno in [libc::EPERM, libc::EACCES, libc::ENOTDIR, libc::ELOOP] {
+            let error = pm_mcp::Error::from(std::io::Error::from_raw_os_error(errno));
+            assert!(
+                permanent_mcp_directory_error(&error),
+                "os error {errno} should be permanent: {error}"
+            );
+        }
+        let retryable = pm_mcp::Error::from(std::io::Error::from_raw_os_error(libc::EAGAIN));
+        assert!(!permanent_mcp_directory_error(&retryable));
     }
 }
 

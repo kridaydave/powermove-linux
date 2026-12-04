@@ -137,18 +137,60 @@ impl DescriptorDirectory {
     fn open(path: &Path, create: bool) -> Result<Option<Self>> {
         #[cfg(target_os = "linux")]
         {
+            let parent_path = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let Some(name) = path.file_name() else {
+                return Err(Error::invalid("Invalid MCP directory"));
+            };
             if create {
                 std::fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
-                    .create(path)?;
+                    .create(parent_path)?;
             }
+            use std::os::fd::{AsRawFd, FromRawFd};
             use std::os::unix::ffi::OsStrExt;
-            let path_c = std::ffi::CString::new(path.as_os_str().as_bytes())
+            let parent_c = std::ffi::CString::new(parent_path.as_os_str().as_bytes())
                 .map_err(|_| Error::invalid("Invalid MCP directory"))?;
-            let fd = unsafe {
+            let parent_fd = unsafe {
                 libc::open(
-                    path_c.as_ptr(),
+                    parent_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if parent_fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                ) {
+                    return Err(Error::invalid(format!(
+                        "Untrusted MCP directory '{}': path is not a real directory owned by the current user with mode 0700",
+                        path.display()
+                    )));
+                }
+                return Err(error.into());
+            }
+            let parent = unsafe { std::fs::File::from_raw_fd(parent_fd) };
+            let name_c = std::ffi::CString::new(name.as_bytes())
+                .map_err(|_| Error::invalid("Invalid MCP directory"))?;
+            if create
+                && unsafe { libc::mkdirat(parent.as_raw_fd(), name_c.as_ptr(), 0o700) } != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+            }
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name_c.as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };
@@ -168,7 +210,6 @@ impl DescriptorDirectory {
                 }
                 return Err(error.into());
             }
-            use std::os::fd::FromRawFd;
             let directory = unsafe { std::fs::File::from_raw_fd(fd) };
             let metadata = directory.metadata()?;
             let uid = unsafe { libc::geteuid() };
@@ -179,7 +220,6 @@ impl DescriptorDirectory {
                 )));
             }
             if metadata.mode() & 0o777 != 0o700 {
-                use std::os::fd::AsRawFd;
                 if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
                     return Err(std::io::Error::last_os_error().into());
                 }
@@ -385,7 +425,7 @@ impl DescriptorDirectory {
 #[cfg(target_os = "linux")]
 const HANDOFF_RESERVATION: &str = "handoff.json";
 #[cfg(target_os = "linux")]
-const HANDOFF_RESERVATION_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HANDOFF_RESERVATION_WAIT_BUDGET: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 struct HandoffReservationRequest {
@@ -415,6 +455,18 @@ fn parse_handoff_reservation(bytes: &[u8]) -> Option<(u64, String, u64)> {
 }
 
 #[cfg(target_os = "linux")]
+fn log_handoff_reservation_once(directory: &DescriptorDirectory, kind: &str, detail: impl std::fmt::Display) {
+    let path = directory.path(HANDOFF_RESERVATION);
+    log_once(
+        format!("mcp-handoff-reservation:{kind}:{}", path.display()),
+        format!(
+            "MCP handoff reservation '{}' is {kind} ({detail}); ignoring it",
+            path.display()
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn read_handoff_reservation(directory: &DescriptorDirectory) -> Result<Option<(u64, String, u64)>> {
     use std::os::unix::fs::MetadataExt as _;
     let mut file = match directory.open_at(
@@ -424,18 +476,37 @@ fn read_handoff_reservation(directory: &DescriptorDirectory) -> Result<Option<(u
     ) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            log_handoff_reservation_once(directory, "unreadable", error);
+            return Ok(None);
+        }
     };
-    let metadata = file.metadata()?;
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            log_handoff_reservation_once(directory, "unreadable", error);
+            return Ok(None);
+        }
+    };
     let uid = unsafe { libc::geteuid() };
     if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-        return Err(Error::invalid(
-            "Untrusted MCP handoff reservation: expected a private regular file owned by the current user",
-        ));
+        log_handoff_reservation_once(
+            directory,
+            "unsafe",
+            "expected a private regular file owned by the current user",
+        );
+        return Ok(None);
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(parse_handoff_reservation(&bytes))
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        log_handoff_reservation_once(directory, "unreadable", error);
+        return Ok(None);
+    }
+    let Some(parsed) = parse_handoff_reservation(&bytes) else {
+        log_handoff_reservation_once(directory, "malformed", "invalid JSON or fields");
+        return Ok(None);
+    };
+    Ok(Some(parsed))
 }
 
 #[cfg(target_os = "linux")]
@@ -443,7 +514,7 @@ fn write_handoff_reservation(
     directory: &DescriptorDirectory,
     request: &HandoffReservationRequest,
 ) -> Result<()> {
-    let expires_at = unix_millis() + HANDOFF_RESERVATION_TIMEOUT.as_millis() as u64;
+    let expires_at = unix_millis() + HANDOFF_RESERVATION_WAIT_BUDGET.as_millis() as u64;
     let temp = format!("handoff-{}-{}.tmp", std::process::id(), request.nonce);
     let mut file = directory.create_temp(&temp)?;
     let result = (|| {
@@ -489,11 +560,18 @@ pub fn handoff_reservation_remaining(profile: &Path) -> Result<Option<Duration>>
     };
     let now = unix_millis();
     let pid_dead = i32::try_from(pid).ok().is_none_or(pid_is_dead);
-    if expires_at <= now || pid_dead {
+    if expires_at <= now {
+        log_handoff_reservation_once(&directory, "expired", "its expiry time has passed");
         let _ = directory.remove(HANDOFF_RESERVATION);
         return Ok(None);
     }
-    Ok(Some(Duration::from_millis(expires_at - now)))
+    if pid_dead {
+        let _ = directory.remove(HANDOFF_RESERVATION);
+        return Ok(None);
+    }
+    Ok(Some(
+        Duration::from_millis(expires_at - now).min(HANDOFF_RESERVATION_WAIT_BUDGET),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1786,6 +1864,72 @@ mod linux_descriptor_security_tests {
         assert!(!has_running_host(&profile).unwrap());
         assert_eq!(
             std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+
+    #[test]
+    fn a_far_future_forged_reservation_is_capped_by_the_monotonic_budget() {
+        let (_temporary, profile) = profile();
+        let directory = profile.join("mcp");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nonce = "11".repeat(32);
+        let expires_at = unix_millis() + 3_600_000;
+        let reservation = directory.join("handoff.json");
+        std::fs::write(
+            &reservation,
+            json!({"version":1,"pid":std::process::id(),"nonce":nonce,"expiresAt":expires_at})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&reservation, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let remaining = handoff_reservation_remaining(&profile)
+            .unwrap()
+            .expect("a fresh forged reservation initially waits");
+        assert!(remaining <= HANDOFF_RESERVATION_WAIT_BUDGET);
+    }
+
+    #[test]
+    fn unsafe_or_malformed_reservations_are_absent_not_attachment_errors() {
+        for (bytes, mode) in [
+            (
+                json!({"version":1,"pid":std::process::id(),"nonce":"22".repeat(32),"expiresAt":unix_millis() + 60_000}).to_string().into_bytes(),
+                0o644,
+            ),
+            (b"not json".to_vec(), 0o600),
+        ] {
+            let (_temporary, profile) = profile();
+            let directory = profile.join("mcp");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let reservation = directory.join("handoff.json");
+            std::fs::write(&reservation, bytes).unwrap();
+            std::fs::set_permissions(&reservation, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            assert_eq!(handoff_reservation_remaining(&profile).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_symlinked_profile_directory_is_refused_before_permission_repair() {
+        let temporary = tempfile::tempdir().unwrap();
+        let real = temporary.path().join("real-profile");
+        std::fs::create_dir_all(real.join("mcp")).unwrap();
+        std::fs::set_permissions(real.join("mcp"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = temporary.path().join("profile-link");
+        symlink(&real, &profile).unwrap();
+
+        let error = has_running_host(&profile).unwrap_err();
+        assert!(
+            error.message.contains("not a real directory"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert_eq!(
+            std::fs::metadata(real.join("mcp")).unwrap().permissions().mode() & 0o777,
             0o700
         );
     }

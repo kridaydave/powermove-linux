@@ -713,18 +713,26 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
     let _ = gui_like.wait();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fifo_connection_json_is_rejected_without_blocking() {
     let profile = Profile::new();
     fs::remove_file(profile.descriptor()).ok();
     let path = std::ffi::CString::new(profile.descriptor().as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    let before = std::time::Instant::now();
-    let mut server = profile.start().expect("FIFO must not block startup");
-    assert!(before.elapsed() < std::time::Duration::from_secs(1));
+    let root = profile.0.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = started_tx.send(LoopbackServer::start_with(&root, || Connection));
+    });
+    let mut server = started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("FIFO startup watchdog timed out")
+        .expect("FIFO must not block startup");
     server.shutdown();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn linux_repairs_owned_permissive_mcp_directory() {
     let profile = Profile::new();

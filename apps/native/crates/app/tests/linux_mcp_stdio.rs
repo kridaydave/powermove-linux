@@ -290,6 +290,38 @@ fn stdio_launch_proxies_to_the_running_host_and_enforces_grant_lifetime() {
 }
 
 #[test]
+fn stdio_launch_attaches_to_a_live_host_despite_a_forged_reservation() {
+    let host = RunningHost::new();
+    let reservation = host.profile.join("mcp/handoff.json");
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    fs::write(
+        &reservation,
+        json!({
+            "version":1,
+            "pid":std::process::id(),
+            "nonce":"33".repeat(32),
+            "expiresAt":expires_at,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&reservation, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut client = StdioMcp::spawn(&host.profile, None);
+    initialize(&mut client);
+    let listed = call_list_projects(&mut client, 2);
+    assert_ne!(
+        listed["isError"], true,
+        "a live host must win over the forged reservation: {listed}"
+    );
+    client.close();
+}
+
+#[test]
 fn stdio_launch_rejects_a_forged_grant_token() {
     let host = RunningHost::new();
     let forged = "00".repeat(32);
@@ -490,6 +522,79 @@ fn detaching_a_window_reroutes_its_unclaimed_mcp_placement_to_another_window() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(host.placed(1).is_none());
+    actor.shutdown();
+}
+
+#[test]
+fn detaching_a_window_never_displaces_a_newer_pending_placement() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        backup_root: Some(profile.join("backups")),
+        ..Default::default()
+    });
+    attach(&actor, &profile);
+    let host = Host::new(actor.handle(), profile.clone());
+    let _first_changes = host.attach_window(1);
+    let _second_changes = host.attach_window(2);
+    host.activate_window(1);
+    let model = || {
+        pm_model::json::parse(
+            r##"{"name":"Pending Placement","compId":"main","compName":"Composition","w":1280,"h":720,"fps":30,"dur":5,"bg":"#22242B","work":[0,5],"layers":[],"assets":{},"comps":{}}"##,
+        )
+        .unwrap()
+    };
+    host.open(
+        "detached-older-placement".into(),
+        pm_kernel::session::SessionSource::New(model()),
+    )
+    .unwrap();
+    assert_eq!(
+        host.placed(1).as_ref().map(|session| session.project.as_str()),
+        Some("detached-older-placement")
+    );
+
+    // Hold the transition fence so the detach worker is definitely waiting while
+    // the surviving window receives its newer placement.
+    let operation = host.try_operation().expect("operation fence is free");
+    host.detach_window(1);
+    std::thread::sleep(Duration::from_millis(50));
+    host.open(
+        "surviving-newer-placement".into(),
+        pm_kernel::session::SessionSource::New(model()),
+    )
+    .unwrap();
+    assert_eq!(
+        host.placed(2).as_ref().map(|session| session.project.as_str()),
+        Some("surviving-newer-placement")
+    );
+    drop(operation);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert_ne!(
+            host.placed(2).as_ref().map(|session| session.project.as_str()),
+            Some("detached-older-placement"),
+            "the detached placement displaced the newer pending placement"
+        );
+        if actor
+            .handle()
+            .published("detached-older-placement")
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the detached placement was not closed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        host.placed(2).as_ref().map(|session| session.project.as_str()),
+        Some("surviving-newer-placement")
+    );
     actor.shutdown();
 }
 
