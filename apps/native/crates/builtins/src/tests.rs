@@ -5025,6 +5025,77 @@ fn linux_provider_rows_do_not_require_aero() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_linux_unavailable_codex_still_offers_the_openai_api_key_row() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "pm-settings-openai-unavailable-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let codex = root.join("codex");
+    std::fs::write(
+        &codex,
+        "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('method')=='initialize':\n  print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'unavailable'}}),flush=True)\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            profile: root.join("profile"),
+            secrets: Some(std::sync::Arc::new(pm_agents::edge::MemorySecrets::default())),
+            vars: [
+                (
+                    "CODEX_BINARY".into(),
+                    codex.display().to_string(),
+                ),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    accounts.connect(pm_agents::Provider::Chatgpt);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while accounts.status(pm_agents::Provider::Chatgpt).state != pm_agents::account::State::Unavailable {
+        assert!(Instant::now() < deadline, "Codex never became unavailable");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let rows = backend.account_rows();
+    let key = rows
+        .iter()
+        .find(|row| row["id"] == "providers.openai-key")
+        .expect("the API-key row stays available");
+    assert_eq!(key["action"], "providers.openai.key");
+    assert_eq!(key["actionLabel"], "Add Key…");
+    let sign_in = rows
+        .iter()
+        .find(|row| row["id"] == "providers.openai")
+        .unwrap();
+    assert!(
+        sign_in["detail"].as_str().is_some_and(|detail| !detail.is_empty()),
+        "{sign_in}"
+    );
+    backend.native.agent_link.close();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_linux_keyring_read_error_is_an_error_not_an_absent_key() {
     #[derive(Debug)]
     struct Locked;

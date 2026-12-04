@@ -222,12 +222,20 @@ impl Backend {
                 rows.push(r);
             }
             #[cfg(target_os = "linux")]
-            Some((State::Unavailable, status)) => rows.push(action(
-                row("openai", OPENAI, "Sign in with ChatGPT"),
-                "providers.openai.sign-in",
-                "Sign In…",
-                status.detail.clone().unwrap_or_else(|| format!("Sign-in unavailable. {both}")),
-            )),
+            Some((State::Unavailable, status)) => {
+                rows.push(action(
+                    row("openai", OPENAI, "Sign in with ChatGPT"),
+                    "providers.openai.sign-in",
+                    "Sign In…",
+                    status.detail.clone().unwrap_or_else(|| format!("Sign-in unavailable. {both}")),
+                ));
+                rows.push(action(
+                    row("openai-key", OPENAI, "API key"),
+                    "providers.openai.key",
+                    "Add Key…",
+                    format!("Not added. {both}"),
+                ));
+            }
             _ => {
                 let detail = openai.and_then(|s| s.detail).map_or_else(
                     || format!("Signed out. {both}"),
