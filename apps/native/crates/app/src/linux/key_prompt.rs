@@ -21,6 +21,21 @@ pub(super) struct KeyPrompt {
     tokens: pm_design::Tokens,
 }
 
+fn install_close_guard(window: &mut Window, cx: &App) {
+    window.on_window_should_close(cx, |window, cx| {
+        let prompt = window.root::<KeyPrompt>().and_then(|root| root);
+        let Some(prompt) = prompt else { return true };
+        prompt.update(cx, |prompt, cx| {
+            if prompt.saving {
+                false
+            } else {
+                prompt.wipe_field(cx);
+                true
+            }
+        })
+    });
+}
+
 impl KeyPrompt {
     fn save(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.submit(window, cx);
@@ -231,6 +246,7 @@ pub(super) fn open(
                 Kind::Anthropic => "Add Anthropic API Key",
             });
             cx.new(|cx| {
+                install_close_guard(window, cx);
                 let field = cx.new(|cx| {
                     let mut field = Field::new(String::new(), tokens.clone(), cx);
                     field.secure = true;
@@ -298,6 +314,7 @@ mod tests {
                 field
             });
             *install.borrow_mut() = Some(field.clone());
+            install_close_guard(window, cx);
             KeyPrompt {
                 kind,
                 accounts,
@@ -349,6 +366,25 @@ mod tests {
                 prompt.dismiss(window, cx);
             })
             .unwrap();
+        assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn closing_is_vetoed_while_saving_and_wipes_the_idle_key() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::Anthropic, accounts);
+        put(&field, &window, &mut app, "sk-ant-close-test");
+        let visual = gpui::VisualTestContext::from_window(*window, &app).into_mut();
+        window
+            .update(&mut app, |prompt, _, _| prompt.saving = true)
+            .unwrap();
+        assert!(!visual.simulate_close());
+        assert!(!app.read(|cx| field.read(cx).text.is_empty()));
+        window
+            .update(&mut app, |prompt, _, _| prompt.saving = false)
+            .unwrap();
+        assert!(visual.simulate_close());
         assert!(app.read(|cx| field.read(cx).text.is_empty()));
     }
 

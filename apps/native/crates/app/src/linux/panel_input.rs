@@ -92,7 +92,20 @@ impl Field {
     fn replace(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
         let text = Zeroizing::new(text.replace(['\r', '\n'], " "));
         let start = range.start;
-        self.text.replace_range(range, &text);
+        if self.secure {
+            // Never grow the secure allocation in place: reallocation copies the
+            // partial key and frees the old bytes before anything can wipe them.
+            // Build the edit in a fresh allocation and wipe the old one first.
+            let len = self.text.len() - (range.end - range.start) + text.len();
+            let mut next = Zeroizing::new(String::with_capacity(len));
+            next.push_str(&self.text[..range.start]);
+            next.push_str(&text);
+            next.push_str(&self.text[range.end..]);
+            self.text.zeroize();
+            self.text = next;
+        } else {
+            self.text.replace_range(range, &text);
+        }
         self.cursor = start + text.len();
         self.anchor = self.cursor;
         start..self.cursor
@@ -190,8 +203,14 @@ impl Field {
                     }
                 }
                 "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        let text = Zeroizing::new(text);
+                    let text = if self.secure {
+                        cx.read_secure_text_from_clipboard()
+                    } else {
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .map(Zeroizing::new)
+                    };
+                    if let Some(text) = text {
                         self.replace(self.selection(), &text);
                         self.edited(cx);
                     }
