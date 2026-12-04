@@ -400,7 +400,37 @@ fn hevc_vps_max_layers(nal: &[u8]) -> u32 {
     ((v >> 4) & 0x3F) as u32 + 1
 }
 
+/// vps_max_layers_minus1 + 1 from the first VPS in an hvcC record.
+#[cfg(not(target_os = "linux"))]
+pub fn hevc_max_layers(hvcc: &[u8]) -> u32 {
+    if hvcc.len() < 23 {
+        return 1;
+    }
+    let mut p = 23;
+    for _ in 0..hvcc[22] {
+        if p + 3 > hvcc.len() {
+            return 1;
+        }
+        let ty = hvcc[p] & 0x3F;
+        let n = u16::from_be_bytes([hvcc[p + 1], hvcc[p + 2]]) as usize;
+        p += 3;
+        for _ in 0..n {
+            if p + 2 > hvcc.len() {
+                return 1;
+            }
+            let len = u16::from_be_bytes([hvcc[p], hvcc[p + 1]]) as usize;
+            let nal = &hvcc[(p + 2).min(hvcc.len())..(p + 2 + len).min(hvcc.len())];
+            if ty == 32 && nal.len() >= 4 {
+                return hevc_vps_max_layers(nal);
+            }
+            p += 2 + len;
+        }
+    }
+    1
+}
+
 /// vps_max_layers_minus1 + 1 from the greatest VPS in an hvcC record.
+#[cfg(target_os = "linux")]
 pub fn hevc_max_layers(hvcc: &[u8]) -> u32 {
     if hvcc.len() < 23 {
         return 1;
@@ -430,6 +460,7 @@ pub fn hevc_max_layers(hvcc: &[u8]) -> u32 {
 }
 
 /// vps_max_layers_minus1 + 1 from the greatest VPS in an Annex B stream.
+#[cfg(target_os = "linux")]
 pub fn hevc_annexb_max_layers(b: &[u8]) -> u32 {
     annexb_nals(b)
         .into_iter()
@@ -441,6 +472,7 @@ pub fn hevc_annexb_max_layers(b: &[u8]) -> u32 {
 
 /// Layer count signalled by HEVC configuration bytes, whether they are an
 /// hvcC record (MOV/MP4/Matroska) or Annex B parameter sets (MPEG-TS/AVI).
+#[cfg(target_os = "linux")]
 pub fn hevc_extradata_max_layers(extradata: &[u8]) -> u32 {
     if extradata.first() == Some(&1) && extradata.len() > 22 {
         hevc_max_layers(extradata)
@@ -891,6 +923,7 @@ pub use macos_impl::VtDecoder;
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn hevc_annexb_vps_layer_counts_are_detected() {
         let one_layer = [0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01];
@@ -900,6 +933,7 @@ mod tests {
         assert_eq!(hevc_extradata_max_layers(&two_layers), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn hevc_hvcc_uses_the_greatest_vps_layer_count() {
         let one_layer = [0x40, 0x01, 0x0C, 0x01];
@@ -913,6 +947,21 @@ mod tests {
         }
         assert_eq!(hevc_max_layers(&hvcc), 2);
         assert_eq!(hevc_extradata_max_layers(&hvcc), 2);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn hevc_hvcc_uses_the_first_vps_layer_count() {
+        let one_layer = [0x40, 0x01, 0x0C, 0x01];
+        let two_layers = [0x40, 0x01, 0x0C, 0x11];
+        let mut hvcc = vec![1; 23];
+        hvcc[22] = 1;
+        hvcc.extend([0xA0, 0, 2]);
+        for nal in [one_layer, two_layers] {
+            hvcc.extend((nal.len() as u16).to_be_bytes());
+            hvcc.extend(nal);
+        }
+        assert_eq!(hevc_max_layers(&hvcc), 1);
     }
 
     #[test]

@@ -520,8 +520,10 @@ impl SessionGuard<'_> {
                 continue;
             };
             fresh.replacement = true;
+            #[cfg(target_os = "linux")]
             let hardware = super::uses_hardware_decode(fresh.decoder_info().backend);
             last = fresh.sample_with(sample, stop);
+            #[cfg(target_os = "linux")]
             if last.is_err() && hardware {
                 // A failed hardware replacement releases its device before the
                 // software attempt opens; leaving it open can keep the only
