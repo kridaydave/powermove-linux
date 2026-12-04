@@ -468,6 +468,15 @@ fn pin_keyed_lookup_survives_app_updates_and_prunes_inactive_versions() {
     assert!(second.exists());
 }
 #[test]
+fn arch_selection_accepts_only_reviewed_64_bit_targets() {
+    assert_eq!(runtime::arch_for("x86_64").unwrap(), Arch::X64);
+    assert_eq!(runtime::arch_for("aarch64").unwrap(), Arch::Arm64);
+    for arch in ["x86", "i686", "arm", "armv7", "riscv64"] {
+        let error = runtime::arch_for(arch).unwrap_err().to_string();
+        assert!(error.contains("Unsupported platform"), "{error}");
+    }
+}
+#[test]
 fn pinned_tarball_urls_are_exact_per_os_and_arch() {
     for (provider, os, arch, want) in [
         (
@@ -523,14 +532,73 @@ fn pinned_tarball_urls_are_exact_per_os_and_arch() {
     }
 }
 #[test]
+fn racing_install_and_prune_never_removes_active_or_incomplete_trees() {
+    let t = Temp::new();
+    let root = t.0.join("runtimes");
+    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+    runtime::install(&root, "app", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    let incomplete = root
+        .join(".versions")
+        .join("claude-1.2.3-incomplete-install");
+    fs::create_dir(&incomplete).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..6 {
+                let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+                runtime::install(&root, "app", &p, &mut f, &mut Version("1.2.3")).unwrap();
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..30 {
+                runtime::prune_inactive(&root, Runtime::Claude).unwrap();
+                if let Ok(active) = fs::canonicalize(root.join("claude")) {
+                    assert!(active.exists(), "active runtime was removed");
+                }
+            }
+        });
+    });
+    assert!(incomplete.exists(), "in-progress tree must not be pruned");
+    let active = runtime::candidate_for_pin(&root, &p).unwrap().unwrap();
+    assert!(active.exists());
+}
+#[test]
+fn native_probe_reports_bounded_sanitized_stderr_and_uses_isolated_home() {
+    let t = Temp::new();
+    let home = t.0.join("probe-home");
+    fs::create_dir(&home).unwrap();
+    let script = t.0.join("probe-script");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'failure detail\\033[31m' >&2\nprintf '%s|%s' \"$HOME\" \"$PWD\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let error = runtime::NativeProbe::with_home(home.clone())
+        .version(&script)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("failure detail"), "{error}");
+    assert!(
+        error.contains(&format!("{}|{}", home.display(), home.display())),
+        "{error}"
+    );
+    assert!(!error.contains('\u{1b}'), "{error}");
+}
+#[test]
 #[ignore = "downloads and executes the real pinned Linux x64 npm runtimes"]
 fn linux_x64_network_pins_download_verify_and_probe() {
     let t = Temp::new();
     let root = t.0.join("runtimes");
     for provider in [Runtime::Codex, Runtime::Claude] {
         let pin = runtime::bundled_pin_for(provider, Arch::X64, Os::Linux);
+        let probe_home = t.0.join(format!("probe-home-{}", provider.name()));
+        fs::create_dir(&probe_home).unwrap();
         let mut registry = runtime::NpmRegistry;
-        let mut probe = runtime::NativeProbe;
+        let mut probe = runtime::NativeProbe::with_home(probe_home.clone());
         let binary =
             runtime::install(&root, "network-check", &pin, &mut registry, &mut probe).unwrap();
         assert!(binary.is_file());
@@ -539,6 +607,8 @@ fn linux_x64_network_pins_download_verify_and_probe() {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C")
+            .env("HOME", &probe_home)
+            .current_dir(&probe_home)
             .output()
             .unwrap();
         assert!(version.status.success());

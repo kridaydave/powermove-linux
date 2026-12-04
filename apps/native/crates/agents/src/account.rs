@@ -612,6 +612,15 @@ impl Accounts {
                 Some("Sign-in was cancelled.".into()),
             ));
         }
+        let root = self.environment.runtimes_root();
+        let arch = match crate::runtime::current_arch() {
+            Ok(arch) => arch,
+            Err(error) => return Err(Status::of(State::Unavailable, Some(error.to_string()))),
+        };
+        let pin = crate::runtime::bundled_pin(runtime, arch);
+        if let Err(error) = crate::runtime::ensure_pin_compatible(&pin) {
+            return Err(Status::of(State::Unavailable, Some(error.to_string())));
+        }
         self.publish(
             provider,
             Status::of(
@@ -619,10 +628,8 @@ impl Accounts {
                 Some(format!("Downloading {label} runtime…")),
             ),
         );
-        let root = self.environment.runtimes_root();
-        let pin = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
         let mut registry = crate::runtime::NpmRegistry;
-        let mut probe = crate::runtime::NativeProbe;
+        let mut probe = crate::runtime::NativeProbe::default();
         match crate::runtime::install(
             &root,
             &self.environment.app_version,

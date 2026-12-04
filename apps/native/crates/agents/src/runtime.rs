@@ -34,15 +34,19 @@ pub enum Arch {
     Arm64,
     X64,
 }
-pub fn current_arch() -> Arch {
-    #[cfg(target_arch = "x86_64")]
-    {
-        Arch::X64
+/// Select a supported runtime architecture. 32-bit ARM/x86 builds are not
+/// acceptable substitutes for the reviewed 64-bit pins.
+pub fn arch_for(target_arch: &str) -> io::Result<Arch> {
+    match target_arch {
+        "x86_64" => Ok(Arch::X64),
+        "aarch64" => Ok(Arch::Arm64),
+        other => Err(error(format!(
+            "Unsupported platform for managed agent runtimes: {other}; only x86_64 and aarch64 are supported"
+        ))),
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        Arch::Arm64
-    }
+}
+pub fn current_arch() -> io::Result<Arch> {
+    arch_for(std::env::consts::ARCH)
 }
 impl Arch {
     fn name(self) -> &'static str {
@@ -201,6 +205,199 @@ fn root_owned_dir_link(path: &Path, link: &fs::Metadata) -> bool {
 fn root_owned_dir_link(_: &Path, _: &fs::Metadata) -> bool {
     false
 }
+struct RuntimeLock(File);
+impl RuntimeLock {
+    /// Serialize activation and pruning across app instances sharing this root.
+    /// Downloads and archive verification intentionally happen before this lock.
+    fn acquire(root: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(root.join(".install.lock"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                // SAFETY: the descriptor is owned by `file` and remains open for
+                // the lifetime of the lock guard.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self(file))
+    }
+}
+#[cfg(unix)]
+impl Drop for RuntimeLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the descriptor is still owned by this guard; closing it would
+        // release the lock even if this explicit unlock failed.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+fn glibc_at_least(version: &str, major: u64, minor: u64) -> bool {
+    let mut parts = version.split('.');
+    let got_major = parts.next().and_then(|v| v.parse::<u64>().ok());
+    let got_minor = parts.next().and_then(|v| v.parse::<u64>().ok());
+    match (got_major, got_minor) {
+        (Some(got_major), Some(got_minor)) => (got_major, got_minor) >= (major, minor),
+        _ => false,
+    }
+}
+#[cfg(target_os = "linux")]
+fn claude_linux_loader(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X64 => "/lib64/ld-linux-x86-64.so.2",
+        Arch::Arm64 => "/lib/ld-linux-aarch64.so.1",
+    }
+}
+#[cfg(target_os = "linux")]
+fn claude_linux_error(loader: &str, reason: String) -> io::Error {
+    error(format!(
+        "The managed Claude runtime for Linux requires glibc 2.26 or newer and the dynamic loader {loader} ({reason}). Install a compatible Claude Code binary and set CLAUDE_BINARY to its path."
+    ))
+}
+/// Claude's Linux executables use the glibc loader. Check the host before any
+/// registry request so musl or older-glibc systems do not look like network failures.
+pub fn ensure_pin_compatible(pin: &Pin) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if pin.provider == Runtime::Claude && pin.os == Os::Linux {
+            // Cross-archive verification never executes the binary, so only the
+            // pin matching this host architecture needs host loader validation.
+            if arch_for(std::env::consts::ARCH).ok() != Some(pin.arch) {
+                return Ok(());
+            }
+            let loader = claude_linux_loader(pin.arch);
+            if !Path::new(loader).is_file() {
+                return Err(claude_linux_error(
+                    loader,
+                    "the expected glibc loader is not present".into(),
+                ));
+            }
+            #[cfg(target_env = "gnu")]
+            {
+                let version = unsafe {
+                    let version = libc::gnu_get_libc_version();
+                    if version.is_null() {
+                        return Err(claude_linux_error(
+                            loader,
+                            "the glibc version could not be determined".into(),
+                        ));
+                    }
+                    std::ffi::CStr::from_ptr(version)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                if !glibc_at_least(&version, 2, 26) {
+                    return Err(claude_linux_error(
+                        loader,
+                        format!("this system has glibc {version}"),
+                    ));
+                }
+            }
+            #[cfg(not(target_env = "gnu"))]
+            {
+                return Err(claude_linux_error(
+                    loader,
+                    "this Powermove build uses a non-glibc C library".into(),
+                ));
+            }
+        }
+    }
+    let _ = pin;
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn noexec_filesystem(binary: &Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = binary.parent()?;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a valid NUL-terminated path and `stat` points at enough
+    // writable memory for a statvfs result.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned success, so the memory is initialized.
+    let stat = unsafe { stat.assume_init() };
+    Some((stat.f_flag as u64 & libc::ST_NOEXEC as u64) != 0)
+}
+fn exec_permission_denied(error: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = error;
+        false
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod linux_platform_tests {
+    use super::*;
+    #[test]
+    fn glibc_versions_use_numeric_major_minor_ordering() {
+        assert!(glibc_at_least("2.26", 2, 26));
+        assert!(glibc_at_least("2.35", 2, 26));
+        assert!(glibc_at_least("3.0", 2, 26));
+        assert!(!glibc_at_least("2.25", 2, 26));
+        assert!(!glibc_at_least("1.99", 2, 26));
+        assert!(!glibc_at_least("unknown", 2, 26));
+    }
+    #[test]
+    fn statvfs_and_exec_denial_are_detected_without_mountinfo() {
+        let path = std::env::temp_dir().join(format!("pm-statvfs-{}", unique()));
+        fs::create_dir(&path).unwrap();
+        let binary = path.join("probe");
+        fs::write(&binary, b"probe").unwrap();
+        assert!(noexec_filesystem(&binary).is_some());
+        assert!(exec_permission_denied(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(exec_permission_denied(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!exec_permission_denied(&io::Error::from_raw_os_error(
+            libc::ENOENT
+        )));
+        fs::remove_dir_all(&path).unwrap();
+    }
+    #[test]
+    fn claude_linux_error_names_glibc_loader_and_override() {
+        let message =
+            claude_linux_error("/lib64/ld-linux-x86-64.so.2", "test reason".into()).to_string();
+        assert!(message.contains("glibc 2.26"));
+        assert!(message.contains("/lib64/ld-linux-x86-64.so.2"));
+        assert!(message.contains("CLAUDE_BINARY"));
+    }
+    #[test]
+    fn cross_architecture_archive_verification_does_not_require_its_loader() {
+        let Ok(host_arch) = arch_for(std::env::consts::ARCH) else {
+            return;
+        };
+        let pin_arch = match host_arch {
+            Arch::X64 => Arch::Arm64,
+            Arch::Arm64 => Arch::X64,
+        };
+        let pin = bundled_pin_for(Runtime::Claude, pin_arch, Os::Linux);
+        assert!(ensure_pin_compatible(&pin).is_ok());
+    }
+}
 fn validate_version(v: &str) -> io::Result<()> {
     if v.is_empty()
         || v.len() > 80
@@ -242,6 +439,7 @@ pub fn install(
     {
         return Err(error("A sha512 npm pin is required"));
     }
+    ensure_pin_compatible(pin)?;
     let meta = registry.metadata(&pin.registry_url()?)?;
     let url = meta["dist"]["tarball"]
         .as_str()
@@ -265,32 +463,36 @@ pub fn install(
     real_dir(root)?;
     let root = fs::canonicalize(root)?;
     exclude_from_backup(&root);
-    let versions = root.join(".versions");
-    real_dir(&versions)?;
-    // Never replace a previous version directory, even on same-version retries.
-    let target = versions.join(format!(
+    // Build outside `.versions` so pruning never observes a partially extracted
+    // or not-yet-probed tree. The verified tree enters `.versions` only while
+    // holding the activation lock.
+    let staging_parent = root.join(".staging");
+    real_dir(&staging_parent)?;
+    let staging = staging_parent.join(format!(
         "{}-{}-{}",
         pin.provider.name(),
         pin.version,
         unique()
     ));
-    fs::create_dir(&target)?;
-    struct CleanupGuard<'a> {
-        path: &'a Path,
+    fs::create_dir(&staging)?;
+    struct CleanupGuard {
+        path: PathBuf,
         armed: bool,
     }
-    impl Drop for CleanupGuard<'_> {
+    impl Drop for CleanupGuard {
         fn drop(&mut self) {
             if self.armed {
-                let _ = fs::remove_dir_all(self.path);
+                let _ = fs::remove_dir_all(&self.path);
             }
         }
     }
     let mut cleanup = CleanupGuard {
-        path: &target,
+        path: staging.clone(),
         armed: true,
     };
-    let archive = target.join("package.tgz");
+    let archive = staging.join("package.tgz");
+    // The registry response is only evidence. Bytes always come from the exact
+    // pinned URL, never from a registry-supplied redirect or replacement URL.
     let mut source = registry.download(&pin.url)?;
     let mut out = OpenOptions::new()
         .write(true)
@@ -307,18 +509,30 @@ pub fn install(
             "The downloaded runtime didn’t match its published checksum.",
         ));
     }
-    extract(&archive, &target, pin)?;
+    extract(&archive, &staging, pin)?;
     // Drop the verified tarball once extracted so we never keep ~100 MB archives on disk.
     fs::remove_file(&archive)?;
-    let binary = target.join("bin").join(pin.provider.name());
+    let binary = staging.join("bin").join(pin.provider.name());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(target_os = "linux")]
-    reject_noexec_mount(&binary)?;
-    let observed = probe.version(&binary)?;
+    if noexec_filesystem(&binary) == Some(true) {
+        return Err(error(
+            "Managed runtime is on a filesystem mounted noexec; choose a profile or XDG_DATA_HOME on a filesystem mounted with exec",
+        ));
+    }
+    let observed = match probe.version(&binary) {
+        Ok(observed) => observed,
+        Err(err) if exec_permission_denied(&err) => {
+            return Err(error(format!(
+                "Managed runtime probe could not execute ({err}); the filesystem may be mounted noexec. Choose a profile or XDG_DATA_HOME on a filesystem mounted with exec"
+            )));
+        }
+        Err(err) => return Err(err),
+    };
     if !observed.split_whitespace().any(|v| v == pin.version) {
         return Err(error("Installed runtime reports a different version"));
     }
@@ -328,26 +542,41 @@ pub fn install(
         integrity: Some(pin.integrity.clone()),
     };
     atomic_write(
-        &target.join("installed.json"),
+        &staging.join("installed.json"),
         &serde_json::to_vec(&installed)?,
     )?;
-    sync_tree(&target)?;
+    sync_tree(&staging)?;
+    let _lock = RuntimeLock::acquire(&root)?;
+    let versions = root.join(".versions");
+    real_dir(&versions)?;
+    // Never replace a previous version directory, even on same-version retries.
+    let target = versions.join(format!(
+        "{}-{}-{}",
+        pin.provider.name(),
+        pin.version,
+        unique()
+    ));
+    fs::rename(&staging, &target)?;
+    cleanup.armed = false;
+    File::open(&versions)?.sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
         let staged = root.join(format!(".{}-{}", pin.provider.name(), unique()));
         symlink(&target, &staged)?;
-        fs::rename(staged, root.join(pin.provider.name()))?;
+        if let Err(err) = fs::rename(&staged, root.join(pin.provider.name())) {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
         File::open(&root)?.sync_all()?;
     }
-    cleanup.armed = false;
     // Legacy metadata remains compatible; discovery validates metadata embedded
     // in the atomically swapped tree, surviving death before this sidecar write.
     atomic_write(
         &root.join(format!("{}.json", pin.provider.name())),
         &serde_json::to_vec(&installed)?,
     )?;
-    Ok(binary)
+    Ok(target.join("bin").join(pin.provider.name()))
 }
 /// Read only the managed versions tree. No caller-provided OAuth directory.
 pub fn candidate(root: &Path, provider: Runtime, app_version: &str) -> io::Result<Option<PathBuf>> {
@@ -391,6 +620,17 @@ fn resolve_installed(root: &Path, provider: Runtime) -> io::Result<Option<(Insta
 }
 /// Remove superseded `.versions/<provider>-*` directories that are no longer active.
 pub fn prune_inactive(root: &Path, provider: Runtime) -> io::Result<usize> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    }
+    real_dir(root)?;
+    let root = fs::canonicalize(root)?;
+    // Activation holds this same lock. Re-read the active link only after it is
+    // held so a concurrent installer cannot swap the link after pruning chooses
+    // its deletion set.
+    let _lock = RuntimeLock::acquire(&root)?;
     let versions = match fs::canonicalize(root.join(".versions")) {
         Ok(v) => v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -405,17 +645,23 @@ pub fn prune_inactive(root: &Path, provider: Runtime) -> io::Result<usize> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(&prefix) {
+        if !name.starts_with(&prefix) || !entry.file_type()?.is_dir() {
             continue;
         }
         let path = entry.path();
+        // Trees without their committed metadata are incomplete installs from
+        // an older layout or a crashed mover. They are never prune candidates;
+        // only fully staged, inactive trees may be deleted.
+        if !path.join("installed.json").is_file() {
+            continue;
+        }
         if active
             .as_ref()
             .is_some_and(|a| fs::canonicalize(&path).ok().as_ref() == Some(a))
         {
             continue;
         }
-        if entry.file_type()?.is_dir() && fs::remove_dir_all(&path).is_ok() {
+        if fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
     }
@@ -448,99 +694,6 @@ fn exclude_from_backup(path: &Path) {
 }
 #[cfg(not(target_os = "macos"))]
 fn exclude_from_backup(_: &Path) {}
-#[cfg(target_os = "linux")]
-fn unescaped_mount_path(raw: &str) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    let input = raw.as_bytes();
-    let mut output = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] == b'\\' && index + 3 < input.len() {
-            let digits = &input[index + 1..index + 4];
-            if digits.iter().all(|digit| matches!(digit, b'0'..=b'7')) {
-                output.push(
-                    ((digits[0] - b'0') as u32 * 64
-                        + (digits[1] - b'0') as u32 * 8
-                        + (digits[2] - b'0') as u32) as u8,
-                );
-                index += 4;
-                continue;
-            }
-        }
-        output.push(input[index]);
-        index += 1;
-    }
-    PathBuf::from(std::ffi::OsString::from_vec(output))
-}
-#[cfg(target_os = "linux")]
-fn noexec_mount(path: &Path, mounts: &str) -> Option<PathBuf> {
-    let path = fs::canonicalize(path).ok()?;
-    let mut best: Option<(PathBuf, bool)> = None;
-    for line in mounts.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(_) = fields.next() else {
-            continue;
-        };
-        let Some(mount) = fields.next().map(unescaped_mount_path) else {
-            continue;
-        };
-        let Some(_) = fields.next() else {
-            continue;
-        };
-        let Some(options) = fields.next() else {
-            continue;
-        };
-        if !path.starts_with(&mount) {
-            continue;
-        }
-        let replace = best
-            .as_ref()
-            .is_none_or(|(current, _)| mount.components().count() > current.components().count());
-        if replace {
-            best = Some((mount, options.split(',').any(|option| option == "noexec")));
-        }
-    }
-    best.and_then(|(mount, noexec)| noexec.then_some(mount))
-}
-#[cfg(target_os = "linux")]
-fn reject_noexec_mount(binary: &Path) -> io::Result<()> {
-    let mounts = fs::read_to_string("/proc/mounts")?;
-    if let Some(mount) = noexec_mount(binary, &mounts) {
-        return Err(error(format!(
-            "Managed runtime is on the noexec mount {}; choose a profile or XDG_DATA_HOME on a filesystem mounted with exec",
-            mount.display()
-        )));
-    }
-    Ok(())
-}
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    #[test]
-    fn noexec_detection_uses_the_innermost_mount_and_unescapes_paths() {
-        assert_eq!(
-            unescaped_mount_path("/tmp/runtime\\040with\\011escaped/path\\134x"),
-            PathBuf::from("/tmp/runtime with\tescaped/path\\x")
-        );
-        let root = std::env::temp_dir().join(format!("pm-noexec-{}", unique()));
-        fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let child = root.join("child");
-        fs::create_dir(&child).unwrap();
-        let escape = |path: &Path| path.display().to_string().replace(' ', "\\040");
-        let escaped_root = escape(&root);
-        let escaped_child = escape(&child);
-        let mounts = format!("rootfs / rootfs rw 0 0\ntmpfs {escaped_root} tmpfs rw,noexec 0 0\n");
-        assert_eq!(noexec_mount(&child, &mounts), Some(root.clone()));
-        let nested = format!(
-            "rootfs / rootfs rw 0 0\ntmpfs {escaped_root} tmpfs rw,noexec 0 0\ntmpfs {escaped_child} tmpfs rw,exec 0 0\n"
-        );
-        assert_eq!(noexec_mount(&child, &nested), None);
-        let exec = format!("rootfs / rootfs rw 0 0\ntmpfs {escaped_root} tmpfs rw,exec 0 0\n");
-        assert_eq!(noexec_mount(&child, &exec), None);
-        fs::remove_dir_all(&root).unwrap();
-    }
-}
 /// Extract the reviewed native vendor tree, including required helpers and
 /// resources. Links, special files and path traversal are never followed.
 fn extract(archive: &Path, target: &Path, pin: &Pin) -> io::Result<()> {
@@ -761,6 +914,9 @@ fn curl(url: &str, max_bytes: u64) -> io::Result<std::process::Child> {
             "--",
             url,
         ])
+        .env_remove("SSLKEYLOGFILE")
+        .env_remove("CURL_HOME")
+        .env_remove("CURL_CA_BUNDLE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -801,36 +957,107 @@ impl Registry for NpmRegistry {
     }
 }
 #[derive(Default)]
-pub struct NativeProbe;
+pub struct NativeProbe {
+    home: Option<PathBuf>,
+}
+impl NativeProbe {
+    /// Use an explicit isolated HOME and working directory, primarily so tests
+    /// can prove probes never touch the person's real runtime state.
+    pub fn with_home(home: impl Into<PathBuf>) -> Self {
+        Self {
+            home: Some(home.into()),
+        }
+    }
+}
+struct ScratchHome(PathBuf);
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn pipe_reader(
+    stream: impl Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = vec![];
+        let result = stream.take(4097).read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    rx
+}
+fn sanitized_pipe(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(1200)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+fn probe_failure(reason: &str, stderr: &[u8]) -> io::Error {
+    let detail = sanitized_pipe(stderr);
+    if detail.is_empty() {
+        error(format!("Runtime version probe {reason}"))
+    } else {
+        error(format!("Runtime version probe {reason}: {detail}"))
+    }
+}
 impl Probe for NativeProbe {
     fn version(&mut self, binary: &Path) -> io::Result<String> {
-        let mut child = std::process::Command::new(binary)
+        let (home, _scratch) = match &self.home {
+            Some(home) => (home.clone(), None),
+            None => {
+                let path = std::env::temp_dir().join(format!("pm-runtime-probe-{}", unique()));
+                fs::create_dir(&path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+                }
+                let scratch = ScratchHome(path.clone());
+                (path, Some(scratch))
+            }
+        };
+        let mut command = std::process::Command::new(binary);
+        command
             .arg("--version")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("TMPDIR", &home)
+            .current_dir(&home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut bytes = vec![];
-            let result = stdout.take(4097).read_to_end(&mut bytes).map(|_| bytes);
-            let _ = tx.send(result);
-        });
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn()?;
+        let stdout = pipe_reader(child.stdout.take().unwrap());
+        let stderr = pipe_reader(child.stderr.take().unwrap());
         let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             if let Some(status) = child.try_wait()? {
-                let bytes = rx
+                let stdout = stdout
                     .recv_timeout(std::time::Duration::from_secs(1))
                     .map_err(|_| error("Runtime version pipe did not close"))??;
-                if !status.success() || bytes.len() > 4096 {
-                    return Err(error("Runtime version probe failed"));
+                let stderr = stderr
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .map_err(|_| error("Runtime error pipe did not close"))??;
+                if !status.success() || stdout.len() > 4096 {
+                    return Err(probe_failure("failed", &stderr));
                 }
-                return String::from_utf8(bytes)
-                    .map_err(|_| error("Runtime version was not UTF-8"));
+                return String::from_utf8(stdout)
+                    .map_err(|_| probe_failure("was not UTF-8", &stderr));
             }
             if std::time::Instant::now() >= end {
                 let _ = child.kill();

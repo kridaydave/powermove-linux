@@ -227,15 +227,17 @@ impl Environment {
         let name = provider.name();
         let bundled = || Some(self.resources.as_ref()?.join(name).join("bin").join(name));
         let root = self.runtimes_root();
-        let pin = runtime::bundled_pin(provider, runtime::current_arch());
-        let managed = runtime::candidate_for_pin(&root, &pin)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                runtime::candidate(&root, provider, &self.app_version)
-                    .ok()
-                    .flatten()
-            });
+        let managed = runtime::current_arch().ok().and_then(|arch| {
+            let pin = runtime::bundled_pin(provider, arch);
+            runtime::candidate_for_pin(&root, &pin)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    runtime::candidate(&root, provider, &self.app_version)
+                        .ok()
+                        .flatten()
+                })
+        });
         [
             self.vars
                 .get(&format!("{}_BINARY", name.to_uppercase()))
