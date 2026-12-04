@@ -29,6 +29,9 @@ impl Inputs {
                 "frameFailed",
             ],
             "timeline" => &["playing"],
+            // Settings › Agents › Other Agent Apps follows the apps on disk: a
+            // registration change moves this fact and nothing else here (B6).
+            "settings" => &["agentClients"],
             "layer-effects" | "color" | "assets" | "fxbrowser" | "easing" => &[],
             _ => return None,
         };

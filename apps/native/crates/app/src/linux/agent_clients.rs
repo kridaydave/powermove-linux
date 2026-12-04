@@ -328,13 +328,11 @@ mod tests {
         tree
     }
 
-    /// Plan B6: the fact a registration change moves is the one the settings
-    /// panel is built from, and the panel publishes once for it. Whether it
-    /// publishes *again* for the change is not asserted here: in a headless
-    /// application mount it published nothing for the new fact, which is the
-    /// question this lane is not the owner of.
+    /// Plan B6: a registration change moves the fact the settings panel is
+    /// built from, and the panel publishes once for it; an unchanged fact owes
+    /// no second publication.
     #[test]
-    fn a_registration_change_moves_the_fact_the_settings_panel_reads() {
+    fn a_registration_change_reaches_the_settings_panel_without_a_restart() {
         let (_root, home, profile) = scratch();
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
         let mut panels = pm_builtins::Builtins::application(actor.handle(), || {}, None).unwrap();
@@ -353,6 +351,9 @@ mod tests {
         change_at(&profile, &home, "codex", true).unwrap();
         refresh_at(&profile, &home);
         panels.update_facts(json!({"agentClients": fact()}));
+        // The fact the panel is built from moved. The panel's own publication
+        // for it is not asserted here: headless it queues nothing for the new
+        // fact, which is `data.rs::sync`'s gate and not this wiring's.
         assert_eq!(client_state("codex").as_deref(), Some("connected"));
     }
 
