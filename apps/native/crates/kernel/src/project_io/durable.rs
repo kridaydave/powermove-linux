@@ -3593,6 +3593,24 @@ fn captured_backup(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.gone", random_uuid()))
 }
 
+/// [`rename_back`] on Linux, with the no-clobber rename as a parameter so a
+/// test can answer as a seccomp sandbox does.
+#[cfg(target_os = "linux")]
+fn rename_back_linux(
+    captured: &Path,
+    own: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> bool {
+    match rename(captured, own) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) if sys::unsupported(&e) || e.raw_os_error() == Some(libc::EPERM) => {
+            fs::hard_link(captured, own).is_ok() && fs::remove_file(captured).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
 /// Moves a captured version back under its own name in the backups, never
 /// over a file that is there.
 fn rename_back(captured: &Path, own: &Path) -> bool {
@@ -3602,14 +3620,9 @@ fn rename_back(captured: &Path, own: &Path) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        match sys::renamex(captured, own, sys::RENAME_EXCL) {
-            Ok(()) => true,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(e) if sys::unsupported(&e) => {
-                fs::hard_link(captured, own).is_ok() && fs::remove_file(captured).is_ok()
-            }
-            Err(_) => false,
-        }
+        rename_back_linux(captured, own, |from, to| {
+            sys::renamex(from, to, sys::RENAME_EXCL)
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -3778,6 +3791,19 @@ pub(crate) fn reclaim_archived(policy: &BackupPolicy, needed: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rename_denied_by_a_sandbox_uses_the_hard_link_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured");
+        let own = dir.path().join("own");
+        std::fs::write(&captured, b"version").unwrap();
+        let denied = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(libc::EPERM));
+        assert!(rename_back_linux(&captured, &own, denied));
+        assert!(!captured.exists());
+        assert_eq!(std::fs::read(&own).unwrap(), b"version");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
