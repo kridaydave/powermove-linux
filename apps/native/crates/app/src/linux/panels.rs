@@ -138,7 +138,10 @@ fn valid_sequence(paths: &[PathBuf]) -> Option<pm_media::image::sequence::ImageS
     }
     let sequence = ImageSequence::from_paths(paths).ok()?;
     Manifest::of(&sequence, pm_time::Rate::new(30, 1).ok()?).ok()?;
-    Some(sequence)
+    let cancel = AtomicBool::new(false);
+    pm_builtins::media_import::validate_image_sequence(&sequence, &cancel)
+        .ok()?
+        .then_some(sequence)
 }
 
 fn sequence_candidates(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -1547,8 +1550,20 @@ mod tests {
     };
     use std::path::Path;
 
+    fn write_png(path: &Path, width: u32, height: u32) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[0, 0, 0].repeat((width * height) as usize))
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
     fn write(path: &Path) {
-        std::fs::write(path, b"x").unwrap();
+        write_png(path, 1, 1);
     }
 
     #[test]
@@ -1612,6 +1627,19 @@ mod tests {
         assert!(plan.sequence.is_none());
     }
 
+    #[test]
+    fn differently_sized_frames_stay_in_the_ordinary_import_batch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let first = temporary.path().join("frame0001.png");
+        let second = temporary.path().join("frame0002.png");
+        write_png(&first, 4, 4);
+        write_png(&second, 8, 4);
+
+        let plan = plan_dropped_import(vec![first.clone(), second.clone()], false);
+
+        assert_eq!(plan.files, vec![first, second]);
+        assert!(plan.sequence.is_none());
+    }
 
     #[test]
     fn panel_updates_coalesce_while_poster_completions_are_reliable() {

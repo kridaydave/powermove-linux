@@ -621,6 +621,35 @@ pub fn choose_image_sequence(
     };
     choose_sequence(&frames, &sequence, cancel)
 }
+/// The importer's decode and geometry preflight for a numbered image run.
+/// `Ok(false)` is cancellation; every refusal is the import's own sentence.
+pub fn validate_image_sequence(
+    sequence: &pm_media::image::sequence::ImageSequence,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    // The first frame proves the format reads; it gives the clip its size.
+    let first = &sequence.frames[0].1;
+    decodes(first, "image")?;
+    // Every frame is drawn at that size: one of another size is refused now
+    // (read from each file's header, not decoded).
+    let size_of = |path: &Path| pm_media::image::imageio::pixel_size(path).ok();
+    if let Some(expected) = size_of(first) {
+        for (_, path) in &sequence.frames[1..] {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if let Some((w, h)) = size_of(path).filter(|size| *size != expected) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                return Err(format!(
+                    "{name} is {w}×{h}, but the sequence’s first frame is {}×{}. Render every frame at one size.",
+                    expected.0, expected.1
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn choose_sequence(
     paths: &[PathBuf],
     sequence: &SequenceImport,
@@ -649,26 +678,10 @@ fn choose_sequence(
     if let Ok(mut progress) = sequence.progress.lock() {
         *progress = "Importing image sequence…".into();
     }
-    // The first frame proves the format reads; it gives the clip its size.
-    let first = &chosen.frames[0].1;
-    decodes(first, "image")?;
-    // Every frame is drawn at that size: one of another size is refused now
-    // (read from each file's header, not decoded).
-    let size_of = |path: &Path| pm_media::image::imageio::pixel_size(path).ok();
-    if let Some(expected) = size_of(first) {
-        for (_, path) in &chosen.frames[1..] {
-            if cancel.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            if let Some((w, h)) = size_of(path).filter(|size| *size != expected) {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                return Err(format!(
-                    "{name} is {w}×{h}, but the sequence’s first frame is {}×{}. Render every frame at one size.",
-                    expected.0, expected.1
-                ));
-            }
-        }
+    if !validate_image_sequence(&chosen, cancel)? {
+        return Ok(None);
     }
+    let first = &chosen.frames[0].1;
     let facts =
         pm_media::facts::media_facts_as(first, None, pm_media::clip::ClipTiming::Presentation)
             .map_err(|e| e.to_string())?;
