@@ -623,6 +623,21 @@ impl Editor {
         let Some((host, key)) = self.mcp.clone() else {
             return;
         };
+        if self.session.is_some() && self.simple_editor && host.placed(key).is_some() {
+            // A one-window editor may replace its project only through the same
+            // close flow as a person: clean projects close directly, dirty ones
+            // ask Save / Don't Save / Cancel first. The placement stays in the
+            // host until that close succeeds and clear_project follows it.
+            let editor = cx.entity();
+            if let Some(handle) = cx.windows().into_iter().next() {
+                let _ = handle.update(cx, move |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.request_close(CloseIntent::Project, window, cx)
+                    });
+                });
+            }
+            return;
+        }
         let Some(session) = host.claim_placed(key) else {
             return;
         };
@@ -3787,6 +3802,7 @@ mod tests {
             fixture.profile.clone(),
             fixture.fonts.clone(),
             fixture.audio.clone(),
+            crate::mcp::Host::new(fixture.kernel.clone(), fixture.profile.clone()),
         ));
         let (gizmo, canvas) = real_text_canvas(&fixture, cx);
         let window = cx.add_window(move |_, _| TestCanvasRoot(canvas));

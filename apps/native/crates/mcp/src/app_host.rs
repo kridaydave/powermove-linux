@@ -337,16 +337,71 @@ impl Host {
         windows.active.get_or_insert(window);
         rx
     }
-    /// An editor window closed; its project is no longer anyone's.
-    pub fn detach_window(&self, window: u64) {
+    /// An editor window closed; its project is no longer anyone's. A project
+    /// MCP placed there but the window never claimed still belongs to MCP: move
+    /// it to another window under the same exclusive transition fence used by
+    /// open/close, or close it if no window remains.
+    pub fn detach_window(self: &Arc<Self>, window: u64) {
+        let mut unclaimed = Vec::new();
         let mut windows = self.windows.lock().unwrap();
-        if let Some(slot) = windows.slots.remove(&window) {
+        if let Some(mut slot) = windows.slots.remove(&window) {
+            if let Some(session) = slot.placed.take() {
+                unclaimed.push(session);
+            }
             if let Some(session) = slot.session() {
                 self.resume_project(&session.project);
             }
         }
         if windows.active == Some(window) {
             windows.active = None;
+        }
+        drop(windows);
+        if unclaimed.is_empty() {
+            return;
+        }
+        let host = self.clone();
+        std::thread::spawn(move || {
+            // Window teardown can overlap an MCP open/recovery transition. Wait
+            // for that same fence instead of letting either side observe a
+            // half-moved placement.
+            let operation = loop {
+                if let Some(operation) = host.try_operation() {
+                    break operation;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            host.reroute_or_close_placements(unclaimed);
+            drop(operation);
+        });
+    }
+    fn close_detached(&self, session: SessionHandle) {
+        let _ = self.shell(ShellCall::DeferClose(session));
+    }
+    fn reroute_or_close_placements(&self, sessions: Vec<SessionHandle>) {
+        for session in sessions {
+            let displaced = {
+                let mut windows = self.windows.lock().unwrap();
+                let target = windows.open_target();
+                if target == WINDOWLESS {
+                    None
+                } else {
+                    windows.active = Some(target);
+                    let slot = windows.slots.get_mut(&target).expect("target slot");
+                    let displaced = slot.placed.replace(session.clone());
+                    if let Some(tx) = &slot.changed {
+                        let _ = tx.try_send(());
+                    }
+                    Some(displaced.filter(|old| {
+                        old != &session
+                            && windows.showing(&old.project).is_none_or(|(_, s)| &s != old)
+                    }))
+                }
+            };
+            match displaced {
+                Some(Some(old)) => self.close_detached(old),
+                Some(None) => {}
+                None => self.close_detached(session),
+            }
         }
     }
     /// The key editor window changed: MCP acts there from now on.
@@ -371,6 +426,15 @@ impl Host {
             .slots
             .get(&window)
             .and_then(|s| s.session().cloned())
+    }
+    /// The placement waiting for a window, without transferring ownership to it.
+    pub fn placed(&self, window: u64) -> Option<SessionHandle> {
+        self.windows
+            .lock()
+            .unwrap()
+            .slots
+            .get(&window)
+            .and_then(|slot| slot.placed.clone())
     }
     /// The window takes the project MCP placed for it, before showing it: from
     /// here on it is the window's, and a later MCP open can't displace it.

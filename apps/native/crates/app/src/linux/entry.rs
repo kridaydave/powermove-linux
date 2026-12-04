@@ -59,6 +59,7 @@ fn mcp_server_worker(
     tools: crate::mcp::Tools,
     server_out: std::sync::Arc<std::sync::Mutex<Option<pm_mcp::transport::LoopbackServer>>>,
 ) {
+    let mut logged = false;
     loop {
         if attachment.wait().is_ok() {
             if server_out.lock().unwrap().is_some() {
@@ -75,7 +76,17 @@ fn mcp_server_worker(
                     }
                     return;
                 }
-                Err(error) => eprintln!("MCP server did not start: {error}"),
+                Err(error) => {
+                    if !logged {
+                        eprintln!("MCP server did not start: {error}");
+                        logged = true;
+                    }
+                    if error.code == "invalid_arguments"
+                        && error.message.starts_with("Untrusted MCP directory")
+                    {
+                        return;
+                    }
+                }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));

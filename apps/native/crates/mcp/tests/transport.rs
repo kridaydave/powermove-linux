@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     net::{Ipv4Addr, TcpListener},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     process::Command,
     sync::{Arc, Barrier},
@@ -30,6 +30,7 @@ impl Profile {
     fn new() -> Self {
         let root = std::env::temp_dir().join(pm_kernel::new_id("pm-mcp-stale-test"));
         fs::create_dir_all(root.join("mcp")).unwrap();
+        fs::set_permissions(root.join("mcp"), fs::Permissions::from_mode(0o700)).unwrap();
         // macOS temp roots can include system-owned symlinks.
         Self(root.canonicalize().unwrap())
     }
@@ -710,4 +711,64 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
     assert!(profile.descriptor().exists());
     let _ = gui_like.kill();
     let _ = gui_like.wait();
+}
+
+#[test]
+fn fifo_connection_json_is_rejected_without_blocking() {
+    let profile = Profile::new();
+    fs::remove_file(profile.descriptor()).ok();
+    let path = std::ffi::CString::new(profile.descriptor().as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let before = std::time::Instant::now();
+    let mut server = profile.start().expect("FIFO must not block startup");
+    assert!(before.elapsed() < std::time::Duration::from_secs(1));
+    server.shutdown();
+}
+
+#[test]
+fn linux_repairs_owned_permissive_mcp_directory() {
+    let profile = Profile::new();
+    fs::set_permissions(profile.0.join("mcp"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut server = profile.start().expect("owned directory should be repaired");
+    assert_eq!(
+        fs::metadata(profile.0.join("mcp")).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    server.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_reservation_is_bounded_and_owner_scoped() {
+    use std::io::Write;
+    let profile = Profile::new();
+    let path = profile.0.join("mcp/handoff.json");
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 250;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    write!(
+        file,
+        "{}",
+        json!({"version":1,"pid":std::process::id(),"nonce":"0000000000000000000000000000000000000000000000000000000000000000","expiresAt":expires})
+    )
+    .unwrap();
+    drop(file);
+    assert!(pm_mcp::transport::handoff_reservation_remaining(&profile.0)
+        .unwrap()
+        .is_some());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        pm_mcp::transport::handoff_reservation_remaining(&profile.0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!path.exists());
 }

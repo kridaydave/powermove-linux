@@ -34,7 +34,7 @@ fn attach(actor: &KernelActor, profile: &Path) {
 }
 
 struct RunningHost {
-    _root: tempfile::TempDir,
+    _root: Arc<tempfile::TempDir>,
     profile: PathBuf,
     server: Option<LoopbackServer>,
     actor: Option<KernelActor>,
@@ -42,12 +42,12 @@ struct RunningHost {
 
 impl RunningHost {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = Arc::new(tempfile::tempdir().unwrap());
         let profile = root.path().join("profile");
         Self::in_root(root, profile)
     }
 
-    fn in_root(root: tempfile::TempDir, profile: PathBuf) -> Self {
+    fn in_root(root: Arc<tempfile::TempDir>, profile: PathBuf) -> Self {
         let actor = KernelActor::spawn(KernelConfig {
             journal_root: Some(profile.join("journals")),
             backup_root: Some(profile.join("backups")),
@@ -240,6 +240,7 @@ fn linux_tool_catalog_does_not_advertise_missing_engine_tools() {
     let tools = pm_mcp::catalog::served_tools();
     for name in [
         "render_frames",
+        "render_effect_lab",
         "probe_media",
         "sample_media_frames",
         "media_contact_sheet",
@@ -457,6 +458,42 @@ fn wait_for_capture(path: &Path) -> Value {
 }
 
 #[test]
+fn detaching_a_window_reroutes_its_unclaimed_mcp_placement_to_another_window() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        backup_root: Some(profile.join("backups")),
+        ..Default::default()
+    });
+    attach(&actor, &profile);
+    let host = Host::new(actor.handle(), profile.clone());
+    let _first_changes = host.attach_window(1);
+    let _second_changes = host.attach_window(2);
+    host.activate_window(1);
+    let model = pm_model::json::parse(
+        r##"{"name":"Pending Placement","compId":"main","compName":"Composition","w":1280,"h":720,"fps":30,"dur":5,"bg":"#22242B","work":[0,5],"layers":[],"assets":{},"comps":{}}"##,
+    )
+    .unwrap();
+    host.open(
+        "pending-placement".into(),
+        pm_kernel::session::SessionSource::New(model),
+    )
+    .unwrap();
+    assert!(host.placed(1).is_some());
+
+    host.detach_window(1);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while host.placed(2).is_none() {
+        assert!(Instant::now() < deadline, "placement was not rerouted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(host.placed(1).is_none());
+    actor.shutdown();
+}
+
+#[test]
 fn fake_codex_and_claude_runs_reach_tools_with_their_launch_grants() {
     let host = RunningHost::new();
     for provider in [pm_agents::Provider::Chatgpt, pm_agents::Provider::Claude] {
@@ -485,34 +522,90 @@ fn fake_codex_and_claude_runs_reach_tools_with_their_launch_grants() {
 
 #[test]
 fn gui_handoff_replaces_the_headless_owner_and_stdio_continues_as_a_proxy() {
-    let root = tempfile::tempdir().unwrap();
+    let root = Arc::new(tempfile::tempdir().unwrap());
     let profile = root.path().join("profile");
     let mut client = StdioMcp::spawn(&profile, None);
     initialize(&mut client);
     assert_ne!(call_list_projects(&mut client, 2)["isError"], true);
     assert!(profile.join("mcp/connection.json").exists());
+    // The second client must already be proxied to the old headless owner; a
+    // client first connecting after handoff has no old server session to reset.
+    let mut second = StdioMcp::spawn(&profile, None);
+    initialize(&mut second);
+    assert_ne!(call_list_projects(&mut second, 2)["isError"], true);
 
     let outcome =
         pm_mcp::transport::request_headless_handoff(&profile, Duration::from_secs(5)).unwrap();
     assert_eq!(outcome, pm_mcp::transport::HandoffOutcome::HandedOff);
     assert!(!profile.join("mcp/connection.json").exists());
+    assert!(profile.join("mcp/handoff.json").exists());
 
-    let host = RunningHost::in_root(root, profile.clone());
+    // A second stdio client arriving in the descriptor gap must wait on the
+    // reserved GUI transfer and proxy to the replacement host, never win the
+    // library lock and become a headless owner itself.
+    let mut waiting_client = StdioMcp::spawn(&profile, None);
+    initialize(&mut waiting_client);
+    let replacement_root = root.clone();
+    let replacement_profile = profile.clone();
+    let replacement = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        RunningHost::in_root(replacement_root, replacement_profile)
+    });
+    let waited = call_list_projects(&mut waiting_client, 2);
+    assert_ne!(
+        waited["isError"], true,
+        "client waiting on the handoff reservation did not proxy: {waited}"
+    );
+    let host = replacement.join().unwrap();
+    let descriptor: Value =
+        serde_json::from_slice(&fs::read(profile.join("mcp/connection.json")).unwrap()).unwrap();
+    assert_eq!(descriptor["pid"], std::process::id());
+    assert_ne!(descriptor["pid"], waiting_client.child.id());
+    waiting_client.close();
     assert!(profile.join("mcp/connection.json").exists());
-    let reset = call_list_projects(&mut client, 3);
-    assert_eq!(reset["isError"], true);
+    assert!(!profile.join("mcp/handoff.json").exists());
+
+    // Both tools/list and tools/call go through the adaptive owner/proxy layer,
+    // and each stdio connection gets exactly one non-replayed reset notice.
+    let reset_list = client.request(3, "tools/list", json!({}));
     assert!(
-        reset["content"][0]["text"]
+        reset_list["error"]["message"]
             .as_str()
             .unwrap()
             .contains("session reset"),
-        "handoff did not surface the server-side session reset: {reset}"
+        "tools/list did not surface the server-side session reset: {reset_list}"
     );
-    let proxied = call_list_projects(&mut client, 4);
+    let interrupted = call_list_projects(&mut second, 3);
+    assert_eq!(interrupted["isError"], true);
+    assert!(
+        interrupted["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("outcome is unknown"),
+        "the in-flight proxied call should not be replayed or misrepresented: {interrupted}"
+    );
+    let reset_call = call_list_projects(&mut second, 4);
+    assert_eq!(reset_call["isError"], true);
+    assert!(
+        reset_call["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("session reset"),
+        "tools/call dropped the pending server-side session reset: {reset_call}"
+    );
+    let listed = client.request(4, "tools/list", json!({}));
+    assert!(listed["error"].is_null(), "list did not recover: {listed}");
+    let proxied = call_list_projects(&mut client, 5);
     assert_ne!(
         proxied["isError"], true,
         "stdio did not continue after the reset notice: {proxied}"
     );
+    let second_recovered = call_list_projects(&mut second, 5);
+    assert_ne!(
+        second_recovered["isError"], true,
+        "second stdio did not continue after the reset notice: {second_recovered}"
+    );
+    second.close();
     client.close();
     drop(host);
 }

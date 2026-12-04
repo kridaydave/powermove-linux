@@ -115,6 +115,15 @@ impl Listener {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn log_once(key: String, message: String) {
+    static LOGGED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if logged.lock().unwrap().insert(key) {
+        eprintln!("{message}");
+    }
+}
+
 /// The MCP publication directory. On Linux every descriptor file operation is
 /// relative to an already validated directory descriptor, so replacing the
 /// directory or one of its files with a symlink cannot redirect a client grant.
@@ -152,9 +161,10 @@ impl DescriptorDirectory {
                     error.raw_os_error(),
                     Some(libc::ELOOP) | Some(libc::ENOTDIR)
                 ) {
-                    return Err(Error::invalid(
-                        "Untrusted MCP directory: path is not a real directory",
-                    ));
+                    return Err(Error::invalid(format!(
+                        "Untrusted MCP directory '{}': path is not a real directory owned by the current user with mode 0700",
+                        path.display()
+                    )));
                 }
                 return Err(error.into());
             }
@@ -163,14 +173,23 @@ impl DescriptorDirectory {
             let metadata = directory.metadata()?;
             let uid = unsafe { libc::geteuid() };
             if metadata.uid() != uid {
-                return Err(Error::invalid(
-                    "Untrusted MCP directory: it is not owned by the current user",
-                ));
+                return Err(Error::invalid(format!(
+                    "Untrusted MCP directory '{}': expected a real directory owned by uid {uid} with mode 0700",
+                    path.display()
+                )));
             }
             if metadata.mode() & 0o777 != 0o700 {
-                return Err(Error::invalid(
-                    "Untrusted MCP directory: its permissions must be 0700",
-                ));
+                use std::os::fd::AsRawFd;
+                if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                log_once(
+                    format!("mcp-dir-repair:{}", path.display()),
+                    format!(
+                        "MCP directory '{}' had unsafe permissions; repaired mode to 0700",
+                        path.display()
+                    ),
+                );
             }
             return Ok(Some(Self {
                 path: path.to_path_buf(),
@@ -251,7 +270,9 @@ impl DescriptorDirectory {
     fn read_connection(&self) -> Result<Option<Vec<u8>>> {
         #[cfg(target_os = "linux")]
         {
-            let mut file = match self.open_at("connection.json", libc::O_RDONLY, 0) {
+            let mut file = match self
+                .open_at("connection.json", libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
@@ -263,10 +284,16 @@ impl DescriptorDirectory {
             };
             let metadata = file.metadata()?;
             let uid = unsafe { libc::geteuid() };
-            if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+            if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
                 return Err(Error::invalid(
                     "Untrusted MCP descriptor: expected a private regular file owned by the current user",
                 ));
+            }
+            if !metadata.is_file() {
+                // O_NONBLOCK makes a FIFO or device open bounded. There are no
+                // descriptor bytes worth preserving; the empty record follows
+                // the normal stale/corrupt archive path instead of hanging here.
+                return Ok(Some(Vec::new()));
             }
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
@@ -324,6 +351,25 @@ impl DescriptorDirectory {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let from = std::ffi::CString::new(from).unwrap();
+        let to = std::ffi::CString::new(to).unwrap();
+        if unsafe {
+            libc::renameat(
+                self.directory.as_raw_fd(),
+                from.as_ptr(),
+                self.directory.as_raw_fd(),
+                to.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn sync(&self) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -334,6 +380,150 @@ impl DescriptorDirectory {
             std::fs::File::open(&self.path)?.sync_all()
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+const HANDOFF_RESERVATION: &str = "handoff.json";
+#[cfg(target_os = "linux")]
+const HANDOFF_RESERVATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct HandoffReservationRequest {
+    pid: u64,
+    nonce: String,
+}
+
+#[cfg(target_os = "linux")]
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(target_os = "linux")]
+fn parse_handoff_reservation(bytes: &[u8]) -> Option<(u64, String, u64)> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let pid = value["pid"].as_u64().filter(|pid| *pid > 0)?;
+    let nonce = value["nonce"]
+        .as_str()
+        .filter(|nonce| nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))?
+        .to_owned();
+    let expires_at = value["expiresAt"].as_u64()?;
+    Some((pid, nonce, expires_at))
+}
+
+#[cfg(target_os = "linux")]
+fn read_handoff_reservation(directory: &DescriptorDirectory) -> Result<Option<(u64, String, u64)>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut file = match directory.open_at(
+        HANDOFF_RESERVATION,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(Error::invalid(
+            "Untrusted MCP handoff reservation: expected a private regular file owned by the current user",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(parse_handoff_reservation(&bytes))
+}
+
+#[cfg(target_os = "linux")]
+fn write_handoff_reservation(
+    directory: &DescriptorDirectory,
+    request: &HandoffReservationRequest,
+) -> Result<()> {
+    let expires_at = unix_millis() + HANDOFF_RESERVATION_TIMEOUT.as_millis() as u64;
+    let temp = format!("handoff-{}-{}.tmp", std::process::id(), request.nonce);
+    let mut file = directory.create_temp(&temp)?;
+    let result = (|| {
+        file.write_all(
+            json!({
+                "version": 1,
+                "pid": request.pid,
+                "nonce": request.nonce,
+                "expiresAt": expires_at,
+            })
+            .to_string()
+            .as_bytes(),
+        )?;
+        file.sync_all()?;
+        directory.rename(&temp, HANDOFF_RESERVATION)?;
+        directory.sync()
+    })();
+    if result.is_err() {
+        let _ = directory.remove(&temp);
+    }
+    result.map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn clear_handoff_reservation_for_pid(directory: &DescriptorDirectory, pid: u64) {
+    if let Ok(Some((owner, _, _))) = read_handoff_reservation(directory)
+        && owner == pid
+    {
+        let _ = directory.remove(HANDOFF_RESERVATION);
+    }
+}
+
+/// Time for which a GUI-initiated headless-host transfer remains reserved.
+/// While some remains, stdio clients must wait for the GUI descriptor instead
+/// of racing the just-released library lock and becoming a replacement owner.
+#[cfg(target_os = "linux")]
+pub fn handoff_reservation_remaining(profile: &Path) -> Result<Option<Duration>> {
+    let Some(directory) = DescriptorDirectory::open(&profile.join("mcp"), false)? else {
+        return Ok(None);
+    };
+    let Some((pid, _, expires_at)) = read_handoff_reservation(&directory)? else {
+        return Ok(None);
+    };
+    let now = unix_millis();
+    let pid_dead = i32::try_from(pid).ok().is_none_or(pid_is_dead);
+    if expires_at <= now || pid_dead {
+        let _ = directory.remove(HANDOFF_RESERVATION);
+        return Ok(None);
+    }
+    Ok(Some(Duration::from_millis(expires_at - now)))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_handoff_reservation_request(
+    message: &Value,
+) -> std::result::Result<Option<HandoffReservationRequest>, &'static str> {
+    let Some(value) = message.get("reservation") else {
+        return Ok(None);
+    };
+    let pid = value["pid"]
+        .as_u64()
+        .filter(|pid| *pid > 0 && *pid <= i32::MAX as u64);
+    let nonce = value["nonce"].as_str().filter(|nonce| {
+        nonce.len() == 64 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    match (pid, nonce) {
+        (Some(pid), Some(nonce)) => Ok(Some(HandoffReservationRequest {
+            pid,
+            nonce: nonce.to_owned(),
+        })),
+        _ => Err("Invalid MCP handoff reservation."),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parse_handoff_reservation_request(
+    message: &Value,
+) -> std::result::Result<Option<HandoffReservationRequest>, &'static str> {
+    let _ = message;
+    Ok(None)
 }
 
 fn pid_is_dead(pid: i32) -> bool {
@@ -664,12 +854,25 @@ impl ServerHandoff {
         self.handler.check()
     }
 
-    fn perform(&self, client_id: u64) -> Result<()> {
+    fn perform(
+        &self,
+        client_id: u64,
+        reservation: Option<HandoffReservationRequest>,
+    ) -> Result<()> {
         let mut done = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if *done {
             return Ok(());
         }
         self.handler.check()?;
+        #[cfg(target_os = "linux")]
+        if let Some(reservation) = reservation {
+            let parent = self.file.parent().expect("descriptor directory");
+            let directory = DescriptorDirectory::open(parent, false)?
+                .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
+            write_handoff_reservation(&directory, &reservation)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = reservation;
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.accept_thread.get() {
@@ -794,6 +997,13 @@ fn connection_with_handoff<T: ToolConnection>(
                     )?;
                     continue;
                 };
+                let reservation = match parse_handoff_reservation_request(&m) {
+                    Ok(reservation) => reservation,
+                    Err(message) => {
+                        write_json(&mut stream, &json!({"id":id,"error":message}))?;
+                        continue;
+                    }
+                };
                 if let Err(error) = handoff.check() {
                     write_json(&mut stream, &json!({"id":id,"error":error.message}))?;
                     continue;
@@ -801,7 +1011,7 @@ fn connection_with_handoff<T: ToolConnection>(
                 if let Some(mut active) = session.take() {
                     let _ = active.disconnect();
                 }
-                let reply = match handoff.perform(client_id) {
+                let reply = match handoff.perform(client_id, reservation) {
                     Ok(()) => json!({"id":id,"result":{"handedOff":true}}),
                     Err(error) => json!({"id":id,"error":error.message}),
                 };
@@ -941,6 +1151,8 @@ impl LoopbackServer {
             return Err(e.into());
         }
         directory.remove(&temp)?;
+        #[cfg(target_os = "linux")]
+        clear_handoff_reservation_for_pid(&directory, u64::from(std::process::id()));
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
@@ -1260,7 +1472,15 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
     if connect_reply["result"]["connected"] != true {
         return Err(Error::invalid("MCP host rejected handoff connection"));
     }
-    write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
+    let mut handoff = json!({"id":1,"method":"handoff"});
+    #[cfg(target_os = "linux")]
+    {
+        handoff["reservation"] = json!({
+            "pid": std::process::id(),
+            "nonce": random_hex()?,
+        });
+    }
+    write_json(&mut stream, &handoff)?;
     match line(&mut reader)? {
         Some(bytes) => {
             let reply: Value = serde_json::from_slice(&bytes)
@@ -1294,10 +1514,18 @@ pub fn proxy_stdio(profile: &Path, agent_run: Option<String>) -> Result<()> {
     )
 }
 fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, BufReader<Stream>)> {
+    #[cfg(target_os = "linux")]
+    let bytes = {
+        let directory = DescriptorDirectory::open(&profile.join("mcp"), false)?
+            .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
+        directory
+            .read_connection()?
+            .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let bytes = std::fs::read(profile.join("mcp/connection.json"))?;
+    #[cfg(target_os = "linux")]
     let directory = DescriptorDirectory::open(&profile.join("mcp"), false)?
-        .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
-    let bytes = directory
-        .read_connection()?
         .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
     let descriptor: Value =
         serde_json::from_slice(&bytes).map_err(|_| Error::invalid("Invalid MCP descriptor"))?;
@@ -1315,7 +1543,11 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
         if !valid {
             return Err(Error::invalid("Invalid MCP socket name"));
         }
-        Stream::Unix(at_socket(&directory.path(socket), |path| {
+        #[cfg(target_os = "linux")]
+        let socket_path = directory.path(socket);
+        #[cfg(not(target_os = "linux"))]
+        let socket_path = profile.join("mcp").join(socket);
+        Stream::Unix(at_socket(&socket_path, |path| {
             UnixStream::connect(path)
         })?)
     } else {
@@ -1545,17 +1777,16 @@ mod linux_descriptor_security_tests {
     }
 
     #[test]
-    fn a_group_writable_mcp_directory_is_refused() {
+    fn an_owned_group_writable_mcp_directory_is_repaired() {
         let (_temporary, profile) = profile();
         let directory = profile.join("mcp");
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
 
-        let error = has_running_host(&profile).unwrap_err();
-        assert!(
-            error.message.contains("permissions must be 0700"),
-            "unexpected error: {}",
-            error.message
+        assert!(!has_running_host(&profile).unwrap());
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o700
         );
     }
 

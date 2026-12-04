@@ -96,6 +96,7 @@ struct AdaptiveSession {
     agent_run: Option<String>,
     mode: Arc<Mutex<Mode>>,
     owned_servers: Vec<LoopbackServer>,
+    pending_reset: bool,
 }
 
 impl AdaptiveSession {
@@ -105,6 +106,7 @@ impl AdaptiveSession {
             agent_run,
             mode: Arc::new(Mutex::new(Mode::Idle)),
             owned_servers: Vec::new(),
+            pending_reset: false,
         }
     }
 
@@ -177,51 +179,79 @@ impl AdaptiveSession {
         }
     }
 
-    /// Ensure there is an owner. The returned flag means the server-side MCP
-    /// session was reset since the last successful tool connection.
-    fn ensure_attached(&mut self, mode: &mut Mode) -> pm_mcp::Result<bool> {
-        let mut reset = false;
-        match mode {
-            Mode::Headless(_) => return Ok(false),
-            Mode::Proxy(bridge) => {
-                if bridge.is_connected() {
-                    return Ok(false);
+    /// Ensure there is an owner. A server-side session reset stays pending
+    /// across failed takeover attempts until one later list/call can report it;
+    /// the failed call itself is never replayed.
+    fn ensure_attached(&mut self, mode: &mut Mode) -> pm_mcp::Result<()> {
+        let mut detected_reset = false;
+        let outcome = (|| {
+            match mode {
+                Mode::Headless(_) => return Ok(()),
+                Mode::Proxy(bridge) => {
+                    if bridge.is_connected() {
+                        return Ok(());
+                    }
+                    detected_reset = true;
+                    if transport::has_running_host(&self.profile)? {
+                        *mode = Mode::Proxy(self.open_proxy()?);
+                        return Ok(());
+                    }
+                    *mode = Mode::Idle;
                 }
-                reset = true;
-                if transport::has_running_host(&self.profile)? {
+                Mode::HandedOff => {
+                    detected_reset = true;
+                    if wait_for_running_host(&self.profile, Duration::from_secs(3))? {
+                        *mode = Mode::Proxy(self.open_proxy()?);
+                        return Ok(());
+                    }
+                    *mode = Mode::Idle;
+                }
+                Mode::Idle => {}
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(remaining) = transport::handoff_reservation_remaining(&self.profile)? {
+                // The GUI asked the former owner to yield. Its descriptor is
+                // removed before it publishes the replacement, but the transfer
+                // is reserved: wait rather than racing the library lock and
+                // becoming an unintended headless owner.
+                if wait_for_running_host(
+                    &self.profile,
+                    remaining + Duration::from_millis(100),
+                )? {
                     *mode = Mode::Proxy(self.open_proxy()?);
-                    return Ok(true);
+                    return Ok(());
                 }
-                *mode = Mode::Idle;
             }
-            Mode::HandedOff => {
-                reset = true;
-                if wait_for_running_host(&self.profile, Duration::from_secs(3))? {
-                    *mode = Mode::Proxy(self.open_proxy()?);
-                    return Ok(true);
+            if transport::has_running_host(&self.profile)? {
+                *mode = Mode::Proxy(self.open_proxy()?);
+                return Ok(());
+            }
+            match self.start_headless() {
+                Ok((headless, server)) => {
+                    self.owned_servers.push(server);
+                    *mode = Mode::Headless(headless);
+                    Ok(())
                 }
-                *mode = Mode::Idle;
-            }
-            Mode::Idle => {}
-        }
-        if transport::has_running_host(&self.profile)? {
-            *mode = Mode::Proxy(self.open_proxy()?);
-            return Ok(reset);
-        }
-        match self.start_headless() {
-            Ok((headless, server)) => {
-                self.owned_servers.push(server);
-                *mode = Mode::Headless(headless);
-                Ok(reset)
-            }
-            Err(error) => {
-                if wait_for_running_host(&self.profile, Duration::from_secs(1))? {
-                    *mode = Mode::Proxy(self.open_proxy()?);
-                    return Ok(reset);
+                Err(error) => {
+                    if wait_for_running_host(&self.profile, Duration::from_secs(1))? {
+                        *mode = Mode::Proxy(self.open_proxy()?);
+                        return Ok(());
+                    }
+                    Err(pm_mcp::Error::unavailable(error.to_string()))
                 }
-                Err(pm_mcp::Error::unavailable(error.to_string()))
             }
+        })();
+        if detected_reset {
+            self.pending_reset = true;
         }
+        outcome?;
+        if self.pending_reset {
+            self.pending_reset = false;
+            return Err(pm_mcp::Error::invalid(
+                "MCP host session reset; no command was replayed. Inspect project state before retrying",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -234,23 +264,22 @@ impl ToolConnection for AdaptiveSession {
     }
 
     fn list(&mut self) -> pm_mcp::Result<Value> {
-        let mut mode = self.mode.lock().unwrap();
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap();
+        self.ensure_attached(&mut mode)?;
         match &mut *mode {
-            Mode::Idle | Mode::HandedOff => Ok(serde_json::json!(pm_mcp::catalog::served_tools())),
             Mode::Proxy(bridge) => bridge.list(),
             Mode::Headless(headless) => headless.connection.list(),
+            Mode::Idle | Mode::HandedOff => {
+                Err(pm_mcp::Error::unavailable("MCP host failed to attach"))
+            }
         }
     }
 
     fn invoke(&mut self, name: &str, args: Value) -> pm_mcp::Result<Value> {
         let mode_arc = self.mode.clone();
         let mut mode = mode_arc.lock().unwrap();
-        let reset = self.ensure_attached(&mut mode)?;
-        if reset {
-            return Err(pm_mcp::Error::invalid(
-                "MCP host session reset; no command was replayed. Inspect project state before retrying",
-            ));
-        }
+        self.ensure_attached(&mut mode)?;
         match &mut *mode {
             Mode::Proxy(bridge) => bridge.invoke(name, args),
             Mode::Headless(headless) => headless.connection.invoke(name, args),

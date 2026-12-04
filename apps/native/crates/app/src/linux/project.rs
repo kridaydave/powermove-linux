@@ -64,7 +64,7 @@ fn attach_with_handoff(kernel: &KernelHandle, profile: &Path) -> Result<(), Stri
             std::time::Duration::from_secs(5),
         ) {
             Ok(pm_mcp::transport::HandoffOutcome::HandedOff) => {
-                let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
                     match attach_once(kernel, profile) {
                         Ok(()) => return Ok(()),
