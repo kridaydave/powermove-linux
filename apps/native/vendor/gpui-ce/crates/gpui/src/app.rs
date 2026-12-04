@@ -1494,6 +1494,12 @@ impl App {
         self.platform.button_layout()
     }
 
+    /// Whether this process currently owns the platform clipboard, without
+    /// transferring its contents.
+    pub fn owns_clipboard(&self) -> bool {
+        self.platform.owns_clipboard()
+    }
+
     /// Reads data from the platform clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.platform.read_from_clipboard()

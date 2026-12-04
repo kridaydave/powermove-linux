@@ -336,6 +336,13 @@ pub trait Platform: 'static {
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
+    /// Whether this process currently owns the platform clipboard, without
+    /// transferring its contents. Platforms that cannot answer cheaply return
+    /// `false`.
+    fn owns_clipboard(&self) -> bool {
+        false
+    }
+
     /// Reads the clipboard, resolving once its contents are available.
     ///
     /// Most platforms read synchronously and return a ready task. Platforms

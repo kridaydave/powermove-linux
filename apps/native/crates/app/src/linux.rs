@@ -154,30 +154,10 @@ fn powermove_clipboard_item(text: String, metadata: &str) -> gpui::ClipboardItem
     gpui::ClipboardItem::new_string_with_metadata(text, metadata.into())
 }
 
-fn clipboard_has_metadata(item: Option<&gpui::ClipboardItem>, metadata: &str) -> bool {
-    item.and_then(gpui::ClipboardItem::metadata)
-        .is_some_and(|found| found == metadata)
-}
-
-/// The in-memory payload only while the system clipboard still carries the
+/// The in-memory payload only while this process still owns the clipboard
 /// typed copy that put it there. Text copied elsewhere replaces it.
-fn current_clipboard_payload(
-    stored: LinuxClipboard,
-    system: Option<&gpui::ClipboardItem>,
-) -> LinuxClipboard {
-    match stored {
-        LinuxClipboard::Layers { document, layers }
-            if clipboard_has_metadata(system, LAYERS_CLIPBOARD_METADATA) =>
-        {
-            LinuxClipboard::Layers { document, layers }
-        }
-        LinuxClipboard::Keys(keys)
-            if clipboard_has_metadata(system, KEYS_CLIPBOARD_METADATA) =>
-        {
-            LinuxClipboard::Keys(keys)
-        }
-        _ => LinuxClipboard::Empty,
-    }
+fn current_clipboard_payload(stored: LinuxClipboard, owned: bool) -> LinuxClipboard {
+    if owned { stored } else { LinuxClipboard::Empty }
 }
 
 impl Editor {
@@ -1551,8 +1531,7 @@ impl Editor {
         if self.busy || self.published.is_none() {
             return;
         }
-        let system = cx.read_from_clipboard();
-        match current_clipboard_payload(clipboard(), system.as_ref()) {
+        match current_clipboard_payload(clipboard(), cx.owns_clipboard()) {
             LinuxClipboard::Keys(tracks) => {
                 if let Some(timeline) = self.timeline_surface.clone() {
                     let time = self.time;
@@ -1761,23 +1740,17 @@ mod tests {
     }
 
     #[test]
-    fn external_text_replaces_the_stored_layer_payload() {
+    fn clipboard_ownership_gates_the_stored_layer_payload() {
         let stored = LinuxClipboard::Layers {
             document: 1,
             layers: vec![pm_model::json::parse(r#"{"id":"L1","name":"Layer"}"#).unwrap()],
         };
-        let own = gpui::ClipboardItem::new_string_with_metadata(
-            "Layer".into(),
-            LAYERS_CLIPBOARD_METADATA.into(),
-        );
         assert!(matches!(
-            current_clipboard_payload(stored.clone(), Some(&own)),
+            current_clipboard_payload(stored.clone(), true),
             LinuxClipboard::Layers { .. }
         ));
-
-        let external = gpui::ClipboardItem::new_string("hello".into());
         assert!(matches!(
-            current_clipboard_payload(stored, Some(&external)),
+            current_clipboard_payload(stored, false),
             LinuxClipboard::Empty
         ));
     }

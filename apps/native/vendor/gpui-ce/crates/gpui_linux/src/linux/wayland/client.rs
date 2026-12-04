@@ -391,7 +391,7 @@ pub struct DragState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
-    Clipboard,
+    Clipboard(u64),
     Drag,
 }
 
@@ -1254,12 +1254,14 @@ impl LinuxClient for WaylandClient {
                 );
                 return;
             };
-            let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
+            let source_token = state.clipboard.source_token();
+            let data_source = primary_selection_manager.create_source(&state.globals.qh, source_token);
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
             data_source.offer(state.clipboard.self_mime());
             primary_selection.set_selection(Some(&data_source), serial.as_raw());
+            state.clipboard.mark_primary_owned(source_token);
         }
     }
 
@@ -1279,13 +1281,15 @@ impl LinuxClient for WaylandClient {
                 );
                 return;
             };
+            let source_token = state.clipboard.source_token();
             let data_source = data_device_manager
-                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard(source_token));
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial.as_raw());
+            state.clipboard.mark_owned(source_token);
         }
     }
 
@@ -1295,6 +1299,10 @@ impl LinuxClient for WaylandClient {
 
     fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
         self.0.borrow_mut().clipboard.read()
+    }
+
+    fn owns_clipboard(&self) -> bool {
+        self.0.borrow().clipboard.owns_clipboard()
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -2881,10 +2889,11 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
         let mut state = client.borrow_mut();
 
         match (kind, event) {
-            (DataSourceKind::Clipboard, wl_data_source::Event::Send { mime_type, fd }) => {
+            (DataSourceKind::Clipboard(_), wl_data_source::Event::Send { mime_type, fd }) => {
                 state.clipboard.send(mime_type, fd);
             }
-            (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
+            (DataSourceKind::Clipboard(source), wl_data_source::Event::Cancelled) => {
+                state.clipboard.cancel_source(*source);
                 data_source.destroy();
             }
             (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
@@ -2972,25 +2981,26 @@ impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()>
     }
 }
 
-impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, u64>
     for WaylandClientStatePtr
 {
     fn event(
         this: &mut Self,
         selection_source: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
         event: zwp_primary_selection_source_v1::Event,
-        _: &(),
+        source: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
-        let state = client.borrow_mut();
+        let mut state = client.borrow_mut();
 
         match event {
             zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
                 state.clipboard.send_primary(mime_type, fd);
             }
             zwp_primary_selection_source_v1::Event::Cancelled => {
+                state.clipboard.cancel_primary_source(*source);
                 selection_source.destroy();
             }
             _ => {}

@@ -35,7 +35,10 @@ pub(crate) struct Clipboard {
 
     // Internal clipboard
     contents: Option<ClipboardItem>,
+    owned_contents: Option<u64>,
     primary_contents: Option<ClipboardItem>,
+    owned_primary_contents: Option<u64>,
+    next_source: u64,
 
     // External clipboard
     cached_read: Option<ClipboardItem>,
@@ -153,7 +156,10 @@ impl Clipboard {
             self_mime: format!("pid/{}", std::process::id()),
 
             contents: None,
+            owned_contents: None,
             primary_contents: None,
+            owned_primary_contents: None,
+            next_source: 0,
 
             cached_read: None,
             current_offer: None,
@@ -164,10 +170,53 @@ impl Clipboard {
 
     pub fn set(&mut self, item: ClipboardItem) {
         self.contents = Some(item);
+        self.owned_contents = None;
     }
 
     pub fn set_primary(&mut self, item: ClipboardItem) {
         self.primary_contents = Some(item);
+        self.owned_primary_contents = None;
+    }
+
+    pub fn source_token(&mut self) -> u64 {
+        self.next_source += 1;
+        self.next_source
+    }
+
+    pub fn mark_owned(&mut self, source: u64) {
+        if self.contents.is_some() {
+            self.owned_contents = Some(source);
+        }
+    }
+
+    pub fn mark_primary_owned(&mut self, source: u64) {
+        if self.primary_contents.is_some() {
+            self.owned_primary_contents = Some(source);
+        }
+    }
+
+    pub fn cancel_source(&mut self, source: u64) {
+        if self.owned_contents == Some(source) {
+            self.owned_contents = None;
+            self.contents = None;
+            self.cached_read = None;
+        }
+    }
+
+    pub fn cancel_primary_source(&mut self, source: u64) {
+        if self.owned_primary_contents == Some(source) {
+            self.owned_primary_contents = None;
+            self.primary_contents = None;
+            self.cached_primary_read = None;
+        }
+    }
+
+    pub fn owns_clipboard(&self) -> bool {
+        self.owned_contents.is_some() && self.contents.is_some()
+    }
+
+    fn owns_primary(&self) -> bool {
+        self.owned_primary_contents.is_some() && self.primary_contents.is_some()
     }
 
     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
@@ -206,7 +255,7 @@ impl Clipboard {
             return Some(cached);
         }
 
-        if offer.has_mime_type(&self.self_mime) {
+        if self.owns_clipboard() && offer.has_mime_type(&self.self_mime) {
             return self.contents.clone();
         }
 
@@ -224,7 +273,7 @@ impl Clipboard {
             return Some(cached);
         }
 
-        if offer.has_mime_type(&self.self_mime) {
+        if self.owns_primary() && offer.has_mime_type(&self.self_mime) {
             return self.primary_contents.clone();
         }
 

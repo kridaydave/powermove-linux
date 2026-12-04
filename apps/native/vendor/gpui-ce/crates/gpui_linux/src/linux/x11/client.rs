@@ -1778,6 +1778,13 @@ impl LinuxClient for X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    fn owns_clipboard(&self) -> bool {
+        self.0
+            .borrow()
+            .clipboard
+            .is_owner(clipboard::ClipboardKind::Clipboard)
+    }
+
     fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         // if the last copy was from this app, return our cached item

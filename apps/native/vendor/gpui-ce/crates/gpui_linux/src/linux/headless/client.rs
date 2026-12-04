@@ -109,6 +109,10 @@ impl LinuxClient for HeadlessClient {
 
     fn write_to_clipboard(&self, _item: gpui::ClipboardItem) {}
 
+    fn owns_clipboard(&self) -> bool {
+        false
+    }
+
     fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
         None
     }

@@ -73,6 +73,7 @@ pub(crate) trait LinuxClient {
     fn write_to_clipboard(&self, item: ClipboardItem);
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    fn owns_clipboard(&self) -> bool;
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>>;
     fn set_gpu_requirements(&self, _requirements: Box<dyn std::any::Any>) {}
@@ -750,6 +751,10 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.inner.read_from_clipboard()
+    }
+
+    fn owns_clipboard(&self) -> bool {
+        self.inner.owns_clipboard()
     }
 
     fn add_recent_document(&self, _path: &Path) {}
