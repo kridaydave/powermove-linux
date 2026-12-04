@@ -22,22 +22,10 @@ fn clipboard_state(cx: &App) -> (bool, u64) {
     (cx.owns_clipboard(), cx.clipboard_write_generation())
 }
 
-fn structured_metadata_available(owned: bool, metadata: Option<&str>) -> bool {
-    owned
-        && metadata.is_some_and(|metadata| {
-            metadata == super::LAYERS_CLIPBOARD_METADATA
-                || metadata == super::KEYS_CLIPBOARD_METADATA
-        })
-}
-
-pub(crate) fn structured_clipboard_available(cx: &App) -> bool {
-    structured_metadata_available(
-        cx.owns_clipboard(),
-        cx.read_from_clipboard()
-            .as_ref()
-            .and_then(gpui::ClipboardItem::metadata)
-            .map(String::as_str),
-    )
+fn menu_has_paste(items: &[menu::Item]) -> bool {
+    items
+        .iter()
+        .any(|item| matches!(item.command.as_str(), "pasteLayers" | "contextPaste"))
 }
 
 fn flat_rows(items: &[menu::Item], recent: Vec<(String, String)>) -> Vec<menu::Item> {
@@ -130,10 +118,7 @@ impl MenuBar {
     }
 
     fn item_enabled(&self, item: &menu::Item, cx: &App) -> bool {
-        (self.available)(item, cx)
-            && (!matches!(item.command.as_str(), "pasteLayers" | "contextPaste")
-                || structured_clipboard_available(cx))
-            && !(item.command == "new3d" && item.args.is_empty())
+        (self.available)(item, cx) && !(item.command == "new3d" && item.args.is_empty())
     }
 
     /// Resolve only commands the host can actually handle. Control is GPUI's
@@ -259,6 +244,7 @@ impl Render for MenuBar {
             .text_size(px(t.typography.body))
             .children(self.menus.iter().enumerate().map(|(index, (name, items))| {
                 let open = self.open == Some(index);
+                let watches_paste = menu_has_paste(items);
                 div()
                     .id(*name)
                     .role(Role::MenuItem)
@@ -273,7 +259,7 @@ impl Render for MenuBar {
                     .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
                     .on_click(cx.listener(move |bar, _, _, cx| {
                         bar.open = crate::menu_input::opens_after_activation(open).then_some(index);
-                        if bar.open.is_some() {
+                        if bar.open.is_some() && watches_paste {
                             bar.watch_clipboard(cx);
                         } else {
                             bar.clipboard_watch = bar.clipboard_watch.wrapping_add(1);
@@ -299,25 +285,27 @@ impl Render for MenuBar {
 
 #[cfg(test)]
 mod tests {
-    use super::{flat_rows, structured_metadata_available};
+    use super::{flat_rows, menu_has_paste};
     use crate::menu;
 
     #[test]
-    fn structured_paste_requires_owned_powermove_metadata() {
-        assert!(structured_metadata_available(
-            true,
-            Some(super::super::LAYERS_CLIPBOARD_METADATA)
-        ));
-        assert!(structured_metadata_available(
-            true,
-            Some(super::super::KEYS_CLIPBOARD_METADATA)
-        ));
-        assert!(!structured_metadata_available(true, Some("text/plain")));
-        assert!(!structured_metadata_available(
-            false,
-            Some(super::super::LAYERS_CLIPBOARD_METADATA)
-        ));
-        assert!(!structured_metadata_available(true, None));
+    fn only_menus_containing_paste_watch_the_clipboard() {
+        let paste = menu::Item {
+            label: "Paste".into(),
+            command: "pasteLayers".into(),
+            chord: String::new(),
+            role: None,
+            args: Vec::new(),
+        };
+        let copy = menu::Item {
+            label: "Copy".into(),
+            command: "copyLayers".into(),
+            chord: String::new(),
+            role: None,
+            args: Vec::new(),
+        };
+        assert!(menu_has_paste(&[copy.clone(), paste]));
+        assert!(!menu_has_paste(&[copy]));
     }
 
     #[test]
