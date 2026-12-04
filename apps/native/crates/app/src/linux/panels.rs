@@ -528,24 +528,36 @@ fn panel_transport<T, U>() -> (
     (updates, update_receiver, events, event_receiver)
 }
 
-enum PublisherInput {
-    Update(Result<PanelUpdate, async_channel::RecvError>),
-    Event(Result<PublisherEvent, async_channel::RecvError>),
+const POSTER_COMPLETIONS_BEFORE_UPDATE: usize = 8;
+
+enum PublisherInput<T, U> {
+    Update(Result<T, async_channel::RecvError>),
+    Event(Result<U, async_channel::RecvError>),
 }
 
-async fn next_input(
-    updates: &async_channel::Receiver<PanelUpdate>,
-    events: &async_channel::Receiver<PublisherEvent>,
-) -> PublisherInput {
+async fn next_input<T, U>(
+    updates: &async_channel::Receiver<T>,
+    events: &async_channel::Receiver<U>,
+    updates_first: bool,
+) -> PublisherInput<T, U> {
     use std::{future::Future, task::Poll};
     let mut update = Box::pin(updates.recv());
     let mut event = Box::pin(events.recv());
     std::future::poll_fn(move |cx| {
-        if let Poll::Ready(event) = Future::poll(event.as_mut(), cx) {
-            return Poll::Ready(PublisherInput::Event(event));
-        }
-        if let Poll::Ready(update) = Future::poll(update.as_mut(), cx) {
-            return Poll::Ready(PublisherInput::Update(update));
+        if updates_first {
+            if let Poll::Ready(update) = Future::poll(update.as_mut(), cx) {
+                return Poll::Ready(PublisherInput::Update(update));
+            }
+            if let Poll::Ready(event) = Future::poll(event.as_mut(), cx) {
+                return Poll::Ready(PublisherInput::Event(event));
+            }
+        } else {
+            if let Poll::Ready(event) = Future::poll(event.as_mut(), cx) {
+                return Poll::Ready(PublisherInput::Event(event));
+            }
+            if let Poll::Ready(update) = Future::poll(update.as_mut(), cx) {
+                return Poll::Ready(PublisherInput::Update(update));
+            }
         }
         Poll::Pending
     })
@@ -582,10 +594,18 @@ async fn publish(
     let mut probe_serial = 0u64;
     let mut latest_media: Option<Arc<engine::Media>> = None;
     let mut latest_revision = None;
+    let mut poster_completions = 0usize;
     loop {
         let mut publish = false;
-        match next_input(&updates, &events).await {
+        match next_input(
+            &updates,
+            &events,
+            poster_completions >= POSTER_COMPLETIONS_BEFORE_UPDATE,
+        )
+        .await
+        {
             PublisherInput::Update(Ok(update)) => {
+                poster_completions = 0;
                 runtime.update_facts(json!({
                     "time": update.time, "playhead": update.time, "playing": update.playing,
                     "looping": update.looping, "stage": update.stage,
@@ -640,6 +660,7 @@ async fn publish(
                 publish = true;
             }
             PublisherInput::Event(Ok(PublisherEvent::Poster(done))) => {
+                poster_completions += 1;
                 let (update_media, finished) = finish_poster(
                     &runtime,
                     generation,
@@ -1545,8 +1566,8 @@ fn settings_navigation(
 #[cfg(test)]
 mod tests {
     use super::{
-        PosterDone, PosterWorkers, finish_poster_state, panel_transport, plan_dropped_import,
-        queue_poster_item,
+        POSTER_COMPLETIONS_BEFORE_UPDATE, PosterDone, PosterWorkers, PublisherInput,
+        finish_poster_state, next_input, panel_transport, plan_dropped_import, queue_poster_item,
     };
     use std::path::Path;
 
@@ -1657,6 +1678,37 @@ mod tests {
         for completion in 0..512u32 {
             assert_eq!(events.try_recv(), Ok(completion));
         }
+    }
+
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        use std::{future::Future, task::Poll};
+        let mut future = std::pin::pin!(future);
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        match Future::poll(future.as_mut(), &mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("input was not ready"),
+        }
+    }
+
+    #[test]
+    fn a_poster_completion_burst_yields_to_a_waiting_update() {
+        let (send_updates, updates, send_events, events) = panel_transport::<u8, u32>();
+        send_updates.force_send(31).unwrap();
+        for completion in 0..=POSTER_COMPLETIONS_BEFORE_UPDATE as u32 {
+            send_events.try_send(completion).unwrap();
+        }
+
+        for expected in 0..POSTER_COMPLETIONS_BEFORE_UPDATE as u32 {
+            match ready(next_input(&updates, &events, false)) {
+                PublisherInput::Event(Ok(actual)) => assert_eq!(actual, expected),
+                _ => panic!("poster completion was not taken first"),
+            }
+        }
+        assert!(matches!(
+            ready(next_input(&updates, &events, true)),
+            PublisherInput::Update(Ok(31))
+        ));
     }
 
     #[test]
