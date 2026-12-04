@@ -497,7 +497,7 @@ struct HardwareProbeKey {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HardwareProbeCacheEntry {
-    InProgress,
+    InProgress(u64),
     Cached(bool),
 }
 
@@ -514,10 +514,17 @@ fn hardware_probe_cache() -> &'static (
 }
 
 #[cfg(target_os = "linux")]
+fn next_hardware_probe_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
 struct HardwareProbeGuard<'a> {
     cache: &'a Mutex<HashMap<HardwareProbeKey, HardwareProbeCacheEntry>>,
     ready: &'a Condvar,
     key: HardwareProbeKey,
+    generation: u64,
     finished: bool,
 }
 
@@ -525,21 +532,28 @@ struct HardwareProbeGuard<'a> {
 impl HardwareProbeGuard<'_> {
     fn finish(mut self, outcome: HardwareProbeOutcome) -> bool {
         let mut entries = self.cache.lock().unwrap();
-        match outcome {
-            HardwareProbeOutcome::Compatible => {
-                entries.insert(self.key.clone(), HardwareProbeCacheEntry::Cached(true));
-            }
-            HardwareProbeOutcome::Incompatible => {
-                entries.insert(self.key.clone(), HardwareProbeCacheEntry::Cached(false));
-            }
-            HardwareProbeOutcome::Transient => {
-                entries.remove(&self.key);
+        let owned = entries
+            .get(&self.key)
+            .is_some_and(|entry| {
+                *entry == HardwareProbeCacheEntry::InProgress(self.generation)
+            });
+        if owned {
+            match outcome {
+                HardwareProbeOutcome::Compatible => {
+                    entries.insert(self.key.clone(), HardwareProbeCacheEntry::Cached(true));
+                }
+                HardwareProbeOutcome::Incompatible => {
+                    entries.insert(self.key.clone(), HardwareProbeCacheEntry::Cached(false));
+                }
+                HardwareProbeOutcome::Transient => {
+                    entries.remove(&self.key);
+                }
             }
         }
         drop(entries);
         self.finished = true;
         self.ready.notify_all();
-        outcome == HardwareProbeOutcome::Compatible
+        owned && outcome == HardwareProbeOutcome::Compatible
     }
 }
 
@@ -547,7 +561,13 @@ impl HardwareProbeGuard<'_> {
 impl Drop for HardwareProbeGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.cache.lock().unwrap().remove(&self.key);
+            let mut entries = self.cache.lock().unwrap();
+            if entries.get(&self.key).is_some_and(|entry| {
+                *entry == HardwareProbeCacheEntry::InProgress(self.generation)
+            }) {
+                entries.remove(&self.key);
+            }
+            drop(entries);
             self.ready.notify_all();
         }
     }
@@ -555,13 +575,25 @@ impl Drop for HardwareProbeGuard<'_> {
 
 #[cfg(target_os = "linux")]
 fn probe_cache_result(key: HardwareProbeKey, probe: impl FnOnce() -> HardwareProbeOutcome) -> bool {
+    probe_cache_result_until(
+        key,
+        Instant::now() + hardware_probe_timeout(),
+        probe,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn probe_cache_result_until(
+    key: HardwareProbeKey,
+    deadline: Instant,
+    probe: impl FnOnce() -> HardwareProbeOutcome,
+) -> bool {
     let (cache, ready) = hardware_probe_cache();
-    let deadline = Instant::now() + hardware_probe_timeout();
     let mut entries = cache.lock().unwrap();
-    loop {
+    let generation = loop {
         match entries.get(&key).copied() {
             Some(HardwareProbeCacheEntry::Cached(result)) => return result,
-            Some(HardwareProbeCacheEntry::InProgress) => {
+            Some(HardwareProbeCacheEntry::InProgress(_)) => {
                 let now = Instant::now();
                 if now >= deadline {
                     return false;
@@ -570,20 +602,33 @@ fn probe_cache_result(key: HardwareProbeKey, probe: impl FnOnce() -> HardwarePro
                 entries = waited;
             }
             None => {
-                entries.insert(key.clone(), HardwareProbeCacheEntry::InProgress);
-                break;
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                let generation = next_hardware_probe_generation();
+                entries.insert(
+                    key.clone(),
+                    HardwareProbeCacheEntry::InProgress(generation),
+                );
+                break generation;
             }
         }
-    }
+    };
     drop(entries);
 
     let guard = HardwareProbeGuard {
         cache,
         ready,
         key,
+        generation,
         finished: false,
     };
     let outcome = probe();
+    let outcome = if Instant::now() >= deadline {
+        HardwareProbeOutcome::Transient
+    } else {
+        outcome
+    };
     guard.finish(outcome)
 }
 
@@ -1898,6 +1943,98 @@ mod tests {
             HardwareProbeOutcome::Compatible
         }));
         assert_eq!(runs.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_waiter_past_its_deadline_does_not_start_a_new_probe() {
+        let key = hardware_probe_test_key(0);
+        let (cache, ready) = hardware_probe_cache();
+        cache.lock().unwrap().insert(
+            key.clone(),
+            HardwareProbeCacheEntry::InProgress(next_hardware_probe_generation()),
+        );
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waiter_key = key.clone();
+        let waiter_runs = runs.clone();
+        let waiter = std::thread::spawn(move || {
+            probe_cache_result_until(waiter_key, deadline, || {
+                waiter_runs.fetch_add(1, Ordering::Relaxed);
+                HardwareProbeOutcome::Compatible
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        let mut entries = cache.lock().unwrap();
+        while Instant::now() < deadline + Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        entries.remove(&key);
+        ready.notify_all();
+        drop(entries);
+
+        assert!(!waiter.join().unwrap());
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        assert!(!cache.lock().unwrap().contains_key(&key));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_result_after_its_deadline_is_not_cached() {
+        let key = hardware_probe_test_key(0);
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert!(!probe_cache_result_until(key.clone(), deadline, || {
+            std::thread::sleep(Duration::from_millis(40));
+            HardwareProbeOutcome::Compatible
+        }));
+        let (cache, _) = hardware_probe_cache();
+        assert!(!cache.lock().unwrap().contains_key(&key));
+
+        assert!(probe_cache_result_until(
+            key.clone(),
+            Instant::now() + Duration::from_secs(1),
+            || HardwareProbeOutcome::Compatible
+        ));
+        assert_eq!(
+            cache.lock().unwrap().get(&key).copied(),
+            Some(HardwareProbeCacheEntry::Cached(true))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stale_probe_result_does_not_overwrite_a_newer_probe() {
+        let key = hardware_probe_test_key(0);
+        let (cache, ready) = hardware_probe_cache();
+        let stale_generation = next_hardware_probe_generation();
+        cache.lock().unwrap().insert(
+            key.clone(),
+            HardwareProbeCacheEntry::InProgress(stale_generation),
+        );
+        let stale = HardwareProbeGuard {
+            cache,
+            ready,
+            key: key.clone(),
+            generation: stale_generation,
+            finished: false,
+        };
+        let current_generation = next_hardware_probe_generation();
+        {
+            let mut entries = cache.lock().unwrap();
+            entries.remove(&key);
+            entries.insert(
+                key.clone(),
+                HardwareProbeCacheEntry::InProgress(current_generation),
+            );
+        }
+
+        assert!(!stale.finish(HardwareProbeOutcome::Compatible));
+        assert_eq!(
+            cache.lock().unwrap().get(&key).copied(),
+            Some(HardwareProbeCacheEntry::InProgress(current_generation))
+        );
+        cache.lock().unwrap().remove(&key);
     }
 
     #[cfg(target_os = "linux")]
