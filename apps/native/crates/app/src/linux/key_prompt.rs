@@ -33,7 +33,13 @@ impl KeyPrompt {
         self.field.update(cx, |field, _| field.wipe());
     }
 
+    /// A write already on the worker decides the outcome: cancel is refused
+    /// until it lands or fails, so no press can leave a credential half
+    /// written and the window gone. The button is disabled for the same span.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         self.wipe_field(cx);
         window.remove_window();
     }
@@ -181,7 +187,14 @@ impl Render for KeyPrompt {
                             .flex()
                             .justify_end()
                             .gap(px(tokens.space.sm))
-                            .child(button("cancel", "Cancel", true, tokens, cx, KeyPrompt::cancel))
+                            .child(button(
+                                "cancel",
+                                "Cancel",
+                                !self.saving,
+                                tokens,
+                                cx,
+                                KeyPrompt::cancel,
+                            ))
                             .child(button(
                                 "save",
                                 if self.saving { "Saving…" } else { "Save" },
@@ -322,6 +335,30 @@ mod tests {
             .update(&mut app, |prompt, window, cx| prompt.dismiss(window, cx))
             .unwrap();
         assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    /// A write already on the worker decides the outcome: cancel is refused
+    /// until it lands, so no press can leave a credential half written and the
+    /// window gone. The keyboard path is the same method as the button's.
+    #[::core::prelude::v1::test]
+    fn cancel_is_refused_while_a_save_is_in_flight() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::Anthropic, accounts);
+        put(&field, &window, &mut app, "sk-ant-in-flight-test");
+        window
+            .update(&mut app, |prompt, window, cx| {
+                prompt.saving = true;
+                prompt.dismiss(window, cx);
+                assert!(prompt.saving, "cancel finished the save it cannot see");
+                assert_eq!(prompt.field.read(cx).text.as_str(), "sk-ant-in-flight-test");
+            })
+            .unwrap();
+        // The key is still the prompt's to hold, and nothing wiped it early.
+        assert_eq!(
+            app.read(|cx| field.read(cx).text.as_str().to_owned()),
+            "sk-ant-in-flight-test"
+        );
     }
 
     #[::core::prelude::v1::test]

@@ -4904,6 +4904,65 @@ fn a_rejected_powermove_session_offers_sign_in_in_providers() {
     backend.native.agent_link.close();
 }
 
+/// Settings › Providers on Linux: there is no Aero launcher, and the provider
+/// rows are still there — the key actions with them, which is what makes the
+/// provider-key entry reachable in practice.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_settings_carry_the_provider_rows_without_an_aero_launcher() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.facts = json!({"cloud":{"revision":1,"signedIn":false},
+        "provider":{"revision":1,"connected":false}});
+    // The agent environment Linux actually builds: a Secret Service backend,
+    // and no Aero beside it.
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            secrets: Some(std::sync::Arc::new(pm_agents::edge::MemorySecrets::default())),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    // The rows read the account state the worker publishes, so let it settle
+    // before asking which rows exist: a check still running has no key row.
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while matches!(
+        accounts.status(pm_agents::Provider::Chatgpt).state,
+        pm_agents::account::State::Checking | pm_agents::account::State::Connecting
+    ) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the account check never settled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let rows = backend.account_rows();
+    let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(ids.contains(&"providers.openai-key"), "{ids:?}");
+    assert!(ids.contains(&"providers.anthropic-key"), "{ids:?}");
+    // The Aero account row names a launcher this platform does not have.
+    assert!(!ids.contains(&"providers.powermove"), "{ids:?}");
+    let openai = rows
+        .iter()
+        .find(|r| r["id"] == "providers.openai-key")
+        .unwrap();
+    assert_eq!(openai["action"], "providers.openai.key");
+    assert_eq!(openai["actionLabel"], "Add Key…");
+    let anthropic = rows
+        .iter()
+        .find(|r| r["id"] == "providers.anthropic-key")
+        .unwrap();
+    assert_eq!(anthropic["action"], "providers.anthropic.key");
+    assert_eq!(anthropic["actionLabel"], "Add Key…");
+    backend.native.agent_link.close();
+}
+
 /// A Powermove account that is signed in (its session goes nowhere here).
 #[derive(Debug)]
 struct SignedIn;

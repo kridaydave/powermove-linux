@@ -191,6 +191,9 @@ impl Field {
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        // The clipboard hands out an ordinary string; hold it
+                        // zeroizing so a pasted key is wiped when this ends.
+                        let text = Zeroizing::new(text);
                         self.replace(self.selection(), &text);
                         self.edited(cx);
                     }

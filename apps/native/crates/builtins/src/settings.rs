@@ -100,14 +100,19 @@ impl Backend {
         {
             remember["binding"] = fields["account.remember"].clone();
         }
-        let powermove = self
+        let aero = self
             .native
             .agent_link
             .environment()
             .is_some_and(|env| env.aero.is_some());
-        if powermove {
+        // Linux has no Aero launcher, but it does have the agent environment
+        // and its Secret Service backend, so its Settings carries the provider
+        // rows too — the three harness entries minus the Aero account, which
+        // names a launcher Linux does not have.
+        let providers = aero || cfg!(target_os = "linux");
+        if providers {
             // Settings › Providers replaces the agent account rows.
-            rows.extend(self.providers_rows());
+            rows.extend(self.providers_rows(aero));
             rows.push(notification_row());
         } else {
             rows.extend(self.subscription_rows());
@@ -120,7 +125,7 @@ impl Backend {
     /// Powermove Account for Aero, OpenAI for Codex, Anthropic for Claude
     /// Code), each row the method, signed in or out with its name (keys
     /// masked), and the action.
-    fn providers_rows(&self) -> Vec<Value> {
+    fn providers_rows(&self, aero: bool) -> Vec<Value> {
         let row = |id: &str, group: &str, label: &str| {
             json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"})
         };
@@ -131,7 +136,11 @@ impl Backend {
             row["detail"] = json!(detail);
             row
         };
-        let mut rows = self.powermove_provider_rows(&row, &action);
+        let mut rows = if aero {
+            self.powermove_provider_rows(&row, &action)
+        } else {
+            vec![]
+        };
         let accounts = self.native.agent_link.accounts();
         // OpenAI: Sign in with ChatGPT (Codex's sign-in) or an API key, in
         // Codex's own Keychain item.
