@@ -403,6 +403,7 @@ fn layer_plan_request(
         )
         .with_document(published.snapshot.doc_id),
     )
+}
 
 fn preview_quality(model: &pm_panel_viewerchrome::ViewModel) -> f64 {
     if model.chrome.quality == pm_panel_viewerchrome::state::Quality::Auto {
@@ -3181,6 +3182,7 @@ mod tests {
             assert!(expanded.contains(id), "missing {id}");
         }
         assert!(!expanded.contains("outside"));
+    }
 
     #[test]
     fn a_document_undo_queued_during_text_commit_runs_after_it() {
