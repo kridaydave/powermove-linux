@@ -1277,3 +1277,22 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
         .wait();
     probe.shutdown();
 }
+
+/// The process shape B6 chose: the launched command is the app executable
+/// itself, and with nothing running it serves the profile's tools over stdio
+/// as a headless host (the helper `powermove-mcp` does the same job separately).
+#[test]
+fn a_fresh_profile_serves_tools_over_stdio_from_the_app_executable() {
+    let root = tempfile::tempdir().unwrap();
+    let mut client = Client::new(&root.path().join("profile"), None);
+    client.rpc("initialize", json!({}));
+    let listed = client.rpc("tools/list", json!({}));
+    let tools = listed["tools"]
+        .as_array()
+        .expect("tools/list answers with tools");
+    assert!(!tools.is_empty());
+    assert!(tools.iter().any(|tool| tool["name"] == "create_project"));
+    let project = client.tool("create_project", json!({"name":"Stdio host"}));
+    assert!(project["projectId"].is_string(), "{project}");
+    client.finish();
+}

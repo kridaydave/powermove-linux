@@ -3,7 +3,29 @@ use super::{Editor, audio, engine, instance, project, routing};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use pm_kernel::{KernelActor, KernelConfig};
-use std::{ffi::OsStr, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+/// Serve the profile's tools over stdin/stdout as a headless host, the way the
+/// `powermove-mcp` helper does: one host, no window and no second kernel. A
+/// run's grant token, when one is supplied, scopes the tools to that run.
+fn serve_headless(profile: PathBuf, agent_run: Option<String>) -> Result<()> {
+    let exports = profile.join("exports");
+    let host = Arc::new(Mutex::new(pm_mcp::Automation::new(profile, exports)?));
+    let mut session = pm_mcp::McpSession::new(host.clone());
+    if let Some(token) = &agent_run {
+        session.set_agent_run(token);
+    }
+    let served = pm_mcp::transport::serve_stdio(io::stdin().lock(), io::stdout().lock(), session);
+    host.lock()
+        .map_err(|_| anyhow::anyhow!("The headless host stopped"))?
+        .close_headless()?;
+    served.map_err(Into::into)
+}
 
 fn backup_maintenance(profile: &std::path::Path) {
     match pm_kernel::project_io::confirm_backup_moves(&profile.join("backups")) {
@@ -61,9 +83,48 @@ pub fn run() -> Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "--help") {
         println!(
-            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png\nSet POWERMOVE_LINUX_SIMPLE_EDITOR=1 to start the simple editor."
+            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png\n       powermove-native --powermove-mcp --profile DIRECTORY [--agent-run RUN]\nSet POWERMOVE_LINUX_SIMPLE_EDITOR=1 to start the simple editor."
         );
         return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--powermove-mcp") {
+        // The editor's tool server for one agent run: stdin and stdout carry
+        // that run's MCP traffic to the running app's host, exactly as the
+        // macOS entry point does, so the launched command stays the app
+        // executable and the per-run grant token arrives with `--agent-run`.
+        let mut profile = None;
+        let mut agent_run = None;
+        let mut index = 0;
+        while index < args.len() {
+            if args[index] == "--powermove-mcp" {
+            } else if args[index] == "--profile" {
+                index += 1;
+                profile = Some(PathBuf::from(
+                    args.get(index).context("--profile needs a directory")?,
+                ));
+            } else if args[index] == "--agent-run" {
+                index += 1;
+                agent_run = Some(
+                    args.get(index)
+                        .context("--agent-run needs a run id")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            } else {
+                bail!("Use powermove-native --help for supported arguments");
+            }
+            index += 1;
+        }
+        let profile = project::resolve(profile)?;
+        if pm_mcp::transport::has_running_host(&profile)? {
+            return std::thread::spawn(move || pm_mcp::transport::proxy_stdio(&profile, agent_run))
+                .join()
+                .map_err(|_| anyhow::anyhow!("MCP proxy panicked"))?
+                .map_err(Into::into);
+        }
+        // Nothing is running to proxy to: this process is the headless host
+        // for the profile, serving the same tools a running editor does.
+        return serve_headless(profile, agent_run);
     }
     if args.first().is_some_and(|arg| arg == "--export") {
         ensure!(
