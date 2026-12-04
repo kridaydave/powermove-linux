@@ -34,6 +34,7 @@ use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
 use pm_panel_timeline::TimelineModel;
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -102,6 +103,7 @@ struct Editor {
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
+    disabled_commands: BTreeSet<String>,
     workspace_store: RefCell<
         Option<(u64, Option<pm_model::Value>, Rc<pm_shell::workspace::Store>)>,
     >,
@@ -183,6 +185,40 @@ fn current_clipboard_payload(
     }
 }
 
+fn disabled_commands(published: &Published) -> BTreeSet<String> {
+    let layers = published
+        .snapshot
+        .root()
+        .map(|root| pm_kernel::model::list_layers(root, None))
+        .unwrap_or_default();
+    let rows = crate::layer_commands::CommandRows::new(&layers);
+    crate::layer_commands::disabled_indexed(
+        Some(published),
+        &layers,
+        &rows,
+        pm_panel_studio3d::viewport::supports_navigation(published),
+    )
+}
+
+fn layer_plan_request(
+    plan: &crate::layer_commands::Plan,
+    published: &Published,
+) -> Option<Request> {
+    if let Some(call) = crate::layer_commands::transaction(plan, Some(published.revision())) {
+        return Some(
+            Request::new(Caller::native(), call).with_document(published.snapshot.doc_id),
+        );
+    }
+    let ids = plan.select.clone()?;
+    Some(
+        Request::new(
+            Caller::native(),
+            SelectionCall::Layers { ids, add: false }.user(),
+        )
+        .with_document(published.snapshot.doc_id),
+    )
+}
+
 impl Editor {
     fn new(
         kernel: KernelHandle,
@@ -247,6 +283,7 @@ impl Editor {
             menu_bar,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
+            disabled_commands: BTreeSet::new(),
             workspace_store: RefCell::new(None),
         }
     }
@@ -1033,6 +1070,7 @@ impl Editor {
                 pm_panel_viewerchrome::ViewModel::read(&published, self.kernel.state().revision)
                     .ok();
         }
+        self.disabled_commands = disabled_commands(&published);
         self.published = Some(published);
         if changed {
             self.refresh_gizmo(cx);
@@ -1401,6 +1439,97 @@ impl Editor {
         }
     }
 
+    fn run_layer_plan(&mut self, plan: crate::layer_commands::Plan, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        if let Some(request) = layer_plan_request(&plan, &published) {
+            self.submit(request, None, cx);
+        }
+    }
+
+    fn run_plan(&mut self, name: &str, args: &[serde_json::Value], cx: &mut Context<Self>) -> bool {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return false;
+        };
+        let (name, args, time) = (name.to_owned(), args.to_vec(), self.time);
+        cx.spawn(async move |this, cx| {
+            let (plan, reason) = cx
+                .background_executor()
+                .spawn(async move {
+                    let plan = crate::layer_commands::command_plan(&name, &args, &published, time);
+                    let reason = plan
+                        .is_none()
+                        .then(|| crate::layer_commands::nothing_reason(&name, &published))
+                        .flatten();
+                    (plan, reason)
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| match plan {
+                Some(plan) => editor.run_layer_plan(plan, cx),
+                None => editor.message(reason.unwrap_or("Nothing to change"), cx),
+            });
+        })
+        .detach();
+        true
+    }
+
+    fn layer_command(
+        &mut self,
+        name: &str,
+        args: &[serde_json::Value],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::layer_commands::Route;
+        if matches!(name, "selectAll" | "contextSelectAll")
+            && let Some(timeline) = self.timeline_surface.clone()
+            && timeline.update(cx, |timeline, cx| timeline.select_all(cx))
+        {
+            return true;
+        }
+        match crate::layer_commands::route(name, args) {
+            Some(Route::Plan(plan)) => self.run_plan(plan, args, cx),
+            Some(Route::Timeline { frames, shift }) => {
+                let Some(timeline) = self.timeline_surface.clone() else {
+                    return false;
+                };
+                if name.starts_with("timeline.keyProperty:")
+                    && self
+                        .published
+                        .as_ref()
+                        .is_none_or(|p| p.selection.layers().is_empty())
+                {
+                    return false;
+                }
+                if name == "timeline.toggleHold"
+                    && self
+                        .published
+                        .as_ref()
+                        .is_none_or(|p| p.selection.keys().is_empty())
+                {
+                    return false;
+                }
+                let action = name.to_owned();
+                let time = self.time;
+                cx.defer(move |cx| {
+                    timeline.update(cx, |timeline, cx| {
+                        timeline.command(&action, time, frames, shift, cx)
+                    })
+                });
+                true
+            }
+            Some(Route::Copy { cut }) => {
+                self.copy_selection(cut, cx);
+                true
+            }
+            Some(Route::Paste) => {
+                self.paste_clipboard(cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn split(&mut self, cx: &mut Context<Self>) {
         let layers = self.timeline.selection.layers().to_vec();
         if layers.is_empty() {
@@ -1636,6 +1765,28 @@ impl Editor {
         }
     }
 
+    fn layer_command_available(&self, command: &str) -> bool {
+        use crate::layer_commands::Route;
+        if self.busy || self.published.is_none() {
+            return false;
+        }
+        let availability = match command {
+            "contextCopy" => "copyLayers",
+            "contextCut" => "cutLayers",
+            "contextSelectAll" => "selectAll",
+            other => other,
+        };
+        match crate::layer_commands::route(command, &[]) {
+            Some(Route::Plan(name)) => !self.disabled_commands.contains(name),
+            Some(Route::Timeline { .. }) => {
+                self.timeline_surface.is_some() && !self.disabled_commands.contains(availability)
+            }
+            Some(Route::Copy { .. }) => !self.disabled_commands.contains(availability),
+            Some(Route::Paste) => false,
+            None => false,
+        }
+    }
+
     fn command_available(&self, command: &str) -> bool {
         if command.starts_with("openRecentProject:") {
             return self.ready && !self.busy;
@@ -1667,7 +1818,7 @@ impl Editor {
             | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut" => {
                 self.published.is_some() && !self.busy
             }
-            _ => false,
+            _ => self.layer_command_available(command),
         }
     }
 
@@ -1681,10 +1832,16 @@ impl Editor {
             return;
         }
         window.focus(&self.focus, cx);
-        self.edit_command(&item.command, window, cx);
+        self.edit_command(&item.command, &item.args, window, cx);
     }
 
-    fn edit_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_command(
+        &mut self,
+        command: &str,
+        args: &[serde_json::Value],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(id) = command.strip_prefix("openRecentProject:") {
             routing::open_from_editor(
                 self,
@@ -1694,7 +1851,7 @@ impl Editor {
                 },
                 cx,
             );
-            return;
+            return true;
         }
         let frame = 1. / self.timeline.index.fps.max(1.);
         match command {
@@ -1704,7 +1861,7 @@ impl Editor {
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
                 if self.simple_editor {
-                    return;
+                    return false;
                 }
                 if let Err(error) = routing::open_window(None, cx) {
                     self.message(format!("Could not open a window: {error:#}"), cx);
@@ -1734,8 +1891,9 @@ impl Editor {
             "performMiniaturize:" => window.minimize_window(),
             "performZoom:" => window.zoom_window(),
             "toggleFullScreen:" => window.toggle_fullscreen(),
-            _ => {}
+            _ => return self.layer_command(command, args, cx),
         }
+        true
     }
 }
 
@@ -1830,6 +1988,83 @@ mod tests {
             current_clipboard_payload(stored, true, 7, 8),
             LinuxClipboard::Empty
         ));
+    }
+
+    fn layer_selection_fixture(selected: &[&str]) -> (pm_kernel::KernelActor, Arc<Published>) {
+        let actor = pm_kernel::KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let mut commands = Vec::new();
+        for (index, id) in ["back", "front"].into_iter().enumerate() {
+            let (_, pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(mut add))) =
+                project::add_layer(
+                    "solid",
+                    Some(id.into()),
+                    0.,
+                    Some(5.),
+                    Default::default(),
+                )
+            else {
+                unreachable!()
+            };
+            add.id = id.into();
+            add.index = Some(index);
+            commands.push(pm_kernel::LayerCommand::Add(add).into());
+        }
+        let mut store = pm_kernel::DocumentStore::new_untitled(project::new_project());
+        store
+            .transact("Fixture", pm_kernel::Origin::Interface, &commands)
+            .unwrap();
+        let fixture = store.root().unwrap().to_value();
+        kernel
+            .open("layer-selection", pm_kernel::OpenSource::Untitled(fixture))
+            .wait()
+            .unwrap()
+            .unwrap();
+        if !selected.is_empty() {
+            kernel
+                .call(
+                    "layer-selection",
+                    Request::new(
+                        Caller::native(),
+                        SelectionCall::Layers {
+                            ids: selected.iter().map(|id| (*id).to_owned()).collect(),
+                            add: false,
+                        },
+                    ),
+                )
+                .wait()
+                .unwrap()
+                .unwrap();
+        }
+        (actor, kernel.published("layer-selection").unwrap())
+    }
+
+    #[test]
+    fn linux_layer_navigation_routes_to_shared_selection_plans() {
+        for (command, selected, expected) in [
+            ("selectNextLayer", vec!["back"], vec!["front"]),
+            ("selectPreviousLayer", vec!["front"], vec!["back"]),
+        ] {
+            let (_actor, published) = layer_selection_fixture(&selected);
+            let Some(crate::layer_commands::Route::Plan(name)) =
+                crate::layer_commands::route(command, &[])
+            else {
+                panic!("{command} did not route to a shared plan")
+            };
+            assert_eq!(name, command);
+            let plan = crate::layer_commands::command_plan(name, &[], &published, 0.)
+                .unwrap_or_else(|| panic!("{command} had no plan"));
+            let request = layer_plan_request(&plan, &published)
+                .unwrap_or_else(|| panic!("{command} had no kernel request"));
+            assert_eq!(request.expected_document, Some(published.snapshot.doc_id));
+            let Call::Selection(SelectionCall::User(inner)) = request.call else {
+                panic!("{command} did not become a user selection")
+            };
+            let SelectionCall::Layers { ids, add: false } = *inner else {
+                panic!("{command} did not select layers")
+            };
+            assert_eq!(ids, expected, "{command}");
+        }
     }
 
     #[gpui::test]

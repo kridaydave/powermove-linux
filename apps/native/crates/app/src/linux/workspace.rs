@@ -254,7 +254,7 @@ impl Integration for Bridge {
                 _ => {}
             }
             if editor.command_available(&command.name) {
-                editor.edit_command(&command.name, window, cx);
+                editor.edit_command(&command.name, &command.args, window, cx);
                 true
             } else {
                 false
