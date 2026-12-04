@@ -155,13 +155,18 @@ impl Agent {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    /// Sign-in status arrives from a worker; a run needs it. A runner has no
-    /// session to sign in with, so without `PM_AGENT_LIVE=1` the test that asks
-    /// is skipped here, naming itself and the way back in, instead of waiting
-    /// ten seconds for a provider it cannot have. With the variable set the
-    /// wait, its deadline and its message are unchanged.
+    /// Sign-in status arrives from a worker; a run needs it. What the wait needs
+    /// depends on the provider: a compatible model is an in-memory `TestChat`
+    /// against a local `FakeModel` (`compatible_environment`), and
+    /// `Provider::Compatible` never reaches `accounts()`, so it needs no store
+    /// and no session and every compatible test runs everywhere. ChatGPT and
+    /// Claude read their status from the desktop Secret Service, which a runner
+    /// has no session to sign in to, so without `PM_AGENT_LIVE=1` the test that
+    /// asks is skipped here, naming itself and the way back in, instead of
+    /// waiting ten seconds for a provider it cannot have. With the variable set
+    /// the wait, its deadline and its message are unchanged.
     fn connected(&mut self, provider: Provider) -> bool {
-        if std::env::var_os("PM_AGENT_LIVE").is_none() {
+        if provider != Provider::Compatible && std::env::var_os("PM_AGENT_LIVE").is_none() {
             // libtest captures `print!` and `eprintln!` on a passing test, which
             // would make the skip silent; a raw write to the descriptor is not
             // in its capture.
