@@ -251,6 +251,9 @@ Chunks in the same phase can run in parallel unless a dependency is noted.
 
 - An early renderer test run crashed with SIGSEGV inside the NVIDIA userspace
   driver. It has not reproduced in serial, 4-thread or 16-thread retries.
+- On NVIDIA, Vulkan Loader 1.4.341 has a race in
+  `vkSetDebugUtilsObjectNameEXT` that can SIGSEGV at startup independent of
+  the pipeline cache; Vulkan Loader 1.4.345 or newer is recommended.
 - If it comes back, capture a core dump, the `VK_LAYER_KHRONOS_validation`
   output and `dmesg` (NVRM Xid lines). Then file it with a minimal repro.
 

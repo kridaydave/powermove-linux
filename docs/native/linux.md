@@ -261,6 +261,10 @@ to measure or recover from a cold start. Corrupt or incompatible entries are
 ignored and translated or compiled again. Set `PM_GPU_PIPELINE_CACHE=0` to
 disable the persistent pipeline cache for a measurement or comparison.
 
+On NVIDIA, Vulkan Loader 1.4.341 has a race in
+`vkSetDebugUtilsObjectNameEXT` that can SIGSEGV at startup independent of the
+pipeline cache; Vulkan Loader 1.4.345 or newer is recommended.
+
 Linux audio uses the shared `pm-audio` playback stream through CPAL's
 default ALSA output. With the PipeWire ALSA plugin, `pactl list sink-inputs`
 shows an ALSA stream from `powermove-native` during playback. The audio
