@@ -1417,11 +1417,12 @@ fn held_by_another(record: &Record) -> Option<Undecided> {
     }
 }
 
-/// Whether the writer may still be at it somewhere recovery cannot see.
-/// Automatic recovery never acts on that uncertainty, but a hash-proven
-/// version may still be offered for the person to choose explicitly.
+/// Whether the writer is a legacy hostname-only Linux record whose owner
+/// cannot be told from another machine's. Automatic recovery never acts on
+/// that uncertainty, but a hash-proven version may still be offered for the
+/// person to choose explicitly.
 fn ownership_uncertain(record: &Record) -> bool {
-    held_by_another(record) == Some(Undecided::Elsewhere)
+    record.owner.is_legacy_linux()
 }
 
 /// Whether `record` is a save of this Mac that stopped while it was
