@@ -9,11 +9,14 @@ use pm_kernel::{
 use pm_mcp::{Automation, McpSession, app_host::Host, transport::LoopbackServer};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
+    fs,
     io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn attach(actor: &KernelActor, profile: &Path) {
@@ -259,6 +262,149 @@ fn stdio_launch_starts_an_isolated_headless_host_per_profile() {
     second.close();
     assert!(!first_descriptor.exists());
     assert!(!second_descriptor.exists());
+}
+
+fn write_fake_provider(path: &Path) {
+    fs::write(
+        path,
+        r##"#!/usr/bin/python3
+import json, os, subprocess, sys
+
+def exchange(child, value):
+    child.stdin.write(json.dumps(value) + "\n")
+    child.stdin.flush()
+    line = child.stdout.readline()
+    if not line:
+        raise RuntimeError("powermove stdio closed")
+    return json.loads(line)
+
+def probe(server, capture):
+    child = subprocess.Popen(
+        [server["command"], *server["args"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    initialize = exchange(child, {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-provider", "version": "1"}},
+    })
+    listed = exchange(child, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    called = exchange(child, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}})
+    tools = listed["result"]["tools"]
+    with open(capture, "w") as output:
+        json.dump({
+            "initialized": initialize["result"]["serverInfo"]["name"] == "powermove",
+            "toolCount": len(tools),
+            "hasListProjects": any(tool["name"] == "list_projects" for tool in tools),
+            "callRejected": called["result"].get("isError") is True,
+            "serverArgCount": len(server["args"]),
+        }, output)
+    child.stdin.close()
+    child.wait(timeout=5)
+
+def powermove_from_claude(args):
+    at = args.index("--mcp-config")
+    return json.loads(args[at + 1])["mcpServers"]["powermove"]
+
+args = sys.argv[1:]
+capture = os.environ["CAPTURE"]
+if "app-server" not in args:
+    probe(powermove_from_claude(args), capture)
+    for line in sys.stdin:
+        pass
+    sys.exit(0)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "thread/start":
+        probe(msg["params"]["config"]["mcp_servers"]["powermove"], capture)
+    if "id" in msg:
+        result = {"thread": {"id": "fixture-thread"}} if msg.get("method") == "thread/start" else {}
+        print(json.dumps({"id": msg["id"], "result": result}), flush=True)
+"##,
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn fake_provider_environment(
+    root: &Path,
+    profile: &Path,
+    fake: &Path,
+    capture: &Path,
+) -> pm_agents::launch::Environment {
+    pm_agents::launch::Environment {
+        profile: profile.to_owned(),
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_powermove-native")),
+        vars: BTreeMap::from([
+            ("HOME".into(), root.display().to_string()),
+            ("CAPTURE".into(), capture.display().to_string()),
+            ("CODEX_BINARY".into(), fake.display().to_string()),
+            ("CLAUDE_BINARY".into(), fake.display().to_string()),
+            ("PM_AGENT_FAKE_KEYCHAIN".into(), "1".into()),
+        ]),
+        tools: vec!["list_projects".into()],
+        composition_tools: vec!["list_projects".into()],
+        ..Default::default()
+    }
+}
+
+fn fake_provider_request(provider: pm_agents::Provider, workspace: &Path) -> pm_agents::launch::Request {
+    pm_agents::launch::Request {
+        run: format!("linux-{provider:?}-mcp-fixture"),
+        provider,
+        access: pm_agents::Access::Editor,
+        approval: pm_agents::ApprovalMode::Auto,
+        computer_consent: false,
+        workspace: workspace.to_owned(),
+        prompt: "List Powermove projects.".into(),
+        model: None,
+        effort: None,
+        images: vec![],
+        files: vec![],
+        role: None,
+        project: None,
+    }
+}
+
+fn wait_for_capture(path: &Path) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(value) = serde_json::from_slice(&bytes)
+        {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "fake provider wrote no MCP evidence");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn fake_codex_and_claude_runs_reach_tools_with_their_launch_grants() {
+    let host = RunningHost::new();
+    for provider in [pm_agents::Provider::Chatgpt, pm_agents::Provider::Claude] {
+        let root = tempfile::tempdir().unwrap();
+        let fake = root.path().join("provider-runtime");
+        let capture = root.path().join("capture.json");
+        write_fake_provider(&fake);
+        let environment = fake_provider_environment(root.path(), &host.profile, &fake, &capture);
+        let handle = pm_agents::launch::launch(
+            &environment,
+            fake_provider_request(provider, root.path()),
+        )
+        .unwrap();
+        let evidence = wait_for_capture(&capture);
+        assert_eq!(evidence["initialized"], true, "{provider:?} initialize");
+        assert_eq!(evidence["hasListProjects"], true, "{provider:?} tools/list");
+        assert_eq!(
+            evidence["callRejected"], false,
+            "{provider:?} valid launch grant was rejected: {evidence}"
+        );
+        assert_eq!(evidence["serverArgCount"], 5, "{provider:?} exact MCP argv shape");
+        drop(handle);
+    }
 }
 
 #[test]
