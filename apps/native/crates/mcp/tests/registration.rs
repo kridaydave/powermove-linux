@@ -69,6 +69,21 @@ impl Fixture {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    fn expected_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        if cfg!(target_os = "linux") {
+            let profile =
+                serde_json::to_string(&self.root.join("profile").to_string_lossy()).unwrap();
+            return String::from_utf8(bytes.to_vec())
+                .unwrap()
+                .replace(
+                    "\"--powermove-mcp\"",
+                    &format!("\"--powermove-mcp\", \"--profile\", {profile}"),
+                )
+                .into_bytes();
+        }
+        bytes.to_vec()
+    }
+
     fn oracle(&self, action: &str, id: &str) -> Value {
         let mut child = Command::new("node")
             .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/registration-pairs.mjs"))
@@ -152,7 +167,9 @@ fn all_native_json_formats_connect_disconnect_and_archive_original_bytes() {
         let before = b"{\"synthetic\":{\"keep\":true}}\n";
         f.write(id, before);
         let expected = f.oracle("connect", id);
-        let expected_file: Value = serde_json::from_slice(&fs::read(f.path(id)).unwrap()).unwrap();
+        let oracle_connected = fs::read(f.path(id)).unwrap();
+        let expected_file: Value =
+            serde_json::from_slice(&f.expected_bytes(&oracle_connected)).unwrap();
         f.write(id, before);
         let plan = f.service.prepare(id, Action::Connect).unwrap();
         let ask = approved();
@@ -168,6 +185,7 @@ fn all_native_json_formats_connect_disconnect_and_archive_original_bytes() {
             usize::from(*id == "claude-desktop")
         );
         let connected = fs::read(f.path(id)).unwrap();
+        f.write(id, &oracle_connected);
         f.oracle("disconnect", id);
         let disconnected: Value = serde_json::from_slice(&fs::read(f.path(id)).unwrap()).unwrap();
         f.write(id, &connected);
@@ -279,7 +297,8 @@ fn codex_toml_retains_comments_other_tables_and_custom_server_ownership() {
     let before = b"# Keep original settings\nmodel = \"synthetic\"\n\n[other]\nflag = true\n";
     f.write("codex", before);
     let expected = f.oracle("connect", "codex");
-    let expected_text = fs::read(f.path("codex")).unwrap();
+    let oracle_connected = fs::read(f.path("codex")).unwrap();
+    let expected_text = f.expected_bytes(&oracle_connected);
     f.write("codex", before);
     let result = f
         .service
@@ -289,6 +308,7 @@ fn codex_toml_retains_comments_other_tables_and_custom_server_ownership() {
     assert_eq!(fs::read(f.path("codex")).unwrap(), expected_text);
     assert_eq!(fs::read(result.archive.unwrap()).unwrap(), before);
     let connected = fs::read(f.path("codex")).unwrap();
+    f.write("codex", &oracle_connected);
     f.oracle("disconnect", "codex");
     let disconnected = fs::read(f.path("codex")).unwrap();
     f.write("codex", &connected);
@@ -358,7 +378,7 @@ fn cli_registration_uses_native_adapter_and_exact_scope_argv() {
                     value["mcpServers"] = json!({});
                 }
                 value["mcpServers"]["powermove"] =
-                    json!({"type":"stdio","command":args[5],"args":[args[6]]});
+                    json!({"type":"stdio","command":args[5],"args":args[6..]});
             } else if let Some(servers) = value["mcpServers"].as_object_mut() {
                 servers.remove("powermove");
             }
@@ -385,17 +405,28 @@ fn cli_registration_uses_native_adapter_and_exact_scope_argv() {
             None,
         )
         .unwrap();
-    assert_eq!(
-        json!(*cli.0.lock().unwrap()),
-        json!(
-            expected["calls"]
-                .as_array()
+    let mut expected_calls = expected["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            a.as_array()
                 .unwrap()
                 .iter()
-                .map(|a| json!(a.as_array().unwrap().iter().skip(1).collect::<Vec<_>>()))
+                .skip(1)
+                .cloned()
                 .collect::<Vec<_>>()
-        )
-    );
+        })
+        .collect::<Vec<_>>();
+    if cfg!(target_os = "linux") {
+        for call in &mut expected_calls {
+            if call.iter().any(|arg| arg == "--powermove-mcp") {
+                call.push(json!("--profile"));
+                call.push(json!(f.root.join("profile").to_string_lossy()));
+            }
+        }
+    }
+    assert_eq!(json!(*cli.0.lock().unwrap()), json!(expected_calls));
 }
 #[cfg(unix)]
 #[test]
@@ -476,4 +507,72 @@ fn native_bundle_executable_remains_owned_after_connect_and_can_disconnect() {
         .unwrap();
     let after: Value = serde_json::from_slice(&fs::read(f.path("cursor")).unwrap()).unwrap();
     assert!(after["mcpServers"].get("powermove").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_registration_carries_the_exact_profile_in_launch_and_ownership() {
+    let f = Fixture::new();
+    f.service
+        .apply(f.service.prepare("cursor", Action::Connect).unwrap(), None)
+        .unwrap();
+    let written: Value = serde_json::from_slice(&fs::read(f.path("cursor")).unwrap()).unwrap();
+    assert_eq!(
+        written["mcpServers"]["powermove"]["args"],
+        json!([
+            "--powermove-mcp",
+            "--profile",
+            f.root.join("profile").to_string_lossy()
+        ])
+    );
+    let status = f.service.inspect()["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|client| client["id"] == "cursor")
+        .unwrap()
+        .clone();
+    assert_eq!(status["state"], "connected");
+    assert_eq!(status["custom"], false);
+
+    let other = Fixture::new();
+    let foreign: Value = serde_json::from_slice(&fs::read(f.path("cursor")).unwrap()).unwrap();
+    other.write("cursor", foreign.to_string().as_bytes());
+    let review = other
+        .service
+        .prepare("cursor", Action::Disconnect)
+        .err()
+        .expect("a different profile is handwritten, not owned");
+    assert!(review.message.contains("set up by hand"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_home_and_claude_config_dir_take_precedence_for_registration() {
+    let f = Fixture::new();
+    let claude = f.root.join("claude-config");
+    let codex = f.root.join("codex-home");
+    fs::create_dir_all(&claude).unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    let service = Registration::new(
+        f.root.join("home"),
+        f.root.join("profile"),
+        EXE.into(),
+        f.root.join("applications"),
+    )
+    .unwrap()
+    .with_config_environment(Some(claude.clone()), Some(codex.clone()));
+    let clients = service.inspect()["clients"].as_array().unwrap().clone();
+    let claude_row = clients
+        .iter()
+        .find(|client| client["id"] == "claude-code")
+        .unwrap();
+    let codex_row = clients
+        .iter()
+        .find(|client| client["id"] == "codex")
+        .unwrap();
+    assert_eq!(claude_row["configPath"], json!(claude.join(".claude.json")));
+    assert_eq!(codex_row["configPath"], json!(codex.join("config.toml")));
+    assert_eq!(claude_row["state"], "available");
+    assert_eq!(codex_row["state"], "available");
 }
