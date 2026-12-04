@@ -44,6 +44,8 @@ enum AttachmentState {
     Failed(String),
 }
 
+static ATTACHMENTS: OnceLock<Mutex<HashMap<PathBuf, Attachment>>> = OnceLock::new();
+
 impl Attachment {
     fn start(kernel: KernelHandle, profile: PathBuf) -> Self {
         let state = Arc::new((Mutex::new(AttachmentState::Pending), Condvar::new()));
@@ -86,10 +88,26 @@ impl Attachment {
             }
         }
     }
+
+    fn failure(&self) -> Option<String> {
+        let (lock, _) = &*self.state;
+        match &*lock.lock().expect("attachment") {
+            AttachmentState::Failed(error) => Some(error.clone()),
+            _ => None,
+        }
+    }
+}
+
+pub fn attachment_failure(profile: &Path) -> Option<String> {
+    ATTACHMENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("attachments")
+        .get(profile)
+        .and_then(Attachment::failure)
 }
 
 pub fn attachment(kernel: &KernelHandle, profile: &Path) -> Attachment {
-    static ATTACHMENTS: OnceLock<Mutex<HashMap<PathBuf, Attachment>>> = OnceLock::new();
     let attachments = ATTACHMENTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut attachments = attachments.lock().expect("attachments");
     if let Some(attachment) = attachments.get(profile).cloned() {
@@ -490,6 +508,37 @@ mod tests {
         assert!(unresolved.ends_with(missing.strip_prefix(&base).unwrap()));
         assert!(unresolved.to_string_lossy().contains("link/.."));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn attachment_failure_reports_the_cached_failure() {
+        let profile = std::env::temp_dir().join(format!(
+            "pm-a8-attachment-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let error = "The profile is in use or read-only".to_owned();
+        let attachment = Attachment {
+            state: std::sync::Arc::new((
+                std::sync::Mutex::new(AttachmentState::Failed(error.clone())),
+                std::sync::Condvar::new(),
+            )),
+        };
+        ATTACHMENTS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("attachments")
+            .insert(profile.clone(), attachment);
+        assert_eq!(attachment_failure(&profile), Some(error));
+        ATTACHMENTS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("attachments")
+            .remove(&profile);
+        assert_eq!(attachment_failure(&profile), None);
     }
 
     #[test]

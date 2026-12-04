@@ -367,6 +367,13 @@ fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
     }
 }
 
+fn reject_open_when_attachment_failed(failure: Option<String>) -> Result<(), String> {
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 fn route_open(
     invoker: Option<WeakEntity<Editor>>,
     source: SessionSource,
@@ -380,8 +387,10 @@ fn route_open(
         }
         return Ok(());
     }
+    let router = cx.global::<Router>();
+    reject_open_when_attachment_failed(project::attachment_failure(&router.profile))?;
     let identity = project::source_identity(&source);
-    let entries = cx.global::<Router>().windows.clone();
+    let entries = router.windows.clone();
     if let Some(identity) = &identity {
         for entry in &entries {
             let Some(editor) = entry.editor.upgrade() else {
@@ -1056,6 +1065,16 @@ mod tests {
             Err("Powermove is quitting".to_owned())
         );
         assert_eq!(reject_open_if_quitting(false), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_attachment_rejects_project_open_routing() {
+        let error = "The profile is in use or read-only".to_owned();
+        assert_eq!(
+            reject_open_when_attachment_failed(Some(error.clone())),
+            Err(error)
+        );
+        assert_eq!(reject_open_when_attachment_failed(None), Ok(()));
     }
 
     #[test]
