@@ -2414,7 +2414,7 @@ fn mark_copy(file: &File, source: &Path) -> bool {
     }
 }
 #[cfg(target_os = "linux")]
-fn mark_copy(file: &File, source: &Path) -> bool {
+pub(super) fn mark_copy(file: &File, source: &Path) -> bool {
     use std::os::fd::AsRawFd;
     let (Some(value), Ok(name)) = (
         source.file_name().and_then(OsStr::to_str),

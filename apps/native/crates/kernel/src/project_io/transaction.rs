@@ -1417,6 +1417,13 @@ fn held_by_another(record: &Record) -> Option<Undecided> {
     }
 }
 
+/// Whether the writer may still be at it somewhere recovery cannot see.
+/// Automatic recovery never acts on that uncertainty, but a hash-proven
+/// version may still be offered for the person to choose explicitly.
+fn ownership_uncertain(record: &Record) -> bool {
+    held_by_another(record) == Some(Undecided::Elsewhere)
+}
+
 /// Whether `record` is a save of this Mac that stopped while it was
 /// copying a file under the project's name (its last step there is the
 /// placement, never that it was done): a file whose first bytes are still
@@ -1905,7 +1912,7 @@ pub(crate) fn leftovers(destination: &Path) -> Vec<Leftover> {
     // a save of this Mac that was copying there when it stopped: no other
     // record says anything about that file.
     let copying = head_held_back(destination);
-    let answers = |r: &Record| !copying || copying_here(r);
+    let answers = |r: &Record| !copying || copying_here(r) || ownership_uncertain(r);
     let records: Vec<_> = records
         .into_iter()
         .filter(|r| !r.only_retains() && answers(r))
@@ -2034,8 +2041,11 @@ fn use_leftover_now(
             ProjectIoError::Invalid("That file is not one a save of this project left.".into())
         })?;
     // A file still arriving under the name is never replaced on the word
-    // of a save that was not copying it there ([`leftovers`]).
-    if head_held_back(destination) && !copying_here(record) {
+    // of a save that was not copying it there, unless ownership is uncertain
+    // and the person explicitly chose a version recovery proved by hash. The
+    // partial copy itself is preserved below rather than taken back.
+    let uncertain = ownership_uncertain(record);
+    if head_held_back(destination) && !copying_here(record) && !uncertain {
         return Err(ProjectIoError::StillCopying);
     }
     // A save that is going on right now is not for anyone to choose from.
@@ -2063,7 +2073,9 @@ fn use_leftover_now(
     }
     let mut tx =
         Transaction::resume(record, destination, hooks).map_err(|e| io_err(&record.path, e))?;
-    take_back_copies(record, destination, &mut tx);
+    if !uncertain {
+        take_back_copies(record, destination, &mut tx);
+    }
     let mut left = Vec::new();
     // The name holds a file that does not open as a project (a copy cut
     // short and changed since, or a file no save of this one made): it is
@@ -2178,6 +2190,120 @@ mod tests {
         }
         BOOT_ID_ANSWER.with(|answers| answers.borrow_mut().replace(answer));
         Reset
+    }
+
+    #[cfg(target_os = "linux")]
+    fn legacy_owner() -> Owner {
+        Owner {
+            host: computer_name(),
+            computer: computer_name(),
+            pid: i32::MAX as u32,
+            started: 1,
+            boot: String::new(),
+            ..Owner::this(None)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_legacy_mid_copy_record(
+        destination: &Path,
+        old: &[u8],
+        new: &[u8],
+    ) -> (PathBuf, PathBuf) {
+        let uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let staged = private_name(destination, uuid, STAGED);
+        let aside = private_name(destination, uuid, ASIDE);
+        let record = private_name(destination, uuid, RECORD);
+        fs::write(&staged, new).unwrap();
+        fs::write(&aside, old).unwrap();
+        let name = |path: &Path| {
+            Value::from(
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        let mut begin = Map::new();
+        begin.insert("v", Value::from(1.0));
+        begin.insert("step", Value::from("begin"));
+        begin.insert("file", name(destination));
+        begin.insert("route", Value::from(Route::Aside.name()));
+        begin.insert("owner", legacy_owner().to_value());
+        begin.insert("at", Value::from("1"));
+        begin.insert("old", Value::from(pm_model::hash::sha256_hex(old)));
+        begin.insert("new", Value::from(pm_model::hash::sha256_hex(new)));
+        begin.insert("size", Value::from(new.len().to_string()));
+        begin.insert("staged", name(&staged));
+        begin.insert("aside", name(&aside));
+        let mut text = line(&Value::Object(begin));
+        let mut install = Map::new();
+        install.insert("step", Value::from("install"));
+        text.push_str(&line(&Value::Object(install)));
+        fs::write(record, text).unwrap();
+        (staged, aside)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_host(hooks: &PublishHooks) -> Host<'_> {
+        Host {
+            hooks,
+            coordinator: None,
+            profile: None,
+            backups: None,
+            backup: None,
+            unconfirmed: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_uncertain_owner_offers_proven_versions_when_the_path_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("cut.pmv");
+        let old = b"the saved version";
+        let new = b"the unfinished version";
+        let (staged, aside) = write_legacy_mid_copy_record(&destination, old, new);
+        let rows = leftovers(&destination);
+        for (path, role) in [(&staged, "saving"), (&aside, "previous")] {
+            let row = rows.iter().find(|row| row.path == *path).unwrap();
+            assert_eq!(row.role, role);
+            assert_eq!(row.why, Undecided::Elsewhere);
+            assert!(row.proven);
+        }
+        let hooks = PublishHooks::default();
+        use_leftover(&destination, &staged, false, &test_host(&hooks)).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), new);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_uncertain_owner_recovers_beside_a_zero_header_copy_it_preserves() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("cut.pmv");
+        let old = b"the saved version";
+        let new = b"abcdeREST-OF-NEW-VERSION";
+        let (staged, _) = write_legacy_mid_copy_record(&destination, old, new);
+        let partial = b"\0\0\0\0\0REST-OF-NEW";
+        fs::write(&destination, partial).unwrap();
+        let file = File::open(&destination).unwrap();
+        assert!(super::super::durable::mark_copy(&file, &staged));
+        drop(file);
+        assert!(head_held_back(&destination));
+
+        let rows = leftovers(&destination);
+        let row = rows.iter().find(|row| row.path == staged).unwrap();
+        assert_eq!(row.why, Undecided::Elsewhere);
+        assert!(row.proven);
+
+        let hooks = PublishHooks::default();
+        use_leftover(&destination, &staged, false, &test_host(&hooks)).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), new);
+        let preserved = fs::read_dir(dir.path()).unwrap().flatten().any(|entry| {
+            entry.path() != destination
+                && fs::read(entry.path()).is_ok_and(|bytes| bytes == partial)
+        });
+        assert!(preserved, "the partial copy's bytes were kept");
     }
 
     #[test]
