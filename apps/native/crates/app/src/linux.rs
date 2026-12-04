@@ -20,7 +20,8 @@ mod workspace;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{
-    AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Task, Window,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Task,
+    Window,
 };
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::linux_audio as audio;
@@ -216,6 +217,7 @@ struct Editor {
     timeline_surface: Option<Entity<crate::timeline_surface::TimelineSurface>>,
     timeline_menu: Option<crate::timeline_surface::Choose>,
     gesture_snapshot: Option<pm_kernel::Snapshot>,
+    queued_undo: Option<u64>,
     viewer: viewer::Viewer,
     looping: bool,
     inspector: Option<Inspector>,
@@ -409,6 +411,23 @@ fn preview_quality(model: &pm_panel_viewerchrome::ViewModel) -> f64 {
     }
 }
 
+fn queue_document_undo(queued: &mut Option<u64>, document: u64, finishing: bool) -> bool {
+    if !finishing {
+        return false;
+    }
+    let new = queued.is_none();
+    queued.get_or_insert(document);
+    new
+}
+
+fn take_document_undo(queued: &mut Option<u64>, document: u64, finishing: bool) -> bool {
+    if finishing || *queued != Some(document) {
+        return false;
+    }
+    *queued = None;
+    true
+}
+
 impl Editor {
     fn new(
         kernel: KernelHandle,
@@ -452,6 +471,7 @@ impl Editor {
             timeline_surface: None,
             timeline_menu: None,
             gesture_snapshot: None,
+            queued_undo: None,
             viewer: viewer::Viewer::default(),
             looping: false,
             inspector: None,
@@ -546,6 +566,81 @@ impl Editor {
         .detach();
     }
 
+    fn text_session_open(&self, cx: &App) -> bool {
+        self.viewer
+            .canvas
+            .as_ref()
+            .is_some_and(|canvas| canvas.read(cx).gizmo.read(cx).text_open().is_some())
+    }
+
+    fn text_session_finishing(&self, cx: &App) -> bool {
+        self.viewer.canvas.as_ref().is_some_and(|canvas| {
+            canvas
+                .read(cx)
+                .gizmo
+                .read(cx)
+                .text_open()
+                .is_some_and(|session| !session.active())
+        })
+    }
+
+    /// Commit the canvas text edit, then run `then`. Project close refuses an
+    /// open gesture, so replacement and window teardown wait for the commit.
+    fn finish_text_edits_then(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let Some(canvas) = &self.viewer.canvas else {
+            return false;
+        };
+        let gizmo = canvas.read(cx).gizmo.clone();
+        if gizmo.read(cx).text_open().is_none() {
+            return false;
+        }
+        gizmo.update(cx, |gizmo, cx| {
+            gizmo.finish_text(true, cx);
+        });
+        let kernel = self.kernel.clone();
+        let project = self.session.as_ref().map(|session| session.project.clone());
+        cx.spawn(async move |this, cx| {
+            loop {
+                let settled = this
+                    .update(cx, |editor, cx| {
+                        let open = project
+                            .as_ref()
+                            .and_then(|project| kernel.published(project))
+                            .is_some_and(|published| published.entry.is_some());
+                        !editor.text_session_open(cx) && !open
+                    })
+                    .unwrap_or(true);
+                if settled {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            let _ = this.update(cx, |editor, cx| then(editor, cx));
+        })
+        .detach();
+        true
+    }
+
+    fn finish_text_before_window_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.text_session_open(cx) {
+            return false;
+        }
+        let handle = window.window_handle();
+        self.finish_text_edits_then(cx, move |_, cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        })
+    }
+
     fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.status = message.into();
         cx.notify();
@@ -609,6 +704,7 @@ impl Editor {
             routing::close_aborted(intent, cx);
             return;
         }
+        self.queued_undo = None;
         self.pause();
         self.closing = true;
         let dirty = self
@@ -2234,6 +2330,35 @@ impl Editor {
     }
 
     fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if !redo && self.text_session_finishing(cx) {
+            if let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) {
+                if queue_document_undo(&mut self.queued_undo, document, true) {
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            let done = this
+                                .update(cx, |editor, cx| !editor.text_session_finishing(cx))
+                                .unwrap_or(true);
+                            if done {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(15))
+                                .await;
+                        }
+                        let _ = this.update(cx, |editor, cx| {
+                            let document = editor.published.as_ref().map(|p| p.snapshot.doc_id);
+                            if let Some(document) = document
+                                && take_document_undo(&mut editor.queued_undo, document, false)
+                            {
+                                editor.history(false, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            return;
+        }
         if let Some(published) = &self.published {
             let call = if redo {
                 HistoryCall::Redo
@@ -3025,6 +3150,16 @@ mod tests {
             assert!(expanded.contains(id), "missing {id}");
         }
         assert!(!expanded.contains("outside"));
+
+    #[test]
+    fn a_document_undo_queued_during_text_commit_runs_after_it() {
+        let mut queued = None;
+        assert!(queue_document_undo(&mut queued, 7, true));
+        assert!(!queue_document_undo(&mut queued, 7, true));
+        assert!(!take_document_undo(&mut queued, 7, true));
+        assert_eq!(queued, Some(7));
+        assert!(take_document_undo(&mut queued, 7, false));
+        assert_eq!(queued, None);
     }
 
     #[test]
