@@ -123,10 +123,40 @@ def hero_rows():
 
 # ---------------------------------------------------------------- projects
 
+TRANSFORM_CHANNELS = [
+    # `CHANNELS_3D` (`legacy/core/space-3d.ts`), in key order.
+    ('anchor.z', 0), ('dofBlur', 0), ('dofFocus', 0), ('orientation.x', 0),
+    ('orientation.y', 0), ('orientation.z', 0), ('perspective', 50),
+    ('position.z', 0), ('rotation.x', 0), ('rotation.y', 0), ('scale.z', 100),
+    # The planar channels `baseLayer` writes around them.
+    ('anchor.x', 0), ('anchor.y', 0), ('opacity', 100), ('rotation', 0),
+    ('scale.x', 100), ('scale.y', 100), ('skew', 0),
+]
+
+
+def channel(value):
+    return dict(v=value, kf=[], expr=None)
+
+
+def transform():
+    """The transform block every layer the app builds carries.
+
+    Opened documents are not hydrated: `PM.ev(L, key, T)` reads `L.p[key]`, and
+    the engine mirrors it, so a layer without `p` fails every channel read
+    (charts and plates alike) with a TypeError. A layer's `p` is therefore part
+    of the fixture, not something the host fills in.
+    """
+    p = dict((key, channel(value)) for key, value in TRANSFORM_CHANNELS)
+    p['position.x'] = channel(W // 2)
+    p['position.y'] = channel(H // 2)
+    return p
+
+
 def layer(id_, type_, name, from_, dur, d, **extra):
     l = dict(id=id_, type=type_, name=name, **{'from': from_}, dur=dur, on=True,
              lock=False, shy=False, collapsed=False, color='#6a8dff', blend='normal',
-             mblur=False, parent=None, fx=[], masks=[], d=d, locked_intent={})
+             mblur=False, parent=None, fx=[], masks=[], d=d, p=transform(),
+             locked_intent={})
     l.update(extra)
     return l
 
