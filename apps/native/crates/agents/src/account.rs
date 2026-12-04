@@ -597,7 +597,9 @@ impl Accounts {
                 if !crate::keys::valid_key(key.trim()) {
                     return Ok(Status::of(State::Disconnected, Some("That doesn’t look like an API key.".into())));
                 }
-                peer.request("account/login/start", json!({"type":"apiKey","apiKey":key.trim()}), REQUEST)?;
+                peer.request_api_key_login(key.trim(), REQUEST).map_err(|_| {
+                    "Codex couldn’t sign in with that API key.".to_owned()
+                })?;
             }
             Job::Connect => {
                 let status = chatgpt_status(&mut peer)?;
@@ -1194,13 +1196,18 @@ impl Peer {
             .and_then(|_| stdin.flush())
             .map_err(|_| "The agent runtime stopped responding.".to_owned())
     }
+    fn write_bytes(&mut self, message: &[u8]) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("The agent runtime stopped responding.")?;
+        stdin
+            .write_all(message)
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|_| "The agent runtime stopped responding.".to_owned())
+    }
     pub(crate) fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.write(&json!({"method":method,"params":params}))
     }
-    pub(crate) fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
-        let id = self.next;
-        self.next += 1;
-        self.write(&json!({"method":method,"id":id,"params":params}))?;
+    fn response(&mut self, id: u64, wait: Duration) -> Result<Value, String> {
         let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1217,6 +1224,46 @@ impl Peer {
                 None => Ok(message["result"].clone()),
             };
         }
+    }
+    pub(crate) fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
+        let id = self.next;
+        self.next += 1;
+        self.write(&json!({"method":method,"id":id,"params":params}))?;
+        self.response(id, wait)
+    }
+    /// Serialize an API-key login straight from the borrowed key into a
+    /// zeroizing byte buffer: no serde `Value` or display `String` owns it.
+    fn request_api_key_login(&mut self, key: &str, wait: Duration) -> Result<Value, String> {
+        #[derive(serde::Serialize)]
+        struct Params<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            #[serde(rename = "apiKey")]
+            api_key: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Login<'a> {
+            method: &'static str,
+            id: u64,
+            params: Params<'a>,
+        }
+        let id = self.next;
+        self.next += 1;
+        let mut message = Zeroizing::new(Vec::with_capacity(key.len() + 96));
+        serde_json::to_writer(
+            &mut *message,
+            &Login {
+                method: "account/login/start",
+                id,
+                params: Params {
+                    kind: "apiKey",
+                    api_key: key,
+                },
+            },
+        )
+        .map_err(|_| "The agent runtime stopped responding.".to_owned())?;
+        self.write_bytes(&message)?;
+        self.response(id, wait)
     }
 }
 impl Drop for Peer {
@@ -1683,9 +1730,17 @@ for line in sys.stdin:
         assert_eq!(copy, None);
         let long = format!("https://chatgpt.com/auth?state={}", "x".repeat(600));
         let (detail, copy) = manual_sign_in_detail(&long);
-        assert_eq!(copy, Some(long.clone()));
-        assert!(!detail.contains(&long));
-        assert!(detail.contains("Copy Sign-in URL"));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(copy, Some(long.clone()));
+            assert!(!detail.contains(&long));
+            assert!(detail.contains("Copy Sign-in URL"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(copy, None);
+            assert!(detail.contains(&long));
+        }
     }
 
     #[test]
@@ -1716,6 +1771,10 @@ for line in sys.stdin:
                 ("HOME".into(), root.join("home").display().to_string()),
                 ("PATH".into(), std::env::var("PATH").unwrap()),
                 ("CODEX_BINARY".into(), codex.display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
             ]),
             ..Default::default()
         };
@@ -1728,6 +1787,64 @@ for line in sys.stdin:
         assert_eq!(status.state, State::Unavailable);
         assert_eq!(status.detail.as_deref(), Some("spawn failed"));
         assert!(root.join("profile/codex-runtime/login-cancelled").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_api_key_login_error_never_echoes_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pm-account-key-error-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let codex = root.join("codex");
+        std::fs::write(&codex, r#"#!/usr/bin/python3
+import json, os, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m, i = r.get('method'), r.get('id')
+    if m == 'initialize':
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+    elif m == 'account/login/start':
+        open(os.path.join(os.environ['CODEX_HOME'], 'login-request'), 'w').write(line)
+        key = r.get('params', {}).get('apiKey', '')
+        print(json.dumps({'id': i, 'error': {'code': -32000, 'message': 'refused key ' + key}}), flush=True)
+    elif m == 'account/read':
+        print(json.dumps({'id': i, 'result': {'account': None}}), flush=True)
+    elif i is not None:
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environment = Environment {
+            profile: root.join("profile"),
+            vars: BTreeMap::from([
+                ("HOME".into(), root.join("home").display().to_string()),
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("CODEX_BINARY".into(), codex.display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let accounts = Accounts::new(
+            environment,
+            Arc::new(|_| panic!("an API-key login never opens a browser")),
+            Arc::new(|| {}),
+        );
+        let key = "sk-test-not-a-real-key";
+        accounts.keys.lock().unwrap().pending_openai = Some(Zeroizing::new(key.to_owned()));
+        let status = accounts.run(Provider::Chatgpt, Job::ConnectKey, &AtomicBool::new(false));
+        assert_eq!(status.state, State::Unavailable);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("Codex couldn’t sign in with that API key.")
+        );
+        assert!(!status.detail.as_deref().unwrap().contains(key));
+        let request = std::fs::read_to_string(root.join("profile/codex-runtime/login-request")).unwrap();
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["method"], "account/login/start");
+        assert_eq!(request["params"]["type"], "apiKey");
+        assert_eq!(request["params"]["apiKey"], key);
         std::fs::remove_dir_all(root).unwrap();
     }
 

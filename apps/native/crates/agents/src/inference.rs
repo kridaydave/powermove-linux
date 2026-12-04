@@ -282,9 +282,11 @@ pub fn standing(env: &Environment) -> Standing {
         Ok(found) => found,
         Err(reason) => return Standing::Unreachable(reason),
     };
+    let authorization = format!("Bearer {bearer}");
+    let client = client(env);
     let headers = [
-        ("authorization".to_owned(), format!("Bearer {bearer}")),
-        client(env),
+        ("authorization", authorization.as_str()),
+        (client.0.as_str(), client.1.as_str()),
     ];
     let get = |path: &str| {
         let url = format!("{origin}{path}");
@@ -1326,13 +1328,13 @@ mod tests {
                     request
                         .headers
                         .iter()
-                        .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
+                        .any(|(k, v)| *k == "authorization" && *v == "Bearer session-token")
                 );
                 assert!(
                     request
                         .headers
                         .iter()
-                        .any(|(k, v)| k == "x-powermove-client" && v.starts_with("desktop/"))
+                        .any(|(k, v)| *k == "x-powermove-client" && v.starts_with("desktop/"))
                 );
                 self.0
                     .lock()
@@ -1401,7 +1403,7 @@ mod tests {
         assert!(
             headers
                 .iter()
-                .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
+                .any(|(k, v)| *k == "authorization" && *v == "Bearer session-token")
         );
         assert!(
             headers

@@ -6,6 +6,7 @@ use crate::account::Model;
 use crate::edge::{Net, NetRequest, Secrets, fetch};
 use crate::launch::Environment;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -72,7 +73,10 @@ pub fn mask(key: &str) -> String {
 pub fn anthropic_service(env: &Environment) -> String {
     format!("{} Anthropic API Key", env.keychain_prefix)
 }
-pub fn anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Result<Option<String>, String> {
+pub fn anthropic_key(
+    secrets: &dyn Secrets,
+    env: &Environment,
+) -> Result<Option<Zeroizing<String>>, String> {
     let Some(bytes) = secrets.read(&anthropic_service(env), "api-key")? else {
         return Ok(None);
     };
@@ -81,7 +85,7 @@ pub fn anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Result<Option<
     }
     // Never echo the stored bytes in the error: they may be credential material.
     String::from_utf8(bytes)
-        .map(Some)
+        .map(|key| Some(Zeroizing::new(key)))
         .map_err(|_| "The saved Anthropic API key is unreadable.".into())
 }
 /// A plausible key: what a person pasted, trimmed, one line, no spaces.
@@ -93,10 +97,7 @@ pub fn valid_key(key: &str) -> bool {
 /// it (ids in the server's order), each with its levels.
 pub fn anthropic_models(net: &dyn Net, key: &str) -> Result<Vec<Model>, String> {
     let url = format!("{ANTHROPIC_API}/models?limit=100");
-    let headers = vec![
-        ("x-api-key".to_owned(), key.to_owned()),
-        ("anthropic-version".to_owned(), ANTHROPIC_VERSION.to_owned()),
-    ];
+    let headers = [("x-api-key", key), ("anthropic-version", ANTHROPIC_VERSION)];
     let (status, body) = fetch(
         net,
         &NetRequest {

@@ -293,10 +293,14 @@ fn deliver_live(
             all.extend(credentials);
         }
         let mut retry = false;
+        let borrowed: Vec<(&str, &str)> = all
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
         let request = NetRequest {
             method: "POST",
             url,
-            headers: &all,
+            headers: &borrowed,
             body,
         };
         // Stops the request when the core retires it, or when the account

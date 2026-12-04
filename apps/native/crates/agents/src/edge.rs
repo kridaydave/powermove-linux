@@ -314,7 +314,7 @@ pub enum Chunk<'a> {
 pub struct NetRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
-    pub headers: &'a [(String, String)],
+    pub headers: &'a [(&'a str, &'a str)],
     pub body: &'a [u8],
 }
 /// The app's HTTP client. It never follows a redirect with the headers it
