@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -78,6 +78,9 @@ struct HardwareEncoder {
     api: HardwareApi,
     codec: &'static str,
     device: Option<PathBuf>,
+    /// CUDA device index passed to NVENC. Pinning it keeps the probe and the
+    /// export on the same adapter instead of FFmpeg's unspecified default.
+    gpu: Option<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -160,6 +163,7 @@ fn hardware_encoder_candidates(spec: &ExportSpec) -> Vec<HardwareEncoder> {
         api: HardwareApi::Nvenc,
         codec: nvenc,
         device: None,
+        gpu: Some(nvenc_gpu_index()),
     };
     let prefer = std::env::var("PM_GPU_ADAPTER")
         .ok()
@@ -170,6 +174,7 @@ fn hardware_encoder_candidates(spec: &ExportSpec) -> Vec<HardwareEncoder> {
             api: HardwareApi::Vaapi,
             codec: vaapi,
             device: Some(device),
+            gpu: None,
         })
         .collect();
     match mode {
@@ -182,6 +187,18 @@ fn hardware_encoder_candidates(spec: &ExportSpec) -> Vec<HardwareEncoder> {
             _ => vaapi.into_iter().chain([nvenc()]).collect(),
         },
     }
+}
+
+/// The NVIDIA encoder device. `PM_GPU_ADAPTER` primarily names or classes the
+/// Vulkan adapter; when it is a plain number it is also the CUDA/NVENC index.
+/// Otherwise GPU 0 is the deterministic default (and the right device on the
+/// common single-NVIDIA-GPU host).
+#[cfg(target_os = "linux")]
+fn nvenc_gpu_index() -> u32 {
+    std::env::var("PM_GPU_ADAPTER")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 /// ffprobe's names for the CICP tags this exporter writes.
@@ -198,12 +215,13 @@ fn cicp_names(cicp: (u16, u16, u16)) -> (&'static str, &'static str, &'static st
     (primaries, transfer, matrix)
 }
 
-/// One uniform NV12 probe picture. Luma is away from black/white and the two
-/// chroma channels differ, so range compression/expansion or a U/V exchange
-/// cannot hide behind neutral chroma.
+/// One uniform NV12 probe picture. Luma is dark enough that either direction
+/// of a full/limited range conversion moves its mean beyond the codec noise
+/// tolerance, and the two chroma channels differ so a U/V exchange cannot hide
+/// behind neutral chroma.
 #[cfg(target_os = "linux")]
 fn tagged_nv12_input(w: usize, h: usize) -> Vec<u8> {
-    let mut frame = vec![100u8; w * h];
+    let mut frame = vec![40u8; w * h];
     for _ in 0..w.div_ceil(2) * h.div_ceil(2) {
         frame.push(90);
         frame.push(170);
@@ -212,24 +230,22 @@ fn tagged_nv12_input(w: usize, h: usize) -> Vec<u8> {
 }
 
 #[cfg(target_os = "linux")]
-fn channel_stats(bytes: impl IntoIterator<Item = u8>) -> (u8, u8, f64) {
-    let mut min = u8::MAX;
-    let mut max = 0u8;
+fn channel_mean(bytes: impl IntoIterator<Item = u8>) -> f64 {
     let mut sum = 0u64;
     let mut len = 0u64;
     for b in bytes {
-        min = min.min(b);
-        max = max.max(b);
         sum += u64::from(b);
         len += 1;
     }
-    (min, max, sum as f64 / len.max(1) as f64)
+    sum as f64 / len.max(1) as f64
 }
 
 #[cfg(target_os = "linux")]
-fn channel_matches(stats: (u8, u8, f64), expected: u8) -> bool {
-    let (min, max, mean) = stats;
-    max - min <= 5 && (mean - f64::from(expected)).abs() <= 2.5
+fn mean_matches(mean: f64, expected: u8) -> bool {
+    // Low-bitrate hardware quantization moves a flat channel's mean by a few
+    // code values. A full/limited conversion of probe luma 40 moves it by at
+    // least ten, so this tolerance accepts the former and rejects the latter.
+    (mean - f64::from(expected)).abs() <= 8.0
 }
 
 #[cfg(target_os = "linux")]
@@ -239,12 +255,21 @@ fn tagged_nv12_frame(frame: &[u8], w: usize, h: usize) -> bool {
         return false;
     }
     let chroma = &frame[ylen..];
-    channel_matches(channel_stats(frame[..ylen].iter().copied()), 100)
-        && channel_matches(channel_stats(chroma.iter().step_by(2).copied()), 90)
-        && channel_matches(
-            channel_stats(chroma.iter().skip(1).step_by(2).copied()),
-            170,
-        )
+    let y = channel_mean(frame[..ylen].iter().copied());
+    let u = channel_mean(chroma.iter().step_by(2).copied());
+    let v = channel_mean(chroma.iter().skip(1).step_by(2).copied());
+    mean_matches(y, 40) && mean_matches(u, 90) && mean_matches(v, 170) && v - u >= 32.0
+}
+
+/// A hardware probe's durable result. Only compatible probes and probes that
+/// encoded a stream but broke the output contract are cacheable; process,
+/// device-session and I/O failures can clear on the next export.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardwareProbeOutcome {
+    Compatible,
+    Incompatible,
+    Transient,
 }
 
 /// Probes the exact codec, dimensions, rate, bit rate and colour tags with a
@@ -255,7 +280,7 @@ fn probe_hardware_encoder(
     spec: &ExportSpec,
     encoder: &HardwareEncoder,
     scratch: &Path,
-) -> bool {
+) -> HardwareProbeOutcome {
     let input = scratch.join("hardware-probe.nv12");
     if fs::write(
         &input,
@@ -263,7 +288,7 @@ fn probe_hardware_encoder(
     )
     .is_err()
     {
-        return false;
+        return HardwareProbeOutcome::Transient;
     }
     let mut cmd = command(&tools.ffmpeg);
     if let (HardwareApi::Vaapi, Some(device)) = (encoder.api, &encoder.device) {
@@ -295,12 +320,14 @@ fn probe_hardware_encoder(
     }
     video_options(&mut cmd, spec, Some(encoder));
     if mux_options(&mut cmd, spec).is_err() {
-        return false;
+        return HardwareProbeOutcome::Incompatible;
     }
     let encoded = scratch.join("hardware-probe.mp4");
     cmd.args(["-f", "mp4", "-y"]).arg(&encoded);
     if run(cmd, &AtomicBool::new(false), scratch).is_err() {
-        return false;
+        // ffmpeg exits the same way for an absent/unsupported encoder and for
+        // a transient device-session or I/O failure, so do not cache either.
+        return HardwareProbeOutcome::Transient;
     }
     validate_tagged_probe(tools, spec, &encoded, scratch)
 }
@@ -314,27 +341,27 @@ fn validate_tagged_probe(
     spec: &ExportSpec,
     encoded: &Path,
     scratch: &Path,
-) -> bool {
+) -> HardwareProbeOutcome {
     let mut cmd = Command::new(&tools.ffprobe);
     cmd.args(["-v", "error", "-show_streams", "-of", "json"])
         .arg(encoded);
     let Ok(probe_bytes) = run(cmd, &AtomicBool::new(false), scratch) else {
-        return false;
+        return HardwareProbeOutcome::Transient;
     };
     let Ok(probe) = serde_json::from_slice::<Value>(&probe_bytes) else {
-        return false;
+        return HardwareProbeOutcome::Transient;
     };
     let Some(video) = probe["streams"]
         .as_array()
         .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
     else {
-        return false;
+        return HardwareProbeOutcome::Transient;
     };
     let (primaries, transfer, matrix) = cicp_names(spec.tags.cicp());
     let codec = match spec.codec {
         Codec::H264 { .. } => "h264",
         Codec::Hevc { .. } => "hevc",
-        _ => return false,
+        _ => return HardwareProbeOutcome::Incompatible,
     };
     if video["codec_name"] != codec
         || number(video, "width") != u64::from(spec.width)
@@ -345,7 +372,7 @@ fn validate_tagged_probe(
         || video["color_space"] != matrix
         || video["color_range"] != "tv"
     {
-        return false;
+        return HardwareProbeOutcome::Incompatible;
     }
 
     let w = spec.width as usize;
@@ -357,7 +384,7 @@ fn validate_tagged_probe(
     cmd.arg("-i")
         .arg(encoded)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
-    decode_frames(
+    if decode_frames(
         cmd,
         frame_bytes,
         &AtomicBool::new(false),
@@ -366,13 +393,19 @@ fn validate_tagged_probe(
             valid = tagged_nv12_frame(frame, w, h);
         },
     )
-    .is_ok()
-        && frames == 1
-        && valid
+    .is_err()
+    {
+        return HardwareProbeOutcome::Transient;
+    }
+    if frames == 1 && valid {
+        HardwareProbeOutcome::Compatible
+    } else {
+        HardwareProbeOutcome::Incompatible
+    }
 }
 
 #[cfg(target_os = "linux")]
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct HardwareProbeKey {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
@@ -386,9 +419,59 @@ struct HardwareProbeKey {
 }
 
 #[cfg(target_os = "linux")]
-fn hardware_probe_cache() -> &'static Mutex<HashMap<HardwareProbeKey, bool>> {
-    static CACHE: OnceLock<Mutex<HashMap<HardwareProbeKey, bool>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardwareProbeCacheEntry {
+    InProgress,
+    Cached(bool),
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_probe_cache() -> &'static (
+    Mutex<HashMap<HardwareProbeKey, HardwareProbeCacheEntry>>,
+    Condvar,
+) {
+    static CACHE: OnceLock<(
+        Mutex<HashMap<HardwareProbeKey, HardwareProbeCacheEntry>>,
+        Condvar,
+    )> = OnceLock::new();
+    CACHE.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_cache_result(key: HardwareProbeKey, probe: impl FnOnce() -> HardwareProbeOutcome) -> bool {
+    let (cache, ready) = hardware_probe_cache();
+    let mut entries = cache.lock().unwrap();
+    loop {
+        match entries.get(&key).copied() {
+            Some(HardwareProbeCacheEntry::Cached(result)) => return result,
+            Some(HardwareProbeCacheEntry::InProgress) => {
+                entries = ready.wait(entries).unwrap();
+            }
+            None => {
+                entries.insert(key.clone(), HardwareProbeCacheEntry::InProgress);
+                break;
+            }
+        }
+    }
+    drop(entries);
+
+    let outcome = probe();
+    let result = outcome == HardwareProbeOutcome::Compatible;
+    let mut entries = cache.lock().unwrap();
+    match outcome {
+        HardwareProbeOutcome::Compatible => {
+            entries.insert(key, HardwareProbeCacheEntry::Cached(true));
+        }
+        HardwareProbeOutcome::Incompatible => {
+            entries.insert(key, HardwareProbeCacheEntry::Cached(false));
+        }
+        HardwareProbeOutcome::Transient => {
+            entries.remove(&key);
+        }
+    }
+    drop(entries);
+    ready.notify_all();
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -409,12 +492,9 @@ fn probe_hardware_encoder_cached(
         container: spec.container,
         tags: spec.tags,
     };
-    if let Some(&result) = hardware_probe_cache().lock().unwrap().get(&key) {
-        return result;
-    }
-    let result = probe_hardware_encoder(tools, spec, encoder, scratch);
-    hardware_probe_cache().lock().unwrap().insert(key, result);
-    result
+    probe_cache_result(key, || {
+        probe_hardware_encoder(tools, spec, encoder, scratch)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -959,6 +1039,11 @@ fn video_options(cmd: &mut Command, s: &ExportSpec, hardware: Option<&HardwareEn
         }
         Codec::Png { .. } => unreachable!(),
     }
+    if let Some(hw) = hardware
+        && hw.api == HardwareApi::Nvenc
+    {
+        cmd.arg("-gpu").arg(hw.gpu.unwrap_or(0).to_string());
+    }
     if let Some(rate) = s.codec.bitrate_bps() {
         cmd.args(["-b:v", &rate.to_string()]);
     }
@@ -1492,19 +1577,153 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn tagged_probe_detects_levels_and_chroma_order() {
-        let (w, h) = (4, 4);
+    fn tagged_probe_accepts_low_bitrate_quantization_noise() {
+        let (w, h) = (64, 64);
+        let mut noisy = tagged_nv12_input(w, h);
+        let ylen = w * h;
+        for (i, y) in noisy[..ylen].iter_mut().enumerate() {
+            *y = match i % 9 {
+                0 => 36,
+                8 => 46,
+                _ => 40,
+            };
+        }
+        for (i, uv) in noisy[ylen..].chunks_exact_mut(2).enumerate() {
+            uv[0] = match i % 5 {
+                0 => 85,
+                4 => 94,
+                _ => 90,
+            };
+            uv[1] = match i % 7 {
+                0 => 165,
+                6 => 174,
+                _ => 170,
+            };
+        }
+        assert!(tagged_nv12_frame(&noisy, w, h));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tagged_probe_rejects_range_conversion_and_chroma_exchange() {
+        let (w, h) = (64, 64);
         let clean = tagged_nv12_input(w, h);
         assert!(tagged_nv12_frame(&clean, w, h));
-        let mut wrong_luma = clean.clone();
-        wrong_luma[0] = 0;
-        wrong_luma[w * h - 1] = 240;
-        assert!(!tagged_nv12_frame(&wrong_luma, w, h));
+
+        // full-range input compressed into limited range: 40 -> about 50.
+        let mut compressed = clean.clone();
+        compressed[..w * h].fill(50);
+        assert!(!tagged_nv12_frame(&compressed, w, h));
+
+        // limited-range input incorrectly expanded to full range: 40 -> about 28.
+        let mut expanded = clean.clone();
+        expanded[..w * h].fill(28);
+        assert!(!tagged_nv12_frame(&expanded, w, h));
+
         let mut swapped = clean.clone();
         for uv in swapped[w * h..].chunks_exact_mut(2) {
             uv.swap(0, 1);
         }
         assert!(!tagged_nv12_frame(&swapped, w, h));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hardware_probe_test_key(gpu: u32) -> HardwareProbeKey {
+        static UNIQUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4096);
+        HardwareProbeKey {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            encoder: HardwareEncoder {
+                api: HardwareApi::Nvenc,
+                codec: "h264_nvenc",
+                device: None,
+                gpu: Some(gpu),
+            },
+            width: UNIQUE.fetch_add(2, Ordering::Relaxed),
+            height: 64,
+            rate: (60, 1),
+            codec: Codec::H264 {
+                bitrate_bps: 100_000,
+            },
+            container: Container::Mp4,
+            tags: ColorTags::Rec709QuickTime,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hardware_probe_cache_coalesces_equal_keys() {
+        let key = hardware_probe_test_key(0);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_key = key.clone();
+        let first_runs = runs.clone();
+        let first_started = started.clone();
+        let first = std::thread::spawn(move || {
+            probe_cache_result(first_key, || {
+                first_started.store(true, Ordering::Release);
+                first_runs.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(50));
+                HardwareProbeOutcome::Compatible
+            })
+        });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let second_runs = runs.clone();
+        let second = std::thread::spawn(move || {
+            probe_cache_result(key, || {
+                second_runs.fetch_add(1, Ordering::Relaxed);
+                HardwareProbeOutcome::Compatible
+            })
+        });
+        assert!(first.join().unwrap());
+        assert!(second.join().unwrap());
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hardware_probe_cache_keeps_durable_results_only() {
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let key = hardware_probe_test_key(0);
+        for _ in 0..2 {
+            assert!(!probe_cache_result(key.clone(), || {
+                runs.fetch_add(1, Ordering::Relaxed);
+                HardwareProbeOutcome::Transient
+            }));
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+        assert!(!probe_cache_result(key.clone(), || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            HardwareProbeOutcome::Incompatible
+        }));
+        assert!(!probe_cache_result(key.clone(), || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            HardwareProbeOutcome::Incompatible
+        }));
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+
+        let key = hardware_probe_test_key(0);
+        assert!(probe_cache_result(key.clone(), || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            HardwareProbeOutcome::Compatible
+        }));
+        assert!(probe_cache_result(key, || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            HardwareProbeOutcome::Compatible
+        }));
+        assert_eq!(runs.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvenc_gpu_index_is_part_of_the_probe_key() {
+        let zero = hardware_probe_test_key(0);
+        let mut one = zero.clone();
+        one.encoder.gpu = Some(1);
+        assert_ne!(zero, one);
     }
 
     #[test]
