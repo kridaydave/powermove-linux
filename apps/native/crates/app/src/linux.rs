@@ -26,7 +26,8 @@ use pm_kernel::{
     Call, Caller, Command, HistoryCall, KernelHandle, Published, Reply, Request, SelectionCall,
     TimingCommand,
     session::{
-        CloseExpectation, SessionDestination, SessionHandle, SessionSource, ShellCall, ShellReply,
+        CloseExpectation, SaveExpectation, SessionDestination, SessionHandle, SessionSource,
+        ShellCall, ShellReply,
     },
 };
 use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
@@ -798,10 +799,19 @@ impl Editor {
         .detach();
     }
 
-    fn save_for_quit(&mut self, key: u64, cx: &mut Context<Self>) {
+    fn save_for_quit(
+        &mut self,
+        key: u64,
+        expectation: SaveExpectation,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone().filter(|_| !self.busy) else {
             cx.defer(move |cx| {
-                routing::quit_save_finished(key, Err("The project is busy".into()), cx)
+                routing::quit_save_finished(
+                    key,
+                    routing::QuitSaveOutcome::Failed,
+                    cx,
+                )
             });
             return;
         };
@@ -810,31 +820,45 @@ impl Editor {
         let kernel = self.kernel.clone();
         cx.spawn(async move |this, cx| {
             let result = async {
-                let reply = project::shell(&kernel, ShellCall::Save(session.clone())).await?;
+                let reply = project::shell(
+                    &kernel,
+                    ShellCall::SaveIf {
+                        session: session.clone(),
+                        expectation,
+                    },
+                )
+                .await?;
+                if matches!(reply, ShellReply::SaveMismatch) {
+                    return Ok::<_, anyhow::Error>((routing::QuitSaveOutcome::Mismatch, None));
+                }
                 ensure!(
                     matches!(reply, ShellReply::Saved { .. }),
                     "Save did not complete"
                 );
-                Ok::<_, anyhow::Error>(kernel.published(&session.project))
+                Ok((
+                    routing::QuitSaveOutcome::Saved,
+                    kernel.published(&session.project),
+                ))
             }
             .await;
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
-                let outcome = match &result {
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(format!("{error:#}")),
-                };
-                match result {
-                    Ok(published) => {
-                        if let Some(published) = published {
-                            editor.adopt(published, cx);
-                        }
-                        editor.message("Project saved", cx);
-                        editor.load_recent(cx);
-                    }
+                let (outcome, published) = match result {
+                    Ok((outcome, published)) => (outcome, published),
                     Err(error) => {
-                        editor.message(error.to_string(), cx);
+                        let message = format!("{error:#}");
+                        editor.message(message.clone(), cx);
+                        (routing::QuitSaveOutcome::Failed, None)
                     }
+                };
+                if let Some(published) = published {
+                    editor.adopt(published, cx);
+                    editor.message("Project saved", cx);
+                    editor.load_recent(cx);
+                }
+                if matches!(&outcome, routing::QuitSaveOutcome::Mismatch) {
+                    editor.closing = false;
+                    editor.message("The project changed before it could be saved", cx);
                 }
                 cx.defer(move |cx| routing::quit_save_finished(key, outcome, cx));
             });

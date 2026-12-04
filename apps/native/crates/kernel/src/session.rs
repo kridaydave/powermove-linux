@@ -30,6 +30,12 @@ pub enum CloseExpectation {
     Clean { document: u64, revision: u64 },
     Discard { document: u64, revision: u64 },
 }
+/// The revision a conditional save must still find when the kernel reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveExpectation {
+    pub document: u64,
+    pub revision: u64,
+}
 
 #[derive(Debug)]
 pub enum ShellCall {
@@ -101,6 +107,12 @@ pub enum ShellCall {
         unproven: bool,
     },
     Save(SessionHandle),
+    /// Save only when the session still has the expected document revision.
+    /// Replies `SaveMismatch` without writing when it does not.
+    SaveIf {
+        session: SessionHandle,
+        expectation: SaveExpectation,
+    },
     SaveAs {
         session: SessionHandle,
         path: PathBuf,
@@ -363,6 +375,8 @@ pub enum ShellReply {
     /// A conditional close found a different revision, document, or dirty
     /// state and left the session exactly as it was.
     CloseMismatch,
+    /// A conditional save found a different revision or document and wrote nothing.
+    SaveMismatch,
     Durable,
     Recent(Vec<Value>),
     /// Library rows (`id`, `name`, `at`) of copies of a file.
@@ -1158,6 +1172,19 @@ impl Kernel {
             ShellCall::Save(handle) => {
                 self.check_session(&handle)?;
                 self.save_session(&handle, None)
+            }
+            ShellCall::SaveIf {
+                session,
+                expectation,
+            } => {
+                self.check_session(&session)?;
+                let store = self.project(&session.project).unwrap().store();
+                if store.doc_id() != expectation.document
+                    || store.revision() != expectation.revision
+                {
+                    return Ok(ShellReply::SaveMismatch);
+                }
+                self.save_session(&session, None)
             }
             ShellCall::SaveAs {
                 session,

@@ -6,7 +6,7 @@ use gpui::{
 };
 use pm_kernel::{
     KernelHandle,
-    session::{CloseExpectation, SessionDestination, SessionSource},
+    session::{CloseExpectation, SaveExpectation, SessionDestination, SessionSource},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -148,9 +148,15 @@ enum QuitStage {
 struct QuitState {
     tracker: QuitDecisionTracker,
     stage: QuitStage,
-    saves: VecDeque<u64>,
+    saves: VecDeque<(u64, CoveredRevision)>,
     active_save: Option<u64>,
     closing: HashSet<u64>,
+}
+
+pub(super) enum QuitSaveOutcome {
+    Saved,
+    Mismatch,
+    Failed,
 }
 
 impl QuitState {
@@ -821,10 +827,11 @@ fn begin_quit_saves(cx: &mut App) {
         let saves = entries
             .iter()
             .filter_map(|entry| {
-                (quit.tracker.decisions.get(&entry.key).is_some_and(|decision| {
-                    decision.decision == QuitDecision::Save
-                }))
-                    .then_some(entry.key)
+                quit.tracker
+                    .decisions
+                    .get(&entry.key)
+                    .filter(|decision| decision.decision == QuitDecision::Save)
+                    .map(|decision| (entry.key, decision.revision))
             })
             .collect::<VecDeque<_>>();
         quit.stage = QuitStage::Saving;
@@ -845,33 +852,37 @@ fn start_next_quit_save(cx: &mut App) {
             return;
         }
         let next = quit.saves.pop_front();
-        quit.active_save = next;
-        next.map(|key| {
+        quit.active_save = next.map(|(key, _)| key);
+        next.map(|(key, revision)| {
             router
                 .windows
                 .iter()
                 .find(|entry| entry.key == key)
                 .cloned()
-                .map(|entry| (key, entry))
+                .map(|entry| (key, revision, entry))
         })
     };
-    let Some(Some((key, entry))) = next else {
+    let Some(Some((key, revision, entry))) = next else {
         finish_quit_saves(cx);
         return;
     };
     let Some(editor) = entry.editor.upgrade() else {
-        quit_save_finished(key, Err("The window closed before saving".into()), cx);
+        quit_save_finished(key, QuitSaveOutcome::Failed, cx);
         return;
     };
+    let expectation = SaveExpectation {
+        document: revision.document,
+        revision: revision.revision,
+    };
     let started = entry.handle.update(cx, |_, _window, cx| {
-        editor.update(cx, |editor, cx| editor.save_for_quit(key, cx))
+        editor.update(cx, |editor, cx| editor.save_for_quit(key, expectation, cx))
     });
     if started.is_err() {
-        quit_save_finished(key, Err("The window closed before saving".into()), cx);
+        quit_save_finished(key, QuitSaveOutcome::Failed, cx);
     }
 }
 
-pub(super) fn quit_save_finished(key: u64, result: Result<(), String>, cx: &mut App) {
+pub(super) fn quit_save_finished(key: u64, result: QuitSaveOutcome, cx: &mut App) {
     let finished = {
         let router = cx.global_mut::<Router>();
         let Some(quit) = router.quit.as_mut() else {
@@ -886,10 +897,32 @@ pub(super) fn quit_save_finished(key: u64, result: Result<(), String>, cx: &mut 
     if !finished {
         return;
     }
-    if result.is_err() {
-        abort_quit(cx);
-    } else {
-        start_next_quit_save(cx);
+    match result {
+        QuitSaveOutcome::Saved => start_next_quit_save(cx),
+        QuitSaveOutcome::Failed => abort_quit(cx),
+        QuitSaveOutcome::Mismatch => {
+            let (required, entry) = {
+                let router = cx.global_mut::<Router>();
+                let Some(quit) = router.quit.as_mut() else {
+                    return;
+                };
+                let entry = router
+                    .windows
+                    .iter()
+                    .find(|entry| entry.key == key)
+                    .cloned();
+                (quit.reopen_decision(key), entry)
+            };
+            if required {
+                if let Some(editor) = entry.and_then(|entry| entry.editor.upgrade()) {
+                    let _ = editor.update(cx, |editor, cx| {
+                        editor.closing = false;
+                        cx.notify();
+                    });
+                }
+                ask_next_quit_decision(cx);
+            }
+        }
     }
 }
 

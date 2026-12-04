@@ -8181,6 +8181,64 @@ fn conditional_clean_close_closes_when_revision_and_dirty_state_match() {
 }
 
 #[test]
+fn conditional_save_mismatch_writes_nothing() {
+    let dir = common::TempDir::new("conditional-save-mismatch");
+    let mut k = kernel(&dir.0);
+    let session = open(&mut k, "P", SessionSource::New(value()));
+    let file = dir.path("conditional-save.pmv");
+    assert!(matches!(
+        k.shell(ShellCall::SaveAs {
+            session: session.clone(),
+            path: file.clone(),
+            replace: false,
+        })
+        .unwrap(),
+        ShellReply::Saved { .. }
+    ));
+
+    edit(&mut k, "P", 40.0);
+    let store = k.project("P").unwrap().store();
+    let answered = SaveExpectation {
+        document: store.doc_id(),
+        revision: store.revision(),
+    };
+    edit(&mut k, "P", 70.0);
+    let store = k.project("P").unwrap().store();
+    let current = SaveExpectation {
+        document: store.doc_id(),
+        revision: store.revision(),
+    };
+    assert_ne!(answered.revision, current.revision);
+    let on_disk = fs::read(&file).unwrap();
+
+    let mismatched = k
+        .shell(ShellCall::SaveIf {
+            session: session.clone(),
+            expectation: answered,
+        })
+        .unwrap();
+    assert!(matches!(mismatched, ShellReply::SaveMismatch));
+    assert_eq!(fs::read(&file).unwrap(), on_disk);
+    assert!(k.project("P").unwrap().store().is_dirty());
+    assert_eq!(
+        common::opacity_of(&common::open_store(&file), "layer0"),
+        Some(100.0)
+    );
+
+    let saved = k
+        .shell(ShellCall::SaveIf {
+            session,
+            expectation: current,
+        })
+        .unwrap();
+    assert!(matches!(saved, ShellReply::Saved { .. }));
+    assert_eq!(
+        common::opacity_of(&common::open_store(&file), "layer0"),
+        Some(70.0)
+    );
+}
+
+#[test]
 fn conditional_close_mismatch_neither_closes_nor_saves() {
     let dir = common::TempDir::new("conditional-close-mismatch");
     let mut k = kernel(&dir.0);
