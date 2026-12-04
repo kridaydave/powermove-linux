@@ -1814,8 +1814,9 @@ mod tests {
         window
     }
 
-    #[gpui::test]
-    fn an_issued_close_completion_does_not_abort_a_save_pass(cx: &mut gpui::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn an_issued_close_completion_does_not_abort_a_save_pass() {
+        let cx = &mut gpui::TestAppContext::single();
         let (editor, actor, _temporary) = bare_editor_fixture(cx);
         let closing_window = add_router_window(cx, 1, &editor);
         let _other_window = add_router_window(cx, 2, &editor);
@@ -1840,8 +1841,9 @@ mod tests {
         actor.shutdown();
     }
 
-    #[gpui::test]
-    fn settling_the_last_issued_close_starts_a_waiting_save_pass(cx: &mut gpui::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn settling_the_last_issued_close_starts_a_waiting_save_pass() {
+        let cx = &mut gpui::TestAppContext::single();
         let (editor, actor, _temporary) = bare_editor_fixture(cx);
         let closing_window = add_router_window(cx, 1, &editor);
         let _saving_window = add_router_window(cx, 2, &editor);

@@ -1,6 +1,10 @@
 #![cfg_attr(test, recursion_limit = "256")]
 
 #[cfg(target_os = "linux")]
+mod colour_model;
+#[cfg(target_os = "linux")]
+mod colour_picker;
+#[cfg(target_os = "linux")]
 mod gizmo;
 #[cfg(target_os = "linux")]
 mod gizmo_layer;

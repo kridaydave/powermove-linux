@@ -65,6 +65,8 @@ pm-scene3d = { path = "../scene3d" }
 libc = "0.2"
 base64 = "0.22"
 pm-agents = { path = "../agents" }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
+pollster = "0.4"
 pm-mcp = { path = "../mcp" }
 pm-services = { path = "../services" }
 pm-panel-media = { path = "../panel-media" }
@@ -130,6 +132,7 @@ path = "../../../../tools/corpus/main.rs"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pollster = "0.4"
+base64 = "0.22"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies.pm-kernel]
 path = "../kernel"

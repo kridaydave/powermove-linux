@@ -9,7 +9,7 @@ mod export;
 mod instance;
 mod key_prompt;
 pub(crate) mod mcp_host;
-mod panel_input;
+pub(crate) mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
 mod project;

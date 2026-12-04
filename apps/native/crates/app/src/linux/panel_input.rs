@@ -5,9 +5,11 @@ use pm_surface::kit::NumericMotion;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) enum Edit {
+#[derive(Clone, Debug)]
+pub(crate) enum Edit {
     Input(String),
     Commit(String),
+    Key(String),
     Enter,
     Cancel,
     Scrub(f64),
@@ -20,10 +22,12 @@ struct NumberDrag {
     value: Option<f64>,
 }
 
-pub(super) struct Field {
+pub(crate) struct Field {
     pub focus: FocusHandle,
     pub text: Zeroizing<String>,
     pub placeholder: String,
+    label: String,
+    key_events: bool,
     pub disabled: bool,
     /// Show a mask instead of the secret being edited.
     pub secure: bool,
@@ -47,6 +51,8 @@ impl Field {
             saved: Zeroizing::new(text.clone()),
             text: Zeroizing::new(text),
             placeholder: String::new(),
+            label: String::new(),
+            key_events: false,
             disabled: false,
             secure: false,
             number: None,
@@ -57,6 +63,32 @@ impl Field {
             marked: None,
             layout: Rc::default(),
         }
+    }
+
+    pub fn editing_text(&self) -> String {
+        self.text.as_str().to_owned()
+    }
+
+    pub fn set_label(&mut self, label: &str) {
+        self.label = label.to_owned();
+    }
+
+    /// Emit uncommitted navigation keys for embedding in a composite control.
+    /// Ordinary panel fields leave them bubbling to the panel.
+    pub fn set_key_events(&mut self, key_events: bool) {
+        self.key_events = key_events;
+    }
+
+    pub fn set_value(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.set(text.to_owned());
+        self.saved = self.text.clone();
+        cx.notify();
+    }
+
+    pub fn begin_editing_selecting_all(&mut self, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+        cx.notify();
     }
 
     pub fn sync(&mut self, published: String, focused: bool) {
@@ -271,6 +303,18 @@ impl Field {
                     self.set_zeroizing(self.saved.clone());
                     cx.emit(Edit::Cancel);
                 }
+                "up" | "down" if self.key_events => {
+                    cx.emit(Edit::Key(if modifiers.shift {
+                        format!("shift{}", stroke.key)
+                    } else {
+                        stroke.key.clone()
+                    }));
+                }
+                "tab" if self.key_events => {
+                    cx.emit(Edit::Key(
+                        if modifiers.shift { "backtab" } else { "tab" }.to_owned(),
+                    ));
+                }
                 _ => return,
             }
         } else {
@@ -477,6 +521,7 @@ impl Render for Field {
             .id("panel-field")
             .role(Role::TextInput)
             .track_focus(&self.focus)
+            .when(!self.label.is_empty(), |e| e.aria_label(self.label.clone()))
             .aria_value(self.public_text())
             .aria_disabled(self.disabled)
             .w_full()
@@ -727,5 +772,4 @@ mod tests {
             })
             .unwrap();
     }
-
 }

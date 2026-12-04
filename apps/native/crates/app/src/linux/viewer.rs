@@ -417,6 +417,9 @@ struct GizmoHost {
 }
 
 impl Host for GizmoHost {
+    fn sample_color(&self, _: &App) -> Option<crate::colour_picker::SampleSource> {
+        crate::colour_picker::portal_sample_source()
+    }
     fn time(&self, cx: &App) -> f64 {
         self.owner.upgrade().map_or(0., |e| e.read(cx).time)
     }

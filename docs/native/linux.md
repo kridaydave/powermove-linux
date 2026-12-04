@@ -137,6 +137,15 @@ writes a portable `.pmv` project.
 See [linux-test-matrix.md](linux-test-matrix.md) for the current manual
 input and layout matrix.
 
+Colour wells in Properties and Effect Controls open the shared colour
+popover anchored to the well. The popover edits the saturation/value plane,
+hue and alpha, numeric channels and hex text; Tab moves through its controls,
+arrow keys nudge focused sliders and numeric fields, Enter commits and Escape
+restores the starting colour. A committed edit is one undo step. The
+eyedropper uses the xdg-desktop-portal colour picker when the desktop portal
+provides it. Double-clicking a gradient stop on the canvas opens the same
+popover for that stop, including its alpha.
+
 Settings, Agent and Export open in auxiliary GPUI windows. Ctrl+E opens
 Export. Destination pickers use the desktop portal. The Export panel renders
 MP4/H.264, QuickTime/ProRes, WebM/VP9, PNG sequences, still PNGs and portable
@@ -452,7 +461,7 @@ handles and the anchor. The shared GPUI canvas draws vector and effect
 control details alongside it.
 
 Apple-specific onboarding, native project tab groups and window geometry
-restoration, gradient colour popovers, HDR/EDR, scopes, the disk render cache,
-WebKit compatibility, some account services, updates, ScreenCaptureKit,
-Quick Look, haptics, and Seatbelt remain pending. The Linux build of Aero core
-reports that it is unavailable.
+restoration, HDR/EDR, scopes, the disk render cache, WebKit compatibility,
+some account services, updates, ScreenCaptureKit, Quick Look, haptics, and
+Seatbelt remain pending. The Linux build of Aero core reports that it is
+unavailable.

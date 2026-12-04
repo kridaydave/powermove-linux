@@ -458,7 +458,6 @@ impl GizmoSurface {
         if self.effect_picker.is_some() {
             self.effect_picker = self.effect_stop;
             if self.effect_picker.is_none() {
-                #[cfg(target_os = "macos")]
                 if let Some((picker, _, _)) = self.effect_colour.take() {
                     picker.update(cx, |p, _| p.cancel_pending());
                 }
@@ -547,7 +546,6 @@ impl GizmoSurface {
             return false;
         }
         let at = self.to_comp(event.position, frame);
-        #[cfg(target_os = "macos")]
         if self.effect_colour.is_some() {
             if self
                 .effects_picker_bounds(frame)
@@ -621,7 +619,6 @@ impl GizmoSurface {
         let Some((i, j)) = self.effect_stop else {
             return false;
         };
-        #[cfg(target_os = "macos")]
         if self.effect_colour.is_some() {
             return false;
         }
@@ -669,7 +666,7 @@ impl GizmoSurface {
 
     pub(super) fn effects_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         if self.effect_drag.is_some() && self.host.playing(cx) {
-            #[cfg(target_os = "macos")]
+
             if self.effect_colour.is_some() {
                 self.effects_finish_colour(false, cx);
             } else {
@@ -950,7 +947,6 @@ impl GizmoSurface {
         ))
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn effects_open_colour(
         &mut self,
         i: usize,
@@ -1003,7 +999,6 @@ impl GizmoSurface {
         self.effect_colour = Some((picker, subscription, window.window_handle()));
         cx.notify();
     }
-    #[cfg(target_os = "macos")]
     pub(super) fn effects_finish_colour(&mut self, commit: bool, cx: &mut Context<Self>) {
         if let Some((picker, _, handle)) = self.effect_colour.take() {
             picker.update(cx, |p, _| p.cancel_pending());
@@ -1017,7 +1012,6 @@ impl GizmoSurface {
         self.effects_release_drag(commit, cx);
         cx.notify();
     }
-    #[cfg(target_os = "macos")]
     pub(super) fn effects_picker_element(&self, cx: &App) -> Option<AnyElement> {
         let (picker, _, _) = self.effect_colour.as_ref()?;
         let b = self.effects_picker_bounds(self.host.frame(self.bounds, cx)?)?;
@@ -1033,15 +1027,7 @@ impl GizmoSurface {
             .into_any_element(),
         )
     }
-    #[cfg(target_os = "linux")]
-    fn effects_open_colour(&mut self, _: usize, _: usize, _: &mut Window, _: &mut Context<Self>) {}
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn effects_picker_element(&self, _: &App) -> Option<AnyElement> {
-        None
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub fn effect_colour_entity(&self) -> Option<Entity<crate::colour_picker::Picker>> {
         self.effect_colour.as_ref().map(|(p, _, _)| p.clone())
     }
@@ -1292,5 +1278,142 @@ mod captures {
                 ))
                 .unwrap();
         }
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod linux_picker_tests {
+    use super::*;
+    use crate::gizmo::{Host, Navigate, OverlayLine, Tool, ViewFrame};
+    use std::rc::Rc;
+
+    struct TestHost;
+    impl Host for TestHost {
+        fn time(&self, _: &App) -> f64 {
+            0.
+        }
+        fn playing(&self, _: &App) -> bool {
+            false
+        }
+        fn frame(&self, bounds: Bounds<Pixels>, _: &App) -> Option<ViewFrame> {
+            Some(ViewFrame {
+                origin: bounds.origin,
+                scale: 1.,
+                size: [640., 360.],
+            })
+        }
+        fn tool(&self, _: &App) -> Tool {
+            Tool::Select
+        }
+        fn overlay(
+            &self,
+            _: Vec<OverlayLine>,
+            _: Option<crate::gizmo_layer::Placement>,
+            _: &mut App,
+        ) {
+        }
+        fn navigate(&self, _: Navigate, _: &mut App) {}
+        fn layer_menu(&self, _: Option<String>, _: &mut Window, _: &mut App) {}
+        fn report(&self, _: String, _: &mut App) {}
+    }
+
+    fn control() -> Control {
+        Control {
+            layer: "layer".into(),
+            prefix: "ramp.".into(),
+            declaration: Handle::Line {
+                start: PointBinding {
+                    x: "startX".into(),
+                    y: "startY".into(),
+                },
+                end: PointBinding {
+                    x: "endX".into(),
+                    y: "endY".into(),
+                },
+                stops: Some("stops".into()),
+                radial: None,
+            },
+            world: [1., 0., 0., 1., 0., 0.],
+            values: BTreeMap::from([
+                ("startX".to_owned(), 0.),
+                ("startY".to_owned(), 0.),
+                ("endX".to_owned(), 100.),
+                ("endY".to_owned(), 0.),
+            ]),
+            stops: vec![
+                Stop {
+                    position: 0.,
+                    color: [0., 0., 0., 1.],
+                },
+                Stop {
+                    position: 0.5,
+                    color: [0.5, 0., 0.5, 1.],
+                },
+                Stop {
+                    position: 1.,
+                    color: [1., 1., 1., 1.],
+                },
+            ],
+            visibility: None,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gradient_stop_picker_targets_selected_rgba_stop_and_cancel_restores() {
+        let cx = &mut TestAppContext::single();
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let (surface, vcx) = cx.add_window_view(|_, _cx| {
+            crate::gizmo::GizmoSurface::new(
+                actor.handle(),
+                "gradient-picker-test".into(),
+                pm_shell::scale().clone(),
+                Rc::new(TestHost),
+            )
+        });
+        vcx.update(|window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.effect_controls.push(control());
+                surface.effects_open_colour(0, 1, window, cx);
+            });
+        });
+        let picker = surface
+            .read_with(vcx, |surface, _| surface.effect_colour_entity())
+            .expect("gradient stop picker");
+        picker.update(vcx, |picker, cx| picker.edit_rgba([1., 0., 0.5, 0.25], cx));
+        let colors = surface.read_with(vcx, |surface, _| {
+            surface.effect_controls[0]
+                .stops
+                .iter()
+                .map(|stop| stop.color)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(colors[0], [0., 0., 0., 1.]);
+        assert_eq!(colors[1], [1., 0., 0.5, 0.25]);
+        assert_eq!(colors[2], [1., 1., 1., 1.]);
+        picker.update(vcx, |picker, cx| picker.finish(true, cx));
+        assert!(surface.read_with(vcx, |surface, _| surface.effect_colour_entity().is_none()));
+
+        vcx.update(|window, cx| {
+            surface.update(cx, |surface, cx| {
+                // The commit path rereads controls from the kernel. This host
+                // has no published selection, so reinstall the committed state
+                // a real reread would have produced.
+                let mut committed = control();
+                committed.stops[1].color = [1., 0., 0.5, 0.25];
+                surface.effect_controls.push(committed);
+                surface.effects_open_colour(0, 1, window, cx);
+            });
+        });
+        let picker = surface
+            .read_with(vcx, |surface, _| surface.effect_colour_entity())
+            .expect("reopened gradient stop picker");
+        picker.update(vcx, |picker, cx| {
+            picker.edit_rgba([0., 1., 0., 1.], cx);
+            picker.finish(false, cx);
+        });
+        assert_eq!(
+            surface.read_with(vcx, |surface, _| surface.effect_controls[0].stops[1].color),
+            [1., 0., 0.5, 0.25]
+        );
+        actor.shutdown();
     }
 }

@@ -143,13 +143,13 @@ the Wayland IME preedit/commit path; finish tickets tie document undo to the
 text edit being committed; quit, window close and project replacement finish
 canvas text before dirty-state planning or routing; rulers, grid, guides and
 safe areas are available; Full/Half/Quarter preview quality choices are wired
-through viewer chrome.
+through viewer chrome. Colour wells and gradient stops edit through the shared
+colour popover.
 
 Follow-ups:
 
 - Viewer channel display modes.
 - Measured adaptive Auto quality instead of only fixed quality choices.
-- Gradient colour popovers through the shared colour UI.
 - 3D picking/presentation parity.
 - X11 verification and verification with real fcitx/ibus input methods.
 - Manual pointer-only flows: placing a text layer, a snapping drag, and a

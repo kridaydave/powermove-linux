@@ -222,7 +222,6 @@ pub struct ViewFrame {
     pub size: [f64; 2],
 }
 pub trait Host: 'static {
-    #[cfg(target_os = "macos")]
     fn sample_color(&self, _: &App) -> Option<crate::colour_picker::SampleSource> {
         None
     }
@@ -554,12 +553,7 @@ pub struct GizmoSurface {
     effect_drag: Option<effect_handles::Drag>,
     effect_stop: Option<(usize, usize)>,
     effect_picker: Option<(usize, usize)>,
-    #[cfg(target_os = "macos")]
-    effect_colour: Option<(
-        Entity<crate::colour_picker::Picker>,
-        Subscription,
-        AnyWindowHandle,
-    )>,
+    effect_colour: Option<(Entity<crate::colour_picker::Picker>, Subscription, AnyWindowHandle)>,
     /// The layer a click would select under the pointer, outlined
     /// (viewer.ts hoverTargetId): its id and composition corners.
     hover_box: Option<(String, [[f64; 2]; 4])>,
@@ -1310,7 +1304,6 @@ impl GizmoSurface {
             effect_drag: None,
             effect_stop: None,
             effect_picker: None,
-            #[cfg(target_os = "macos")]
             effect_colour: None,
             hover_box: None,
             hover_out: false,
@@ -3050,7 +3043,6 @@ impl GizmoSurface {
             cx.notify();
             return true;
         }
-        #[cfg(target_os = "macos")]
         if self.effect_colour.is_some() {
             self.effects_finish_colour(false, cx);
             return true;
@@ -4878,8 +4870,9 @@ mod layer_drag_profile {
         }
     }
 
-    #[gpui::test]
-    fn selection_overlays_clear_before_a_pose_read_can_finish(cx: &mut TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn selection_overlays_clear_before_a_pose_read_can_finish() {
+        let cx = &mut TestAppContext::single();
         let journal = tempfile::tempdir().unwrap();
         let (_actor, kernel) = fixture::open(journal.path().to_owned());
         let select = |id: &str| SelectionCall::Layers {
@@ -4970,8 +4963,9 @@ mod layer_drag_profile {
         assert_eq!(crate::text_host::query_count(), before);
     }
 
-    #[gpui::test]
-    fn profile_639_layer_gizmo_snap_and_rows(cx: &mut TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn profile_639_layer_gizmo_snap_and_rows() {
+        let cx = &mut TestAppContext::single();
         let journal = tempfile::tempdir().unwrap();
         let (_actor, kernel) = fixture::open(journal.path().to_owned());
         let gizmos = cx.new(|_| {
@@ -5076,8 +5070,9 @@ mod layer_drag_profile {
         );
         fixture::assert_budget(&after, 0..4);
     }
-    #[gpui::test]
-    fn profile_639_layer_selection_refresh(cx: &mut TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn profile_639_layer_selection_refresh() {
+        let cx = &mut TestAppContext::single();
         const SHAPE: &str = "group1-5";
         const GROUP: &str = "group1";
         let journal = tempfile::tempdir().unwrap();

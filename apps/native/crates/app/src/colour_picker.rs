@@ -6,11 +6,12 @@ const VALUE_STOP: usize = 22;
 const VALUE_COPY_STOP: usize = 23;
 const STOP_COUNT: usize = 24;
 thread_local! {static PREFERENCES: std::cell::Cell<(bool, &'static str, u8)> = const { std::cell::Cell::new((false,"Hex",0)) };}
+#[cfg(target_os = "linux")]
+use crate::linux::panel_input::{Edit as FieldEdit, Field as PickerField};
 use gpui::{prelude::*, *};
-use pm_shell::{
-    kit::{Button, Kit, Recipes},
-    text::{TextEvent, TextField, TextKind},
-};
+use pm_shell::kit::{Button, Kit, Recipes};
+#[cfg(target_os = "macos")]
+use pm_shell::text::{TextEvent, TextField as PickerField, TextKind};
 
 pub type SampleSource = std::rc::Rc<
     dyn Fn(
@@ -18,6 +19,33 @@ pub type SampleSource = std::rc::Rc<
         &App,
     ) -> Result<async_channel::Receiver<Result<[f32; 4], String>>, String>,
 >;
+
+/// Portal-backed screen colour sampler. xdg-desktop-portal's PickColor dialog
+/// owns the compositor interaction on both Wayland and X11, so no pointer or
+/// keystroke injection is involved. The first tuple channel is sRGB red.
+#[cfg(target_os = "linux")]
+pub fn portal_sample_source() -> Option<SampleSource> {
+    Some(std::rc::Rc::new(|_, _| {
+        let (send, receive) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = pollster::block_on(async {
+                let request = ashpd::desktop::Color::pick()
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let color = request.response().map_err(|error| error.to_string())?;
+                Ok::<[f32; 4], String>([
+                    color.red() as f32,
+                    color.green() as f32,
+                    color.blue() as f32,
+                    1.,
+                ])
+            });
+            let _ = send.try_send(result);
+        });
+        Ok(receive)
+    }))
+}
 
 #[derive(Clone, Debug)]
 pub enum Edit {
@@ -57,6 +85,7 @@ pub struct Picker {
     draft: Option<(usize, String)>,
     window: AnyWindowHandle,
     menu: Option<bool>,
+    menu_index: usize,
     menu_anchors: std::rc::Rc<std::cell::RefCell<[Option<Bounds<Pixels>>; 2]>>,
     active: bool,
     p3: bool,
@@ -65,7 +94,7 @@ pub struct Picker {
     drag: Option<Drag>,
     cancelled_press: bool,
     focus: FocusHandle,
-    fields: Vec<Entity<TextField>>,
+    fields: Vec<Entity<PickerField>>,
     subscriptions: Vec<Subscription>,
     tokens: pm_design::Tokens,
     motion: pm_shell::motion::Motion<u64>,
@@ -102,6 +131,7 @@ impl Picker {
             draft: None,
             window: window.window_handle(),
             menu: None,
+            menu_index: 0,
             menu_anchors: Default::default(),
             active: false,
             p3,
@@ -117,6 +147,7 @@ impl Picker {
             #[cfg(test)]
             renders: 0,
         };
+        #[cfg(target_os = "macos")]
         if pm_shell::text::available(window) {
             for i in 0..10 {
                 let value = p.channel_text(i);
@@ -207,6 +238,90 @@ impl Picker {
                 p.fields.push(field);
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            for i in 0..10 {
+                let value = p.channel_text(i);
+                let t = p.tokens.clone();
+                let label = p.channel_label(i);
+                let field = cx.new(|cx| {
+                    let mut field = PickerField::new(value, t, cx);
+                    field.set_label(&label);
+                    field.set_key_events(true);
+                    field
+                });
+                p.stops[Self::field_stop(i)] = field.read(cx).focus.clone();
+                p.subscriptions
+                    .push(cx.subscribe(&field, move |p, _, event, cx| match event {
+                        FieldEdit::Input(text) => {
+                            p.focus_index = Self::field_stop(i);
+                            p.draft = Some((i, text.clone()));
+                        }
+                        FieldEdit::Key(key)
+                            if i < 9
+                                && matches!(
+                                    key.as_str(),
+                                    "up" | "down" | "shiftup" | "shiftdown"
+                                ) =>
+                        {
+                            let key = key.as_str();
+                            let n = p.fields[i]
+                                .read(cx)
+                                .editing_text()
+                                .parse::<f32>()
+                                .unwrap_or(p.row_values(i / 3)[i % 3]);
+                            let step = if i == 1 {
+                                0.001
+                            } else if p.p3 && i >= 3 {
+                                0.01
+                            } else {
+                                1.
+                            };
+                            let d = if matches!(key, "up" | "shiftup") {
+                                1.
+                            } else {
+                                -1.
+                            } * if key.starts_with("shift") { 10. } else { 1. };
+                            p.input(i, &format!("{}", n + d * step), cx);
+                        }
+                        FieldEdit::Key(key) if key == "tab" || key == "backtab" => {
+                            let text = p.fields[i].read(cx).editing_text();
+                            p.input(i, &text, cx);
+                            p.navigate(if key == "tab" { 1 } else { -1 }, cx);
+                        }
+                        FieldEdit::Cancel => {
+                            if p.sampling {
+                                p.cancel_sample(cx);
+                            } else {
+                                p.finish(false, cx);
+                            }
+                        }
+                        FieldEdit::Enter => {
+                            let text = p.fields[i].read(cx).editing_text();
+                            p.input(i, &text, cx);
+                            if p.status.is_empty() {
+                                if i == 9 {
+                                    p.finish(true, cx);
+                                } else {
+                                    p.navigate(1, cx);
+                                }
+                            }
+                        }
+                        FieldEdit::Commit(s)
+                            if p.draft.as_ref().is_some_and(|(index, _)| *index == i) =>
+                        {
+                            p.input(i, s, cx);
+                            if !p.status.is_empty() {
+                                p.status.clear();
+                                p.draft = None;
+                                p.sync_fields(cx);
+                            }
+                        }
+                        _ => {}
+                    }));
+                p.fields.push(field);
+            }
+        }
         for index in 0..p.stops.len() {
             let stop = p.stops[index].clone();
             p.subscriptions
@@ -220,6 +335,8 @@ impl Picker {
                 }));
         }
         p.focus.focus(window, cx);
+        #[cfg(target_os = "linux")]
+        p.stops[VALUE_STOP].clone().focus(window, cx);
         if let Some(f) = p.fields.get(9) {
             f.update(cx, |f, cx| f.begin_editing_selecting_all(cx));
         }
@@ -249,6 +366,20 @@ impl Picker {
             });
         });
     }
+    fn begin_sample(&mut self, cx: &mut Context<Self>) {
+        self.sampling = true;
+        self.generation += 1;
+        self.status.clear();
+        cx.emit(Edit::Sample);
+        cx.notify();
+        #[cfg(target_os = "linux")]
+        if self.sample_source.is_some() {
+            // The portal already asks the user to pick a pixel. Opening it
+            // directly avoids a misleading extra click inside this window.
+            self.request_sample(point(px(0.), px(0.)), cx);
+        }
+    }
+
     fn cancel_sample(&mut self, cx: &mut Context<Self>) {
         self.sampling = false;
         self.status.clear();
@@ -356,6 +487,14 @@ impl Picker {
             return;
         };
         self.menu = Some(settings);
+        self.menu_index = if settings {
+            self.hue_mode as usize
+        } else {
+            self.modes()
+                .iter()
+                .position(|mode| *mode == self.notation)
+                .unwrap_or(0)
+        };
         let options: Vec<serde_json::Value> = self
             .modes()
             .iter()
@@ -370,21 +509,26 @@ impl Picker {
             })
             .collect();
         cx.notify();
-        let place = if settings {
-            crate::v4_native::Place::Below(control)
-        } else {
-            crate::v4_native::Place::Above(control)
-        };
-        let this = cx.entity();
-        crate::v4_native::menu_at(window, &options, place, cx, move |index, cx| {
-            this.update(cx, |p, cx| match index {
-                Some(index) => p.choose_menu(index, cx),
-                None => {
-                    p.menu = None;
-                    cx.notify();
-                }
+        #[cfg(target_os = "macos")]
+        {
+            let place = if settings {
+                crate::v4_native::Place::Below(control)
+            } else {
+                crate::v4_native::Place::Above(control)
+            };
+            let this = cx.entity();
+            crate::v4_native::menu_at(window, &options, place, cx, move |index, cx| {
+                this.update(cx, |p, cx| match index {
+                    Some(index) => p.choose_menu(index, cx),
+                    None => {
+                        p.menu = None;
+                        cx.notify();
+                    }
+                });
             });
-        });
+        }
+        #[cfg(target_os = "linux")]
+        let _ = (window, control, options);
     }
     fn choose_menu(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.menu == Some(true) {
@@ -405,11 +549,14 @@ impl Picker {
         }
     }
     fn blur_fields(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         for f in &self.fields {
             if f.read(cx).is_editing() {
                 f.update(cx, |f, cx| f.blur(cx));
             }
         }
+        #[cfg(target_os = "linux")]
+        let _ = cx;
     }
     fn navigate(&mut self, d: isize, cx: &mut Context<Self>) {
         let index = (self.focus_index as isize + d).rem_euclid(STOP_COUNT as isize) as usize;
@@ -672,6 +819,7 @@ impl Picker {
         for (i, field) in self.fields.iter().enumerate() {
             let text = self.channel_text(i);
             field.update(cx, |f, cx| {
+                #[cfg(target_os = "macos")]
                 if f.is_editing() && !f.has_keyboard() {
                     f.blur(cx);
                 }
@@ -691,9 +839,12 @@ impl Picker {
     /// Re-stage this picker's native text fields on frames where the enclosing
     /// cached panel view replayed without repainting the picker.
     pub fn keep_native_slots(&self, window: &Window, cx: &App) {
+        #[cfg(target_os = "macos")]
         for field in &self.fields {
             field.read(cx).keep(window);
         }
+        #[cfg(target_os = "linux")]
+        let _ = (window, cx);
     }
     /// Close the transaction. True commits; false cancels all live preview.
     pub fn finish(&mut self, commit: bool, cx: &mut Context<Self>) {
@@ -758,6 +909,64 @@ impl Picker {
         }
         self.set(self.plane(self.hue, s, v, a), cx);
     }
+    #[cfg(target_os = "linux")]
+    fn menu_element(&self, settings: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.tokens;
+        let inset = t.space.xs;
+        let radius = t.radius.lg;
+        let mut menu = div()
+            .id(if settings {
+                "color-settings-menu"
+            } else {
+                "color-notation-menu"
+            })
+            .role(Role::Menu)
+            .absolute()
+            .p(px(inset))
+            .rounded(px(radius))
+            .bg(rgb(t.colors.floating))
+            .shadow(pm_shell::kit::shadows(t, pm_design::Elevation::Menu))
+            .min_w(px(180.))
+            .flex()
+            .flex_col();
+        menu = if settings {
+            menu.top(px(t.metrics.control + t.space.md))
+                .right(px(t.space.md))
+        } else {
+            menu.bottom(px(t.space.md)).left(px(t.space.md))
+        };
+        let selected = self.menu_index;
+        menu.children(self.modes().iter().enumerate().map(|(index, name)| {
+            let checked = if settings {
+                self.hue_mode == index as u8
+            } else {
+                self.notation == *name
+            };
+            div()
+                .id(index)
+                .role(Role::MenuItem)
+                .px(px(t.space.sm))
+                .h(px(t.metrics.menu_row))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(t.space.sm))
+                .rounded(px(t.radius.nested(radius, inset)))
+                .when(index == selected, |row| {
+                    row.bg(rgb(t.colors.selected_fill))
+                })
+                .cursor_pointer()
+                .hover_style(|style| style.bg(rgb(t.colors.hover)))
+                .child(*name)
+                .when(checked, |row| row.child("✓"))
+                .on_click(cx.listener(move |picker, _, _, cx| {
+                    cx.stop_propagation();
+                    picker.choose_menu(index, cx);
+                }))
+        }))
+        .into_any_element()
+    }
+
     fn track(&self, kind: Track, cx: &mut Context<Self>) -> AnyElement {
         let (width, label) = match kind {
             Track::Plane => (
@@ -959,6 +1168,17 @@ impl Picker {
             .into_any_element()
     }
 }
+
+#[cfg(target_os = "macos")]
+fn native_backdrop() -> impl IntoElement {
+    pm_shell::native_control::native_occlusion_backdrop()
+}
+
+#[cfg(target_os = "linux")]
+fn native_backdrop() -> impl IntoElement {
+    gpui::Empty
+}
+
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -1236,6 +1456,10 @@ impl Render for Picker {
         if self.color.outside() {
             details = details.child("Clipped to sRGB when saved");
         }
+        #[cfg(target_os = "linux")]
+        let menu = self.menu.map(|settings| self.menu_element(settings, cx));
+        #[cfg(target_os = "macos")]
+        let menu: Option<AnyElement> = None;
         div()
             .id("colour-picker")
             .role(Role::Dialog)
@@ -1254,48 +1478,93 @@ impl Render for Picker {
             .elevated(&t, pm_design::Elevation::Menu)
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();
-                if matches!(key, "enter" | "space")
-                    && (p.stops[NOTATION_STOP].is_focused(window) || p.stops[SETTINGS_STOP].is_focused(window))
-                {
+                #[cfg(target_os = "linux")]
+                if p.menu.is_some() {
+                    cx.stop_propagation();
+                    let count = p.modes().len();
+                    match key {
+                        "escape" => {
+                            p.menu = None;
+                            cx.notify();
+                        }
+                        "up" | "left" => {
+                            p.menu_index = (p.menu_index + count - 1) % count;
+                            cx.notify();
+                        }
+                        "down" | "right" => {
+                            p.menu_index = (p.menu_index + 1) % count;
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            let index = p.menu_index;
+                            p.choose_menu(index, cx);
+                        }
+                        _ => {}
+                    }
                     return;
                 }
-                cx.stop_propagation();
-                match key {
+                if matches!(key, "enter" | "space")
+                    && (p.stops[NOTATION_STOP].is_focused(window)
+                        || p.stops[SETTINGS_STOP].is_focused(window))
+                {
+                    #[cfg(target_os = "linux")]
+                    {
+                        cx.stop_propagation();
+                        p.open_menu(p.stops[SETTINGS_STOP].is_focused(window), window, cx);
+                    }
+                    return;
+                }
+                let handled = match key {
                     "tab" => {
                         p.navigate(if e.keystroke.modifiers.shift { -1 } else { 1 }, cx);
+                        true
                     }
                     "escape" => {
-                        if p.sampling {
+                        if p.menu.is_some() {
+                            p.menu = None;
+                            cx.notify();
+                        } else if p.sampling {
                             p.cancel_sample(cx);
                         } else {
                             p.finish(false, cx);
                         }
+                        true
                     }
-                    "enter" if p.focus_index == VALUE_COPY_STOP => p.copy_value(cx),
+                    "enter" if p.focus_index == VALUE_COPY_STOP => {
+                        p.copy_value(cx);
+                        true
+                    }
                     "enter" if matches!(p.focus_index, 12 | 16 | 20) => {
-                        p.copy_row((p.focus_index - 12) / 4, cx)
+                        p.copy_row((p.focus_index - 12) / 4, cx);
+                        true
                     }
-                    "enter" if p.focus_index == 8 => p.set(p.previous, cx),
+                    "enter" if p.focus_index == 8 => {
+                        p.set(p.previous, cx);
+                        true
+                    }
                     "enter" if p.focus_index == 0 || p.focus_index == 1 => {
                         p.p3 = p.focus_index == 1;
                         p.notation = "OKLCH";
                         p.hue = p.hsv()[0];
                         p.sync_fields(cx);
                         cx.notify();
+                        true
                     }
                     "enter" if p.focus_index == 2 => {
-                        p.sampling = true;
-                        p.generation += 1;
-                        p.status.clear();
-                        cx.notify();
+                        p.begin_sample(cx);
+                        true
                     }
                     "enter" => {
                         p.apply_active(cx);
                         if p.status.is_empty() {
                             p.finish(true, cx);
                         }
+                        true
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if handled {
+                    cx.stop_propagation();
                 }
             }))
             .on_mouse_down_out(cx.listener(|p, e: &MouseDownEvent, _, cx| {
@@ -1306,7 +1575,7 @@ impl Render for Picker {
                     p.finish(true, cx);
                 }
             }))
-            .child(pm_shell::native_control::native_occlusion_backdrop())
+            .child(native_backdrop())
             .child(
                 div()
                     .flex()
@@ -1364,11 +1633,7 @@ impl Render for Picker {
                         .on_click(cx.listener(|p, _, _, cx| {
                             p.apply_active(cx);
                             p.blur_fields(cx);
-                            p.sampling = true;
-                            p.generation += 1;
-                            p.status.clear();
-                            cx.emit(Edit::Sample);
-                            cx.notify();
+                            p.begin_sample(cx);
                         })),
                     )
                     .child(
@@ -1408,6 +1673,7 @@ impl Render for Picker {
                     .child(details),
             )
             .when(!self.status.is_empty(), |d| d.child(self.status.clone()))
+            .when_some(menu, |d, menu| d.child(menu))
             .child(tracking)
     }
 }
@@ -1415,9 +1681,9 @@ impl Render for Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::prelude::v1::test;
-    #[gpui::test]
-    fn colour_drag_alpha_and_keyboard_are_one_gesture(cx: &mut TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn colour_drag_alpha_and_keyboard_are_one_gesture() {
+        let cx = &mut TestAppContext::single();
         let (picker, vcx) = cx.add_window_view(|w, cx| {
             Picker::new(
                 Color::parse("#FF0000").unwrap(),
@@ -1475,8 +1741,9 @@ mod tests {
             1
         );
     }
-    #[gpui::test]
-    fn colour_focus_and_pending_sample_are_scoped_to_picker(cx: &mut TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn colour_focus_and_pending_sample_are_scoped_to_picker() {
+        let cx = &mut TestAppContext::single();
         let (picker, vcx) = cx.add_window_view(|w, cx| {
             Picker::new(
                 Color::parse("#FF6B1A").unwrap(),
@@ -1557,8 +1824,9 @@ mod tests {
             })
         });
     }
-    #[gpui::test]
-    fn colour_close_applies_typed_draft_after_focus_moves(cx: &mut TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn colour_close_applies_typed_draft_after_focus_moves() {
+        let cx = &mut TestAppContext::single();
         let (picker, vcx) = cx.add_window_view(|w, cx| {
             Picker::new(
                 Color::parse("#FF0000").unwrap(),
@@ -1575,8 +1843,9 @@ mod tests {
             assert_eq!(p.color.hex(), "#34C75980");
         });
     }
-    #[gpui::test]
-    fn colour_keyboard_nudges_and_wraps_focus(cx: &mut TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn colour_keyboard_nudges_and_wraps_focus() {
+        let cx = &mut TestAppContext::single();
         let (picker, vcx) = cx.add_window_view(|w, cx| {
             Picker::new(
                 Color::parse("#FF0000").unwrap(),
@@ -1611,10 +1880,46 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(picker.read_with(vcx, |p, _| p.focus_index), VALUE_COPY_STOP);
     }
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn colour_linux_hex_field_commits_and_closes() {
+        let cx = &mut TestAppContext::single();
+        let (picker, vcx) = cx.add_window_view(|w, cx| {
+            Picker::new(
+                Color::parse("#FF0000").unwrap(),
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                w,
+                None,
+                cx,
+            )
+        });
+        let events = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let saved = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&picker, move |_, e, _| saved.borrow_mut().push(e.clone()))
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        vcx.simulate_input("#00FF80");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(picker.read_with(vcx, |p, _| p.color.hex()), "#00FF80");
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, Edit::Finish(true)))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
     struct CaptureRoot {
         picker: Entity<Picker>,
         tokens: pm_design::Tokens,
     }
+    #[cfg(target_os = "macos")]
     impl Render for CaptureRoot {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
@@ -1624,6 +1929,7 @@ mod tests {
                 .child(self.picker.clone())
         }
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn colour_picker_headless_captures() {
         let Ok(dir) = std::env::var("PM_COLOR_PICKER_CAPTURE") else {

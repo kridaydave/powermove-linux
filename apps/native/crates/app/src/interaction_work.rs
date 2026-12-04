@@ -143,8 +143,9 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    #[gpui::test]
-    fn background_work_starts_before_foreground_poll(cx: &mut gpui::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn background_work_starts_before_foreground_poll() {
+        let cx = &mut gpui::TestAppContext::single();
         let started = Arc::new(AtomicBool::new(false));
         let observed = started.clone();
         let completion = start(&cx.background_executor, async move {
@@ -158,8 +159,9 @@ mod tests {
         drop(completion);
     }
 
-    #[gpui::test]
-    fn early_reply_needs_no_background_relay(cx: &mut gpui::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn early_reply_needs_no_background_relay() {
+        let cx = &mut gpui::TestAppContext::single();
         let ready = Arc::new(AtomicBool::new(false));
         let observed = ready.clone();
         let completion = start_request(
@@ -187,8 +189,9 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn request_is_submitted_before_either_executor_polls(cx: &mut gpui::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn request_is_submitted_before_either_executor_polls() {
+        let cx = &mut gpui::TestAppContext::single();
         let submitted = Arc::new(AtomicBool::new(false));
         let observed = submitted.clone();
         let completion = start_request(&cx.background_executor, async move {
@@ -203,8 +206,9 @@ mod tests {
         cx.background_executor.run_until_parked();
     }
 
-    #[gpui::test]
-    fn non_interaction_work_keeps_foreground_turn(cx: &mut gpui::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn non_interaction_work_keeps_foreground_turn() {
+        let cx = &mut gpui::TestAppContext::single();
         let started = Arc::new(AtomicBool::new(false));
         let observed = started.clone();
         let completion = start_when(&cx.background_executor, false, async move {
