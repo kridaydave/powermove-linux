@@ -161,6 +161,8 @@ pub(crate) mod test_hooks {
     static READS: Mutex<Option<HashMap<std::path::PathBuf, usize>>> = Mutex::new(None);
     #[cfg(target_os = "linux")]
     static RETAINED_HASH_ERRORS: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
+    #[cfg(target_os = "linux")]
+    static BACKUP_MOVE_SYNC_ERRORS: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
     pub(crate) fn treat_as_coarse(stat: &super::FileStat) {
         COARSE
             .lock()
@@ -206,6 +208,26 @@ pub(crate) mod test_hooks {
     #[cfg(target_os = "linux")]
     pub(crate) fn retained_hash_error(path: &std::path::Path) -> bool {
         RETAINED_HASH_ERRORS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|paths| paths.contains(path))
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fail_backup_move_sync(path: &std::path::Path) {
+        BACKUP_MOVE_SYNC_ERRORS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(path.to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_backup_move_sync_errors() {
+        BACKUP_MOVE_SYNC_ERRORS.lock().unwrap().take();
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn backup_move_sync_error(path: &std::path::Path) -> bool {
+        BACKUP_MOVE_SYNC_ERRORS
             .lock()
             .unwrap()
             .as_ref()
@@ -2414,26 +2436,40 @@ pub(super) fn copy_of(_: &Path, _: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn finish_backup_move(_: &Path, copy: &Path, folder: &Path, _: &Path) {
+fn finish_backup_move(_: &Path, copy: &Path, folder: &Path, _: &Path) -> bool {
     let _ = fs::remove_file(copy);
     let _ = File::open(folder).and_then(|f| f.sync_all());
+    true
 }
 
 #[cfg(target_os = "linux")]
-fn finish_backup_move(displaced: &Path, copy: &Path, folder: &Path, to: &Path) {
-    let marked = File::open(to).and_then(|f| f.sync_all());
-    let backup_dir = File::open(folder).and_then(|f| f.sync_all());
+fn sync_backup_move_path(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::backup_move_sync_error(path) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    File::open(path).and_then(|f| f.sync_all())
+}
+
+#[cfg(target_os = "linux")]
+fn finish_backup_move(displaced: &Path, copy: &Path, folder: &Path, to: &Path) -> bool {
+    let marked = sync_backup_move_path(to);
+    let backup_dir = sync_backup_move_path(folder);
     let source = displaced.parent().unwrap_or(Path::new("."));
-    let source_dir = File::open(source).and_then(|f| f.sync_all());
-    if marked.is_ok() && backup_dir.is_ok() && source_dir.is_ok() {
+    let source_dir = sync_backup_move_path(source);
+    let durable = marked.is_ok() && backup_dir.is_ok() && source_dir.is_ok();
+    if durable {
         let _ = fs::remove_file(copy);
     }
+    durable
 }
 
 /// Moves `displaced`, the version a save replaced, into the backups in
 /// place of `copy` (the copy of it that save made there before it began),
 /// if both are on one volume: an exclusive rename, the file itself, marked
-/// with the hash it was read with. `None` when it stays where it is.
+/// with the hash it was read with. Returns the moved file once the move is
+/// proven durable; until then the copy, still synced in the backups, is the
+/// backup of record. `None` when the displaced file stays where it is.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
@@ -2449,8 +2485,8 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
         let to = folder.join(format!("{stamp}.pmv-{collision}"));
         match sys::renamex(displaced, &to, sys::RENAME_EXCL) {
             Ok(()) => {
-                finish_backup_move(displaced, copy, folder, &to);
-                return Some(to);
+                let durable = finish_backup_move(displaced, copy, folder, &to);
+                return Some(if durable { to } else { copy.to_owned() });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -3742,6 +3778,43 @@ pub(crate) fn reclaim_archived(policy: &BackupPolicy, needed: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unproven_backup_move_keeps_the_pre_save_copy_as_backup_of_record() {
+        for failing in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let backups = dir.path().join("backups");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir(&backups).unwrap();
+            let displaced = source.join("displaced.pmv");
+            let stamp = backup_stamp(1_000);
+            let copy = backups.join(format!("{stamp}.pmv"));
+            let moved = backups.join(format!("{stamp}.pmv-1"));
+            std::fs::write(&displaced, b"replaced").unwrap();
+            std::fs::write(&copy, b"replaced").unwrap();
+            let failing_path = match failing {
+                0 => moved.clone(),
+                1 => backups.clone(),
+                _ => source.clone(),
+            };
+            test_hooks::fail_backup_move_sync(&failing_path);
+            let hash = hash_file(&displaced).unwrap();
+            let backup = into_backups(&displaced, &copy, &hash).unwrap();
+            test_hooks::clear_backup_move_sync_errors();
+            assert_eq!(backup, copy);
+            assert!(moved.is_file() && !displaced.exists());
+            let policy = BackupPolicy {
+                directory: backups,
+                max_versions: 1,
+                max_bytes: u64::MAX,
+                min_versions: 1,
+            };
+            retain(&policy, Some(&backup), &PublishHooks::default()).unwrap();
+            assert!(copy.is_file(), "sync failure {failing}: the copy is protected");
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
