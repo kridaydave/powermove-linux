@@ -6624,6 +6624,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-capture"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "futures-executor",
+ "libc",
+]
+
+[[package]]
 name = "pm-color"
 version = "0.1.0"
 dependencies = [
