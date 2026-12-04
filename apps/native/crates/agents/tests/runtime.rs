@@ -76,9 +76,10 @@ fn fake_for(provider: Runtime, name: &str, kind: u8, os: Os, arch: Arch) -> (Pin
         os,
         version: "1.2.3".into(),
         integrity: integrity.clone(),
+        url: "https://registry.npmjs.org/synthetic.tgz".into(),
     };
     let f = Fake {
-        metadata: json!({"version":p.package_version(),"os":[match os { Os::Macos => "darwin", Os::Linux => "linux" }],"cpu":[match arch { Arch::Arm64 => "arm64", Arch::X64 => "x64" }],"dist":{"tarball":"https://registry.npmjs.org/synthetic.tgz","integrity":integrity}}),
+        metadata: json!({"name":p.package(),"version":p.package_version(),"os":[match os { Os::Macos => "darwin", Os::Linux => "linux" }],"cpu":[match arch { Arch::Arm64 => "arm64", Arch::X64 => "x64" }],"dist":{"tarball":p.url.clone(),"integrity":integrity}}),
         archive,
         requests: vec![],
     };
@@ -150,6 +151,7 @@ fn installer_verifies_then_atomically_activates_and_keeps_previous_versions() {
         None
     );
     assert!(f.requests.iter().all(|url| !url.contains("latest")));
+    assert_eq!(f.requests[1], p.url);
 }
 #[test]
 fn corrupt_download_cannot_replace_active_runtime() {
@@ -177,15 +179,17 @@ fn registry_redirect_and_wrong_version_are_rejected() {
     for (key, value) in [
         ("tarball", "https://untrusted.invalid/file"),
         ("version", "1.2.4"),
+        ("name", "@evil/claude-code"),
     ] {
         let t = Temp::new();
         let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
-        if key == "version" {
+        if key == "version" || key == "name" {
             f.metadata[key] = json!(value);
         } else {
             f.metadata["dist"][key] = json!(value);
         }
         assert!(runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
+        assert_eq!(f.requests.len(), 1, "rejected metadata must not download");
     }
 }
 #[test]
@@ -462,6 +466,61 @@ fn pin_keyed_lookup_survives_app_updates_and_prunes_inactive_versions() {
     assert_eq!(removed, 1);
     assert!(!first.exists());
     assert!(second.exists());
+}
+#[test]
+fn pinned_tarball_urls_are_exact_per_os_and_arch() {
+    for (provider, os, arch, want) in [
+        (
+            Runtime::Codex,
+            Os::Macos,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-darwin-arm64.tgz",
+        ),
+        (
+            Runtime::Codex,
+            Os::Macos,
+            Arch::X64,
+            "https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-darwin-x64.tgz",
+        ),
+        (
+            Runtime::Codex,
+            Os::Linux,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-linux-arm64.tgz",
+        ),
+        (
+            Runtime::Codex,
+            Os::Linux,
+            Arch::X64,
+            "https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-linux-x64.tgz",
+        ),
+        (
+            Runtime::Claude,
+            Os::Macos,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.280.tgz",
+        ),
+        (
+            Runtime::Claude,
+            Os::Macos,
+            Arch::X64,
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-x64/-/claude-code-darwin-x64-2.1.280.tgz",
+        ),
+        (
+            Runtime::Claude,
+            Os::Linux,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.280.tgz",
+        ),
+        (
+            Runtime::Claude,
+            Os::Linux,
+            Arch::X64,
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.280.tgz",
+        ),
+    ] {
+        assert_eq!(runtime::bundled_pin_for(provider, arch, os).url, want);
+    }
 }
 #[test]
 #[ignore = "downloads and executes the real pinned Linux x64 npm runtimes"]

@@ -8,8 +8,11 @@ for system,provider,arch in [(s,p,a) for s in ['darwin','linux'] for p in ['code
  package='@openai/codex' if provider=='codex' else '@anthropic-ai/claude-code-'+system+'-'+arch
  metadata=json.load(urllib.request.urlopen('https://registry.npmjs.org/'+package.replace('/','%2F')+'/'+version))
  pin_name='@openai/codex-'+system+'-'+arch if provider=='codex' else package
- expected=next(p['integrity'] for p in manifest['pins'] if p['package']==pin_name)
+ pin=next(p for p in manifest['pins'] if p['package']==pin_name)
+ expected=pin['integrity']
  assert metadata['dist']['integrity']==expected
+ assert metadata['name']==package
+ assert metadata['dist']['tarball']==pin['tarball']
  archive=root/'work'/(provider+'-'+system+'-'+arch+'.tgz')
  digest=hashlib.sha512()
  with urllib.request.urlopen(metadata['dist']['tarball']) as source, archive.open('wb') as out:

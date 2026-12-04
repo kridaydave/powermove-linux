@@ -13,9 +13,13 @@ struct Archive {
 }
 impl Registry for Archive {
     fn metadata(&mut self, _: &str) -> io::Result<Value> {
-        Ok(
-            json!({"version":self.pin.package_version(),"dist":{"tarball":"https://registry.npmjs.org/verified-fixture.tgz","integrity":self.pin.integrity}}),
-        )
+        Ok(json!({
+            "name": self.pin.package(),
+            "version": self.pin.package_version(),
+            "os": [match self.pin.os { Os::Macos => "darwin", Os::Linux => "linux" }],
+            "cpu": [match self.pin.arch { Arch::Arm64 => "arm64", Arch::X64 => "x64" }],
+            "dist": {"tarball": self.pin.url.clone(), "integrity": self.pin.integrity.clone()}
+        }))
     }
     fn download(&mut self, _: &str) -> io::Result<Box<dyn Read>> {
         Ok(Box::new(File::open(&self.path)?))

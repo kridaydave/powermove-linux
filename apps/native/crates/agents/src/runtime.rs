@@ -90,6 +90,7 @@ pub struct Pin {
     pub os: Os,
     pub version: String,
     pub integrity: String,
+    pub url: String,
 }
 impl Pin {
     pub fn package(&self) -> String {
@@ -250,8 +251,10 @@ pub fn install(
             .as_array()
             .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(want)))
     };
-    if !url.starts_with("https://registry.npmjs.org/")
-        || url.contains(['\\', '\r', '\n', '?', '#'])
+    if !pin.url.starts_with("https://registry.npmjs.org/")
+        || pin.url.contains(['\\', '\r', '\n', '?', '#'])
+        || url != pin.url
+        || meta["name"] != pin.package()
         || meta["version"] != pin.package_version()
         || meta["dist"]["integrity"] != pin.integrity
         || !lists("os", pin.os.npm())
@@ -288,7 +291,7 @@ pub fn install(
         armed: true,
     };
     let archive = target.join("package.tgz");
-    let mut source = registry.download(url)?;
+    let mut source = registry.download(&pin.url)?;
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -692,18 +695,20 @@ pub fn bundled_pin_for(provider: Runtime, arch: Arch, os: Os) -> Pin {
         }
         .into(),
         integrity: String::new(),
+        url: String::new(),
     };
     let package = probe.pin_package();
-    let integrity = pins["pins"]
+    let pin = pins["pins"]
         .as_array()
         .unwrap()
         .iter()
         .find(|p| p["package"] == package)
-        .unwrap()["integrity"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    Pin { integrity, ..probe }
+        .unwrap();
+    Pin {
+        integrity: pin["integrity"].as_str().unwrap().to_owned(),
+        url: pin["tarball"].as_str().unwrap().to_owned(),
+        ..probe
+    }
 }
 
 /// Public npm HTTPS adapter using the OS curl executable. Invoked on an agent
