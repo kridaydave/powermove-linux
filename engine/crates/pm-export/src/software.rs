@@ -15,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -103,6 +103,46 @@ fn hw_mode_value(value: Option<&str>) -> HwMode {
 }
 
 #[cfg(target_os = "linux")]
+fn hw_mode() -> HwMode {
+    #[cfg(test)]
+    if let Some(mode) = test_hw_mode_override() {
+        return mode;
+    }
+    hw_mode_value(std::env::var("PM_HWACCEL").ok().as_deref())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static TEST_HW_MODE_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+#[cfg(all(test, target_os = "linux"))]
+fn test_hw_mode_override() -> Option<HwMode> {
+    match TEST_HW_MODE_OVERRIDE.load(Ordering::Relaxed) {
+        0 => Some(HwMode::Off),
+        1 => Some(HwMode::Auto),
+        2 => Some(HwMode::Vaapi),
+        3 => Some(HwMode::Nvdec),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_probe_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(TEST_PROBE_TIMEOUT_MS.load(Ordering::Relaxed))
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(10)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static TEST_PROBE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(10_000);
+
+#[cfg(target_os = "linux")]
 fn vendor_hint(selection: &str) -> Option<u32> {
     let s = selection.trim().to_ascii_lowercase();
     if s == "nvidia" || s.contains("geforce") || s.contains("rtx") || s.contains("nvidia") {
@@ -146,14 +186,14 @@ fn vaapi_nodes(prefer: Option<u32>) -> Vec<PathBuf> {
 /// top-left chroma siting, so HDR/topleft exports stay on libx264/libx265.
 #[cfg(target_os = "linux")]
 fn hardware_encoder_candidates(spec: &ExportSpec) -> Vec<HardwareEncoder> {
-    if hw_mode_value(std::env::var("PM_HWACCEL").ok().as_deref()) == HwMode::Off
+    let mode = hw_mode();
+    if mode == HwMode::Off
         || spec.alpha != AlphaOutput::None
         || spec.input_format() != InputFormat::V420
         || spec.tags.chroma_location() == ChromaLocation::TopLeft
     {
         return vec![];
     }
-    let mode = hw_mode_value(std::env::var("PM_HWACCEL").ok().as_deref());
     let (nvenc, vaapi) = match spec.codec {
         Codec::H264 { .. } => ("h264_nvenc", "h264_vaapi"),
         Codec::Hevc { ten_bit: false, .. } => ("hevc_nvenc", "hevc_vaapi"),
@@ -281,6 +321,7 @@ fn probe_hardware_encoder(
     encoder: &HardwareEncoder,
     scratch: &Path,
 ) -> HardwareProbeOutcome {
+    let deadline = Instant::now() + hardware_probe_timeout();
     let input = scratch.join("hardware-probe.nv12");
     if fs::write(
         &input,
@@ -324,12 +365,12 @@ fn probe_hardware_encoder(
     }
     let encoded = scratch.join("hardware-probe.mp4");
     cmd.args(["-f", "mp4", "-y"]).arg(&encoded);
-    if run(cmd, &AtomicBool::new(false), scratch).is_err() {
+    if run_with_deadline(cmd, &AtomicBool::new(false), scratch, Some(deadline)).is_err() {
         // ffmpeg exits the same way for an absent/unsupported encoder and for
         // a transient device-session or I/O failure, so do not cache either.
         return HardwareProbeOutcome::Transient;
     }
-    validate_tagged_probe(tools, spec, &encoded, scratch)
+    validate_tagged_probe(tools, spec, &encoded, scratch, deadline)
 }
 
 /// Opening the encoder is not enough: it can accept the stream and still
@@ -341,11 +382,13 @@ fn validate_tagged_probe(
     spec: &ExportSpec,
     encoded: &Path,
     scratch: &Path,
+    deadline: Instant,
 ) -> HardwareProbeOutcome {
     let mut cmd = Command::new(&tools.ffprobe);
     cmd.args(["-v", "error", "-show_streams", "-of", "json"])
         .arg(encoded);
-    let Ok(probe_bytes) = run(cmd, &AtomicBool::new(false), scratch) else {
+    let Ok(probe_bytes) = run_with_deadline(cmd, &AtomicBool::new(false), scratch, Some(deadline))
+    else {
         return HardwareProbeOutcome::Transient;
     };
     let Ok(probe) = serde_json::from_slice::<Value>(&probe_bytes) else {
@@ -378,26 +421,14 @@ fn validate_tagged_probe(
     let w = spec.width as usize;
     let h = spec.height as usize;
     let frame_bytes = w * h * 3 / 2;
-    let mut frames = 0usize;
-    let mut valid = false;
     let mut cmd = command(&tools.ffmpeg);
     cmd.arg("-i")
         .arg(encoded)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
-    if decode_frames(
-        cmd,
-        frame_bytes,
-        &AtomicBool::new(false),
-        &mut |_, frame| {
-            frames += 1;
-            valid = tagged_nv12_frame(frame, w, h);
-        },
-    )
-    .is_err()
-    {
+    let Ok(frame) = run_with_deadline(cmd, &AtomicBool::new(false), scratch, Some(deadline)) else {
         return HardwareProbeOutcome::Transient;
-    }
-    if frames == 1 && valid {
+    };
+    if frame.len() == frame_bytes && tagged_nv12_frame(&frame, w, h) {
         HardwareProbeOutcome::Compatible
     } else {
         HardwareProbeOutcome::Incompatible
@@ -438,14 +469,60 @@ fn hardware_probe_cache() -> &'static (
 }
 
 #[cfg(target_os = "linux")]
+struct HardwareProbeGuard<'a> {
+    cache: &'a Mutex<HashMap<HardwareProbeKey, HardwareProbeCacheEntry>>,
+    ready: &'a Condvar,
+    key: HardwareProbeKey,
+    finished: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl HardwareProbeGuard<'_> {
+    fn finish(mut self, outcome: HardwareProbeOutcome) -> bool {
+        let mut entries = self.cache.lock().unwrap();
+        match outcome {
+            HardwareProbeOutcome::Compatible => {
+                entries.insert(self.key.clone(), HardwareProbeCacheEntry::Cached(true));
+            }
+            HardwareProbeOutcome::Incompatible => {
+                entries.insert(self.key.clone(), HardwareProbeCacheEntry::Cached(false));
+            }
+            HardwareProbeOutcome::Transient => {
+                entries.remove(&self.key);
+            }
+        }
+        drop(entries);
+        self.finished = true;
+        self.ready.notify_all();
+        outcome == HardwareProbeOutcome::Compatible
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HardwareProbeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cache.lock().unwrap().remove(&self.key);
+            self.ready.notify_all();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn probe_cache_result(key: HardwareProbeKey, probe: impl FnOnce() -> HardwareProbeOutcome) -> bool {
     let (cache, ready) = hardware_probe_cache();
+    let deadline = Instant::now() + hardware_probe_timeout();
     let mut entries = cache.lock().unwrap();
     loop {
         match entries.get(&key).copied() {
             Some(HardwareProbeCacheEntry::Cached(result)) => return result,
             Some(HardwareProbeCacheEntry::InProgress) => {
-                entries = ready.wait(entries).unwrap();
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (waited, _) = ready.wait_timeout(entries, deadline - now).unwrap();
+                entries = waited;
             }
             None => {
                 entries.insert(key.clone(), HardwareProbeCacheEntry::InProgress);
@@ -455,23 +532,14 @@ fn probe_cache_result(key: HardwareProbeKey, probe: impl FnOnce() -> HardwarePro
     }
     drop(entries);
 
+    let guard = HardwareProbeGuard {
+        cache,
+        ready,
+        key,
+        finished: false,
+    };
     let outcome = probe();
-    let result = outcome == HardwareProbeOutcome::Compatible;
-    let mut entries = cache.lock().unwrap();
-    match outcome {
-        HardwareProbeOutcome::Compatible => {
-            entries.insert(key, HardwareProbeCacheEntry::Cached(true));
-        }
-        HardwareProbeOutcome::Incompatible => {
-            entries.insert(key, HardwareProbeCacheEntry::Cached(false));
-        }
-        HardwareProbeOutcome::Transient => {
-            entries.remove(&key);
-        }
-    }
-    drop(entries);
-    ready.notify_all();
-    result
+    guard.finish(outcome)
 }
 
 #[cfg(target_os = "linux")]
@@ -520,6 +588,14 @@ fn select_hardware_encoder(
 struct Process(Child);
 impl Process {
     fn wait(&mut self, cancel: &AtomicBool) -> Result<(), Error> {
+        self.wait_with_deadline(cancel, None)
+    }
+
+    fn wait_with_deadline(
+        &mut self,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<(), Error> {
         self.0.stdin.take();
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -533,6 +609,9 @@ impl Process {
                         "software codec exited with {status}"
                     )))
                 };
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(Error::Encode("software codec probe timed out".into()));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -574,7 +653,28 @@ fn run(cmd: Command, cancel: &AtomicBool, scratch: &Path) -> Result<Vec<u8>, Err
     run_to_file(cmd, cancel, scratch)?;
     fs::read(scratch.join("command-output")).map_err(io)
 }
-fn run_to_file(mut cmd: Command, cancel: &AtomicBool, scratch: &Path) -> Result<(), Error> {
+
+#[cfg(target_os = "linux")]
+fn run_with_deadline(
+    cmd: Command,
+    cancel: &AtomicBool,
+    scratch: &Path,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, Error> {
+    run_to_file_with_deadline(cmd, cancel, scratch, deadline)?;
+    fs::read(scratch.join("command-output")).map_err(io)
+}
+
+fn run_to_file(cmd: Command, cancel: &AtomicBool, scratch: &Path) -> Result<(), Error> {
+    run_to_file_with_deadline(cmd, cancel, scratch, None)
+}
+
+fn run_to_file_with_deadline(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    scratch: &Path,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
     let output = scratch.join("command-output");
     // Each operation is sequential; remove only this job's previous capture.
     if output.exists() {
@@ -585,7 +685,7 @@ fn run_to_file(mut cmd: Command, cancel: &AtomicBool, scratch: &Path) -> Result<
         .stderr(Stdio::null())
         .stdin(Stdio::null());
     let mut process = Process(cmd.spawn().map_err(io)?);
-    process.wait(cancel)?;
+    process.wait_with_deadline(cancel, deadline)?;
     Ok(())
 }
 
@@ -1528,6 +1628,7 @@ fn probe_and_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_time::Rate;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1715,6 +1816,155 @@ mod tests {
             HardwareProbeOutcome::Compatible
         }));
         assert_eq!(runs.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    struct ProbeTestState {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ProbeTestState {
+        fn new(mode: HwMode, timeout: Duration) -> Self {
+            let lock = PROBE_TEST_LOCK.lock().unwrap();
+            TEST_HW_MODE_OVERRIDE.store(
+                match mode {
+                    HwMode::Off => 0,
+                    HwMode::Auto => 1,
+                    HwMode::Vaapi => 2,
+                    HwMode::Nvdec => 3,
+                },
+                Ordering::Relaxed,
+            );
+            TEST_PROBE_TIMEOUT_MS.store(timeout.as_millis() as u64, Ordering::Relaxed);
+            Self { _lock: lock }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ProbeTestState {
+        fn drop(&mut self) {
+            TEST_HW_MODE_OVERRIDE.store(usize::MAX, Ordering::Relaxed);
+            TEST_PROBE_TIMEOUT_MS.store(10_000, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, text).unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hanging_probe_spec(destination: PathBuf) -> ExportSpec {
+        ExportSpec {
+            width: 64,
+            height: 64,
+            rate: Rate::FPS_30,
+            frames: 1,
+            codec: Codec::H264 {
+                bitrate_bps: 1_000_000,
+            },
+            container: Container::Mp4,
+            tags: ColorTags::Rec709QuickTime,
+            alpha: AlphaOutput::None,
+            working: WorkingEncoding::Standard,
+            dither: Dither::Default,
+            audio: None,
+            timecode: None,
+            destination,
+            overwrite: Overwrite::Fail,
+            mode: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_probe_times_out_and_a_concurrent_waiter_also_uses_software() {
+        let _state = ProbeTestState::new(HwMode::Nvdec, Duration::from_millis(150));
+        let root = std::env::temp_dir().join(format!(
+            "pm-export-hanging-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let cleanup = Scratch(root.clone());
+        let ffmpeg = root.join("ffmpeg");
+        let ffprobe = root.join("ffprobe");
+        let started = root.join("probe-started");
+        write_executable(
+            &ffmpeg,
+            &format!(
+                "#!/bin/sh\nprobe=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *hardware-probe.nv12) probe=1 ;;\n  esac\ndone\nif [ \"$probe\" = 1 ]; then\n  : > {}/probe-started\nfi\nexec sleep 60\n",
+                root.display()
+            ),
+        );
+        write_executable(&ffprobe, "#!/bin/sh\nexit 1\n");
+        let tools = SoftwareTools { ffmpeg, ffprobe };
+
+        let open = |name: &str| {
+            let tools = tools.clone();
+            let spec = hanging_probe_spec(root.join(name));
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                let sink = SoftwareSink::with_tools(&spec, tools).unwrap();
+                (sink, start.elapsed())
+            })
+        };
+        let first = open("one.mp4");
+        let wait = Instant::now();
+        while !started.exists() && wait.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert!(started.exists(), "the hanging probe did not start");
+        let second = open("two.mp4");
+
+        let (first_sink, first_elapsed) = first.join().unwrap();
+        let (second_sink, second_elapsed) = second.join().unwrap();
+        assert!(!first_sink.hardware_encoder);
+        assert!(!second_sink.hardware_encoder);
+        assert!(
+            first_elapsed < Duration::from_secs(2),
+            "probe owner took {first_elapsed:?}"
+        );
+        assert!(
+            second_elapsed < Duration::from_secs(2),
+            "probe waiter took {second_elapsed:?}"
+        );
+        drop(first_sink);
+        drop(second_sink);
+        drop(cleanup);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_panicking_probe_clears_in_progress_and_the_next_call_reprobes() {
+        let key = hardware_probe_test_key(0);
+        let panic_key = key.clone();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe_cache_result(panic_key, || -> HardwareProbeOutcome {
+                panic!("injected probe panic")
+            })
+        }));
+        assert!(panic.is_err());
+        let (cache, _) = hardware_probe_cache();
+        assert!(!cache.lock().unwrap().contains_key(&key));
+
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        assert!(!probe_cache_result(key, || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            HardwareProbeOutcome::Transient
+        }));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 
     #[cfg(target_os = "linux")]
