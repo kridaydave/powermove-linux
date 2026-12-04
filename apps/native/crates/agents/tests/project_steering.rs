@@ -26,6 +26,10 @@ fn start(temp: &Temp, scenario: &str, access: Access) -> Handle {
                 runtime.to_string_lossy().into_owned(),
             ),
             ("PM_TEST_SCENARIO".into(), scenario.into()),
+            (
+                "PM_AGENT_FAKE_KEYCHAIN".into(),
+                temp.0.join("fake-keychain.json").to_string_lossy().into_owned(),
+            ),
         ]),
         ..Default::default()
     };

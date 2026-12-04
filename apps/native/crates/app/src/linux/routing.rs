@@ -11,6 +11,7 @@ use pm_kernel::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -139,6 +140,7 @@ impl QuitDecisionTracker {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuitStage {
+    KeySave,
     Collecting,
     Saving,
     Closing,
@@ -151,6 +153,7 @@ struct QuitState {
     saves: VecDeque<(u64, CoveredRevision)>,
     active_save: Option<u64>,
     closing: HashSet<u64>,
+    token: u64,
 }
 
 pub(super) enum QuitSaveOutcome {
@@ -251,6 +254,7 @@ pub struct Router {
     windows: Vec<WindowEntry>,
     next_window: u64,
     quit: Option<QuitState>,
+    next_quit_token: u64,
     recent: Vec<(String, String)>,
     recent_loading: bool,
 }
@@ -272,6 +276,7 @@ impl Router {
             windows: Vec::new(),
             next_window: 1,
             quit: None,
+            next_quit_token: 0,
             recent: Vec::new(),
             recent_loading: false,
         }
@@ -697,6 +702,11 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
             }
         }
         Some(QuitStage::Saving) => abort_quit(cx),
+        Some(QuitStage::KeySave) => {
+            if key.is_some() {
+                abort_quit(cx);
+            }
+        }
         Some(QuitStage::Collecting) => {
             if key
                 .and_then(|key| invalidate_quit_window(key, cx))
@@ -745,21 +755,92 @@ pub fn refuse_individual_close(cx: &mut App) -> bool {
         .is_some_and(|router| router.quit.is_some())
 }
 
-pub fn request_quit(cx: &mut App) {
-    if cx.try_global::<Router>().is_none() {
-        cx.quit();
-        return;
+const QUIT_KEY_SAVE_WAIT: Duration = Duration::from_millis(1500);
+const QUIT_KEY_SAVE_CANCEL_GRACE: Duration = Duration::from_millis(500);
+const QUIT_KEY_SAVE_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeySaveWaitAction {
+    Wait,
+    Cancel,
+    Proceed,
+    Finished,
+}
+
+fn key_save_wait_action(elapsed: Duration, saving: bool, cancelled: bool) -> KeySaveWaitAction {
+    if !saving {
+        KeySaveWaitAction::Finished
+    } else if !cancelled && elapsed >= QUIT_KEY_SAVE_WAIT {
+        KeySaveWaitAction::Cancel
+    } else if cancelled && elapsed >= QUIT_KEY_SAVE_WAIT + QUIT_KEY_SAVE_CANCEL_GRACE {
+        KeySaveWaitAction::Proceed
+    } else {
+        KeySaveWaitAction::Wait
     }
-    if cx.global::<Router>().quit.is_some() {
-        return;
-    }
-    let entries = cx.global::<Router>().windows.clone();
-    if entries.is_empty() {
-        cx.quit();
-        return;
-    }
+}
+
+fn next_quit_token(cx: &mut App) -> u64 {
+    let router = cx.global_mut::<Router>();
+    router.next_quit_token += 1;
+    router.next_quit_token
+}
+
+fn quit_token_is_current(token: u64, cx: &App) -> bool {
+    cx.try_global::<Router>().is_some_and(|router| {
+        router
+            .quit
+            .as_ref()
+            .is_some_and(|quit| quit.token == token && quit.stage == QuitStage::KeySave)
+    })
+}
+
+fn start_key_save_quit(cx: &mut App) {
+    let token = next_quit_token(cx);
+    cx.global_mut::<Router>().quit = Some(QuitState {
+        tracker: QuitDecisionTracker::start([]),
+        stage: QuitStage::KeySave,
+        saves: VecDeque::new(),
+        active_save: None,
+        closing: HashSet::new(),
+        token,
+    });
+    cx.spawn(async move |cx| {
+        let started = Instant::now();
+        let mut cancelled = false;
+        loop {
+            cx.background_executor().timer(QUIT_KEY_SAVE_POLL).await;
+            let step = cx.update(|cx| {
+                if !quit_token_is_current(token, cx) {
+                    return KeySaveWaitAction::Finished;
+                }
+                let mut accounts = super::key_prompt::saving_openai_accounts(cx);
+                accounts.sort_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
+                accounts.dedup_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
+                let action =
+                    key_save_wait_action(started.elapsed(), !accounts.is_empty(), cancelled);
+                if action == KeySaveWaitAction::Cancel {
+                    for accounts in &accounts {
+                        accounts.cancel_openai_key_saves();
+                    }
+                }
+                action
+            });
+            match step {
+                KeySaveWaitAction::Wait => {}
+                KeySaveWaitAction::Cancel => cancelled = true,
+                KeySaveWaitAction::Proceed | KeySaveWaitAction::Finished => {
+                    cx.update(|cx| begin_quit_collection(token, cx));
+                    return;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+fn quit_collection_blocked(entries: &[WindowEntry], cx: &mut App) -> bool {
     let mut finishing_text = false;
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
@@ -774,18 +855,18 @@ pub fn request_quit(cx: &mut App) {
         });
     }
     if finishing_text {
-        return;
+        return true;
     }
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
         if editor.read(cx).closing {
             activate_entry(entry, None, cx);
-            return;
+            return true;
         }
     }
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
@@ -794,11 +875,15 @@ pub fn request_quit(cx: &mut App) {
                 editor.message("Finish the current operation before quitting", cx)
             });
             activate_entry(entry, None, cx);
-            return;
+            return true;
         }
     }
+    false
+}
+
+fn dirty_quit_windows(entries: &[WindowEntry], cx: &App) -> Vec<u64> {
     let mut dirty = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
@@ -806,14 +891,86 @@ pub fn request_quit(cx: &mut App) {
             dirty.push(entry.key);
         }
     }
-    cx.global_mut::<Router>().quit = Some(QuitState {
-        tracker: QuitDecisionTracker::start(dirty),
-        stage: QuitStage::Collecting,
-        saves: VecDeque::new(),
-        active_save: None,
-        closing: HashSet::new(),
-    });
+    dirty
+}
+
+fn collect_quit_decisions(token: Option<u64>, cx: &mut App) {
+    let waiting_for_key_save = match token {
+        Some(token) => {
+            if !quit_token_is_current(token, cx) {
+                return;
+            }
+            true
+        }
+        None => {
+            if cx.global::<Router>().quit.is_some() {
+                return;
+            }
+            false
+        }
+    };
+    let entries = cx.global::<Router>().windows.clone();
+    if entries.is_empty() {
+        cx.quit();
+        return;
+    }
+    if quit_collection_blocked(&entries, cx) {
+        if waiting_for_key_save {
+            abort_quit(cx);
+        }
+        return;
+    }
+    if token.is_none() && !super::key_prompt::saving_openai_accounts(cx).is_empty() {
+        start_key_save_quit(cx);
+        return;
+    }
+    let dirty = dirty_quit_windows(&entries, cx);
+    if let Some(token) = token {
+        let router = cx.global_mut::<Router>();
+        let Some(quit) = router.quit.as_mut() else {
+            return;
+        };
+        if quit.token != token || quit.stage != QuitStage::KeySave {
+            return;
+        }
+        quit.tracker = QuitDecisionTracker::start(dirty);
+        quit.stage = QuitStage::Collecting;
+    } else {
+        let token = next_quit_token(cx);
+        cx.global_mut::<Router>().quit = Some(QuitState {
+            tracker: QuitDecisionTracker::start(dirty),
+            stage: QuitStage::Collecting,
+            saves: VecDeque::new(),
+            active_save: None,
+            closing: HashSet::new(),
+            token,
+        });
+    }
     ask_next_quit_decision(cx);
+}
+
+fn begin_quit_collection(token: u64, cx: &mut App) {
+    collect_quit_decisions(Some(token), cx);
+}
+
+pub fn request_quit(cx: &mut App) {
+    if cx.try_global::<Router>().is_none() {
+        cx.quit();
+        return;
+    }
+    if cx.global::<Router>().quit.is_some() {
+        return;
+    }
+    let entries = cx.global::<Router>().windows.clone();
+    if entries.is_empty() {
+        if super::key_prompt::saving_openai_accounts(cx).is_empty() {
+            cx.quit();
+        } else {
+            start_key_save_quit(cx);
+        }
+        return;
+    }
+    collect_quit_decisions(None, cx);
 }
 
 fn ask_next_quit_decision(cx: &mut App) {
@@ -1340,6 +1497,30 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_waits_for_a_key_save_then_cancels_within_a_short_bound() {
+        assert_eq!(
+            key_save_wait_action(Duration::ZERO, true, false),
+            KeySaveWaitAction::Wait
+        );
+        assert_eq!(
+            key_save_wait_action(QUIT_KEY_SAVE_WAIT, true, false),
+            KeySaveWaitAction::Cancel
+        );
+        assert_eq!(
+            key_save_wait_action(QUIT_KEY_SAVE_WAIT, true, true),
+            KeySaveWaitAction::Wait
+        );
+        assert_eq!(
+            key_save_wait_action(QUIT_KEY_SAVE_WAIT + QUIT_KEY_SAVE_CANCEL_GRACE, true, true),
+            KeySaveWaitAction::Proceed
+        );
+        assert_eq!(
+            key_save_wait_action(Duration::ZERO, false, false),
+            KeySaveWaitAction::Finished
+        );
+    }
+
+    #[test]
     fn opening_is_rejected_once_quitting_starts() {
         assert_eq!(
             reject_open_if_quitting(true),
@@ -1491,6 +1672,7 @@ mod tests {
                 saves: VecDeque::new(),
                 active_save: None,
                 closing: HashSet::from([1]),
+                token: 0,
             });
         });
 
@@ -1582,6 +1764,7 @@ mod tests {
                 saves: VecDeque::new(),
                 active_save: Some(2),
                 closing: HashSet::from([1]),
+                token: 0,
             });
         });
 
@@ -1620,6 +1803,7 @@ mod tests {
                 saves: VecDeque::new(),
                 active_save: None,
                 closing: HashSet::from([1]),
+                token: 0,
             });
         });
 
@@ -1647,6 +1831,7 @@ mod tests {
             saves: VecDeque::new(),
             active_save: None,
             closing: HashSet::new(),
+            token: 0,
         };
 
         assert!(quit.reopen_decision(10));

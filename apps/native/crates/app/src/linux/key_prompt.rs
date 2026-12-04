@@ -2,8 +2,39 @@
 use super::panel_input::Field;
 use gpui::{prelude::*, *};
 use pm_agents::account::Accounts;
-use std::sync::Arc;
+use std::{sync::{mpsc, Arc}, time::Duration};
 use zeroize::Zeroizing;
+
+const OPENAI_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn receive_openai_key_save(
+    completion: mpsc::Receiver<Result<(), String>>,
+    timeout: Duration,
+) -> Result<(), String> {
+    match completion.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("Saving the key timed out".into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Codex couldn’t sign in with that API key.".into())
+        }
+    }
+}
+
+pub(super) fn saving_openai_accounts(cx: &App) -> Vec<Arc<Accounts>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| {
+            let window = window.downcast::<KeyPrompt>()?;
+            window
+                .read_with(cx, |prompt, _| {
+                    (prompt.kind == Kind::OpenAi && prompt.saving)
+                        .then(|| prompt.accounts.clone())
+                })
+                .ok()
+                .flatten()
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -104,11 +135,9 @@ impl KeyPrompt {
                 self.error = None;
                 cx.notify();
                 let completion = self.accounts.connect_openai_key_zeroizing(key);
-                let write = cx.background_executor().spawn(async move {
-                    completion.recv().unwrap_or_else(|_| {
-                        Err("Codex couldn’t sign in with that API key.".into())
-                    })
-                });
+                let write = cx
+                    .background_executor()
+                    .spawn(async move { receive_openai_key_save(completion, OPENAI_SAVE_TIMEOUT) });
                 self.finish_when_ready(write, cx);
             }
             Kind::Anthropic => {
@@ -407,6 +436,52 @@ mod tests {
             .unwrap();
         assert!(visual.simulate_close());
         assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn openai_timeout_is_sanitized_and_leaves_the_prompt_reusable() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::OpenAi, accounts);
+        put(&field, &window, &mut app, "sk-openai-timeout-test");
+        let (_keep_open, completion) = mpsc::channel();
+        let result = receive_openai_key_save(completion, Duration::from_millis(10));
+        window
+            .update(&mut app, |prompt, _, cx| {
+                prompt.saving = true;
+                prompt.wipe_field(cx);
+                let close = prompt.finish_save(result, cx);
+                assert!(!close);
+                assert!(!prompt.saving);
+                assert_eq!(prompt.error.as_deref(), Some("Saving the key timed out"));
+                assert!(prompt.field.read(cx).text.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn openai_disconnect_is_sanitized() {
+        let (sender, completion) = mpsc::channel();
+        drop(sender);
+        assert_eq!(
+            receive_openai_key_save(completion, Duration::from_millis(1)),
+            Err("Codex couldn’t sign in with that API key.".into())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn quit_planning_sees_an_openai_save_in_flight() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let expected = accounts.clone();
+        let (window, _) = open_prompt(&mut app, Kind::OpenAi, accounts);
+        assert!(app.read(|cx| saving_openai_accounts(cx)).is_empty());
+        window
+            .update(&mut app, |prompt, _, _| prompt.saving = true)
+            .unwrap();
+        let saving = app.read(|cx| saving_openai_accounts(cx));
+        assert_eq!(saving.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&saving[0], &expected));
     }
 
     #[::core::prelude::v1::test]
