@@ -262,6 +262,24 @@ fn disabled_commands(published: &Published) -> BTreeSet<String> {
     )
 }
 
+fn delete_selection_command(layer_ids: Vec<String>, time: f64) -> Command {
+    pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into()
+}
+
+fn split_selection_command(layer_ids: Vec<String>, time: f64) -> (Command, Option<String>) {
+    let new_ids: Vec<_> = layer_ids.iter().map(|_| pm_kernel::new_id("L")).collect();
+    let select = new_ids.first().cloned();
+    (
+        pm_kernel::TimingCommand::Split {
+            layer_ids,
+            time,
+            new_ids,
+        }
+        .into(),
+        select,
+    )
+}
+
 fn layer_plan_request(
     plan: &crate::layer_commands::Plan,
     published: &Published,
@@ -1718,7 +1736,17 @@ impl Editor {
             Some(Route::Plan(plan)) => self.run_plan(plan, args, cx),
             Some(Route::Timeline { frames, shift }) => {
                 let Some(timeline) = self.timeline_surface.clone() else {
-                    return false;
+                    return match name {
+                        "delete" => {
+                            self.delete_selected(cx);
+                            true
+                        }
+                        "split" => {
+                            self.split(cx);
+                            true
+                        }
+                        _ => false,
+                    };
                 };
                 if name.starts_with("timeline.keyProperty:")
                     && self
@@ -1755,6 +1783,27 @@ impl Editor {
             }
             None => false,
         }
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.timeline.selection.layers().to_vec();
+        if !ids.is_empty() {
+            self.commands(
+                "Delete Layers",
+                vec![delete_selection_command(ids, self.time)],
+                None,
+                cx,
+            );
+        }
+    }
+
+    fn split(&mut self, cx: &mut Context<Self>) {
+        let ids = self.timeline.selection.layers().to_vec();
+        if ids.is_empty() {
+            return;
+        }
+        let (command, select) = split_selection_command(ids, self.time);
+        self.commands("Split", vec![command], select, cx);
     }
 
     fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
@@ -2294,6 +2343,30 @@ mod tests {
                 Some(crate::layer_commands::Route::Timeline { .. })
             ));
         }
+    }
+
+    #[test]
+    fn simple_editor_delete_and_split_fallbacks_keep_their_kernel_commands() {
+        let delete = delete_selection_command(vec!["layer".into()], 2.);
+        assert!(matches!(
+            delete,
+            Command::Layer(pm_kernel::LayerCommand::DeleteAt { ref layer_ids, time })
+            if layer_ids.as_slice() == ["layer"] && time == 2.
+        ));
+
+        let (split, select) = split_selection_command(vec!["layer".into()], 2.);
+        let Command::Timing(pm_kernel::TimingCommand::Split {
+            layer_ids,
+            time,
+            new_ids,
+        }) = split
+        else {
+            panic!("split fallback did not split timing")
+        };
+        assert_eq!(layer_ids, vec!["layer".to_string()]);
+        assert_eq!(time, 2.);
+        assert_eq!(new_ids.len(), 1);
+        assert_eq!(select.as_ref(), new_ids.first());
     }
 
     #[test]
