@@ -2126,13 +2126,21 @@ fn use_leftover_now(
         match tx.keep(unreadable.clone(), "unreadable") {
             Ok(kept) => left.push(LeftAside::Kept(kept)),
             Err(_) => {
-                // Its only copy must never enter automatic pruning. Recovery
-                // stops here, with the file still under the private name the
-                // record already names.
-                return Err(ProjectIoError::Invalid(
-                    "The file under the project's name could not be kept beside it, so recovery stopped before anything else was changed."
-                        .into(),
-                ));
+                #[cfg(target_os = "linux")]
+                {
+                    // Its only copy must never enter automatic pruning. Recovery
+                    // stops here, with the file still under the private name the
+                    // record already names.
+                    return Err(ProjectIoError::Invalid(
+                        "The file under the project's name could not be kept beside it, so recovery stopped before anything else was changed."
+                            .into(),
+                    ));
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    // Still under the record's private name, which it names.
+                    tx.retain(&unreadable, None);
+                }
             }
         }
     }
