@@ -432,6 +432,13 @@ its grant token, token revocation stops access, agent clients can be inspected
 and connected/disconnected only after consent, and the packaged app contains
 the selected MCP executable path.
 
+B6 leftovers (shared code, also affects macOS):
+
+- `registration.rs` still performs the Claude CLI exchange before checking the exact resulting launch arguments.
+- `registration.rs` ownership still depends on configuration shape, and Codex TOML rewrite can normalize blank lines.
+- The agent launch grant remains visible in process argv in `launch.rs`/`claude_launch.rs`.
+- Loopback server authentication in `transport.rs` remains shared-owner rather than a stronger OS-peer credential check.
+
 ### B7. Managed Codex/Claude runtime install on Linux
 
 Status: open.
