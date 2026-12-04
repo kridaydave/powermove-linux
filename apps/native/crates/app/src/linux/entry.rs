@@ -5,6 +5,45 @@ use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use pm_kernel::{KernelActor, KernelConfig};
 use std::{ffi::OsStr, path::PathBuf};
 
+const BACKUP_LIMIT: u64 = 2_000_000_000;
+
+fn backup_maintenance(profile: &std::path::Path) {
+    match pm_kernel::project_io::tidy_backups(
+        &profile.join("backups"),
+        std::time::SystemTime::now(),
+        BACKUP_LIMIT,
+        || true,
+    ) {
+        Ok(report) if !report.unconfirmed_backups.is_empty() => {
+            let paths: Vec<String> = report
+                .unconfirmed_backups
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            eprintln!(
+                "Storage cleanup: {} backup(s) still await durable confirmation: {}",
+                paths.len(),
+                paths.join(", ")
+            );
+            crate::diag::line(serde_json::json!({
+                "backupConfirmationPending": paths,
+            }));
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("Storage cleanup: backups could not be checked: {error}"),
+    }
+}
+
+fn start_backup_maintenance(profile: &std::path::Path) {
+    let profile = profile.to_owned();
+    if let Err(error) = std::thread::Builder::new()
+        .name("powermove-backup-maintenance".into())
+        .spawn(move || backup_maintenance(&profile))
+    {
+        eprintln!("Storage cleanup: the backup maintenance worker did not start: {error}");
+    }
+}
+
 fn launch_path(arg: &OsStr) -> Result<PathBuf> {
     let Some(text) = arg.to_str() else {
         return Ok(PathBuf::from(arg));
@@ -75,6 +114,7 @@ pub fn run() -> Result<()> {
     } else {
         None
     };
+    start_backup_maintenance(&profile);
     let fonts = engine::Fonts::start()?;
     let actor = KernelActor::spawn(KernelConfig {
         journal_root: Some(profile.join("journals")),
