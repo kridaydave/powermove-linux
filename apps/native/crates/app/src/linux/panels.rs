@@ -337,6 +337,29 @@ fn poster_list(posters: &BTreeMap<String, Poster>) -> Vec<(String, String)> {
         .collect()
 }
 
+fn media_with_posters(
+    media: &MediaPublication,
+    posters: &BTreeMap<String, Poster>,
+) -> pm_panel_media::readiness::ObservedRuntime {
+    media
+        .observed
+        .clone()
+        .with_states(|asset, state| {
+            if !posters.contains_key(asset) {
+                state.poster = None;
+            }
+        })
+        .with_posters(media.stamp.clone(), poster_list(posters))
+}
+
+fn publish_posters(
+    runtime: &Builtins,
+    media: &MediaPublication,
+    posters: &BTreeMap<String, Poster>,
+) {
+    runtime.update_media(media.originals.clone(), media_with_posters(media, posters));
+}
+
 fn finish_poster_state(
     posters: &mut BTreeMap<String, Poster>,
     queued: &mut BTreeMap<String, String>,
@@ -383,13 +406,7 @@ fn finish_poster(
     let Some(media) = media.as_ref() else {
         return (false, true);
     };
-    runtime.update_media(
-        media.originals.clone(),
-        media
-            .observed
-            .clone()
-            .with_posters(media.stamp.clone(), poster_list(posters)),
-    );
+    publish_posters(runtime, media, posters);
     (true, true)
 }
 
@@ -421,25 +438,26 @@ fn queue_poster_item(
     waiting: &mut VecDeque<PosterJob>,
     queued: &mut BTreeMap<String, String>,
     failed: &mut HashSet<(String, String)>,
-) {
+) -> bool {
     if posters
         .get(&id)
         .is_some_and(|poster| poster.source == source)
     {
-        return;
+        return false;
     }
-    posters.remove(&id);
+    let changed = posters.remove(&id).is_some();
     if queued.get(&id) == Some(&source) {
-        return;
+        return changed;
     }
     waiting.retain(|job| job.item.asset != id);
     queued.remove(&id);
     if failed.contains(&(id.clone(), source.clone())) {
-        return;
+        return changed;
     }
     if let Some((key, file)) = crate::media_thumbs::cached(thumbnails, &item) {
         crate::media_thumbs::register(&key, file);
         posters.insert(id, Poster { source, key });
+        true
     } else {
         queued.insert(id.clone(), source.clone());
         waiting.push_back(PosterJob {
@@ -450,6 +468,7 @@ fn queue_poster_item(
             ffmpeg: ffmpeg.clone(),
             _media: media,
         });
+        changed
     }
 }
 
@@ -464,7 +483,7 @@ fn queue_posters(
     waiting: &mut VecDeque<PosterJob>,
     queued: &mut BTreeMap<String, String>,
     failed: &mut HashSet<(String, String)>,
-) {
+) -> bool {
     let Some(assets) = update
         .published
         .snapshot
@@ -472,10 +491,10 @@ fn queue_posters(
         .and_then(|root| root.get("assets"))
         .map(|assets| assets.kind())
     else {
-        return;
+        return false;
     };
     let pm_model::doc::NodeKind::Object(assets) = assets else {
-        return;
+        return false;
     };
     let ffmpeg = linux_ffmpeg();
     let thumbnails = update.profile.join("media-cache/media-thumbnails");
@@ -495,12 +514,14 @@ fn queue_posters(
         current.insert(id.to_owned());
         items.push((id.to_owned(), item, source));
     }
+    let poster_count = posters.len();
     posters.retain(|asset, _| current.contains(asset));
+    let mut changed = posters.len() != poster_count;
     queued.retain(|asset, _| current.contains(asset));
     waiting.retain(|job| current.contains(&job.item.asset));
     failed.retain(|(asset, _)| current.contains(asset));
     for (id, item, source) in items {
-        queue_poster_item(
+        changed |= queue_poster_item(
             id,
             item,
             source,
@@ -515,6 +536,7 @@ fn queue_posters(
         );
     }
     pump_poster_jobs(jobs, waiting);
+    changed
 }
 
 fn panel_transport<T, U>() -> (
@@ -630,7 +652,7 @@ async fn publish(
                         latest_revision = None;
                     }
                     let originals = &media.paths.paths;
-                    queue_posters(
+                    let posters_changed = queue_posters(
                         &poster_jobs,
                         &update,
                         &media,
@@ -641,6 +663,9 @@ async fn publish(
                         &mut queued,
                         &mut failed,
                     );
+                    if posters_changed && let Some(publication) = media_publication.as_ref() {
+                        publish_posters(&runtime, publication, &posters);
+                    }
                     let changed = latest_media.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &media))
                         || latest_revision != Some(stamp.revision);
                     if changed {
@@ -679,16 +704,13 @@ async fn publish(
                 if observed.serial == probe_serial && observed.generation == generation {
                     match observed.result {
                         Ok(observed_runtime) => {
-                            media_publication = Some(MediaPublication {
+                            let publication = MediaPublication {
                                 stamp: observed.stamp.clone(),
                                 originals: observed.originals.clone(),
-                                observed: observed_runtime.clone(),
-                            });
-                            runtime.update_media(
-                                observed.originals,
-                                observed_runtime
-                                    .with_posters(observed.stamp, poster_list(&posters)),
-                            );
+                                observed: observed_runtime,
+                            };
+                            publish_posters(&runtime, &publication, &posters);
+                            media_publication = Some(publication);
                             publish = true;
                         }
                         Err(error) => eprintln!("Project media: {error}"),
@@ -1566,8 +1588,9 @@ fn settings_navigation(
 #[cfg(test)]
 mod tests {
     use super::{
-        POSTER_COMPLETIONS_BEFORE_UPDATE, PosterDone, PosterWorkers, PublisherInput,
-        finish_poster_state, next_input, panel_transport, plan_dropped_import, queue_poster_item,
+        POSTER_COMPLETIONS_BEFORE_UPDATE, MediaPublication, Poster, PosterDone, PosterWorkers,
+        PublisherInput, finish_poster_state, media_with_posters, next_input, panel_transport,
+        plan_dropped_import, queue_poster_item,
     };
     use std::path::Path;
 
@@ -1812,6 +1835,125 @@ mod tests {
         assert!(matches!(outcome, Some(Some(_))));
         assert_eq!(posters["asset"].source, second_source);
         assert_eq!(posters["asset"].key, "thumb/fresh");
+    }
+
+    #[test]
+    fn a_changed_source_reports_its_poster_removal_before_decode() {
+        let temporary = tempfile::tempdir().unwrap();
+        let media = temporary.path().join("poster.png");
+        write_png(&media, 1, 1);
+        let item = crate::media_thumbs::Item {
+            asset: "asset".into(),
+            kind: "image".into(),
+            path: media.clone(),
+            at: None,
+        };
+        let first_source = crate::media_thumbs::item_source_key(&item).unwrap();
+        let mut posters = std::collections::BTreeMap::from([(
+            "asset".to_owned(),
+            Poster {
+                source: first_source,
+                key: "thumb/old".into(),
+            },
+        )]);
+        let mut waiting = std::collections::VecDeque::new();
+        let mut queued = std::collections::BTreeMap::new();
+        let mut failed = std::collections::HashSet::new();
+        write_png(&media, 32, 32);
+        let second_source = crate::media_thumbs::item_source_key(&item).unwrap();
+
+        let changed = queue_poster_item(
+            item.asset.clone(),
+            item,
+            second_source.clone(),
+            1,
+            &temporary.path().join("cache"),
+            &None,
+            std::sync::Arc::new(()),
+            &mut posters,
+            &mut waiting,
+            &mut queued,
+            &mut failed,
+        );
+
+        assert!(changed);
+        assert!(posters.is_empty());
+        assert_eq!(queued.get("asset"), Some(&second_source));
+    }
+
+    #[test]
+    fn a_changed_sources_cache_hit_reports_immediately() {
+        let temporary = tempfile::tempdir().unwrap();
+        let media = temporary.path().join("poster.png");
+        write_png(&media, 1, 1);
+        let item = crate::media_thumbs::Item {
+            asset: "asset".into(),
+            kind: "image".into(),
+            path: media.clone(),
+            at: None,
+        };
+        let first_source = crate::media_thumbs::item_source_key(&item).unwrap();
+        let cache = temporary.path().join("cache");
+        write_png(&media, 32, 32);
+        let second_source = crate::media_thumbs::item_source_key(&item).unwrap();
+        crate::media_thumbs::make(&cache, &item, None).unwrap();
+        let mut posters = std::collections::BTreeMap::from([(
+            "asset".to_owned(),
+            Poster {
+                source: first_source,
+                key: "thumb/old".into(),
+            },
+        )]);
+        let mut waiting = std::collections::VecDeque::new();
+        let mut queued = std::collections::BTreeMap::new();
+        let mut failed = std::collections::HashSet::new();
+
+        let changed = queue_poster_item(
+            item.asset.clone(),
+            item,
+            second_source.clone(),
+            1,
+            &cache,
+            &None,
+            std::sync::Arc::new(()),
+            &mut posters,
+            &mut waiting,
+            &mut queued,
+            &mut failed,
+        );
+
+        assert!(changed);
+        assert!(waiting.is_empty());
+        assert_eq!(posters["asset"].source, second_source);
+        assert_ne!(posters["asset"].key, "thumb/old");
+    }
+
+    #[test]
+    fn a_poster_publication_omits_a_removed_source() {
+        use pm_panel_media::MediaRuntime as _;
+        let stamp = pm_panel_media::Stamp {
+            project: "project".into(),
+            document: 1,
+            revision: 2,
+        };
+        let mut states = std::collections::BTreeMap::new();
+        states.insert(
+            "asset".to_owned(),
+            pm_panel_media::RuntimeState {
+                poster: Some("thumb/old".into()),
+                ..Default::default()
+            },
+        );
+        let publication = MediaPublication {
+            stamp: stamp.clone(),
+            originals: std::collections::BTreeMap::new(),
+            observed: pm_panel_media::readiness::ObservedRuntime::new(stamp.clone(), states),
+        };
+        let posters = std::collections::BTreeMap::new();
+
+        let runtime = media_with_posters(&publication, &posters);
+
+        assert_eq!(runtime.state(&stamp, "asset").poster, None);
     }
 
     #[test]
