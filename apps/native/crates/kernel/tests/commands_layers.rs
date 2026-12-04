@@ -1809,10 +1809,17 @@ fn split_and_trim_render_identical_frames_around_cut_headlessly() {
             ],
         ),
     ] {
+        // `taskpolicy -b` is macOS's background QoS for the child; Linux has
+        // no such wrapper, and the frames are the same without it.
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new("taskpolicy");
+            command.arg("-b").arg(&ffmpeg);
+            command
+        } else {
+            std::process::Command::new(&ffmpeg)
+        };
         assert!(
-            std::process::Command::new("taskpolicy")
-                .arg("-b")
-                .arg(&ffmpeg)
+            command
                 .args(["-v", "error", "-y"])
                 .args(args)
                 .arg(path)
@@ -2338,8 +2345,55 @@ fn group_3d_layers_auto_enables_3d_and_centers_depth_pivot() {
     );
     let g = layer(&s, "g3d");
     assert_eq!(get(&g, &["threeD"]).as_bool(), Some(true));
-    assert!((num(&g, &["p", "anchor.z", "v"]) - 200.0).abs() < 1e-4);
-    assert!((num(&g, &["p", "position.z", "v"]) - 200.0).abs() < 1e-4);
+    let anchor_z = num(&g, &["p", "anchor.z", "v"]);
+    assert!(
+        (anchor_z - 200.0).abs() < 1e-4,
+        "anchor.z is {anchor_z}, want 200.0"
+    );
+    let position_z = num(&g, &["p", "position.z", "v"]);
+    assert!(
+        (position_z - 200.0).abs() < 1e-4,
+        "position.z is {position_z}, want 200.0"
+    );
+}
+
+/// One 3D layer among 2D ones keeps the group 2D, so the placement leaves the
+/// depth pivot alone instead of inventing a z the artwork does not have.
+#[test]
+fn mixed_depth_group_stays_2d_and_leaves_the_depth_pivot_at_zero() {
+    let mut s = store_with(|p| {
+        p.as_object_mut().unwrap().insert(
+            "layers",
+            parse(
+                r#"[
+                    {"id":"a","type":"shape","name":"Front","threeD":true,"from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":400,"kf":[]},"position.y":{"v":300,"kf":[]},"position.z":{"v":100,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"scale.z":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]},
+                    {"id":"b","type":"shape","name":"Flat","from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":600,"kf":[]},"position.y":{"v":300,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]}
+                ]"#,
+            )
+            .unwrap(),
+        );
+    });
+    run(
+        &mut s,
+        GroupCommand::Group {
+            layer_ids: vec!["a".into(), "b".into()],
+            group_id: "gmixed".into(),
+            name: Some("Mixed".into()),
+            time: 0.0,
+        },
+    );
+    let g = layer(&s, "gmixed");
+    assert_eq!(
+        g.get("threeD").and_then(Value::as_bool),
+        None,
+        "a group with a 2D member stays 2D"
+    );
+    assert_eq!(num(&g, &["p", "anchor.z", "v"]), 0.0);
+    assert_eq!(num(&g, &["p", "position.z", "v"]), 0.0);
 }
 
 #[test]

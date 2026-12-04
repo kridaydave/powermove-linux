@@ -911,7 +911,14 @@ pub fn group_placement(
             .layers()
             .get(group)
             .ok_or_else(|| JsThrow::type_error("Group not found"))?;
-        s.editor_bounds(g, time, measure, host)
+        // A 3D group centers its pivot in depth too, and only the projective
+        // union (`PM.groupBounds`) carries `z`; the affine tools' 2D union
+        // would leave `anchor.z` at zero.
+        if s.is_3d_layer(g)? {
+            s.group_bounds(g, time, measure, host)
+        } else {
+            s.editor_bounds(g, time, measure, host)
+        }
     })?;
     let Some(b) = bounds else {
         return Ok(None);
