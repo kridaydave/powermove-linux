@@ -856,6 +856,58 @@ impl Editor {
             .and_then(|canvas| canvas.read(cx).gizmo.read(cx).text_edit_ticket())
     }
 
+
+    fn colour_session_open(&self, cx: &App) -> bool {
+        self.panels.colour_open(cx)
+            || self.viewer.canvas.as_ref().is_some_and(|canvas| {
+                canvas
+                    .read(cx)
+                    .gizmo
+                    .read(cx)
+                    .effect_colour_lifecycle_open()
+            })
+    }
+
+    /// Commit open colour gestures, then continue once every kernel Finish has
+    /// been acknowledged. The bounded wait keeps a broken kernel from wedging
+    /// window lifecycle forever.
+    fn finish_colour_edits_then(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) -> bool {
+        if !self.colour_session_open(cx) {
+            return false;
+        }
+        self.panels.settle_colours(cx);
+        if let Some(canvas) = &self.viewer.canvas {
+            let gizmo = canvas.read(cx).gizmo.clone();
+            gizmo.update(cx, |gizmo, cx| {
+                gizmo.settle_effect_colour(cx);
+            });
+        }
+        cx.spawn(async move |this, cx| {
+            let deadline = Instant::now() + TEXT_FINISH_TIMEOUT;
+            let settled = loop {
+                let open = this
+                    .update(cx, |editor, cx| editor.colour_session_open(cx))
+                    .unwrap_or(false);
+                if !open {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            };
+            let _ = this.update(cx, |editor, cx| then(editor, settled, cx));
+        })
+        .detach();
+        true
+    }
+
     /// Commit the canvas text edit, then run `then`. The wait is bounded so a
     /// stalled kernel job cannot make a window impossible to close.
     fn finish_text_edits_then(
@@ -1096,6 +1148,16 @@ impl Editor {
     }
 
     fn request_close(&mut self, intent: CloseIntent, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        if self.finish_colour_edits_then(cx, move |editor, settled, cx| {
+            if settled {
+                editor.defer_with_window(handle.clone(), cx, move |editor, window, cx| {
+                    editor.request_close(intent, window, cx);
+                });
+            }
+        }) {
+            return;
+        }
         if intent == CloseIntent::Quit {
             if self.finish_text_before_quit(window, cx) {
                 return;
@@ -1313,6 +1375,16 @@ impl Editor {
             self.message(error, cx);
             return;
         }
+        if self.finish_colour_edits_then(cx, {
+            let retry = source.clone();
+            move |editor, settled, cx| {
+                if settled {
+                    editor.open(retry, cx);
+                }
+            }
+        }) {
+            return;
+        }
         if self.text_session_open(cx) {
             let retry = source.clone();
             if self.finish_text_edits_then(cx, move |editor, outcome, cx| {
@@ -1517,6 +1589,16 @@ impl Editor {
     }
 
     fn open_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.finish_colour_edits_then(cx, {
+            let retry = path.clone();
+            move |editor, settled, cx| {
+                if settled {
+                    editor.open_project_path(retry, cx);
+                }
+            }
+        }) {
+            return;
+        }
         if self.text_session_open(cx) {
             let retry = path.clone();
             if self.finish_text_edits_then(cx, move |editor, outcome, cx| {
@@ -3539,13 +3621,23 @@ impl Editor {
             "closeTab" => self.request_close(CloseIntent::Project, window, cx),
             "save" => {
                 let handle = window.window_handle();
-                if !self.finish_text_before_save(Destination::Project, handle, cx) {
+                if self.finish_colour_edits_then(cx, move |editor, settled, cx| {
+                    if settled && !editor.finish_text_before_save(Destination::Project, handle.clone(), cx) {
+                        editor.choose_destination(Destination::Project, cx);
+                    }
+                }) {
+                } else if !self.finish_text_before_save(Destination::Project, handle, cx) {
                     self.choose_destination(Destination::Project, cx);
                 }
             }
             "saveAs" => {
                 let handle = window.window_handle();
-                if !self.finish_text_before_save(Destination::ProjectCopy, handle, cx) {
+                if self.finish_colour_edits_then(cx, move |editor, settled, cx| {
+                    if settled && !editor.finish_text_before_save(Destination::ProjectCopy, handle.clone(), cx) {
+                        editor.choose_destination(Destination::ProjectCopy, cx);
+                    }
+                }) {
+                } else if !self.finish_text_before_save(Destination::ProjectCopy, handle, cx) {
                     self.choose_destination(Destination::ProjectCopy, cx);
                 }
             }

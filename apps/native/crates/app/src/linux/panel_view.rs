@@ -16,7 +16,8 @@ use pm_surface::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    cell::Cell,
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 
@@ -28,8 +29,12 @@ pub(super) struct PanelView {
     scrolls: HashMap<Id, ScrollHandle>,
     menu: Option<Id>,
     colour: Option<(Id, ColourSlot)>,
-    colour_scrub: Option<async_channel::Sender<(Value, bool)>>,
     colour_anchors: std::rc::Rc<std::cell::RefCell<HashMap<Id, Bounds<Pixels>>>>,
+    scrub_ops: VecDeque<ScrubOp>,
+    scrub_gesture: Option<u64>,
+    scrub_owner: Option<ScrubOwner>,
+    scrub_busy: bool,
+    colour_kernel_open: bool,
     fields: HashMap<Id, FieldSlot>,
     split_header: bool,
     inspector_scroll: ScrollHandle,
@@ -48,12 +53,36 @@ struct FieldSlot {
     semantic: Option<SharedString>,
     _events: Subscription,
     _blur: Subscription,
-    scrub: Option<async_channel::Sender<(Value, bool)>>,
+    gesture_open: bool,
 }
 
 struct ColourSlot {
     picker: Entity<Picker>,
+    target: ColourTarget,
     _events: Subscription,
+}
+
+#[derive(Clone)]
+struct ColourTarget {
+    generation: u64,
+    revision: u64,
+    semantic: Option<SharedString>,
+    binding: Option<SharedString>,
+    disabled: bool,
+    listener: bool,
+    initial: Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrubOwner {
+    Colour,
+    Number,
+}
+
+enum ScrubOp {
+    Begin(Option<String>, ScrubOwner),
+    Value(SharedString, Value),
+    Finish(bool),
 }
 
 impl PanelView {
@@ -73,8 +102,12 @@ impl PanelView {
             scrolls: HashMap::new(),
             menu: None,
             colour: None,
-            colour_scrub: None,
             colour_anchors: Default::default(),
+            scrub_ops: VecDeque::new(),
+            scrub_gesture: None,
+            scrub_owner: None,
+            scrub_busy: false,
+            colour_kernel_open: false,
             fields: HashMap::new(),
             split_header,
             inspector_scroll: ScrollHandle::new(),
@@ -89,7 +122,7 @@ impl PanelView {
         if self.publication.generation != publication.generation {
             self.scrolls.clear();
             self.menu = None;
-            self.close_colour(cx);
+            self.settle_colour(cx);
             self.fields.clear();
             self.dragging = None;
             self.inspector_scroll = ScrollHandle::new();
@@ -99,17 +132,11 @@ impl PanelView {
             .retain(|id, _| self.prepared.node(*id).is_some());
         self.scrolls
             .retain(|id, _| self.prepared.node(*id).is_some());
-        if self
-            .colour
-            .as_ref()
-            .is_some_and(|(id, _)| self.prepared.node(*id).is_none())
-        {
-            self.close_colour(cx);
-        }
         self.colour_anchors
             .borrow_mut()
             .retain(|id, _| self.prepared.node(*id).is_some());
         self.publication = publication;
+        self.revalidate_colour(cx);
         cx.notify();
     }
 
@@ -189,7 +216,7 @@ impl PanelView {
                 semantic: node.semantic.clone(),
                 _events: events,
                 _blur: blur.expect("created with field"),
-                scrub: None,
+                gesture_open: false,
             },
         );
         Some(field)
@@ -223,23 +250,17 @@ impl PanelView {
                     let Some(slot) = self.fields.get_mut(&id) else {
                         return;
                     };
-                    let send = slot.scrub.get_or_insert_with(|| {
-                        let (send, receive) = async_channel::bounded(1);
-                        let runtime = self.runtime.clone();
-                        let panel = self.publication.panel.clone();
-                        cx.background_spawn(async move {
-                            if let Err(error) = scrub(runtime, panel, binding, None, receive).await
-                            {
-                                eprintln!("Number control: {error}");
-                            }
-                        })
-                        .detach();
-                        send
-                    });
-                    let _ = send.force_send((json!(value), finish));
-                    if finish {
-                        slot.scrub = None;
+                    if !slot.gesture_open {
+                        slot.gesture_open = true;
+                        self.scrub_ops.push_back(ScrubOp::Begin(None, ScrubOwner::Number));
                     }
+                    self.scrub_ops
+                        .push_back(ScrubOp::Value(binding, json!(value)));
+                    if finish {
+                        slot.gesture_open = false;
+                        self.scrub_ops.push_back(ScrubOp::Finish(true));
+                    }
+                    self.scrub_pump(cx);
                 } else if finish {
                     self.send(
                         id,
@@ -315,35 +336,242 @@ impl PanelView {
         }
     }
 
-    fn close_colour(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, slot)) = self.colour.take() {
-            slot.picker.update(cx, |picker, _| picker.cancel_pending());
-            // Dropping the sender ends the gesture task with commit=false.
-            drop(slot);
-            self.colour_scrub = None;
+    pub(super) fn colour_activity_open(&self) -> bool {
+        self.colour.is_some() || self.colour_kernel_open
+    }
+
+    pub(super) fn settle_colour(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some((_, slot)) = &self.colour {
+            slot.picker.update(cx, |picker, cx| picker.finish(true, cx));
+        }
+        self.colour_activity_open()
+    }
+
+    fn revalidate_colour(&mut self, cx: &mut Context<Self>) {
+        let stale = self.colour.as_ref().and_then(|(id, slot)| {
+            let Some(raw) = self.publication.surface.node(*id) else {
+                return Some(slot.picker.clone());
+            };
+            let Some(node) = self.prepared.node(*id) else {
+                return Some(slot.picker.clone());
+            };
+            let listener = raw.listeners.contains_key("change");
+            let binding = node
+                .binding
+                .clone()
+                .filter(|_| !node.local_change && !listener);
+            (slot.target.semantic != node.semantic
+                || slot.target.binding != binding
+                || slot.target.disabled != node.disabled
+                || slot.target.listener != listener)
+                .then_some(slot.picker.clone())
+        });
+        if let Some(picker) = stale {
+            picker.update(cx, |picker, cx| picker.finish(true, cx));
         }
     }
 
-    fn colour_gesture(
-        &mut self,
-        binding: SharedString,
-        undo: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> async_channel::Sender<(Value, bool)> {
-        if let Some(send) = &self.colour_scrub {
-            return send.clone();
+    fn scrub_pump(&mut self, cx: &mut Context<Self>) {
+        if self.scrub_busy {
+            return;
         }
-        let (send, receive) = async_channel::bounded(8);
+        let Some(mut op) = self.scrub_ops.pop_front() else {
+            return;
+        };
+        while matches!(op, ScrubOp::Value(..))
+            && matches!(self.scrub_ops.front(), Some(ScrubOp::Value(..)))
+        {
+            op = self.scrub_ops.pop_front().unwrap();
+        }
+        self.scrub_busy = true;
         let runtime = self.runtime.clone();
         let panel = self.publication.panel.clone();
-        cx.background_spawn(async move {
-            if let Err(error) = scrub(runtime, panel, binding, undo, receive).await {
-                eprintln!("Colour control: {error}");
-            }
+        let gesture = self.scrub_gesture;
+        let finishing = matches!(op, ScrubOp::Finish(_));
+        let begin_owner = match &op {
+            ScrubOp::Begin(_, owner) => Some(*owner),
+            _ => None,
+        };
+        let owner = begin_owner.or(self.scrub_owner);
+        if begin_owner.is_some() {
+            self.scrub_owner = begin_owner;
+        }
+        crate::interaction_work::spawn!(cx, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match (op, gesture) {
+                        (ScrubOp::Begin(label, _), _) => {
+                            let ack = runtime
+                                .scrub_begin(&panel, label.as_deref())
+                                .map_err(|e| e.to_string())?
+                                .await
+                                .ok_or("Kernel closed")?
+                                .map_err(|e| e.to_string())?;
+                            let started = match ack.reply {
+                                pm_kernel::Reply::Gesture(id) => Some(id),
+                                _ => None,
+                            };
+                            Ok::<(Option<pm_kernel::Ack>, Option<u64>), String>((Some(ack), started))
+                        }
+                        (ScrubOp::Value(handle, value), Some(gesture)) => {
+                            let ack = runtime
+                                .scrub_step(&panel, &handle, gesture, value)
+                                .map_err(|e| e.to_string())?
+                                .await
+                                .ok_or("Kernel closed")?
+                                .map_err(|e| e.to_string())?;
+                            Ok((Some(ack), Some(gesture)))
+                        }
+                        (ScrubOp::Value(handle, value), None) => {
+                            let begin_ack = runtime
+                                .scrub_begin(&panel, None)
+                                .map_err(|e| e.to_string())?
+                                .await
+                                .ok_or("Kernel closed")?
+                                .map_err(|e| e.to_string())?;
+                            let new_gesture = match begin_ack.reply {
+                                pm_kernel::Reply::Gesture(id) => id,
+                                pm_kernel::Reply::Throw(error) => {
+                                    return Err(error.to_string());
+                                }
+                                _ => return Err("Scrub gesture was refused".to_owned()),
+                            };
+                            let step_ack = runtime
+                                .scrub_step(&panel, &handle, new_gesture, value)
+                                .map_err(|e| e.to_string())?
+                                .await
+                                .ok_or("Kernel closed")?
+                                .map_err(|e| e.to_string())?;
+                            Ok((Some(step_ack), Some(new_gesture)))
+                        }
+                        (ScrubOp::Finish(commit), Some(gesture)) => {
+                            let ack = runtime
+                                .scrub_finish(&panel, gesture, commit)
+                                .map_err(|e| e.to_string())?
+                                .await
+                                .ok_or("Kernel closed")?
+                                .map_err(|e| e.to_string())?;
+                            Ok((Some(ack), None))
+                        }
+                        (ScrubOp::Finish(_), None) => Ok((None, None)),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.scrub_busy = false;
+                if finishing {
+                    view.scrub_gesture = None;
+                    view.scrub_owner = None;
+                    if owner == Some(ScrubOwner::Colour) {
+                        view.colour_kernel_open = false;
+                    }
+                }
+                match result {
+                    Ok((ack, opened)) => {
+                        if let Some(id) = opened {
+                            view.scrub_gesture = Some(id);
+                            if begin_owner.is_some() {
+                                view.scrub_owner = begin_owner;
+                            }
+                        }
+                        if let Some(ack) = ack
+                            && let pm_kernel::Reply::Throw(error) = ack.reply
+                        {
+                            eprintln!("Panel scrub: {error}");
+                        }
+                    }
+                    Err(error) => eprintln!("Panel scrub: {error}"),
+                }
+                if view.scrub_ops.is_empty()
+                    && view.scrub_gesture.is_some()
+                    && !view.fields.values().any(|slot| slot.gesture_open)
+                    && !view.colour_kernel_open
+                {
+                    view.scrub_ops.push_back(ScrubOp::Finish(true));
+                }
+                view.scrub_pump(cx);
+            });
         })
         .detach();
-        self.colour_scrub = Some(send.clone());
-        send
+    }
+
+    fn control_sample_target(
+        &mut self,
+        id: Id,
+        target: &ColourTarget,
+        event: &str,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        self.events.push((id, event.into(), value.clone()));
+        let result = if target.listener {
+            self.runtime.queue_activation(
+                &self.publication.panel,
+                target.generation,
+                target.revision,
+                id,
+                target.semantic.as_deref(),
+                event,
+                EventDetail {
+                    value: Some(value),
+                    ..Default::default()
+                },
+                true,
+            )
+        } else if event == "change"
+            && let Some(binding) = target.binding.as_deref()
+        {
+            self.runtime
+                .write_sample(&self.publication.panel, binding, value)
+        } else {
+            return;
+        };
+        if let Ok(ticket) = result {
+            cx.spawn(async move |_, _| {
+                let _ = ticket.await;
+            })
+            .detach();
+        }
+    }
+
+    fn change_target(
+        &mut self,
+        id: Id,
+        target: &ColourTarget,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if target.listener {
+            self.events.push((id, "change".into(), value.clone()));
+        }
+        let result = if target.listener {
+            self.runtime.queue_activation(
+                &self.publication.panel,
+                target.generation,
+                target.revision,
+                id,
+                target.semantic.as_deref(),
+                "change",
+                EventDetail {
+                    value: Some(value),
+                    ..Default::default()
+                },
+                false,
+            )
+        } else if let Some(binding) = target.binding.as_deref() {
+            self.runtime.write(&self.publication.panel, binding, value)
+        } else {
+            return;
+        };
+        if let Ok(ticket) = result {
+            cx.spawn(async move |_, _| {
+                let _ = ticket.await;
+            })
+            .detach();
+        }
     }
 
     fn open_colour(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
@@ -359,7 +587,11 @@ impl PanelView {
         if node.disabled {
             return;
         }
-        let binding = node.binding.clone().filter(|_| !node.local_change);
+        let listener = raw.listeners.contains_key("change");
+        let binding = node
+            .binding
+            .clone()
+            .filter(|_| !node.local_change && !listener);
         let undo = raw
             .props
             .get("label")
@@ -376,6 +608,15 @@ impl PanelView {
             .and_then(Value::as_str)
             .and_then(|text| Color::parse_draft(text, "Hex", 1.))
             .unwrap_or(Color([0.5, 0.5, 0.5, 1.]));
+        let target = ColourTarget {
+            generation: self.publication.generation,
+            revision: self.publication.surface.revision(),
+            semantic: node.semantic.clone(),
+            binding,
+            disabled: node.disabled,
+            listener,
+            initial,
+        };
         let picker = cx.new(|cx| {
             Picker::new(
                 color,
@@ -385,50 +626,49 @@ impl PanelView {
                 cx,
             )
         });
+        let event_target = target.clone();
+        let bound_edit = Cell::new(false);
         let events = cx.subscribe(&picker, move |view, _, edit, cx| {
             if !view.colour.as_ref().is_some_and(|(open, _)| *open == id) {
                 return;
             }
+            let target = event_target.clone();
             match edit {
-                colour_picker::Edit::Begin if binding.is_some() => {
-                    // Spawning the gesture task begins the kernel transaction;
-                    // subsequent Value messages carry the colour steps.
-                    if let Some(binding) = binding.clone() {
-                        let _ = view.colour_gesture(binding, undo.clone(), cx);
-                    }
+                colour_picker::Edit::Begin if target.binding.is_some() => {
+                    bound_edit.set(true);
+                    view.colour_kernel_open = true;
+                    view.scrub_ops
+                        .push_back(ScrubOp::Begin(undo.clone(), ScrubOwner::Colour));
+                    view.scrub_pump(cx);
                 }
                 colour_picker::Edit::Value(hex) => {
-                    if binding.is_some() {
-                        let send = view.colour_gesture(
-                            binding.clone().expect("binding-backed colour edit"),
-                            undo.clone(),
-                            cx,
-                        );
-                        let _ = send.force_send((json!(hex), false));
+                    if let Some(binding) = target.binding.clone() {
+                        view.scrub_ops.push_back(ScrubOp::Value(binding, json!(hex)));
+                        view.scrub_pump(cx);
                     } else {
-                        view.control_sample(id, "change", json!(hex), cx);
+                        view.control_sample_target(id, &target, "change", json!(hex), cx);
                     }
                 }
                 colour_picker::Edit::CancelDrag => {
-                    if binding.is_some() {
-                        // Closing the channel makes the gesture task finish
-                        // with commit=false.
-                        view.colour_scrub = None;
-                    } else {
-                        view.control_sample(id, "change", initial.clone(), cx);
+                    if bound_edit.replace(false) {
+                        while matches!(view.scrub_ops.back(), Some(ScrubOp::Value(..))) {
+                            view.scrub_ops.pop_back();
+                        }
+                        view.scrub_ops.push_back(ScrubOp::Finish(false));
+                        view.scrub_pump(cx);
+                    } else if target.binding.is_none() {
+                        let initial = target.initial.clone();
+                        view.control_sample_target(id, &target, "change", initial, cx);
                     }
                 }
                 colour_picker::Edit::Finish(commit) => {
-                    if binding.is_some() {
-                        if let Some(send) = view.colour_scrub.take()
-                            && *commit
-                        {
-                            let _ = send.force_send((Value::Null, true));
-                        }
-                        // Cancellation drops the channel; the task then
-                        // finishes the kernel gesture with commit=false.
-                    } else if !commit {
-                        view.change(id, initial.clone(), cx);
+                    if !commit && target.binding.is_none() {
+                        let initial = target.initial.clone();
+                        view.change_target(id, &target, initial, cx);
+                    }
+                    if bound_edit.replace(false) {
+                        view.scrub_ops.push_back(ScrubOp::Finish(*commit));
+                        view.scrub_pump(cx);
                     }
                     view.colour = None;
                     cx.notify();
@@ -440,76 +680,11 @@ impl PanelView {
             id,
             ColourSlot {
                 picker,
+                target,
                 _events: events,
             },
         ));
         cx.notify();
-    }
-
-    fn change(&mut self, id: Id, value: Value, cx: &mut Context<Self>) {
-        let Some(raw) = self.publication.surface.node(id) else {
-            return;
-        };
-        let Some(node) = self.prepared.node(id) else {
-            return;
-        };
-        if raw.listeners.contains_key("change") {
-            self.send(
-                id,
-                "change",
-                EventDetail {
-                    value: Some(value),
-                    ..Default::default()
-                },
-                cx,
-            );
-        } else if let Some(binding) = node.binding.as_deref()
-            && let Ok(ticket) = self.runtime.write(&self.publication.panel, binding, value)
-        {
-            cx.spawn(async move |_, _| {
-                let _ = ticket.await;
-            })
-            .detach();
-        }
-    }
-
-    fn control_sample(&mut self, id: Id, event: &str, value: Value, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        self.events.push((id, event.into(), value.clone()));
-        let Some(raw) = self.publication.surface.node(id) else {
-            return;
-        };
-        let Some(node) = self.prepared.node(id) else {
-            return;
-        };
-        let result = if raw.listeners.contains_key(event) {
-            self.runtime.queue_activation(
-                &self.publication.panel,
-                self.publication.generation,
-                self.publication.surface.revision(),
-                id,
-                node.semantic.as_deref(),
-                event,
-                EventDetail {
-                    value: Some(value),
-                    ..Default::default()
-                },
-                true,
-            )
-        } else if event == "change"
-            && let Some(binding) = node.binding.as_deref()
-        {
-            self.runtime
-                .write_sample(&self.publication.panel, binding, value)
-        } else {
-            return;
-        };
-        if let Ok(ticket) = result {
-            cx.spawn(async move |_, _| {
-                let _ = ticket.await;
-            })
-            .detach();
-        }
     }
 
     pub fn end_drag(&mut self, cx: &mut Context<Self>) {
@@ -638,7 +813,7 @@ impl PanelView {
             let mut chip = div()
                 .size(side)
                 .rounded(px(
-                    tokens.radius.nested(tokens.metrics.control_radius, tokens.space.xs)
+                    tokens.radius.nested(tokens.metrics.inner_radius, tokens.space.xs)
                 ))
                 .shadow(vec![BoxShadow {
                     color: pm_shell::kit::ink(*keyline, 1.).into(),
@@ -1049,51 +1224,6 @@ impl Render for PanelDrag {
     }
 }
 
-async fn scrub(
-    runtime: Arc<Builtins>,
-    panel: String,
-    binding: SharedString,
-    undo: Option<String>,
-    receive: async_channel::Receiver<(Value, bool)>,
-) -> anyhow::Result<()> {
-    let ack = runtime
-        .scrub_begin(&panel, undo.as_deref())?
-        .await
-        .ok_or_else(|| anyhow::anyhow!("The project closed"))??;
-    let pm_kernel::Reply::Gesture(gesture) = ack.reply else {
-        anyhow::bail!("Could not begin a property gesture");
-    };
-    let result = async {
-        let mut last = None;
-        while let Ok((value, finish)) = receive.recv().await {
-            if value.is_null() {
-                // A bare boundary message; used by colour gestures whose first
-                // value arrives after Begin.
-            } else if last != Some(value.clone()) {
-                let ack = runtime
-                    .scrub_step(&panel, &binding, gesture, value.clone())?
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("The project closed"))??;
-                if let pm_kernel::Reply::Throw(error) = ack.reply {
-                    return Err(anyhow::anyhow!("{error}"));
-                }
-                last = Some(value);
-            }
-            if finish {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    .await;
-    let commit = matches!(result, Ok(true));
-    runtime
-        .scrub_finish(&panel, gesture, commit)?
-        .await
-        .ok_or_else(|| anyhow::anyhow!("The project closed"))??;
-    result.map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,6 +1330,77 @@ mod tests {
         actor.shutdown();
     }
 
+
+    #[::core::prelude::v1::test]
+    fn colour_popover_revalidates_binding_across_same_generation_rebuild() {
+        let cx = &mut TestAppContext::single();
+        let (actor, runtime) = runtime();
+        let publication = colour_publication(false);
+        let (view, vcx) = cx.add_window_view(|_, _cx| {
+            PanelView::new(
+                runtime.clone(),
+                publication.clone(),
+                pm_shell::scale().clone(),
+                false,
+            )
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_colour(1, window, cx));
+        });
+        assert!(view.read_with(vcx, |view, _| view.colour.is_some()));
+
+        let mut unchanged = (*publication.surface).clone();
+        unchanged
+            .apply(Commit {
+                base_revision: unchanged.revision(),
+                ops: vec![Op::SetProps {
+                    id: 1,
+                    patch: Map::from_iter([("tabIndex".into(), json!(0))]),
+                }],
+            })
+            .unwrap();
+        vcx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.install(
+                    Publication {
+                        panel: publication.panel.clone(),
+                        generation: publication.generation,
+                        surface: Arc::new(unchanged.clone()),
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(view.read_with(vcx, |view, _| view.colour.is_some()));
+
+        let mut rebound = unchanged;
+        rebound
+            .apply(Commit {
+                base_revision: rebound.revision(),
+                ops: vec![Op::SetProps {
+                    id: 1,
+                    patch: Map::from_iter([("binding".into(), json!("other.colour"))]),
+                }],
+            })
+            .unwrap();
+        vcx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.install(
+                    Publication {
+                        panel: publication.panel.clone(),
+                        generation: publication.generation,
+                        surface: Arc::new(rebound),
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(view.read_with(vcx, |view, _| view.colour.is_none()));
+        runtime.close();
+        actor.shutdown();
+    }
+
     #[::core::prelude::v1::test]
     fn colour_popover_binding_edit_uses_one_gesture_channel() {
         let cx = &mut TestAppContext::single();
@@ -1224,11 +1425,19 @@ mod tests {
             picker.edit_rgba([0., 1., 0., 1.], cx);
             picker.edit_rgba([0., 0., 1., 1.], cx);
         });
-        assert!(view.read_with(vcx, |view, _| view.colour_scrub.is_some()));
+        assert!(view.read_with(vcx, |view, _| view.colour_kernel_open));
         assert!(view.read_with(vcx, |view, _| view.events.is_empty()));
         picker.update(vcx, |picker, cx| picker.finish(true, cx));
-        assert!(view.read_with(vcx, |view, _| view.colour_scrub.is_none()));
-        assert!(view.read_with(vcx, |view, _| view.colour.is_none()));
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            vcx.run_until_parked();
+            if view.read_with(vcx, |view, _| !view.colour_kernel_open && view.colour.is_none()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "colour gesture did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         runtime.close();
         actor.shutdown();
     }
@@ -1397,6 +1606,59 @@ mod tests {
             assert!(
                 Instant::now() < deadline,
                 "colour cancellation did not restore the committed value"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        runtime.close();
+        actor.shutdown();
+    }
+
+
+    #[::core::prelude::v1::test]
+    fn colour_popover_cancel_then_immediate_drag_serializes_independent_gestures() {
+        use std::time::{Duration, Instant};
+        let cx = &mut TestAppContext::single();
+        let (actor, runtime, publication, kernel) = inspector_runtime();
+        let well = colour_well_id(&publication);
+        let (view, vcx) = cx.add_window_view(|_, _cx| {
+            PanelView::new(
+                runtime.clone(),
+                publication,
+                pm_shell::scale().clone(),
+                false,
+            )
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_colour(well, window, cx));
+        });
+        let picker = view
+            .read_with(vcx, |view, _| {
+                view.colour.as_ref().map(|(_, slot)| slot.picker.clone())
+            })
+            .expect("colour popover");
+        let before = kernel
+            .published("colour-integration")
+            .unwrap()
+            .history
+            .entries;
+        picker.update(vcx, |picker, cx| {
+            picker.edit_rgba([0., 1., 0., 1.], cx);
+            picker.cancel_active_edit_for_test(cx);
+            picker.edit_rgba([0., 0., 1., 1.], cx);
+            picker.finish(true, cx);
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            vcx.run_until_parked();
+            let published = kernel.published("colour-integration").unwrap();
+            let text = format!("{:?}", published.snapshot.root().unwrap().to_value());
+            if published.history.entries == before + 1 {
+                assert!(text.contains("#0000FF") || text.contains("#0000ff"));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled gesture overtook the immediate committed drag"
             );
             std::thread::sleep(Duration::from_millis(2));
         }

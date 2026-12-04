@@ -58,6 +58,37 @@ impl QueueRuntime {
     }
 }
 
+impl Panels {
+    pub(super) fn settle_colours(&mut self, cx: &mut App) {
+        for mounted in [self.application.as_mut(), self.project.as_mut()].into_iter().flatten() {
+            mounted.settle_colours(cx);
+        }
+    }
+
+    pub(super) fn colour_open(&self, cx: &App) -> bool {
+        [self.application.as_ref(), self.project.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|mounted| mounted.colour_open(cx))
+    }
+}
+
+impl Mounted {
+    fn settle_colours(&mut self, cx: &mut App) {
+        for view in self.views.values() {
+            let _ = view.update(cx, |view, cx| {
+                view.settle_colour(cx);
+            });
+        }
+    }
+
+    fn colour_open(&self, cx: &App) -> bool {
+        self.views
+            .values()
+            .any(|view| view.read(cx).colour_activity_open())
+    }
+}
+
 pub(super) struct Mounted {
     pub(super) runtime: Arc<Builtins>,
     views: BTreeMap<String, Entity<PanelView>>,
