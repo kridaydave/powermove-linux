@@ -181,10 +181,38 @@ pub fn source_identity(source: &SessionSource) -> Option<ProjectIdentity> {
     }
 }
 
+fn trailing_directory_syntax(path: &Path) -> Option<&'static str> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.ends_with(b"/.") {
+        Some("/.")
+    } else if bytes.ends_with(b"/") {
+        Some("/")
+    } else {
+        None
+    }
+}
+
+fn restore_trailing_directory_syntax(path: PathBuf, trailing: Option<&str>) -> PathBuf {
+    let Some(trailing) = trailing else {
+        return path;
+    };
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(trailing.as_bytes())
+    {
+        return path;
+    }
+    let mut out = path.into_os_string();
+    out.push(trailing);
+    PathBuf::from(out)
+}
+
 fn canonicalish(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
     }
+    let trailing = trailing_directory_syntax(path);
     let mut ancestor = path.to_path_buf();
     let mut suffix = Vec::new();
     loop {
@@ -193,7 +221,7 @@ fn canonicalish(path: &Path) -> PathBuf {
             for part in suffix.iter().rev() {
                 out.push(part);
             }
-            return out;
+            return restore_trailing_directory_syntax(out, trailing);
         }
         let Some(part) = ancestor.file_name().map(std::ffi::OsStr::to_os_string) else {
             return path.to_path_buf();
@@ -539,6 +567,51 @@ mod tests {
             .expect("attachments")
             .remove(&profile);
         assert_eq!(attachment_failure(&profile), None);
+    }
+
+    #[test]
+    fn fallback_normalization_preserves_trailing_directory_syntax() {
+        let base = std::env::temp_dir().join(format!(
+            "pm-a8-trailing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let canonical = base.canonicalize().unwrap();
+        let dir = base.join("dir");
+        let mut slash = dir.into_os_string();
+        slash.push("/");
+        let slash = PathBuf::from(slash);
+        let mut dot = base.join("dir").into_os_string();
+        dot.push("/.");
+        let dot = PathBuf::from(dot);
+
+        let mut expected_slash = canonical.join("dir").into_os_string();
+        expected_slash.push("/");
+        assert_eq!(
+            absolute_file_path(&slash).as_os_str(),
+            expected_slash.as_os_str()
+        );
+        let mut expected_dot = canonical.join("dir").into_os_string();
+        expected_dot.push("/.");
+        assert_eq!(
+            absolute_file_path(&dot).as_os_str(),
+            expected_dot.as_os_str()
+        );
+
+        let file = base.join("missing").join("file");
+        let normalized = absolute_file_path(&file);
+        assert_eq!(normalized, canonical.join("missing").join("file"));
+        assert!(
+            !normalized
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b"/")
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
