@@ -6158,7 +6158,31 @@ fn a_file_restored_from_a_backup_is_offered_its_unsaved_work() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_same_inode_with_another_birth_time_is_not_handed_the_journal_unasked() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    fn birth_time(path: &Path) -> Option<i128> {
+        let file = fs::File::open(path).ok()?;
+        let empty = std::ffi::CString::new("").ok()?;
+        let mut stx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        // SAFETY: a live descriptor, a valid NUL-terminated empty path with
+        // AT_EMPTY_PATH, and output storage of the type the syscall fills.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                file.as_raw_fd(),
+                empty.as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_BTIME,
+                stx.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let stx = unsafe { stx.assume_init() };
+        (stx.stx_mask & libc::STATX_BTIME != 0).then(|| {
+            stx.stx_btime.tv_sec as i128 * 1_000_000_000 + stx.stx_btime.tv_nsec as i128
+        })
+    }
     let dir = common::TempDir::new("journal-inode-reuse");
     let native = dir.path("native");
     let file = dir.path("cut.pmv");
@@ -6169,6 +6193,7 @@ fn the_same_inode_with_another_birth_time_is_not_handed_the_journal_unasked() {
     let restored = dir.path("cut restored.pmv");
     fs::write(&restored, &backup).unwrap();
     let stat = fs::metadata(&restored).unwrap();
+    let restored_btime = birth_time(&restored);
     let store = LibraryStore::open(&native);
     let mut meta = store.read("projectMeta.A").unwrap().unwrap();
     let recorded = meta
@@ -6176,7 +6201,17 @@ fn the_same_inode_with_another_birth_time_is_not_handed_the_journal_unasked() {
         .and_then(|m| m.get_mut("file"))
         .and_then(Value::as_object_mut)
         .unwrap();
-    assert!(recorded.get("btime").and_then(Value::as_str).is_some());
+    if let Some(actual) = restored_btime {
+        assert!(recorded.get("btime").and_then(Value::as_str).is_some());
+        // The same device and inode but never the same birth time, whatever
+        // timestamp resolution this filesystem has.
+        recorded.insert("btime", Value::from((actual + 1).to_string()));
+    } else {
+        assert!(
+            recorded.get("btime").is_none(),
+            "no birth time is recorded where the filesystem has none"
+        );
+    }
     recorded.insert("dev", Value::from(stat.dev().to_string()));
     recorded.insert("ino", Value::from(stat.ino().to_string()));
     let w = writer(&native);
