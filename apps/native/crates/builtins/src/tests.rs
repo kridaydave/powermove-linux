@@ -4904,6 +4904,83 @@ fn a_rejected_powermove_session_offers_sign_in_in_providers() {
     backend.native.agent_link.close();
 }
 
+/// A locked store answers and refuses — a keyring that is closed, not one that
+/// is missing. The Anthropic key row says why the save did not land, in the
+/// store's own words, and never the key.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_locked_store_says_why_the_anthropic_key_cannot_be_saved() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.facts = json!({"cloud":{"revision":1,"signedIn":false}});
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment {
+            secrets: Some(std::sync::Arc::new(pm_agents::edge::RefusedKeychain(
+                "The desktop Secret Service is unavailable or locked. Start or unlock a Secret Service provider (for example GNOME Keyring or KWallet) and try again: locked".into(),
+            ))),
+            ..Default::default()
+        },
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    assert!(accounts.set_anthropic_key("sk-ant-locked-test".into()).is_err());
+    let rows = backend.account_rows();
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == "providers.anthropic-key")
+        .unwrap();
+    let detail = row["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(
+            "Not added. The desktop Secret Service is unavailable or locked. Start or unlock a Secret Service provider (for example GNOME Keyring or KWallet) and try again: "
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("sk-ant-locked-test"), "{detail}");
+    assert_eq!(row["action"], "providers.anthropic.key");
+    backend.native.agent_link.close();
+}
+
+/// No store at all: the save is refused with the one sentence this tree owns,
+/// the entry stays reachable so the person can try again once a store exists,
+/// and no key travels out of it.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_absent_store_refuses_the_save_and_keeps_the_entry_reachable() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.facts = json!({"cloud":{"revision":1,"signedIn":false}});
+    backend.native.agent_link.set_environment(
+        pm_agents::launch::Environment::default(),
+        std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
+    );
+    let accounts = backend.native.agent_link.accounts().unwrap();
+    assert_eq!(
+        accounts.set_anthropic_key("sk-ant-absent-test".into()),
+        Err("The Keychain is unavailable.".into())
+    );
+    let rows = backend.account_rows();
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == "providers.anthropic-key")
+        .unwrap();
+    assert_eq!(row["action"], "providers.anthropic.key");
+    assert_eq!(row["actionLabel"], "Add Key…");
+    let publication = serde_json::to_string(&rows).unwrap();
+    assert!(!publication.contains("sk-ant-absent-test"), "{publication}");
+    backend.native.agent_link.close();
+}
+
 /// Settings › Providers on Linux: there is no Aero launcher, and the provider
 /// rows are still there — the key actions with them, which is what makes the
 /// provider-key entry reachable in practice.
