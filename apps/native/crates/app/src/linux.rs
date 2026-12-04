@@ -3680,6 +3680,14 @@ mod tests {
         }
     }
 
+    struct EditorWindowRoot(Entity<Editor>);
+
+    impl gpui::Render for EditorWindowRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
     struct OpenedEditor {
         actor: KernelActor,
         kernel: KernelHandle,
@@ -3791,6 +3799,58 @@ mod tests {
             0,
             "the queued document undo removed the committed text layer"
         );
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn closing_a_real_window_reroutes_its_unclaimed_mcp_placement(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let host = crate::mcp::Host::new(fixture.kernel.clone(), fixture.profile.clone());
+        let mut open_window = || {
+            let kernel = fixture.kernel.clone();
+            let profile = fixture.profile.clone();
+            let fonts = fixture.fonts.clone();
+            let audio = fixture.audio.clone();
+            let host = host.clone();
+            cx.add_window(move |window, cx| {
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                    let key = window.window_handle().window_id().as_u64();
+                    let changes = host.attach_window(key);
+                    editor.install_mcp(host.clone(), key, changes, window, cx);
+                    editor.busy = true; // keep the test placement unclaimed until window release
+                    editor
+                });
+                EditorWindowRoot(editor)
+            })
+        };
+        let first = open_window();
+        let second = open_window();
+        let first_key = first.window_id().as_u64();
+        let second_key = second.window_id().as_u64();
+        host.activate_window(first_key);
+        host.open(
+            "mcp-detach-placement".into(),
+            SessionSource::New(project::new_project()),
+        )
+        .unwrap();
+        assert!(host.placed(first_key).is_some());
+
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while host.placed(second_key).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the real window release did not reroute the placement"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert!(host.placed(first_key).is_none());
         fixture.actor.shutdown();
     }
 
