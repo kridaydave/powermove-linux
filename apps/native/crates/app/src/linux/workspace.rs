@@ -262,6 +262,14 @@ impl Integration for Bridge {
         })
     }
 
+    fn key_up(&self, key: &str, cx: &mut App) {
+        let _ = self.0.update(cx, |editor, cx| editor.nudge_key_up(key, cx));
+    }
+
+    fn window_inactive(&self, cx: &mut App) {
+        let _ = self.0.update(cx, |editor, cx| editor.nudge_focus_lost(cx));
+    }
+
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
     }

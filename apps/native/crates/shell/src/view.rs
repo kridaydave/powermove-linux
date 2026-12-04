@@ -3307,13 +3307,17 @@ impl Render for Editor {
             .children(self.drag_overlay(w, cx));
         #[cfg(target_os = "linux")]
         let root = if let Some(host) = &self.host {
-            root.child(host.borrow().chrome(w, cx)).capture_key_down(cx.listener(
-                |editor, event, window, cx| {
+            root.child(host.borrow().chrome(w, cx))
+                .capture_key_down(cx.listener(|editor, event, window, cx| {
                     if editor.dispatch_linux_key(event, window, cx) {
                         cx.stop_propagation();
                     }
-                },
-            ))
+                }))
+                .capture_key_up(cx.listener(|editor, event: &KeyUpEvent, _, cx| {
+                    if let Some(integration) = editor.integration.clone() {
+                        integration.key_up(&event.keystroke.key, cx);
+                    }
+                }))
         } else {
             root
         };

@@ -126,6 +126,9 @@ impl Render for Editor {
             .id("linux-editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .capture_key_up(cx.listener(|editor, event: &gpui::KeyUpEvent, _, cx| {
+                editor.nudge_key_up(&event.keystroke.key, cx);
+            }))
             .on_drop(cx.listener(|editor, paths: &ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first() {
                     editor.drop_file(path, cx);

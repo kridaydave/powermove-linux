@@ -91,9 +91,108 @@ impl PlanSource {
 }
 
 #[derive(Clone)]
+struct LayerCommandIntent {
+    name: String,
+    args: Vec<serde_json::Value>,
+    time: f64,
+    project: String,
+    document: u64,
+    composition: Option<String>,
+    retried: bool,
+}
+
+impl LayerCommandIntent {
+    fn capture(name: &str, args: &[serde_json::Value], time: f64, source: &PlanSource) -> Self {
+        Self {
+            name: name.into(),
+            args: args.to_vec(),
+            time,
+            project: source.project.clone(),
+            document: source.document,
+            composition: source.composition.clone(),
+            retried: false,
+        }
+    }
+
+    fn same_destination(&self, published: &Published) -> bool {
+        self.project == published.project
+            && self.document == published.snapshot.doc_id
+            && self.composition == published.snapshot.open_comp()
+    }
+}
+
+const COMMAND_CANCELLED: &str = "Command cancelled because the project changed";
+
+#[derive(Debug)]
+struct KernelThrow(pm_kernel::KernelError);
+
+impl std::fmt::Display for KernelThrow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for KernelThrow {}
+
+fn stale_kernel_throw(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<KernelThrow>(),
+        Some(KernelThrow(pm_kernel::KernelError::Transaction(
+            pm_kernel::TransactionError::Stale { .. }
+        )))
+    )
+}
+
+#[derive(Clone)]
 struct NudgeInput {
     args: Vec<serde_json::Value>,
     time: f64,
+}
+
+impl NudgeInput {
+    fn merge(&mut self, next: NudgeInput) {
+        for index in 0..2 {
+            let sum = self
+                .args
+                .get(index)
+                .and_then(serde_json::Value::as_f64)
+                .zip(next.args.get(index).and_then(serde_json::Value::as_f64))
+                .map(|(a, b)| a + b);
+            if let Some(sum) = sum {
+                if self.args.len() <= index {
+                    self.args.resize(index + 1, serde_json::json!(0.));
+                }
+                self.args[index] = serde_json::json!(sum);
+            } else if self.args.len() <= index
+                && let Some(value) = next.args.get(index)
+            {
+                self.args.push(value.clone());
+            }
+        }
+        self.time = next.time;
+    }
+}
+
+fn coalesce_nudge(queue: &mut VecDeque<NudgeInput>, input: NudgeInput) {
+    if let Some(queued) = queue.front_mut() {
+        queued.merge(input);
+    } else {
+        queue.push_back(input);
+    }
+}
+
+fn nudge_close_ready(
+    close_requested: bool,
+    active: bool,
+    busy: bool,
+    queued: bool,
+    mark: bool,
+) -> bool {
+    close_requested && !active && !busy && !queued && mark
+}
+
+fn end_nudge_burst_for_adoption(open: bool, same_context: bool, selection_changed: bool) -> bool {
+    open && (!same_context || selection_changed)
 }
 
 struct Editor {
@@ -140,14 +239,16 @@ struct Editor {
     workspace_store:
         RefCell<Option<(u64, Option<pm_model::Value>, Rc<pm_shell::workspace::Store>)>>,
     transition_menu: RefCell<crate::layer_commands::TransitionMenuFacts>,
+    nudge_open: bool,
+    nudge_close_requested: bool,
     nudge_mark: Option<ActorHistoryMark>,
-    nudge_idle: Option<Task<()>>,
     nudge_queue: VecDeque<NudgeInput>,
+    nudge_pending: Option<NudgeInput>,
     nudge_active: bool,
     nudge_write: bool,
+    layer_command_write: Option<LayerCommandIntent>,
+    layer_command_replan: Option<LayerCommandIntent>,
 }
-
-const NUDGE_IDLE: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CloseIntent {
@@ -366,11 +467,15 @@ impl Editor {
             disabled_commands: BTreeSet::new(),
             workspace_store: RefCell::new(None),
             transition_menu: RefCell::new(Default::default()),
+            nudge_open: false,
+            nudge_close_requested: false,
             nudge_mark: None,
-            nudge_idle: None,
             nudge_queue: VecDeque::new(),
+            nudge_pending: None,
             nudge_active: false,
             nudge_write: false,
+            layer_command_write: None,
+            layer_command_replan: None,
         }
     }
 
@@ -1135,9 +1240,11 @@ impl Editor {
                 && old.snapshot.doc_id == published.snapshot.doc_id
                 && old.snapshot.open_comp() == published.snapshot.open_comp()
         });
-        if !same_context {
-            self.nudge_queue.clear();
-        }
+        let selection_changed = self.published.as_ref().is_some_and(|old| {
+            same_context && old.selection.layers() != published.selection.layers()
+        });
+        let end_nudge_burst =
+            end_nudge_burst_for_adoption(self.nudge_open, same_context, selection_changed);
         self.timeline.sync(&published);
         match &mut self.inspector {
             Some(inspector) => inspector.sync(published.clone()),
@@ -1164,6 +1271,9 @@ impl Editor {
         }
         self.disabled_commands = disabled_commands(&published);
         self.published = Some(published);
+        if end_nudge_burst {
+            self.request_nudge_close(true, cx);
+        }
         if changed {
             self.refresh_gizmo(cx);
         }
@@ -1485,17 +1595,46 @@ impl Editor {
             self.nudge_write = false;
             self.nudge_active = false;
         }
+        let layer_command = self.layer_command_write.take();
         match result {
             Ok(published) => {
                 self.adopt(published, cx);
                 self.message("", cx);
             }
-            Err(error) => self.message(error.to_string(), cx),
+            Err(error) => {
+                if let Some(intent) = layer_command {
+                    if intent.retried {
+                        self.message(COMMAND_CANCELLED, cx);
+                    } else if stale_kernel_throw(&error) {
+                        self.retry_layer_command(intent, cx);
+                    } else {
+                        self.message(error.to_string(), cx);
+                    }
+                } else {
+                    self.message(error.to_string(), cx);
+                }
+            }
+        }
+        if let Some(intent) = self.layer_command_replan.take() {
+            self.start_replanned_command(intent, cx);
         }
         self.pump_nudge(cx);
     }
 
     fn submit(&mut self, request: Request, select: Option<String>, cx: &mut Context<Self>) {
+        self.submit_kind(request, select, false, cx);
+    }
+
+    fn submit_kind(
+        &mut self,
+        request: Request,
+        select: Option<String>,
+        nudge: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !nudge {
+            self.request_nudge_close(false, cx);
+        }
         let Some(published) = self.published.as_ref().filter(|_| !self.busy) else {
             return;
         };
@@ -1538,55 +1677,104 @@ impl Editor {
 
     fn extend_nudge_burst(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
-        if self.nudge_idle.is_none() {
-            self.nudge_mark = None;
-            let mark = self.kernel.call(
-                &session.project,
-                Request::new(Caller::native(), HistoryCall::Mark),
-            );
-            cx.spawn(async move |this, cx| {
+        if self.nudge_open {
+            return;
+        }
+        self.nudge_open = true;
+        self.nudge_close_requested = false;
+        self.nudge_mark = None;
+        let mark = self.kernel.call(
+            &session.project,
+            Request::new(Caller::native(), HistoryCall::Mark),
+        );
+        cx.spawn(async move |this, cx| {
+            let mark = mark.await;
+            let _ = this.update(cx, |editor, cx| {
                 if let Some(Ok(Ack {
                     reply: Reply::Mark(mark),
                     ..
-                })) = mark.await
+                })) = mark
                 {
-                    let _ = this.update(cx, |editor, _| editor.nudge_mark = Some(mark));
+                    editor.nudge_mark = Some(mark);
+                } else {
+                    editor.nudge_open = false;
+                    editor.nudge_close_requested = false;
+                    editor.nudge_mark = None;
                 }
-            })
-            .detach();
-        }
-        self.nudge_idle = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NUDGE_IDLE).await;
-            let _ = this.update(cx, |editor, cx| editor.close_nudge_burst(cx));
-        }));
-    }
-
-    fn close_nudge_burst(&mut self, cx: &mut Context<Self>) {
-        self.nudge_idle = None;
-        let (Some(mark), Some(session)) = (self.nudge_mark.take(), &self.session) else {
-            return;
-        };
-        let (kernel, project) = (self.kernel.clone(), session.project.clone());
-        cx.background_spawn(async move {
-            let Some(published) = kernel.published(&project) else {
-                return;
-            };
-            let squash = HistoryCall::Squash {
-                mark,
-                label: "Nudge Selection".into(),
-                expected_revision: published.revision(),
-            };
-            let _ = kernel
-                .call(&project, Request::new(Caller::native(), squash))
-                .await;
+                editor.finish_nudge_burst_if_ready(cx);
+            });
         })
         .detach();
+    }
+
+    fn request_nudge_close(&mut self, discard_queued: bool, cx: &mut Context<Self>) {
+        if !self.nudge_open {
+            return;
+        }
+        if discard_queued {
+            self.nudge_queue.clear();
+            self.nudge_pending = None;
+        }
+        self.nudge_close_requested = true;
+        self.finish_nudge_burst_if_ready(cx);
+    }
+
+    fn finish_nudge_burst_if_ready(&mut self, cx: &mut Context<Self>) {
+        if !self.nudge_open || !self.nudge_close_requested {
+            return;
+        }
+        if !nudge_close_ready(
+            self.nudge_close_requested,
+            self.nudge_active,
+            self.busy,
+            !self.nudge_queue.is_empty(),
+            self.nudge_mark.is_some(),
+        ) {
+            return;
+        }
+        let (Some(mark), Some(session), Some(published)) = (
+            self.nudge_mark.take(),
+            self.session.clone(),
+            self.published.clone(),
+        ) else {
+            return;
+        };
+        self.nudge_open = false;
+        self.nudge_close_requested = false;
+        let squash = HistoryCall::Squash {
+            mark,
+            label: "Nudge Selection".into(),
+            expected_revision: published.revision(),
+        };
+        let pending = self.kernel.call(
+            &session.project,
+            Request::new(Caller::native(), squash),
+        );
+        cx.spawn(async move |_, _| {
+            let _ = pending.await;
+        })
+        .detach();
+        if let Some(input) = self.nudge_pending.take() {
+            self.extend_nudge_burst(cx);
+            self.start_nudge(input, cx);
+        }
+    }
+
+    pub(super) fn nudge_key_up(&mut self, key: &str, cx: &mut Context<Self>) {
+        if matches!(key, "left" | "right" | "up" | "down") {
+            self.request_nudge_close(false, cx);
+        }
+    }
+
+    pub(super) fn nudge_focus_lost(&mut self, cx: &mut Context<Self>) {
+        self.request_nudge_close(false, cx);
     }
 
     fn run_layer_plan(
         &mut self,
         plan: crate::layer_commands::Plan,
         source: &PlanSource,
+        intent: Option<LayerCommandIntent>,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.busy
@@ -1600,8 +1788,118 @@ impl Editor {
         let Some(request) = layer_plan_request(&plan, &source.published) else {
             return false;
         };
-        self.submit(request, None, cx);
+        let nudge = intent.is_none();
+        self.layer_command_write = intent;
+        self.submit_kind(request, None, nudge, cx);
         true
+    }
+
+    fn retry_layer_command(&mut self, mut intent: LayerCommandIntent, cx: &mut Context<Self>) {
+        if intent.retried {
+            self.message(COMMAND_CANCELLED, cx);
+            return;
+        }
+        let Some(latest) = self.kernel.published(&intent.project) else {
+            self.message(COMMAND_CANCELLED, cx);
+            return;
+        };
+        if !intent.same_destination(&latest) {
+            self.message(COMMAND_CANCELLED, cx);
+            return;
+        }
+        intent.retried = true;
+        if self.busy {
+            self.layer_command_replan = Some(intent);
+            return;
+        }
+        self.adopt_replan_source(latest, cx);
+        self.plan_layer_command(intent, cx);
+    }
+
+    fn start_replanned_command(&mut self, intent: LayerCommandIntent, cx: &mut Context<Self>) {
+        let Some(latest) = self.kernel.published(&intent.project) else {
+            self.message(COMMAND_CANCELLED, cx);
+            return;
+        };
+        if !intent.same_destination(&latest) {
+            self.message(COMMAND_CANCELLED, cx);
+            return;
+        }
+        self.adopt_replan_source(latest, cx);
+        self.plan_layer_command(intent, cx);
+    }
+
+    fn adopt_replan_source(&mut self, latest: Arc<Published>, cx: &mut Context<Self>) {
+        if self
+            .published
+            .as_ref()
+            .is_none_or(|published| !Arc::ptr_eq(published, &latest))
+        {
+            self.adopt(latest, cx);
+        }
+    }
+
+    fn plan_layer_command(&mut self, intent: LayerCommandIntent, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            if intent.retried {
+                self.message(COMMAND_CANCELLED, cx);
+            }
+            return;
+        };
+        let source = PlanSource::capture(&published);
+        cx.spawn(async move |this, cx| {
+            let plan_intent = intent.clone();
+            let plan_published = source.published.clone();
+            let (plan, reason) = cx
+                .background_executor()
+                .spawn(async move {
+                    let plan = crate::layer_commands::command_plan(
+                        &plan_intent.name,
+                        &plan_intent.args,
+                        &plan_published,
+                        plan_intent.time,
+                    );
+                    let reason = plan
+                        .is_none()
+                        .then(|| {
+                            crate::layer_commands::nothing_reason(
+                                &plan_intent.name,
+                                &plan_published,
+                            )
+                        })
+                        .flatten();
+                    (plan, reason)
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.finish_layer_command_plan(intent, source, plan, reason, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn finish_layer_command_plan(
+        &mut self,
+        intent: LayerCommandIntent,
+        source: PlanSource,
+        plan: Option<crate::layer_commands::Plan>,
+        reason: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match plan {
+            Some(plan) => {
+                if !self.run_layer_plan(plan, &source, Some(intent.clone()), cx) {
+                    self.retry_layer_command(intent, cx);
+                }
+            }
+            None => {
+                if intent.retried {
+                    self.message(COMMAND_CANCELLED, cx);
+                } else {
+                    self.message(reason.unwrap_or("Nothing to change"), cx);
+                }
+            }
+        }
     }
 
     fn pump_nudge(&mut self, cx: &mut Context<Self>) {
@@ -1609,6 +1907,7 @@ impl Editor {
             return;
         }
         let Some(input) = self.nudge_queue.pop_front() else {
+            self.finish_nudge_burst_if_ready(cx);
             return;
         };
         self.start_nudge(input, cx);
@@ -1618,13 +1917,21 @@ impl Editor {
         if self.published.is_none() {
             return false;
         }
-        self.extend_nudge_burst(cx);
         let input = NudgeInput {
             args: args.to_vec(),
             time: self.time,
         };
+        if self.nudge_close_requested {
+            if let Some(pending) = &mut self.nudge_pending {
+                pending.merge(input);
+            } else {
+                self.nudge_pending = Some(input);
+            }
+            return true;
+        }
+        self.extend_nudge_burst(cx);
         if self.nudge_active || self.busy {
-            self.nudge_queue.push_back(input);
+            coalesce_nudge(&mut self.nudge_queue, input);
         } else {
             self.start_nudge(input, cx);
         }
@@ -1666,23 +1973,25 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if self.busy {
-            self.nudge_queue.push_front(input);
+            coalesce_nudge(&mut self.nudge_queue, input);
             self.nudge_active = false;
             return;
         }
         match plan {
             Some(plan) => {
-                if self.run_layer_plan(plan, &source, cx) {
+                if self.run_layer_plan(plan, &source, None, cx) {
                     self.nudge_write = true;
                 } else {
                     self.nudge_active = false;
                     self.pump_nudge(cx);
+                    self.finish_nudge_burst_if_ready(cx);
                 }
             }
             None => {
                 self.message("Nothing to change", cx);
                 self.nudge_active = false;
                 self.pump_nudge(cx);
+                self.finish_nudge_burst_if_ready(cx);
             }
         }
     }
@@ -1695,27 +2004,8 @@ impl Editor {
             return false;
         };
         let source = PlanSource::capture(&published);
-        let (name, args, time) = (name.to_owned(), args.to_vec(), self.time);
-        cx.spawn(async move |this, cx| {
-            let (plan, reason) = cx
-                .background_executor()
-                .spawn(async move {
-                    let plan = crate::layer_commands::command_plan(&name, &args, &published, time);
-                    let reason = plan
-                        .is_none()
-                        .then(|| crate::layer_commands::nothing_reason(&name, &published))
-                        .flatten();
-                    (plan, reason)
-                })
-                .await;
-            let _ = this.update(cx, |editor, cx| match plan {
-                Some(plan) => {
-                    editor.run_layer_plan(plan, &source, cx);
-                }
-                None => editor.message(reason.unwrap_or("Nothing to change"), cx),
-            });
-        })
-        .detach();
+        let intent = LayerCommandIntent::capture(name, args, self.time, &source);
+        self.plan_layer_command(intent, cx);
         true
     }
 
@@ -2181,7 +2471,7 @@ async fn apply(
         .await
         .context("The project service stopped")??;
     match reply.reply {
-        Reply::Throw(error) => bail!("{error}"),
+        Reply::Throw(error) => return Err(KernelThrow(error).into()),
         Reply::Edit(result) if !result.ok => {
             bail!("{}", result.message.unwrap_or_else(|| "Edit failed".into()));
         }
@@ -2414,6 +2704,115 @@ mod tests {
                 pm_kernel::TransactionError::Stale { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn stale_new_text_replans_against_the_latest_publication_and_succeeds() {
+        let (actor, published) = layer_selection_fixture(&[]);
+        let kernel = actor.handle();
+        let source = PlanSource::capture(&published);
+        let intent = LayerCommandIntent::capture("newText", &[], 0., &source);
+        let first_plan = crate::layer_commands::command_plan("newText", &[], &published, 0.)
+            .expect("initial New Text plan");
+        let first_request = layer_plan_request(&first_plan, &published).expect("initial request");
+
+        let (_, extra) = project::add_layer("solid", None, 0., None, Default::default());
+        kernel
+            .call(
+                "layer-selection",
+                project::transaction(&published, "Intervening edit", vec![extra]),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let latest = kernel.published("layer-selection").unwrap();
+        assert!(!source.current(&latest));
+        assert!(intent.same_destination(&latest));
+
+        let stale = kernel
+            .call("layer-selection", first_request)
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            stale.reply,
+            Reply::Throw(pm_kernel::KernelError::Transaction(
+                pm_kernel::TransactionError::Stale { .. }
+            ))
+        ));
+
+        let retry_plan = crate::layer_commands::command_plan("newText", &[], &latest, 0.)
+            .expect("replanned New Text");
+        let retry = layer_plan_request(&retry_plan, &latest).expect("retry request");
+        let before = latest.revision();
+        let ack = kernel
+            .call("layer-selection", retry)
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, Reply::Throw(_)));
+        let after = kernel.published("layer-selection").unwrap();
+        assert!(after.revision() > before);
+        assert!(
+            pm_kernel::model::list_layers(after.snapshot.root().unwrap(), None)
+                .iter()
+                .any(|layer| layer.kind == "text")
+        );
+        actor.shutdown();
+    }
+
+    #[test]
+    fn a_changed_command_destination_is_not_replanned() {
+        let (_actor, published) = layer_selection_fixture(&[]);
+        let source = PlanSource::capture(&published);
+        let mut intent = LayerCommandIntent::capture("newText", &[], 0., &source);
+        assert!(intent.same_destination(&published));
+        intent.composition = Some("other-composition".into());
+        assert!(!intent.same_destination(&published));
+        intent.composition = source.composition.clone();
+        intent.document += 1;
+        assert!(!intent.same_destination(&published));
+    }
+
+    #[test]
+    fn queued_nudges_coalesce_into_one_accumulated_delta() {
+        fn input(x: f64, y: f64, time: f64) -> NudgeInput {
+            NudgeInput {
+                args: vec![serde_json::json!(x), serde_json::json!(y)],
+                time,
+            }
+        }
+        let mut queue = VecDeque::new();
+        for index in 0..128 {
+            coalesce_nudge(&mut queue, input(1., -2., index as f64));
+        }
+        assert_eq!(queue.len(), 1);
+        let merged = queue.pop_front().unwrap();
+        assert_eq!(merged.args[0].as_f64(), Some(128.));
+        assert_eq!(merged.args[1].as_f64(), Some(-256.));
+        assert_eq!(merged.time, 127.);
+    }
+
+    #[test]
+    fn nudge_squash_waits_for_the_final_write_queue_and_mark() {
+        assert!(nudge_close_ready(true, false, false, false, true));
+        for (active, busy, queued, mark) in [
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (false, false, false, false),
+        ] {
+            assert!(!nudge_close_ready(true, active, busy, queued, mark));
+        }
+        assert!(!nudge_close_ready(false, false, false, false, true));
+    }
+
+    #[test]
+    fn adoption_ends_a_nudge_burst_only_for_context_or_selection_changes() {
+        assert!(end_nudge_burst_for_adoption(true, false, false));
+        assert!(end_nudge_burst_for_adoption(true, true, true));
+        assert!(!end_nudge_burst_for_adoption(true, true, false));
+        assert!(!end_nudge_burst_for_adoption(false, false, true));
     }
 
     #[test]

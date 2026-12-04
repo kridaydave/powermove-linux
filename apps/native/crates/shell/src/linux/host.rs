@@ -518,6 +518,14 @@ pub fn open_integrated(
                 editor.follow_appearance(window, cx)
             })
             .detach();
+            cx.observe_window_activation(window, |editor, window, cx| {
+                if !window.is_window_active()
+                    && let Some(integration) = editor.integration.clone()
+                {
+                    integration.window_inactive(cx);
+                }
+            })
+            .detach();
         });
         let handle = window.window_handle();
         let weak = editor.downgrade();

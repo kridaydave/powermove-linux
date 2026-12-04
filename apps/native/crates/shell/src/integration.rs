@@ -22,6 +22,8 @@ pub struct PanelHeaderButton {
 pub trait Integration {
     fn observe(&self, cx: &mut gpui::Context<crate::view::Editor>);
     fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool;
+    fn key_up(&self, _key: &str, _cx: &mut App) {}
+    fn window_inactive(&self, _cx: &mut App) {}
     /// Last measured natural body plus header height, before column clipping.
     fn natural_panel_height(&self, _id: &str, _cx: &App) -> Option<f32> {
         None

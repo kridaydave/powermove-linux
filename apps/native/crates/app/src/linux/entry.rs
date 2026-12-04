@@ -169,6 +169,12 @@ pub fn run() -> Result<()> {
                         let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
                         window.focus(&editor.focus, cx);
                         routing::install_close_interceptor(window, cx.entity().downgrade(), cx);
+                        cx.observe_window_activation(window, |editor, window, cx| {
+                            if !window.is_window_active() {
+                                editor.nudge_focus_lost(cx);
+                            }
+                        })
+                        .detach();
                         editor.attach(path.map(pm_kernel::session::SessionSource::File), cx);
                         editor
                     })
