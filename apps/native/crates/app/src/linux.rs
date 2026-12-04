@@ -10,6 +10,7 @@ mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
 mod project;
+mod recovery_prompt;
 mod routing;
 mod session_store;
 pub(crate) mod timeline;
@@ -801,6 +802,7 @@ impl Editor {
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         let previous = self.session.clone();
+        let recovery_source = source.clone();
         cx.spawn(async move |this, cx| {
             let result = project::open(&kernel, &profile, source).await;
             let result = match (result, previous) {
@@ -843,7 +845,7 @@ impl Editor {
                         editor.load_recent(cx);
                         cx.defer(routing::persist_windows);
                     }
-                    Err(error) => editor.message(error.to_string(), cx),
+                    Err(error) => editor.report_open_failure(recovery_source.clone(), error, cx),
                 }
             });
             if updated.is_err()
@@ -854,6 +856,109 @@ impl Editor {
                     let _ = kernel.shell(ShellCall::DeferClose(session)).wait();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Offer a proven interrupted-save version after a file failed to open.
+    /// The version is installed only after the person explicitly confirms it.
+    fn report_open_failure(
+        &mut self,
+        source: SessionSource,
+        error: anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
+        let SessionSource::File(file) = source.clone() else {
+            self.message(error.to_string(), cx);
+            return;
+        };
+        let kernel = self.kernel.clone();
+        let original_error = error.to_string();
+        cx.spawn(async move |this, cx| {
+            let rows = match project::shell(&kernel, ShellCall::Leftovers(file.clone())).await {
+                Ok(ShellReply::Leftovers(rows)) => rows,
+                _ => Vec::new(),
+            };
+            let text = |row: &pm_model::Value, key: &str| {
+                row.get(key)
+                    .and_then(pm_model::Value::as_str)
+                    .map(str::to_owned)
+            };
+            let at = |row: &pm_model::Value| {
+                row.get("at")
+                    .and_then(pm_model::Value::as_f64)
+                    .unwrap_or(0.0)
+            };
+            let offered = rows
+                .iter()
+                .filter(|row| {
+                    row.get("proven") == Some(&pm_model::Value::Bool(true))
+                        && text(row, "why").as_deref() != Some("active")
+                })
+                .max_by(|a, b| {
+                    at(a).total_cmp(&at(b)).then_with(|| {
+                        let saving = |row: &pm_model::Value| {
+                            text(row, "role").as_deref() == Some("saving")
+                        };
+                        saving(a).cmp(&saving(b))
+                    })
+                });
+            let Some(offered) = offered else {
+                let _ = this.update(cx, |editor, cx| editor.message(original_error.clone(), cx));
+                return;
+            };
+            let chosen = PathBuf::from(text(offered, "path").unwrap_or_default());
+            let name = file
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("This project")
+                .to_string();
+            let when = pm_kernel::project_io::local_time((at(offered) / 1000.0) as u64);
+            let version = if text(offered, "role").as_deref() == Some("saving") {
+                format!("the version Powermove was saving at {when}")
+            } else {
+                format!("the version already there before the save at {when}")
+            };
+            let detail = format!(
+                "Powermove found {version}, which it can prove is intact. Open that version?\n\nThe incomplete file at the project's name will be kept beside it."
+            );
+            let (send, answer) = async_channel::bounded(1);
+            let opened = this
+                .update(cx, |_, cx| {
+                    cx.windows().into_iter().next().is_some_and(|handle| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                recovery_prompt::open(
+                                    format!("“{name}” could not be opened"),
+                                    detail.clone(),
+                                    send,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !opened || answer.recv().await != Ok(0) {
+                let _ = this.update(cx, |editor, cx| editor.message(original_error.clone(), cx));
+                return;
+            }
+            let recovered = project::shell(
+                &kernel,
+                ShellCall::UseLeftover {
+                    path: file,
+                    leftover: chosen,
+                    unproven: false,
+                },
+            )
+            .await;
+            let _ = this.update(cx, |editor, cx| match recovered {
+                Ok(_) => {
+                    editor.open(source.clone(), cx);
+                }
+                Err(error) => editor.message(error.to_string(), cx),
+            });
         })
         .detach();
     }
