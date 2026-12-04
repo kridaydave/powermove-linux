@@ -253,7 +253,7 @@ impl Integration for Bridge {
                 }
                 _ => {}
             }
-            if editor.command_available(&command.name) {
+            if editor.command_available(&command.name, cx) {
                 editor.edit_command(&command.name, &command.args, window, cx);
                 true
             } else {
@@ -285,7 +285,7 @@ impl Integration for Bridge {
                         | "workspaces"
                 ) && !(matches!(name.as_str(), "settings" | "agent")
                     && editor.panels.application.is_some())
-                    && !editor.command_available(name)
+                    && !editor.command_available(name, cx)
             })
             .collect()
     }

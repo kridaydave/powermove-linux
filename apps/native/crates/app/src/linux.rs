@@ -185,6 +185,28 @@ fn current_clipboard_payload(
     }
 }
 
+fn paste_availability(
+    stored: LinuxClipboard,
+    owned: bool,
+    payload_generation: u64,
+    current_generation: u64,
+) -> bool {
+    !matches!(
+        current_clipboard_payload(stored, owned, payload_generation, current_generation),
+        LinuxClipboard::Empty
+    )
+}
+
+fn paste_clipboard_available(cx: &gpui::App) -> bool {
+    let (stored, generation) = clipboard();
+    paste_availability(
+        stored,
+        cx.owns_clipboard(),
+        generation,
+        cx.clipboard_write_generation(),
+    )
+}
+
 fn disabled_commands(published: &Published) -> BTreeSet<String> {
     let layers = published
         .snapshot
@@ -235,7 +257,7 @@ impl Editor {
                     move |item, cx| {
                         editor
                             .upgrade()
-                            .is_some_and(|editor| editor.read(cx).menu_available(item))
+                            .is_some_and(|editor| editor.read(cx).menu_available(item, cx))
                     }
                 },
                 move |item, window, cx| {
@@ -1590,7 +1612,7 @@ impl Editor {
             let item = self
                 .menu_bar
                 .read(cx)
-                .shortcut(event, |item| self.menu_available(item));
+                .shortcut(event, |item| self.menu_available(item, cx));
             if let Some(item) = item {
                 self.menu_bar.update(cx, |bar, cx| bar.dismiss(cx));
                 self.menu_command(&item, window, cx);
@@ -1632,8 +1654,8 @@ impl Editor {
         }
     }
 
-    fn menu_available(&self, item: &pm_shell::menu::Item) -> bool {
-        self.command_available(&item.command)
+    fn menu_available(&self, item: &pm_shell::menu::Item, cx: &gpui::App) -> bool {
+        self.command_available(&item.command, cx)
     }
 
     /// Copy the timeline's selected keys when it has any, otherwise the
@@ -1765,7 +1787,7 @@ impl Editor {
         }
     }
 
-    fn layer_command_available(&self, command: &str) -> bool {
+    fn layer_command_available(&self, command: &str, cx: &gpui::App) -> bool {
         use crate::layer_commands::Route;
         if self.busy || self.published.is_none() {
             return false;
@@ -1782,12 +1804,12 @@ impl Editor {
                 self.timeline_surface.is_some() && !self.disabled_commands.contains(availability)
             }
             Some(Route::Copy { .. }) => !self.disabled_commands.contains(availability),
-            Some(Route::Paste) => false,
+            Some(Route::Paste) => paste_clipboard_available(cx),
             None => false,
         }
     }
 
-    fn command_available(&self, command: &str) -> bool {
+    fn command_available(&self, command: &str, cx: &gpui::App) -> bool {
         if command.starts_with("openRecentProject:") {
             return self.ready && !self.busy;
         }
@@ -1809,16 +1831,14 @@ impl Editor {
                 !self.busy && !self.timeline.selection.layers().is_empty()
             }
             "pasteLayers" | "contextPaste" => {
-                !self.busy
-                    && self.published.is_some()
-                    && !matches!(clipboard().0, LinuxClipboard::Empty)
+                !self.busy && self.published.is_some() && paste_clipboard_available(cx)
             }
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
             | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut" => {
                 self.published.is_some() && !self.busy
             }
-            _ => self.layer_command_available(command),
+            _ => self.layer_command_available(command, cx),
         }
     }
 
@@ -1828,7 +1848,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.has_active_prompt() || !self.menu_available(item) {
+        if window.has_active_prompt() || !self.menu_available(item, cx) {
             return;
         }
         window.focus(&self.focus, cx);
@@ -2065,6 +2085,18 @@ mod tests {
             };
             assert_eq!(ids, expected, "{command}");
         }
+    }
+
+    #[test]
+    fn paste_availability_follows_clipboard_ownership_and_generation() {
+        let stored = LinuxClipboard::Layers {
+            document: 1,
+            layers: vec![pm_model::json::parse(r#"{"id":"L1","name":"Layer"}"#).unwrap()],
+        };
+        assert!(paste_availability(stored.clone(), true, 7, 7));
+        assert!(!paste_availability(stored.clone(), false, 7, 7));
+        assert!(!paste_availability(stored, true, 7, 8));
+        assert!(!paste_availability(LinuxClipboard::Empty, true, 7, 7));
     }
 
     #[gpui::test]
