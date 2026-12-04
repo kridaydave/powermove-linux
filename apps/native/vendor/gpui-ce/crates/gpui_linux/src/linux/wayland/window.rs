@@ -49,6 +49,7 @@ use gpui::{
     px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -120,6 +121,7 @@ pub struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
+    pub(crate) text_input_password: bool,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
@@ -637,6 +639,7 @@ impl WaylandWindowState {
             bounds: options.bounds,
             scale: 1.0,
             input_handler: None,
+            text_input_password: false,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
@@ -805,8 +808,8 @@ enum FrameLoop {
 
 pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
 pub enum ImeInput {
-    InsertText(String),
-    SetMarkedText(String),
+    InsertText(Zeroizing<String>),
+    SetMarkedText(Zeroizing<String>),
     UnmarkText,
     DeleteText,
 }
@@ -971,6 +974,10 @@ impl WaylandWindowStatePtr {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub fn text_input_password(&self) -> bool {
+        self.state.borrow().text_input_password
     }
 
     pub fn add_child(&self, child: ObjectId, blocking: bool) {
@@ -1906,9 +1913,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
-        self.borrow()
-            .client
-            .set_text_input_configuration(configuration);
+        self.borrow_mut().text_input_password = configuration.password;
+        let (client, surface) = {
+            let state = self.borrow();
+            (state.client.clone(), state.surface.id())
+        };
+        client.set_text_input_configuration(surface, configuration);
     }
 
     fn prompt(

@@ -81,6 +81,7 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::{org_kde_kwin_blur, org_kde_kwin_blur_manager};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb::ffi::XKB_KEYMAP_FORMAT_TEXT_V1;
+use zeroize::Zeroizing;
 use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
@@ -339,7 +340,7 @@ pub(crate) struct WaylandClientState {
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     pre_edit_text: Option<String>,
-    ime_pre_edit: Option<String>,
+    ime_pre_edit: Option<Zeroizing<String>>,
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
@@ -573,7 +574,24 @@ impl WaylandClientStatePtr {
 
     pub fn enable_ime(&self) {
         let client = self.get_client();
+        let surface = {
+            let state = client.borrow();
+            state
+                .keyboard_focused_window
+                .as_ref()
+                .map(|window| window.surface().id())
+        };
+        if let Some(surface) = surface {
+            self.enable_ime_for_surface(surface);
+        }
+    }
+
+    pub fn enable_ime_for_surface(&self, surface: ObjectId) {
+        let client = self.get_client();
         let mut state = client.borrow_mut();
+        if let Some(window) = get_window(&mut state, &surface) {
+            state.ime_password = window.text_input_password();
+        }
         state.ime_enabled = Some(true);
         state.last_ime_cursor_rectangle = None;
         let Some(text_input) = state.text_input.take() else {
@@ -605,9 +623,20 @@ impl WaylandClientStatePtr {
         state.text_input = Some(text_input);
     }
 
-    pub fn set_text_input_configuration(&self, configuration: TextInputConfiguration) {
+    pub fn set_text_input_configuration(
+        &self,
+        surface: ObjectId,
+        configuration: TextInputConfiguration,
+    ) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
+        let focused = state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|window| window.surface().id() == surface);
+        if !focused {
+            return;
+        }
         state.ime_password = configuration.password;
         if state.ime_enabled == Some(true)
             && let Some(text_input) = state.text_input.clone()
@@ -630,6 +659,7 @@ impl WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         state.ime_enabled = Some(false);
         state.composing = false;
+        state.ime_pre_edit = None;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();
@@ -695,6 +725,9 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.keyboard_focused_window = Some(window);
+        } else {
+            state.ime_pre_edit = None;
+            state.composing = false;
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
@@ -1332,6 +1365,13 @@ impl LinuxClient for WaylandClient {
         self.0.borrow_mut().clipboard.read()
     }
 
+    fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
+        self.0
+            .borrow_mut()
+            .clipboard
+            .read_text_uncached_zeroizing()
+    }
+
     fn owns_clipboard(&self) -> bool {
         self.0.borrow().clipboard.owns_clipboard()
     }
@@ -1902,6 +1942,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         compose.reset();
                     }
                     state.pre_edit_text.take();
+                    state.ime_pre_edit = None;
+                    state.composing = false;
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
                     window.set_focused(false);
@@ -1971,7 +2013,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     let pre_edit =
                                         state.pre_edit_text.clone().unwrap_or(String::default());
                                     drop(state);
-                                    focused_window.handle_ime(ImeInput::SetMarkedText(pre_edit));
+                                    focused_window.handle_ime(ImeInput::SetMarkedText(Zeroizing::new(pre_edit)));
                                     state = client.borrow_mut();
                                 }
 
@@ -1988,11 +2030,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     state.pre_edit_text = new_pre_edit.clone();
                                     drop(state);
                                     if let Some(pre_edit) = pre_edit {
-                                        focused_window.handle_ime(ImeInput::InsertText(pre_edit));
+                                        focused_window.handle_ime(ImeInput::InsertText(Zeroizing::new(pre_edit)));
                                     }
                                     if let Some(current_key) = new_pre_edit {
                                         focused_window
-                                            .handle_ime(ImeInput::SetMarkedText(current_key));
+                                            .handle_ime(ImeInput::SetMarkedText(Zeroizing::new(current_key)));
                                     }
                                     compose.feed(keysym);
                                     state = client.borrow_mut();
@@ -2079,9 +2121,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                let surface = surface.id();
                 drop(state);
-                this.enable_ime();
+                this.enable_ime_for_surface(surface);
             }
             zwp_text_input_v3::Event::Leave { .. } => {
                 drop(state);
@@ -2094,15 +2137,22 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 };
 
                 if let Some(commit_text) = text {
+                    let commit_text = Zeroizing::new(commit_text);
+                    let password = window.text_input_password();
                     drop(state);
+                    if password {
+                        // Password input goes straight to the input handler. Never
+                        // clone a key character into a synthesized key event.
+                        window.handle_ime(ImeInput::InsertText(commit_text));
                     // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
                     // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
-                    if commit_text.len() == 1 {
+                    } else if commit_text.len() == 1 {
+                        let key = commit_text.to_string();
                         window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: Keystroke {
                                 modifiers: Modifiers::default(),
-                                key: commit_text.clone(),
-                                key_char: Some(commit_text),
+                                key: key.clone(),
+                                key_char: Some(key),
                             },
                             is_held: false,
                             prefer_character_input: false,
@@ -2114,7 +2164,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             }
             zwp_text_input_v3::Event::PreeditString { text, .. } => {
                 state.composing = true;
-                state.ime_pre_edit = text;
+                state.ime_pre_edit = text.map(Zeroizing::new);
             }
             zwp_text_input_v3::Event::Done { serial } => {
                 let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
@@ -2328,7 +2378,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             {
                                 compose.reset();
                                 drop(state);
-                                window.handle_ime(ImeInput::InsertText(text));
+                                window.handle_ime(ImeInput::InsertText(Zeroizing::new(text)));
                                 state = client.borrow_mut();
                             }
                         }

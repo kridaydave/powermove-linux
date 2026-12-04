@@ -1,3 +1,4 @@
+use zeroize::Zeroizing;
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -1800,6 +1801,17 @@ impl LinuxClient for X11Client {
             .get_any(clipboard::ClipboardKind::Clipboard)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
+    }
+
+    fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
+        self.0
+            .borrow_mut()
+            .clipboard
+            .get_any(clipboard::ClipboardKind::Clipboard)
+            .context("X11: Failed to read clipboard text")
+            .log_with_level(log::Level::Debug)
+            .and_then(|item| item.text())
+            .map(Zeroizing::new)
     }
 
     fn run(&self) {

@@ -1,3 +1,4 @@
+use zeroize::Zeroizing;
 use std::{
     env,
     path::{Path, PathBuf},
@@ -73,6 +74,7 @@ pub(crate) trait LinuxClient {
     fn write_to_clipboard(&self, item: ClipboardItem);
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>>;
     fn owns_clipboard(&self) -> bool;
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>>;
@@ -751,6 +753,10 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.inner.read_from_clipboard()
+    }
+
+    fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
+        self.inner.read_secure_text_from_clipboard()
     }
 
     fn owns_clipboard(&self) -> bool {

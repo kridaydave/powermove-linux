@@ -41,6 +41,8 @@ pub(crate) type PlatformScreenCaptureFrame = core_video::image_buffer::CVImageBu
 // yields no platform sources there.
 pub(crate) type PlatformScreenCaptureFrame = ();
 
+use zeroize::Zeroizing;
+
 use crate::util::FluentBuilder;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds,
@@ -334,6 +336,16 @@ pub trait Platform: 'static {
     fn should_auto_hide_scrollbars(&self) -> bool;
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+
+    /// Reads clipboard text without retaining it in a platform clipboard cache.
+    /// Platforms with a cached read path override this; the fallback preserves
+    /// existing platform behavior for non-secret callers.
+    fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
+        self.read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(Zeroizing::new)
+    }
+
     fn write_to_clipboard(&self, item: ClipboardItem);
 
     /// Whether this process currently owns the platform clipboard, without

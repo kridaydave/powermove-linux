@@ -7,6 +7,7 @@ use std::{
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::Pipe;
 use strum::IntoEnumIterator;
+use zeroize::Zeroizing;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
@@ -125,6 +126,28 @@ impl<T: ReceiveData> DataOffer<T> {
         // lines, and that is super annoying.
         let result = text_content.replace("\r\n", "\n");
         Some(ClipboardItem::new_string(result))
+    }
+
+    fn read_text_zeroizing(&self, connection: &Connection) -> Option<Zeroizing<String>> {
+        let mime_type = self.mime_types.iter().find(|&mime_type| {
+            ALLOWED_TEXT_MIME_TYPES
+                .iter()
+                .any(|&allowed| allowed == mime_type)
+        })?;
+        let bytes = Zeroizing::new(self.read_bytes(connection, mime_type)?);
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let mut text = Zeroizing::new(text.to_owned());
+        if text.contains("\r\n") {
+            let mut normalized = Zeroizing::new(String::with_capacity(text.len()));
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch != '\r' || chars.peek() != Some(&'\n') {
+                    normalized.push(ch);
+                }
+            }
+            text = normalized;
+        }
+        Some(text)
     }
 
     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -265,6 +288,18 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    pub fn read_text_uncached_zeroizing(&mut self) -> Option<Zeroizing<String>> {
+        let offer = self.current_offer.as_ref()?;
+        if self.owns_clipboard() && offer.has_mime_type(&self.self_mime) {
+            return self
+                .contents
+                .as_ref()
+                .and_then(|contents| contents.text())
+                .map(Zeroizing::new);
+        }
+        offer.read_text_zeroizing(&self.connection)
     }
 
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {

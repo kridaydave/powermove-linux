@@ -1,3 +1,4 @@
+use zeroize::Zeroizing;
 use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Arena,
     ArenaBox, Asset, AssetRegistry, BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError,
@@ -1505,6 +1506,11 @@ impl App {
     /// Reads data from the platform clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.platform.read_from_clipboard()
+    }
+
+    /// Reads clipboard text without retaining it in a platform clipboard cache.
+    pub fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
+        self.platform.read_secure_text_from_clipboard()
     }
 
     /// Reads data from the platform clipboard, resolving once the contents

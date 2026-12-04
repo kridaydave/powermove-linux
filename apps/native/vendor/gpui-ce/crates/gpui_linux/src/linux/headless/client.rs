@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use calloop::{EventLoop, LoopHandle};
 use gpui_util::ResultExt;
+use zeroize::Zeroizing;
 
 use crate::linux::headless::window::{HeadlessDisplay, HeadlessWindow};
 use crate::linux::{LinuxClient, LinuxCommon, LinuxKeyboardLayout};
@@ -118,6 +119,10 @@ impl LinuxClient for HeadlessClient {
     }
 
     fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
+        None
+    }
+
+    fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
         None
     }
 
