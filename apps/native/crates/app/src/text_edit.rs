@@ -981,8 +981,13 @@ impl GizmoSurface {
         for event in input.take_events() {
             if matches!(event, TextEvent::Key("documentUndo" | "documentRedo")) {
                 let redo = matches!(event, TextEvent::Key("documentRedo"));
-                let host = self.host.clone();
-                cx.defer(move |cx| host.command(if redo { "redo" } else { "undo" }, cx));
+                #[cfg(target_os = "linux")]
+                {
+                    let host = self.host.clone();
+                    cx.defer(move |cx| host.command(if redo { "redo" } else { "undo" }, cx));
+                }
+                #[cfg(not(target_os = "linux"))]
+                self.host.command(if redo { "redo" } else { "undo" }, cx);
                 continue;
             }
             let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
