@@ -160,6 +160,12 @@ pub(super) enum QuitSaveOutcome {
 }
 
 impl QuitState {
+    fn ready_to_save(&self) -> bool {
+        self.stage == QuitStage::Collecting
+            && self.tracker.pending.is_empty()
+            && self.closing.is_empty()
+    }
+
     fn reopen_decisions(&mut self, keys: Vec<u64>) -> bool {
         let any = !keys.is_empty();
         let mut required = false;
@@ -632,6 +638,14 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
         persist_windows(cx);
         return;
     }
+    if issued_close {
+        if empty {
+            cx.quit();
+        } else if stage == Some(QuitStage::Collecting) {
+            continue_quit_decisions(cx);
+        }
+        return;
+    }
     match stage {
         Some(QuitStage::Closing) => {
             if empty {
@@ -640,11 +654,7 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
         }
         Some(QuitStage::Saving) => abort_quit(cx),
         Some(QuitStage::Collecting) => {
-            if issued_close {
-                if empty {
-                    cx.quit();
-                }
-            } else if key
+            if key
                 .and_then(|key| invalidate_quit_window(key, cx))
                 .is_none()
             {
@@ -667,7 +677,7 @@ fn invalidate_quit_window(key: u64, cx: &mut App) -> Option<()> {
     match progress {
         DecisionProgress::Cancelled => {}
         DecisionProgress::Waiting => ask_next_quit_decision(cx),
-        DecisionProgress::Ready => begin_quit_saves(cx),
+        DecisionProgress::Ready => continue_quit_decisions(cx),
     }
     Some(())
 }
@@ -757,7 +767,7 @@ fn ask_next_quit_decision(cx: &mut App) {
         return;
     };
     let Some(key) = key else {
-        begin_quit_saves(cx);
+        continue_quit_decisions(cx);
         return;
     };
     let Some(entry) = entries.iter().find(|entry| entry.key == key).cloned() else {
@@ -796,7 +806,7 @@ pub(super) fn quit_decision(
     match progress {
         DecisionProgress::Cancelled => abort_quit(cx),
         DecisionProgress::Waiting => ask_next_quit_decision(cx),
-        DecisionProgress::Ready => begin_quit_saves(cx),
+        DecisionProgress::Ready => continue_quit_decisions(cx),
     }
 }
 
@@ -812,6 +822,18 @@ fn dirty_for_quit(editor: &Editor) -> bool {
         && editor
             .current_published()
             .is_some_and(|published| published.dirty)
+}
+
+fn continue_quit_decisions(cx: &mut App) {
+    let ready = cx.try_global::<Router>().is_some_and(|router| {
+        router
+            .quit
+            .as_ref()
+            .is_some_and(QuitState::ready_to_save)
+    });
+    if ready {
+        begin_quit_saves(cx);
+    }
 }
 
 fn begin_quit_saves(cx: &mut App) {
@@ -1078,7 +1100,10 @@ pub fn close_mismatched(handle: AnyWindowHandle, cx: &mut App) {
             .quit
             .as_mut()
             .filter(|quit| matches!(quit.stage, QuitStage::Closing | QuitStage::Collecting))
-            .map(|quit| quit.reopen_decision(key))
+            .map(|quit| {
+                quit.closing.remove(&key);
+                quit.reopen_decision(key)
+            })
     };
     if required == Some(true) {
         ask_next_quit_decision(cx);
@@ -1439,9 +1464,111 @@ mod tests {
             let quit = cx.global::<Router>().quit.as_ref().unwrap();
             assert_eq!(quit.stage, QuitStage::Collecting);
             assert_eq!(quit.tracker.pending.front().copied(), Some(1));
+            assert!(!quit.closing.contains(&1));
         });
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
+        actor.shutdown();
+    }
+
+    fn bare_editor_fixture(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<Editor>, pm_kernel::KernelActor, tempfile::TempDir) {
+        use gpui::AppContext as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        let profile = temporary.path().join("profile");
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        cx.set_global(Router::new(
+            kernel.clone(),
+            profile.clone(),
+            fonts.clone(),
+            audio.clone(),
+        ));
+        let editor = cx.new(|cx| Editor::new(kernel, profile, fonts, audio, cx));
+        (editor, actor, temporary)
+    }
+
+    fn add_router_window(
+        cx: &mut gpui::TestAppContext,
+        key: u64,
+        editor: &gpui::Entity<Editor>,
+    ) -> gpui::WindowHandle<gpui::EmptyView> {
+        let window = cx.add_window(|_, _| gpui::EmptyView);
+        cx.update_global::<Router, _>(|router, _| {
+            router.windows.push(WindowEntry {
+                key,
+                handle: window.into(),
+                editor: editor.downgrade(),
+            });
+        });
+        window
+    }
+
+    #[gpui::test]
+    fn an_issued_close_completion_does_not_abort_a_save_pass(cx: &mut gpui::TestAppContext) {
+        let (editor, actor, _temporary) = bare_editor_fixture(cx);
+        let closing_window = add_router_window(cx, 1, &editor);
+        let _other_window = add_router_window(cx, 2, &editor);
+        cx.update_global::<Router, _>(|router, _| {
+            router.quit = Some(QuitState {
+                tracker: QuitDecisionTracker::start([1, 2]),
+                stage: QuitStage::Saving,
+                saves: VecDeque::new(),
+                active_save: Some(2),
+                closing: HashSet::from([1]),
+            });
+        });
+
+        cx.update(|cx| window_closed(closing_window.window_id(), cx));
+
+        cx.read(|cx| {
+            let quit = cx.global::<Router>().quit.as_ref().unwrap();
+            assert_eq!(quit.stage, QuitStage::Saving);
+            assert!(!quit.closing.contains(&1));
+        });
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn settling_the_last_issued_close_starts_a_waiting_save_pass(cx: &mut gpui::TestAppContext) {
+        let (editor, actor, _temporary) = bare_editor_fixture(cx);
+        let closing_window = add_router_window(cx, 1, &editor);
+        let _saving_window = add_router_window(cx, 2, &editor);
+        cx.update(|cx| {
+            editor.update(cx, |editor, _| {
+                editor.session = Some(pm_kernel::session::SessionHandle {
+                    project: "project".into(),
+                    generation: "generation".into(),
+                });
+            });
+        });
+        cx.update_global::<Router, _>(|router, _| {
+            let mut tracker = QuitDecisionTracker::start([2]);
+            assert_eq!(
+                tracker.decide(2, QuitDecision::Save, revision(1, 1)),
+                DecisionProgress::Ready
+            );
+            router.quit = Some(QuitState {
+                tracker,
+                stage: QuitStage::Collecting,
+                saves: VecDeque::new(),
+                active_save: None,
+                closing: HashSet::from([1]),
+            });
+        });
+
+        cx.update(|cx| window_closed(closing_window.window_id(), cx));
+
+        cx.read(|cx| {
+            let quit = cx.global::<Router>().quit.as_ref().unwrap();
+            assert_eq!(quit.stage, QuitStage::Saving);
+            assert_eq!(quit.active_save, Some(2));
+            assert!(quit.closing.is_empty());
+        });
         actor.shutdown();
     }
 
