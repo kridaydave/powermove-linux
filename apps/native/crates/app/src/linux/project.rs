@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use pm_kernel::{
     Call, Caller, Command, KernelHandle, LayerCommand, MediaAdmission, MediaBinding, Published,
     Request, WriteBody,
@@ -6,7 +6,7 @@ use pm_kernel::{
     locks::OpenDecision,
     media_archive::Archive,
     persistence::DiskFormat,
-    session::{SessionHandle, SessionSource, ShellCall, ShellReply},
+    session::{CloseExpectation, SessionHandle, SessionSource, ShellCall, ShellReply},
 };
 use pm_model::{Map, Value};
 use std::{
@@ -350,17 +350,33 @@ pub async fn recent(kernel: &KernelHandle) -> Result<Vec<(String, String)>> {
     }
 }
 
-pub async fn close(kernel: &KernelHandle, session: SessionHandle, discard: bool) -> Result<()> {
-    let call = if discard {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseOutcome {
+    Closed,
+    Mismatch,
+}
+
+pub async fn close(
+    kernel: &KernelHandle,
+    session: SessionHandle,
+    discard: bool,
+    expectation: Option<CloseExpectation>,
+) -> Result<CloseOutcome> {
+    let call = if let Some(expectation) = expectation {
+        ShellCall::CloseIf {
+            session,
+            expectation,
+        }
+    } else if discard {
         ShellCall::DiscardClose(session)
     } else {
         ShellCall::Close(session)
     };
-    ensure!(
-        matches!(shell(kernel, call).await?, ShellReply::Closed { .. }),
-        "The project did not close"
-    );
-    Ok(())
+    match shell(kernel, call).await? {
+        ShellReply::Closed { .. } => Ok(CloseOutcome::Closed),
+        ShellReply::CloseMismatch if expectation.is_some() => Ok(CloseOutcome::Mismatch),
+        _ => bail!("The project did not close"),
+    }
 }
 
 pub fn transaction(published: &Published, label: &str, commands: Vec<Command>) -> Request {

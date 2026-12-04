@@ -25,7 +25,9 @@ use pm_engine_service::linux_audio as audio;
 use pm_kernel::{
     Call, Caller, Command, HistoryCall, KernelHandle, Published, Reply, Request, SelectionCall,
     TimingCommand,
-    session::{SessionDestination, SessionHandle, SessionSource, ShellCall, ShellReply},
+    session::{
+        CloseExpectation, SessionDestination, SessionHandle, SessionSource, ShellCall, ShellReply,
+    },
 };
 use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
 use pm_panel_timeline::TimelineModel;
@@ -374,7 +376,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|published| published.dirty);
         if !dirty {
-            self.close_session(intent, false, window, cx);
+            self.close_session(intent, false, None, window, cx);
             return;
         }
         let name = self
@@ -453,7 +455,7 @@ impl Editor {
                 self.close_after_save = Some((intent, window.window_handle()));
                 self.save(None, cx);
             }
-            Some(1) => self.close_session(intent, true, window, cx),
+            Some(1) => self.close_session(intent, true, None, window, cx),
             _ => {
                 self.closing = false;
                 routing::close_aborted(intent, cx);
@@ -466,6 +468,7 @@ impl Editor {
         &mut self,
         intent: CloseIntent,
         discard: bool,
+        expectation: Option<CloseExpectation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -482,12 +485,13 @@ impl Editor {
         let kernel = self.kernel.clone();
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let result = project::close(&kernel, session, discard).await;
+            let result = project::close(&kernel, session, discard, expectation).await;
+            let mismatch = handle.clone();
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |editor, cx| {
                     editor.busy = false;
                     match result {
-                        Ok(()) => {
+                        Ok(project::CloseOutcome::Closed) => {
                             cx.defer(routing::persist_windows);
                             if intent == CloseIntent::Project {
                                 editor.closing = false;
@@ -495,6 +499,11 @@ impl Editor {
                             } else {
                                 window.remove_window();
                             }
+                        }
+                        Ok(project::CloseOutcome::Mismatch) => {
+                            editor.closing = false;
+                            cx.notify();
+                            routing::close_mismatched(mismatch, cx);
                         }
                         Err(error) => {
                             editor.closing = false;
@@ -766,7 +775,7 @@ impl Editor {
                             cx.defer(move |cx| {
                                 let _ = handle.update(cx, |_, window, cx| {
                                     entity.update(cx, |editor, cx| {
-                                        editor.close_session(intent, false, window, cx)
+                                        editor.close_session(intent, false, None, window, cx)
                                     })
                                 });
                             });

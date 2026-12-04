@@ -1203,6 +1203,7 @@ fn shell_scope(call: &crate::session::ShellCall) -> Scope {
         Open { id, .. } | PrepareOpen { id, .. } => Scope::Project(id.clone()),
         Save(session)
         | Close(session)
+        | CloseIf { session, .. }
         | DeferClose(session)
         | DiscardClose(session)
         | CopiesOf(session)

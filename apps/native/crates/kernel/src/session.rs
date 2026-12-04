@@ -21,6 +21,16 @@ pub enum SessionSource {
     File(PathBuf),
     New(Value),
 }
+/// The state a conditional close must still find when the kernel reaches it.
+/// `Clean` closes through the ordinary saving close only while the document
+/// is unchanged and has no unsaved edits; `Discard` closes as a discard only
+/// while the document is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseExpectation {
+    Clean { document: u64, revision: u64 },
+    Discard { document: u64, revision: u64 },
+}
+
 #[derive(Debug)]
 pub enum ShellCall {
     AttachLibrary {
@@ -98,6 +108,12 @@ pub enum ShellCall {
         replace: bool,
     },
     Close(SessionHandle),
+    /// Close only when the session still has the expected document state.
+    /// Replies `CloseMismatch` without saving, discarding, or closing when it does not.
+    CloseIf {
+        session: SessionHandle,
+        expectation: CloseExpectation,
+    },
     /// Leave journal recoverable, without saving the base.
     DeferClose(SessionHandle),
     /// Archive rejected work, release the session, and leave its base untouched.
@@ -344,6 +360,9 @@ pub enum ShellReply {
     Closed {
         recovery_copy: Option<String>,
     },
+    /// A conditional close found a different revision, document, or dirty
+    /// state and left the session exactly as it was.
+    CloseMismatch,
     Durable,
     Recent(Vec<Value>),
     /// Library rows (`id`, `name`, `at`) of copies of a file.
@@ -1068,6 +1087,20 @@ impl Kernel {
                     .pending_save = None;
                 Ok(ShellReply::Changed(true))
             }
+            ShellCall::CloseIf {
+                session,
+                expectation,
+            } => {
+                if !self.close_expectation_holds(&session, expectation)? {
+                    return Ok(ShellReply::CloseMismatch);
+                }
+                match expectation {
+                    CloseExpectation::Clean { .. } => self.shell_call(ShellCall::Close(session)),
+                    CloseExpectation::Discard { .. } => {
+                        self.shell_call(ShellCall::DiscardClose(session))
+                    }
+                }
+            }
             ShellCall::DeferClose(handle) => {
                 self.ensure_closable(&handle)?;
                 self.flush_project(&handle.project)?;
@@ -1754,6 +1787,22 @@ impl Kernel {
             recovery_copies,
         })
     }
+    fn close_expectation_holds(
+        &self,
+        session: &SessionHandle,
+        expectation: CloseExpectation,
+    ) -> Result<bool, KernelFailure> {
+        self.check_session(session)?;
+        let store = self.project(&session.project).unwrap().store();
+        let (document, revision, expect_clean) = match expectation {
+            CloseExpectation::Clean { document, revision } => (document, revision, true),
+            CloseExpectation::Discard { document, revision } => (document, revision, false),
+        };
+        Ok(store.doc_id() == document
+            && store.revision() == revision
+            && (!expect_clean || !store.is_dirty()))
+    }
+
     fn check_session(&self, handle: &SessionHandle) -> Result<(), KernelFailure> {
         if self
             .sessions

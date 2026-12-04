@@ -8152,3 +8152,93 @@ fn profile_hygiene_replays_only_a_published_settings_transaction() {
     assert!(!dir.path("store/settings.pending").exists());
     assert!(!dir.path("store/.settings-stage").exists());
 }
+
+#[test]
+fn conditional_clean_close_closes_when_revision_and_dirty_state_match() {
+    let dir = common::TempDir::new("conditional-close-clean");
+    let mut k = kernel(&dir.0);
+    let session = open(&mut k, "P", SessionSource::New(value()));
+    assert!(matches!(
+        k.shell(ShellCall::Save(session.clone())).unwrap(),
+        ShellReply::Saved { .. }
+    ));
+    let store = k.project("P").unwrap().store();
+    let document = store.doc_id();
+    let revision = store.revision();
+
+    let reply = k
+        .shell(ShellCall::CloseIf {
+            session,
+            expectation: CloseExpectation::Clean {
+                document,
+                revision,
+            },
+        })
+        .unwrap();
+
+    assert!(matches!(reply, ShellReply::Closed { .. }));
+    assert!(k.project("P").is_none());
+}
+
+#[test]
+fn conditional_close_mismatch_neither_closes_nor_saves() {
+    let dir = common::TempDir::new("conditional-close-mismatch");
+    let mut k = kernel(&dir.0);
+    let session = open(&mut k, "P", SessionSource::New(value()));
+    assert!(matches!(
+        k.shell(ShellCall::Save(session.clone())).unwrap(),
+        ShellReply::Saved { .. }
+    ));
+    edit(&mut k, "P", 37.);
+    let store = k.project("P").unwrap().store();
+    let document = store.doc_id();
+    let revision = store.revision();
+    assert!(store.is_dirty());
+
+    let wrong_revision = k
+        .shell(ShellCall::CloseIf {
+            session: session.clone(),
+            expectation: CloseExpectation::Clean {
+                document,
+                revision: revision + 1,
+            },
+        })
+        .unwrap();
+    assert!(matches!(wrong_revision, ShellReply::CloseMismatch));
+    assert!(k.project("P").is_some_and(|p| p.store().is_dirty()));
+
+    let still_dirty = k
+        .shell(ShellCall::CloseIf {
+            session: session.clone(),
+            expectation: CloseExpectation::Clean {
+                document,
+                revision,
+            },
+        })
+        .unwrap();
+    assert!(matches!(still_dirty, ShellReply::CloseMismatch));
+    assert!(k.project("P").is_some_and(|p| p.store().is_dirty()));
+
+    let discarded = k
+        .shell(ShellCall::CloseIf {
+            session,
+            expectation: CloseExpectation::Discard {
+                document,
+                revision,
+            },
+        })
+        .unwrap();
+    assert!(matches!(discarded, ShellReply::Closed { .. }));
+    assert!(k.project("P").is_none());
+
+    let reopened = open(
+        &mut k,
+        "P",
+        SessionSource::Library {
+            profile: dir.0.clone(),
+            project: "P".into(),
+        },
+    );
+    assert_eq!(reopened.project, "P");
+    assert_eq!(common::opacity_of(k.project("P").unwrap().store(), "layer0"), Some(100.));
+}

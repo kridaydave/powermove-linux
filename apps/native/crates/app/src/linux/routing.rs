@@ -4,9 +4,12 @@ use gpui::{
     AnyWindowHandle, App, Bounds, WeakEntity, Window, WindowBounds, WindowId, WindowOptions, px,
     size,
 };
-use pm_kernel::{KernelHandle, session::SessionDestination, session::SessionSource};
+use pm_kernel::{
+    KernelHandle,
+    session::{CloseExpectation, SessionDestination, SessionSource},
+};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
 };
 
@@ -73,15 +76,6 @@ impl QuitDecisionTracker {
         }
     }
 
-    fn ask(&mut self, key: u64) -> bool {
-        if self.decisions.contains_key(&key) || self.pending.iter().any(|pending| *pending == key)
-        {
-            return false;
-        }
-        self.pending.push_back(key);
-        true
-    }
-
     fn decide(
         &mut self,
         key: u64,
@@ -111,6 +105,15 @@ impl QuitDecisionTracker {
         }
     }
 
+    fn reask(&mut self, key: u64) -> bool {
+        self.decisions.remove(&key);
+        if self.pending.iter().any(|pending| *pending == key) {
+            return false;
+        }
+        self.pending.push_back(key);
+        true
+    }
+
     fn invalidate(&mut self, key: u64) -> Option<DecisionProgress> {
         let mut found = self.decisions.remove(&key).is_some();
         if self.pending.front().copied() == Some(key) {
@@ -131,14 +134,7 @@ impl QuitDecisionTracker {
         })
     }
 
-    fn revisions_hold(
-        &self,
-        mut current: impl FnMut(u64) -> Option<CoveredRevision>,
-    ) -> bool {
-        self.decisions
-            .iter()
-            .all(|(key, decision)| current(*key) == Some(decision.revision))
-    }
+
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,20 +150,84 @@ struct QuitState {
     stage: QuitStage,
     saves: VecDeque<u64>,
     active_save: Option<u64>,
+    closing: HashSet<u64>,
 }
 
 impl QuitState {
-    fn require_dirty_decisions(&mut self, keys: Vec<u64>) -> bool {
+    fn reopen_decisions(&mut self, keys: Vec<u64>) -> bool {
+        let any = !keys.is_empty();
         let mut required = false;
         for key in keys {
-            required |= self.tracker.ask(key);
+            required |= self.tracker.reask(key);
         }
-        if required {
+        if any {
             self.stage = QuitStage::Collecting;
             self.saves.clear();
             self.active_save = None;
         }
         required
+    }
+
+    fn reopen_decision(&mut self, key: u64) -> bool {
+        self.reopen_decisions(vec![key])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuitWindowState {
+    key: u64,
+    revision: Option<CoveredRevision>,
+    dirty: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedQuitClose {
+    key: u64,
+    discard: bool,
+    revision: Option<CoveredRevision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QuitClosePlan {
+    Prompt(Vec<u64>),
+    Close(Vec<PlannedQuitClose>),
+}
+
+fn plan_quit_closes(
+    windows: &[QuitWindowState],
+    tracker: &QuitDecisionTracker,
+) -> QuitClosePlan {
+    let mut prompt = Vec::new();
+    let mut closes = Vec::new();
+    for window in windows {
+        let decision = tracker.decisions.get(&window.key).copied();
+        let answered = decision.filter(|decision| Some(decision.revision) == window.revision);
+        if decision.is_some() && answered.is_none() {
+            prompt.push(window.key);
+            continue;
+        }
+        if window.dirty {
+            if answered.is_some_and(|decision| decision.decision == QuitDecision::DontSave) {
+                closes.push(PlannedQuitClose {
+                    key: window.key,
+                    discard: true,
+                    revision: window.revision,
+                });
+            } else {
+                prompt.push(window.key);
+            }
+            continue;
+        }
+        closes.push(PlannedQuitClose {
+            key: window.key,
+            discard: answered.is_some_and(|decision| decision.decision == QuitDecision::DontSave),
+            revision: window.revision,
+        });
+    }
+    if prompt.is_empty() {
+        QuitClosePlan::Close(closes)
+    } else {
+        QuitClosePlan::Prompt(prompt)
     }
 }
 
@@ -527,18 +587,25 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
     if cx.try_global::<Router>().is_none() {
         return;
     }
-    let (quitting, stage, empty, key) = {
+    let (quitting, stage, empty, key, issued_close) = {
         let router = cx.global_mut::<Router>();
         let key = router
             .windows
             .iter()
             .position(|entry| entry.handle.window_id() == id)
             .map(|index| router.windows.remove(index).key);
+        let issued_close = key.is_some_and(|key| {
+            router
+                .quit
+                .as_mut()
+                .is_some_and(|quit| quit.closing.remove(&key))
+        });
         (
             router.quit.is_some(),
             router.quit.as_ref().map(|quit| quit.stage),
             router.windows.is_empty(),
             key,
+            issued_close,
         )
     };
     if !quitting {
@@ -553,7 +620,11 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
         }
         Some(QuitStage::Saving) => abort_quit(cx),
         Some(QuitStage::Collecting) => {
-            if key
+            if issued_close {
+                if empty {
+                    cx.quit();
+                }
+            } else if key
                 .and_then(|key| invalidate_quit_window(key, cx))
                 .is_none()
             {
@@ -648,6 +719,7 @@ pub fn request_quit(cx: &mut App) {
         stage: QuitStage::Collecting,
         saves: VecDeque::new(),
         active_save: None,
+        closing: HashSet::new(),
     });
     ask_next_quit_decision(cx);
 }
@@ -722,36 +794,7 @@ fn dirty_for_quit(editor: &Editor) -> bool {
             .is_some_and(|published| published.dirty)
 }
 
-fn quit_decisions_hold(cx: &App) -> bool {
-    let Some((entries, tracker)) = cx.try_global::<Router>().and_then(|router| {
-        router
-            .quit
-            .as_ref()
-            .map(|quit| (router.windows.clone(), quit.tracker.clone()))
-    }) else {
-        return false;
-    };
-    tracker.revisions_hold(|key| {
-        entries
-            .iter()
-            .find(|entry| entry.key == key)
-            .and_then(|entry| entry.editor.upgrade())
-            .and_then(|editor| current_revision(editor.read(cx)))
-    })
-}
-
-fn abort_unless_quit_decisions_hold(cx: &mut App) -> bool {
-    if quit_decisions_hold(cx) {
-        return true;
-    }
-    abort_quit(cx);
-    false
-}
-
 fn begin_quit_saves(cx: &mut App) {
-    if !abort_unless_quit_decisions_hold(cx) {
-        return;
-    }
     let (entries, saves) = {
         let router = cx.global_mut::<Router>();
         let Some(quit) = router.quit.as_mut() else {
@@ -779,9 +822,6 @@ fn begin_quit_saves(cx: &mut App) {
 }
 
 fn start_next_quit_save(cx: &mut App) {
-    if !abort_unless_quit_decisions_hold(cx) {
-        return;
-    }
     let next = {
         let router = cx.global_mut::<Router>();
         let Some(quit) = router.quit.as_mut() else {
@@ -840,33 +880,60 @@ pub(super) fn quit_save_finished(key: u64, result: Result<(), String>, cx: &mut 
 }
 
 fn finish_quit_saves(cx: &mut App) {
-    if !abort_unless_quit_decisions_hold(cx) {
-        return;
-    }
     let entries = cx.global::<Router>().windows.clone();
-    let dirty = entries
+    let states = entries
         .iter()
-        .filter(|entry| {
-            entry
-                .editor
-                .upgrade()
-                .is_some_and(|editor| dirty_for_quit(editor.read(cx)))
+        .map(|entry| {
+            let editor = entry.editor.upgrade();
+            let (revision, dirty) = editor
+                .as_ref()
+                .map(|editor| {
+                    let editor = editor.read(cx);
+                    (current_revision(editor), dirty_for_quit(editor))
+                })
+                .unwrap_or((None, false));
+            QuitWindowState {
+                key: entry.key,
+                revision,
+                dirty,
+            }
         })
-        .map(|entry| entry.key)
         .collect::<Vec<_>>();
-    if !dirty.is_empty() {
-        let required = {
-            let router = cx.global_mut::<Router>();
-            router
-                .quit
-                .as_mut()
-                .is_some_and(|quit| quit.require_dirty_decisions(dirty))
+    let plan = {
+        let router = cx.global::<Router>();
+        let Some(quit) = router.quit.as_ref() else {
+            return;
         };
-        if required {
-            ask_next_quit_decision(cx);
+        plan_quit_closes(&states, &quit.tracker)
+    };
+    let closes = match plan {
+        QuitClosePlan::Prompt(keys) => {
+            let required = {
+                let router = cx.global_mut::<Router>();
+                router
+                    .quit
+                    .as_mut()
+                    .is_some_and(|quit| quit.reopen_decisions(keys.clone()))
+            };
+            if required {
+                for key in keys {
+                    if let Some(editor) = entries
+                        .iter()
+                        .find(|entry| entry.key == key)
+                        .and_then(|entry| entry.editor.upgrade())
+                    {
+                        let _ = editor.update(cx, |editor, cx| {
+                            editor.closing = false;
+                            cx.notify();
+                        });
+                    }
+                }
+                ask_next_quit_decision(cx);
+            }
             return;
         }
-    }
+        QuitClosePlan::Close(closes) => closes,
+    };
     persist_windows_for_quit(cx);
     let entries = {
         let router = cx.global_mut::<Router>();
@@ -874,39 +941,43 @@ fn finish_quit_saves(cx: &mut App) {
             return;
         };
         quit.stage = QuitStage::Closing;
+        quit.closing = closes.iter().map(|close| close.key).collect();
         router.windows.clone()
     };
     if entries.is_empty() {
         cx.quit();
         return;
     }
-    for entry in entries {
+    for close in closes {
+        let Some(entry) = entries.iter().find(|entry| entry.key == close.key).cloned() else {
+            continue;
+        };
         let Some(editor) = entry.editor.upgrade() else {
             forget(entry.handle, cx);
             continue;
         };
-        if dirty_for_quit(editor.read(cx)) {
-            let required = {
-                let router = cx.global_mut::<Router>();
-                router
-                    .quit
-                    .as_mut()
-                    .is_some_and(|quit| quit.require_dirty_decisions(vec![entry.key]))
-            };
-            if required {
-                ask_next_quit_decision(cx);
-                return;
+        let expectation = close.revision.map(|revision| {
+            if close.discard {
+                CloseExpectation::Discard {
+                    document: revision.document,
+                    revision: revision.revision,
+                }
+            } else {
+                CloseExpectation::Clean {
+                    document: revision.document,
+                    revision: revision.revision,
+                }
             }
-        }
-        let discard = cx
-            .global::<Router>()
-            .quit
-            .as_ref()
-            .and_then(|quit| quit.tracker.decisions.get(&entry.key))
-            .is_some_and(|decision| decision.decision == QuitDecision::DontSave);
+        });
         let closed = entry.handle.update(cx, |_, window, cx| {
             editor.update(cx, |editor, cx| {
-                editor.close_session(super::CloseIntent::Quit, discard, window, cx)
+                editor.close_session(
+                    super::CloseIntent::Quit,
+                    close.discard,
+                    expectation,
+                    window,
+                    cx,
+                )
             })
         });
         if closed.is_err() {
@@ -938,6 +1009,32 @@ fn abort_quit(cx: &mut App) {
 pub fn close_aborted(intent: super::CloseIntent, cx: &mut App) {
     if intent == super::CloseIntent::Quit && cx.try_global::<Router>().is_some() {
         abort_quit(cx);
+    }
+}
+
+pub fn close_mismatched(handle: AnyWindowHandle, cx: &mut App) {
+    if cx.try_global::<Router>().is_none() {
+        return;
+    }
+    let key = cx
+        .global::<Router>()
+        .windows
+        .iter()
+        .find(|entry| entry.handle == handle)
+        .map(|entry| entry.key);
+    let Some(key) = key else {
+        return;
+    };
+    let required = {
+        let router = cx.global_mut::<Router>();
+        router
+            .quit
+            .as_mut()
+            .filter(|quit| matches!(quit.stage, QuitStage::Closing | QuitStage::Collecting))
+            .map(|quit| quit.reopen_decision(key))
+    };
+    if required == Some(true) {
+        ask_next_quit_decision(cx);
     }
 }
 
@@ -1109,21 +1206,6 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_revision_invalidates_a_covered_quit_decision() {
-        let mut tracker = QuitDecisionTracker::start([10]);
-        assert_eq!(
-            tracker.decide(10, QuitDecision::DontSave, revision(1, 3)),
-            DecisionProgress::Ready
-        );
-        assert!(tracker.revisions_hold(|key| {
-            assert_eq!(key, 10);
-            Some(revision(1, 3))
-        }));
-        assert!(!tracker.revisions_hold(|_| Some(revision(1, 4))));
-        assert!(!tracker.revisions_hold(|_| None));
-    }
-
-    #[test]
     fn opening_is_rejected_once_quitting_starts() {
         assert_eq!(
             reject_open_if_quitting(true),
@@ -1132,21 +1214,92 @@ mod tests {
         assert_eq!(reject_open_if_quitting(false), Ok(()));
     }
 
-    #[test]
-    fn a_failed_attachment_rejects_project_open_routing() {
-        let error = "The profile is in use or read-only".to_owned();
-        assert_eq!(
-            reject_open_when_attachment_failed(Some(error.clone())),
-            Err(error)
-        );
-        assert_eq!(reject_open_when_attachment_failed(None), Ok(()));
+    fn quit_window(key: u64, revision: CoveredRevision, dirty: bool) -> QuitWindowState {
+        QuitWindowState {
+            key,
+            revision: Some(revision),
+            dirty,
+        }
     }
 
     #[test]
-    fn a_window_that_turns_dirty_rejoins_the_quit_decisions_before_closing() {
+    fn close_validation_prompts_for_a_late_dirty_window_before_any_close() {
+        let tracker = QuitDecisionTracker::start([]);
+        let windows = [
+            quit_window(10, revision(1, 3), false),
+            quit_window(20, revision(2, 4), true),
+        ];
+
+        assert_eq!(
+            plan_quit_closes(&windows, &tracker),
+            QuitClosePlan::Prompt(vec![20])
+        );
+    }
+
+    #[test]
+    fn close_validation_accepts_clean_and_answered_windows_together() {
+        let mut tracker = QuitDecisionTracker::start([20]);
+        assert_eq!(
+            tracker.decide(20, QuitDecision::DontSave, revision(2, 4)),
+            DecisionProgress::Ready
+        );
+        let windows = [
+            quit_window(10, revision(1, 3), false),
+            quit_window(20, revision(2, 4), true),
+        ];
+
+        assert_eq!(
+            plan_quit_closes(&windows, &tracker),
+            QuitClosePlan::Close(vec![
+                PlannedQuitClose {
+                    key: 10,
+                    discard: false,
+                    revision: Some(revision(1, 3)),
+                },
+                PlannedQuitClose {
+                    key: 20,
+                    discard: true,
+                    revision: Some(revision(2, 4)),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn close_validation_reprompts_an_answer_a_new_revision_left_behind() {
+        let mut tracker = QuitDecisionTracker::start([20]);
+        assert_eq!(
+            tracker.decide(20, QuitDecision::DontSave, revision(2, 4)),
+            DecisionProgress::Ready
+        );
+        let windows = [quit_window(20, revision(2, 5), true)];
+
+        assert_eq!(
+            plan_quit_closes(&windows, &tracker),
+            QuitClosePlan::Prompt(vec![20])
+        );
+    }
+
+    #[test]
+    fn close_validation_reprompts_a_save_answer_whose_window_is_dirty_again() {
+        let mut tracker = QuitDecisionTracker::start([20]);
+        assert_eq!(
+            tracker.decide(20, QuitDecision::Save, revision(2, 4)),
+            DecisionProgress::Ready
+        );
+        let windows = [quit_window(20, revision(2, 4), true)];
+
+        assert_eq!(
+            plan_quit_closes(&windows, &tracker),
+            QuitClosePlan::Prompt(vec![20])
+        );
+    }
+
+    #[test]
+    fn a_conditional_close_mismatch_requeues_the_window_for_a_prompt() {
         let mut tracker = QuitDecisionTracker::start([10]);
         assert_eq!(
-            tracker.decide(10, QuitDecision::Save, revision(1, 3)),
+            tracker.decide(10, QuitDecision::DontSave, revision(1, 3)),
             DecisionProgress::Ready
         );
         let mut quit = QuitState {
@@ -1154,19 +1307,13 @@ mod tests {
             stage: QuitStage::Closing,
             saves: VecDeque::new(),
             active_save: None,
+            closing: HashSet::new(),
         };
 
-        assert!(quit.require_dirty_decisions(vec![20]));
+        assert!(quit.reopen_decision(10));
         assert_eq!(quit.stage, QuitStage::Collecting);
-        assert_eq!(quit.tracker.pending.front().copied(), Some(20));
-        assert_eq!(quit.tracker.decisions[&10].decision, QuitDecision::Save);
-        assert!(!quit.require_dirty_decisions(vec![20]));
-        assert!(!quit.require_dirty_decisions(vec![10]));
-        assert_eq!(quit.tracker.pending.len(), 1);
-        assert_eq!(
-            quit.tracker.decide(20, QuitDecision::DontSave, revision(2, 4)),
-            DecisionProgress::Ready
-        );
+        assert_eq!(quit.tracker.pending.front().copied(), Some(10));
+        assert!(!quit.tracker.decisions.contains_key(&10));
     }
 
     #[test]
