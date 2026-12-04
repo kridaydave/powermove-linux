@@ -18,6 +18,7 @@ pub(crate) mod timeline;
 mod viewer;
 mod workspace;
 
+use crate::gizmo::text::TextEditTicket;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Task,
@@ -217,7 +218,7 @@ struct Editor {
     timeline_surface: Option<Entity<crate::timeline_surface::TimelineSurface>>,
     timeline_menu: Option<crate::timeline_surface::Choose>,
     gesture_snapshot: Option<pm_kernel::Snapshot>,
-    queued_undo: Option<u64>,
+    queued_undo: Option<QueuedUndo>,
     viewer: viewer::Viewer,
     looping: bool,
     inspector: Option<Inspector>,
@@ -411,21 +412,32 @@ fn preview_quality(model: &pm_panel_viewerchrome::ViewModel) -> f64 {
     }
 }
 
-fn queue_document_undo(queued: &mut Option<u64>, document: u64, finishing: bool) -> bool {
-    if !finishing {
-        return false;
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueuedUndo {
+    document: u64,
+    edit: u64,
+}
+
+fn queue_document_undo(queued: &mut Option<QueuedUndo>, document: u64, edit: u64) -> bool {
     let new = queued.is_none();
-    queued.get_or_insert(document);
+    if new {
+        *queued = Some(QueuedUndo { document, edit });
+    }
     new
 }
 
-fn take_document_undo(queued: &mut Option<u64>, document: u64, finishing: bool) -> bool {
-    if finishing || *queued != Some(document) {
+fn take_document_undo(
+    queued: &mut Option<QueuedUndo>,
+    document: u64,
+    edit: u64,
+    committed: bool,
+) -> bool {
+    if queued.as_ref().is_none_or(|queued| queued.edit != edit) {
         return false;
     }
+    let same_document = queued.as_ref().is_some_and(|queued| queued.document == document);
     *queued = None;
-    true
+    committed && same_document
 }
 
 impl Editor {
@@ -580,8 +592,15 @@ impl Editor {
                 .gizmo
                 .read(cx)
                 .text_open()
-                .is_some_and(|session| !session.active())
+                .is_some_and(|session| session.finishing())
         })
+    }
+
+    fn text_edit_ticket(&self, cx: &App) -> Option<TextEditTicket> {
+        self.viewer
+            .canvas
+            .as_ref()
+            .and_then(|canvas| canvas.read(cx).gizmo.read(cx).text_edit_ticket())
     }
 
     /// Commit the canvas text edit, then run `then`. Project close refuses an
@@ -595,25 +614,18 @@ impl Editor {
             return false;
         };
         let gizmo = canvas.read(cx).gizmo.clone();
-        if gizmo.read(cx).text_open().is_none() {
+        let Some(ticket) = gizmo.read(cx).text_edit_ticket() else {
             return false;
-        }
+        };
         gizmo.update(cx, |gizmo, cx| {
             gizmo.finish_text(true, cx);
         });
-        let kernel = self.kernel.clone();
-        let project = self.session.as_ref().map(|session| session.project.clone());
         cx.spawn(async move |this, cx| {
             loop {
-                let settled = this
-                    .update(cx, |editor, cx| {
-                        let open = project
-                            .as_ref()
-                            .and_then(|project| kernel.published(project))
-                            .is_some_and(|published| published.entry.is_some());
-                        !editor.text_session_open(cx) && !open
-                    })
-                    .unwrap_or(true);
+                let settled = ticket.result().is_some()
+                    || this
+                        .update(cx, |editor, cx| !editor.text_session_open(cx))
+                        .unwrap_or(true);
                 if settled {
                     break;
                 }
@@ -2331,24 +2343,36 @@ impl Editor {
 
     fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
         if !redo && self.text_session_finishing(cx) {
-            if let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) {
-                if queue_document_undo(&mut self.queued_undo, document, true) {
+            if let (Some(document), Some(ticket)) = (
+                self.published.as_ref().map(|p| p.snapshot.doc_id),
+                self.text_edit_ticket(cx),
+            ) {
+                let edit = ticket.id();
+                if queue_document_undo(&mut self.queued_undo, document, edit) {
                     cx.spawn(async move |this, cx| {
-                        loop {
-                            let done = this
-                                .update(cx, |editor, cx| !editor.text_session_finishing(cx))
+                        let committed = loop {
+                            if let Some(committed) = ticket.result() {
+                                break committed;
+                            }
+                            let gone = this
+                                .update(cx, |editor, cx| !editor.text_session_open(cx))
                                 .unwrap_or(true);
-                            if done {
-                                break;
+                            if gone {
+                                break false;
                             }
                             cx.background_executor()
                                 .timer(Duration::from_millis(15))
                                 .await;
-                        }
+                        };
                         let _ = this.update(cx, |editor, cx| {
                             let document = editor.published.as_ref().map(|p| p.snapshot.doc_id);
                             if let Some(document) = document
-                                && take_document_undo(&mut editor.queued_undo, document, false)
+                                && take_document_undo(
+                                    &mut editor.queued_undo,
+                                    document,
+                                    edit,
+                                    committed,
+                                )
                             {
                                 editor.history(false, cx);
                             }
@@ -3154,12 +3178,40 @@ mod tests {
     #[test]
     fn a_document_undo_queued_during_text_commit_runs_after_it() {
         let mut queued = None;
-        assert!(queue_document_undo(&mut queued, 7, true));
-        assert!(!queue_document_undo(&mut queued, 7, true));
-        assert!(!take_document_undo(&mut queued, 7, true));
-        assert_eq!(queued, Some(7));
-        assert!(take_document_undo(&mut queued, 7, false));
+        assert!(queue_document_undo(&mut queued, 7, 11));
+        assert!(!queue_document_undo(&mut queued, 7, 11));
+        assert!(take_document_undo(&mut queued, 7, 11, true));
         assert_eq!(queued, None);
+    }
+
+    #[test]
+    fn a_document_undo_is_dropped_when_its_text_commit_fails() {
+        let mut queued = None;
+        assert!(queue_document_undo(&mut queued, 7, 11));
+        assert!(!take_document_undo(&mut queued, 7, 11, false));
+        assert_eq!(queued, None);
+    }
+
+    #[test]
+    fn a_document_undo_is_dropped_when_the_document_changes() {
+        let mut queued = None;
+        assert!(queue_document_undo(&mut queued, 7, 11));
+        assert!(!take_document_undo(&mut queued, 8, 11, true));
+        assert_eq!(queued, None);
+    }
+
+    #[test]
+    fn a_document_undo_is_tied_to_one_text_edit() {
+        let mut queued = None;
+        assert!(queue_document_undo(&mut queued, 7, 11));
+        assert!(!take_document_undo(&mut queued, 7, 12, true));
+        assert_eq!(
+            queued,
+            Some(QueuedUndo {
+                document: 7,
+                edit: 11
+            })
+        );
     }
 
     #[test]

@@ -131,6 +131,10 @@ path = "../../../../tools/corpus/main.rs"
 base64 = "0.22"
 pollster = "0.4"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies.pm-kernel]
+path = "../kernel"
+features = ["fault-injection"]
+
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies.gpui]
 package = "gpui-ce"
 path = "../../vendor/gpui-ce/crates/gpui"

@@ -29,6 +29,7 @@ struct State {
     redo: Vec<Snapshot>,
     undo_group: Option<(UndoGroup, Instant)>,
     composition: Option<Snapshot>,
+    commit_requested: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +69,7 @@ impl CanvasTextInput {
             redo: Vec::new(),
             undo_group: None,
             composition: None,
+            commit_requested: false,
         }));
         let entity = cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -148,6 +150,22 @@ fn cancel_composition(state: &mut State) -> bool {
         true
     } else {
         marked
+    }
+}
+
+fn accepts_key(state: &State) -> bool {
+    state.marked.is_none() && state.active && !state.commit_requested
+}
+
+fn settle_composition(state: &mut State) -> bool {
+    if state.marked.take().is_some() {
+        state.composition = None;
+        true
+    } else if let Some(before) = state.composition.take() {
+        restore(state, before);
+        true
+    } else {
+        false
     }
 }
 
@@ -270,7 +288,7 @@ impl CanvasText {
         let modifiers = stroke.modifiers;
         let shared = self.state.clone();
         let mut state = shared.borrow_mut();
-        if state.marked.is_some() || !state.active {
+        if !accepts_key(&state) {
             return;
         }
         let mut emit_selection = false;
@@ -385,6 +403,7 @@ impl CanvasText {
                     return;
                 }
                 "enter" => {
+                    state.commit_requested = true;
                     drop(state);
                     emit_event(&shared, TextEvent::Key("commit"));
                     cx.stop_propagation();
@@ -395,6 +414,7 @@ impl CanvasText {
         } else if !modifiers.secondary() && !modifiers.platform {
             match stroke.key.as_str() {
                 "escape" if !modifiers.alt => {
+                    state.commit_requested = true;
                     drop(state);
                     emit_event(&shared, TextEvent::Key("commit"));
                     cx.stop_propagation();
@@ -760,6 +780,14 @@ impl TextInput for CanvasTextInput {
 
     fn take_pending(&self) {}
 
+    fn commit_requested(&self) -> bool {
+        self.state.borrow().commit_requested
+    }
+
+    fn settle_composition(&self) {
+        settle_composition(&mut self.state.borrow_mut());
+    }
+
     fn release_focus(&self, cx: &mut App) {
         {
             let mut state = self.state.borrow_mut();
@@ -787,9 +815,9 @@ impl TextInput for CanvasTextInput {
 #[cfg(test)]
 mod tests {
     use super::{
-        Snapshot, State, cancel_composition, end_undo_group, external_replace, insert_group,
-        record_edit_undo, record_undo, replace, selection, snapshot, sync_focus, undo,
-        vertical_key_name,
+        Snapshot, State, accepts_key, cancel_composition, end_undo_group, external_replace,
+        insert_group, record_edit_undo, record_undo, replace, selection, settle_composition,
+        snapshot, sync_focus, undo, vertical_key_name,
     };
     use gpui::{utf8_to_utf16_offset, utf16_to_utf8_offset};
     use std::{cell::RefCell, rc::Rc};
@@ -811,6 +839,7 @@ mod tests {
             redo: Vec::new(),
             undo_group: None,
             composition: None,
+            commit_requested: false,
         }
     }
 
@@ -947,4 +976,36 @@ mod tests {
         assert_eq!(state.undo, vec![stored.clone()]);
         assert_eq!(state.redo, vec![stored]);
     }
+    #[test]
+    fn settling_a_composition_keeps_its_visible_text_as_committed() {
+        let mut state = state("hi");
+        state.anchor = 2;
+        state.cursor = 2;
+        state.composition = Some(snapshot(&state));
+        replace(&mut state, 2..2, "漢");
+        state.marked = Some(2..5);
+        assert!(settle_composition(&mut state));
+        assert_eq!(state.text, "hi漢");
+        assert_eq!(state.marked, None);
+        assert_eq!(state.composition, None);
+    }
+
+    #[test]
+    fn settling_an_empty_composition_restores_its_snapshot() {
+        let mut state = state("hi");
+        state.composition = Some(snapshot(&state));
+        assert!(settle_composition(&mut state));
+        assert_eq!(state.text, "hi");
+        assert_eq!(state.marked, None);
+        assert_eq!(state.composition, None);
+    }
+
+    #[test]
+    fn a_requested_commit_disables_more_local_editing() {
+        let mut state = state("text");
+        assert!(accepts_key(&state));
+        state.commit_requested = true;
+        assert!(!accepts_key(&state));
+    }
+
 }
