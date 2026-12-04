@@ -306,6 +306,16 @@ fn library_file_entry(profile: &Path, path: &Path) -> Option<LibraryFileEntry> {
     None
 }
 
+pub fn library_project_file(profile: &Path, project: &str) -> Option<PathBuf> {
+    let store = pm_kernel::library::LibraryStore::open(profile);
+    let meta = store.read(&format!("projectMeta.{project}")).ok()??;
+    let path = metadata_file_path(&meta)?;
+    let backing = store.dir().parent()?.join("recovery-files");
+    let has_body =
+        path.starts_with(backing) && store.read(&format!("project.{project}")).ok()?.is_some();
+    (!has_body).then_some(path)
+}
+
 fn id_available_for_file(
     store: &pm_kernel::library::LibraryStore,
     id: &str,
@@ -1052,6 +1062,7 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(saved, ShellReply::Saved { .. }));
+            assert_eq!(library_project_file(&profile, &row), Some(file.clone()));
             shell(&kernel, ShellCall::DeferClose(session)).await.unwrap();
 
             let (reopened_session, reopened, _) = open(

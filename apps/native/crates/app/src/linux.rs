@@ -802,7 +802,14 @@ impl Editor {
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         let previous = self.session.clone();
-        let recovery_source = source.clone();
+        let recovery_source = match &source {
+            SessionSource::Library { profile, project: id } => {
+                project::library_project_file(profile, id)
+                    .map(SessionSource::File)
+                    .unwrap_or_else(|| source.clone())
+            }
+            _ => source.clone(),
+        };
         cx.spawn(async move |this, cx| {
             let result = project::open(&kernel, &profile, source).await;
             let result = match (result, previous) {
