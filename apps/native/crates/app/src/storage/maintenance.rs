@@ -500,12 +500,30 @@ pub(super) fn clean_with_manual(
         }
         let manual = manual_buckets.contains(&category.bucket);
         let bytes = match category.bucket {
-            Bucket::Backups => pm_kernel::project_io::tidy_backups(
-                &profile.join("backups"),
-                now,
-                if manual { 0 } else { BACKUP_LIMIT },
-                idle,
-            )?,
+            Bucket::Backups => {
+                let report = pm_kernel::project_io::tidy_backups(
+                    &profile.join("backups"),
+                    now,
+                    if manual { 0 } else { BACKUP_LIMIT },
+                    idle,
+                )?;
+                if !report.unconfirmed_backups.is_empty() {
+                    let paths: Vec<String> = report
+                        .unconfirmed_backups
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect();
+                    eprintln!(
+                        "Storage cleanup: {} backup(s) still await durable confirmation: {}",
+                        paths.len(),
+                        paths.join(", ")
+                    );
+                    crate::diag::line(serde_json::json!({
+                        "backupConfirmationPending": paths,
+                    }));
+                }
+                report.freed
+            }
             Bucket::Journals => pm_kernel::journal::tidy_discarded(
                 &profile.join("journals"),
                 now,
