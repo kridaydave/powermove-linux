@@ -482,14 +482,8 @@ fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
 
 
 pub fn publish_agent_client_facts(cx: &mut App) {
-    let Some(entries) = cx
-        .try_global::<Router>()
-        .map(|router| router.windows.clone())
-    else {
-        return;
-    };
-    for entry in entries {
-        if let Some(editor) = entry.editor.upgrade() {
+    for editor in super::agent_client_editors() {
+        if let Some(editor) = editor.upgrade() {
             let _ = editor.update(cx, |editor, cx| editor.update_agent_client_facts(cx));
         }
     }

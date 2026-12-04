@@ -246,8 +246,18 @@ fn run(id: String, add: bool, cx: &mut App) {
 }
 
 pub(crate) fn copy_setup(cx: &mut App) {
-    let Ok(executable) = std::env::current_exe() else {
-        return;
+    let registered = cx
+        .try_global::<Clients>()
+        .and_then(|clients| system(&clients.profile).ok())
+        .and_then(|registration| {
+            registration.inspect()["command"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .map(PathBuf::from);
+    let executable = match registered.or_else(|| std::env::current_exe().ok()) {
+        Some(executable) => executable,
+        None => return,
     };
     let text = serde_json::to_string_pretty(&json!({"mcpServers":{"powermove":{
         "command": executable,

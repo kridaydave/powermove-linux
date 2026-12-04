@@ -47,6 +47,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+
+thread_local! {
+    static AGENT_CLIENT_EDITORS: RefCell<Vec<gpui::WeakEntity<Editor>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn register_agent_client_editor(editor: gpui::WeakEntity<Editor>) {
+    AGENT_CLIENT_EDITORS.with(|editors| editors.borrow_mut().push(editor));
+}
+
+pub(super) fn agent_client_editors() -> Vec<gpui::WeakEntity<Editor>> {
+    AGENT_CLIENT_EDITORS.with(|editors| {
+        let mut editors = editors.borrow_mut();
+        editors.retain(|editor| editor.upgrade().is_some());
+        editors.clone()
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum EditorAttachment {
     Pending,
@@ -469,6 +487,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.entity().downgrade();
+        register_agent_client_editor(editor.clone());
         let menu_bar = cx.new(|_| {
             pm_shell::linux::MenuBar::new(
                 {
@@ -541,11 +560,21 @@ impl Editor {
         }
     }
 
-    fn update_agent_client_facts(&mut self, cx: &gpui::App) {
+    fn update_agent_client_facts(&mut self, cx: &mut Context<Self>) {
         if let Some(application) = &self.panels.application {
             application.runtime.update_facts(serde_json::json!({
                 "agentClients": agent_clients::fact(cx)
             }));
+            for (_, ticket) in application.runtime.publish() {
+                cx.spawn(async move |_, _| {
+                    if let Ok(ticket) = ticket
+                        && let Err(error) = ticket.await
+                    {
+                        eprintln!("Settings publication: {error}");
+                    }
+                })
+                .detach();
+            }
         }
     }
 
