@@ -1,7 +1,7 @@
 mod support;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::GzEncoder};
-use pm_agents::runtime::{self, Arch, Pin, Probe, Registry, Runtime};
+use pm_agents::runtime::{self, Arch, Os, Pin, Probe, Registry, Runtime};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
 use std::{
@@ -29,6 +29,22 @@ fn tar(name: &str, kind: u8, bytes: &[u8]) -> Vec<u8> {
     gz.write_all(&tar).unwrap();
     gz.finish().unwrap()
 }
+fn combined_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut body = vec![];
+    for (name, data) in entries {
+        let archive = tar(name, b'0', data);
+        let mut raw = vec![];
+        flate2::read::GzDecoder::new(archive.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        raw.truncate(raw.len() - 1024);
+        body.extend(raw);
+    }
+    body.extend([0; 1024]);
+    let mut gz = GzEncoder::new(vec![], Compression::default());
+    gz.write_all(&body).unwrap();
+    gz.finish().unwrap()
+}
 struct Fake {
     metadata: Value,
     archive: Vec<u8>,
@@ -51,21 +67,25 @@ impl Probe for Version {
         Ok(self.0.into())
     }
 }
-fn fake(provider: Runtime, name: &str, kind: u8) -> (Pin, Fake) {
+fn fake_for(provider: Runtime, name: &str, kind: u8, os: Os, arch: Arch) -> (Pin, Fake) {
     let archive = tar(name, kind, b"synthetic native executable fixture");
     let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&archive)));
     let p = Pin {
         provider,
-        arch: Arch::Arm64,
+        arch,
+        os,
         version: "1.2.3".into(),
         integrity: integrity.clone(),
     };
     let f = Fake {
-        metadata: json!({"version":p.package_version(),"dist":{"tarball":"https://registry.npmjs.org/synthetic.tgz","integrity":integrity}}),
+        metadata: json!({"version":p.package_version(),"os":[match os { Os::Macos => "darwin", Os::Linux => "linux" }],"cpu":[match arch { Arch::Arm64 => "arm64", Arch::X64 => "x64" }],"dist":{"tarball":"https://registry.npmjs.org/synthetic.tgz","integrity":integrity}}),
         archive,
         requests: vec![],
     };
     (p, f)
+}
+fn fake(provider: Runtime, name: &str, kind: u8) -> (Pin, Fake) {
+    fake_for(provider, name, kind, Os::Macos, Arch::Arm64)
 }
 #[test]
 fn pinned_package_selection_matches_reviewed_archives() {
@@ -73,33 +93,35 @@ fn pinned_package_selection_matches_reviewed_archives() {
         serde_json::from_str(include_str!("../fixtures/runtime-layout.json")).unwrap();
     for provider in [Runtime::Codex, Runtime::Claude] {
         for arch in [Arch::Arm64, Arch::X64] {
-            let p = runtime::bundled_pin(provider, arch);
-            assert!(
-                p.registry_url()
-                    .unwrap()
-                    .starts_with("https://registry.npmjs.org/")
-            );
-            assert!(!p.registry_url().unwrap().contains("latest"));
-            let url = p.registry_url().unwrap().replace("%2F", "/");
-            assert!(
-                layout["layouts"].as_array().unwrap().iter().any(|entry| {
-                    let Some((package, version)) =
-                        entry["package"].as_str().and_then(|s| s.rsplit_once('@'))
-                    else {
-                        return false;
-                    };
-                    url.ends_with(&format!("/{package}/{version}"))
-                        && entry["integrity"] == p.integrity
-                }),
-                "{url} must have reviewed archive evidence"
-            );
-            assert_eq!(
-                STANDARD
-                    .decode(p.integrity.strip_prefix("sha512-").unwrap())
-                    .unwrap()
-                    .len(),
-                64
-            );
+            for os in [Os::Macos, Os::Linux] {
+                let p = runtime::bundled_pin_for(provider, arch, os);
+                assert!(
+                    p.registry_url()
+                        .unwrap()
+                        .starts_with("https://registry.npmjs.org/")
+                );
+                assert!(!p.registry_url().unwrap().contains("latest"));
+                let url = p.registry_url().unwrap().replace("%2F", "/");
+                assert!(
+                    layout["layouts"].as_array().unwrap().iter().any(|entry| {
+                        let Some((package, version)) =
+                            entry["package"].as_str().and_then(|s| s.rsplit_once('@'))
+                        else {
+                            return false;
+                        };
+                        url.ends_with(&format!("/{package}/{version}"))
+                            && entry["integrity"] == p.integrity
+                    }),
+                    "{url} must have reviewed archive evidence"
+                );
+                assert_eq!(
+                    STANDARD
+                        .decode(p.integrity.strip_prefix("sha512-").unwrap())
+                        .unwrap()
+                        .len(),
+                    64
+                );
+            }
         }
     }
 }
@@ -167,6 +189,15 @@ fn registry_redirect_and_wrong_version_are_rejected() {
     }
 }
 #[test]
+fn registry_wrong_os_or_cpu_is_rejected() {
+    for (key, value) in [("os", "linux"), ("cpu", "x64")] {
+        let t = Temp::new();
+        let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+        f.metadata[key] = json!([value]);
+        assert!(runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
+    }
+}
+#[test]
 fn archive_traversal_and_linked_binary_are_rejected() {
     for (name, kind) in [("package/../claude", b'0'), ("package/claude", b'2')] {
         let t = Temp::new();
@@ -198,6 +229,125 @@ fn codex_extracts_native_executable_without_node_launcher() {
         b"synthetic native executable fixture"
     );
     assert!(!t.0.join("bin/codex.js").exists());
+}
+#[test]
+fn pin_registry_selection_is_exact_per_os_and_arch() {
+    for (provider, os, arch, want) in [
+        (
+            Runtime::Codex,
+            Os::Macos,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@openai%2Fcodex/0.169.0-darwin-arm64",
+        ),
+        (
+            Runtime::Codex,
+            Os::Macos,
+            Arch::X64,
+            "https://registry.npmjs.org/@openai%2Fcodex/0.169.0-darwin-x64",
+        ),
+        (
+            Runtime::Codex,
+            Os::Linux,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@openai%2Fcodex/0.169.0-linux-arm64",
+        ),
+        (
+            Runtime::Codex,
+            Os::Linux,
+            Arch::X64,
+            "https://registry.npmjs.org/@openai%2Fcodex/0.169.0-linux-x64",
+        ),
+        (
+            Runtime::Claude,
+            Os::Macos,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-darwin-arm64/2.1.280",
+        ),
+        (
+            Runtime::Claude,
+            Os::Macos,
+            Arch::X64,
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-darwin-x64/2.1.280",
+        ),
+        (
+            Runtime::Claude,
+            Os::Linux,
+            Arch::Arm64,
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-linux-arm64/2.1.280",
+        ),
+        (
+            Runtime::Claude,
+            Os::Linux,
+            Arch::X64,
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-linux-x64/2.1.280",
+        ),
+    ] {
+        assert_eq!(
+            runtime::bundled_pin_for(provider, arch, os)
+                .registry_url()
+                .unwrap(),
+            want
+        );
+    }
+}
+#[test]
+fn linux_codex_extracts_musl_vendor_tree_and_activation_is_atomic() {
+    let t = Temp::new();
+    let root = t.0.join("runtimes");
+    let (p, mut f) = fake_for(
+        Runtime::Codex,
+        "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+        b'0',
+        Os::Linux,
+        Arch::X64,
+    );
+    f.archive = combined_tar(&[
+        (
+            "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+            b"main",
+        ),
+        (
+            "package/vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host",
+            b"native helper",
+        ),
+        (
+            "package/vendor/x86_64-unknown-linux-musl/codex-resources/bwrap",
+            b"sandbox helper",
+        ),
+        (
+            "package/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+            b"native search",
+        ),
+    ]);
+    let mut p = p;
+    p.integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&f.archive)));
+    f.metadata["dist"]["integrity"] = json!(p.integrity);
+    let binary =
+        runtime::install(&root, "app", &p, &mut f, &mut Version("codex-cli 1.2.3")).unwrap();
+    let tree = binary.parent().unwrap().parent().unwrap();
+    assert_eq!(fs::read(tree.join("bin/codex")).unwrap(), b"main");
+    assert_eq!(
+        fs::read(tree.join("bin/codex-code-mode-host")).unwrap(),
+        b"native helper"
+    );
+    assert_eq!(
+        fs::read(tree.join("codex-resources/bwrap")).unwrap(),
+        b"sandbox helper"
+    );
+    assert_eq!(
+        fs::read(tree.join("codex-path/rg")).unwrap(),
+        b"native search"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+    assert!(runtime::install(&root, "app", &p, &mut f, &mut Version("codex-cli 9.9.9")).is_err());
+    assert_eq!(runtime::candidate_for_pin(&root, &p).unwrap(), Some(binary));
 }
 #[test]
 fn runtime_root_cannot_be_a_symlink() {
@@ -312,4 +462,35 @@ fn pin_keyed_lookup_survives_app_updates_and_prunes_inactive_versions() {
     assert_eq!(removed, 1);
     assert!(!first.exists());
     assert!(second.exists());
+}
+#[test]
+#[ignore = "downloads and executes the real pinned Linux x64 npm runtimes"]
+fn linux_x64_network_pins_download_verify_and_probe() {
+    let t = Temp::new();
+    let root = t.0.join("runtimes");
+    for provider in [Runtime::Codex, Runtime::Claude] {
+        let pin = runtime::bundled_pin_for(provider, Arch::X64, Os::Linux);
+        let mut registry = runtime::NpmRegistry;
+        let mut probe = runtime::NativeProbe;
+        let binary =
+            runtime::install(&root, "network-check", &pin, &mut registry, &mut probe).unwrap();
+        assert!(binary.is_file());
+        let version = std::process::Command::new(&binary)
+            .arg("--version")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        println!(
+            "{} --version: {}",
+            provider.name(),
+            String::from_utf8_lossy(&version.stdout).trim()
+        );
+        assert_eq!(
+            runtime::candidate_for_pin(&root, &pin).unwrap(),
+            Some(binary)
+        );
+    }
 }

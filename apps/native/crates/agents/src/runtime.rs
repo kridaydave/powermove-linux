@@ -29,7 +29,7 @@ impl Runtime {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
     Arm64,
     X64,
@@ -51,10 +51,35 @@ impl Arch {
             Self::X64 => "x64",
         }
     }
-    fn triple(self) -> &'static str {
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Macos,
+    Linux,
+}
+pub fn current_os() -> Os {
+    #[cfg(target_os = "macos")]
+    {
+        Os::Macos
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Os::Linux
+    }
+}
+impl Os {
+    fn npm(self) -> &'static str {
         match self {
-            Self::Arm64 => "aarch64-apple-darwin",
-            Self::X64 => "x86_64-apple-darwin",
+            Self::Macos => "darwin",
+            Self::Linux => "linux",
+        }
+    }
+    fn codex_triple(self, arch: Arch) -> &'static str {
+        match (self, arch) {
+            (Self::Macos, Arch::Arm64) => "aarch64-apple-darwin",
+            (Self::Macos, Arch::X64) => "x86_64-apple-darwin",
+            (Self::Linux, Arch::Arm64) => "aarch64-unknown-linux-musl",
+            (Self::Linux, Arch::X64) => "x86_64-unknown-linux-musl",
         }
     }
 }
@@ -62,21 +87,35 @@ impl Arch {
 pub struct Pin {
     pub provider: Runtime,
     pub arch: Arch,
+    pub os: Os,
     pub version: String,
     pub integrity: String,
 }
 impl Pin {
     pub fn package(&self) -> String {
         match self.provider {
-            Runtime::Claude => format!("@anthropic-ai/claude-code-darwin-{}", self.arch.name()),
+            Runtime::Claude => format!(
+                "@anthropic-ai/claude-code-{}-{}",
+                self.os.npm(),
+                self.arch.name()
+            ),
             Runtime::Codex => "@openai/codex".into(),
         }
     }
     pub fn package_version(&self) -> String {
         match self.provider {
             Runtime::Claude => self.version.clone(),
-            Runtime::Codex => format!("{}-darwin-{}", self.version, self.arch.name()),
+            Runtime::Codex => format!("{}-{}-{}", self.version, self.os.npm(), self.arch.name()),
         }
+    }
+    fn pin_package(&self) -> String {
+        match self.provider {
+            Runtime::Claude => self.package(),
+            Runtime::Codex => format!("@openai/codex-{}-{}", self.os.npm(), self.arch.name()),
+        }
+    }
+    fn codex_triple(&self) -> &'static str {
+        self.os.codex_triple(self.arch)
     }
     pub fn registry_url(&self) -> io::Result<String> {
         validate_version(&self.version)?;
@@ -206,10 +245,17 @@ pub fn install(
     let url = meta["dist"]["tarball"]
         .as_str()
         .ok_or_else(|| error("Missing npm tarball"))?;
+    let lists = |key: &str, want: &str| {
+        meta[key]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(want)))
+    };
     if !url.starts_with("https://registry.npmjs.org/")
         || url.contains(['\\', '\r', '\n', '?', '#'])
         || meta["version"] != pin.package_version()
         || meta["dist"]["integrity"] != pin.integrity
+        || !lists("os", pin.os.npm())
+        || !lists("cpu", pin.arch.name())
     {
         return Err(error("Registry release does not match reviewed pin"));
     }
@@ -267,6 +313,8 @@ pub fn install(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(target_os = "linux")]
+    reject_noexec_mount(&binary)?;
     let observed = probe.version(&binary)?;
     if !observed.split_whitespace().any(|v| v == pin.version) {
         return Err(error("Installed runtime reports a different version"));
@@ -397,6 +445,99 @@ fn exclude_from_backup(path: &Path) {
 }
 #[cfg(not(target_os = "macos"))]
 fn exclude_from_backup(_: &Path) {}
+#[cfg(target_os = "linux")]
+fn unescaped_mount_path(raw: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let input = raw.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'\\' && index + 3 < input.len() {
+            let digits = &input[index + 1..index + 4];
+            if digits.iter().all(|digit| matches!(digit, b'0'..=b'7')) {
+                output.push(
+                    ((digits[0] - b'0') as u32 * 64
+                        + (digits[1] - b'0') as u32 * 8
+                        + (digits[2] - b'0') as u32) as u8,
+                );
+                index += 4;
+                continue;
+            }
+        }
+        output.push(input[index]);
+        index += 1;
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(output))
+}
+#[cfg(target_os = "linux")]
+fn noexec_mount(path: &Path, mounts: &str) -> Option<PathBuf> {
+    let path = fs::canonicalize(path).ok()?;
+    let mut best: Option<(PathBuf, bool)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_) = fields.next() else {
+            continue;
+        };
+        let Some(mount) = fields.next().map(unescaped_mount_path) else {
+            continue;
+        };
+        let Some(_) = fields.next() else {
+            continue;
+        };
+        let Some(options) = fields.next() else {
+            continue;
+        };
+        if !path.starts_with(&mount) {
+            continue;
+        }
+        let replace = best
+            .as_ref()
+            .is_none_or(|(current, _)| mount.components().count() > current.components().count());
+        if replace {
+            best = Some((mount, options.split(',').any(|option| option == "noexec")));
+        }
+    }
+    best.and_then(|(mount, noexec)| noexec.then_some(mount))
+}
+#[cfg(target_os = "linux")]
+fn reject_noexec_mount(binary: &Path) -> io::Result<()> {
+    let mounts = fs::read_to_string("/proc/mounts")?;
+    if let Some(mount) = noexec_mount(binary, &mounts) {
+        return Err(error(format!(
+            "Managed runtime is on the noexec mount {}; choose a profile or XDG_DATA_HOME on a filesystem mounted with exec",
+            mount.display()
+        )));
+    }
+    Ok(())
+}
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn noexec_detection_uses_the_innermost_mount_and_unescapes_paths() {
+        assert_eq!(
+            unescaped_mount_path("/tmp/runtime\\040with\\011escaped/path\\134x"),
+            PathBuf::from("/tmp/runtime with\tescaped/path\\x")
+        );
+        let root = std::env::temp_dir().join(format!("pm-noexec-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        let escape = |path: &Path| path.display().to_string().replace(' ', "\\040");
+        let escaped_root = escape(&root);
+        let escaped_child = escape(&child);
+        let mounts = format!("rootfs / rootfs rw 0 0\ntmpfs {escaped_root} tmpfs rw,noexec 0 0\n");
+        assert_eq!(noexec_mount(&child, &mounts), Some(root.clone()));
+        let nested = format!(
+            "rootfs / rootfs rw 0 0\ntmpfs {escaped_root} tmpfs rw,noexec 0 0\ntmpfs {escaped_child} tmpfs rw,exec 0 0\n"
+        );
+        assert_eq!(noexec_mount(&child, &nested), None);
+        let exec = format!("rootfs / rootfs rw 0 0\ntmpfs {escaped_root} tmpfs rw,exec 0 0\n");
+        assert_eq!(noexec_mount(&child, &exec), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
 /// Extract the reviewed native vendor tree, including required helpers and
 /// resources. Links, special files and path traversal are never followed.
 fn extract(archive: &Path, target: &Path, pin: &Pin) -> io::Result<()> {
@@ -451,7 +592,7 @@ fn extract(archive: &Path, target: &Path, pin: &Pin) -> io::Result<()> {
         let selected = match pin.provider {
             Runtime::Claude => (name == "package/claude").then(|| "bin/claude".to_owned()),
             Runtime::Codex => name
-                .strip_prefix(&format!("package/vendor/{}/", pin.arch.triple()))
+                .strip_prefix(&format!("package/vendor/{}/", pin.codex_triple()))
                 .filter(|s| {
                     !s.is_empty()
                         && *s != "codex-resources/voice"
@@ -534,12 +675,25 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 /// Checksums come from reviewed, versioned public npm packages, never from
 /// runtime credentials or a mutable dist-tag.
 pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
+    bundled_pin_for(provider, arch, current_os())
+}
+
+pub fn bundled_pin_for(provider: Runtime, arch: Arch, os: Os) -> Pin {
     let pins: Value = serde_json::from_str(include_str!("../fixtures/runtime-pins.json"))
         .expect("reviewed runtime pins");
-    let package = match provider {
-        Runtime::Claude => format!("@anthropic-ai/claude-code-darwin-{}", arch.name()),
-        Runtime::Codex => format!("@openai/codex-darwin-{}", arch.name()),
+    let probe = Pin {
+        provider,
+        arch,
+        os,
+        version: if provider == Runtime::Codex {
+            CODEX_VERSION
+        } else {
+            CLAUDE_VERSION
+        }
+        .into(),
+        integrity: String::new(),
     };
+    let package = probe.pin_package();
     let integrity = pins["pins"]
         .as_array()
         .unwrap()
@@ -549,17 +703,7 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
         .as_str()
         .unwrap()
         .to_owned();
-    Pin {
-        provider,
-        arch,
-        version: if provider == Runtime::Codex {
-            CODEX_VERSION
-        } else {
-            CLAUDE_VERSION
-        }
-        .into(),
-        integrity,
-    }
+    Pin { integrity, ..probe }
 }
 
 /// Public npm HTTPS adapter using the OS curl executable. Invoked on an agent

@@ -1,6 +1,6 @@
 //! Verify/install public pinned macOS archives on Linux without executing them.
 //! Run with the directory produced by scripts/capture-runtime-layout.py.
-use pm_agents::runtime::{self, Arch, Pin, Probe, Registry, Runtime};
+use pm_agents::runtime::{self, Arch, Os, Pin, Probe, Registry, Runtime};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -40,10 +40,10 @@ fn main() -> io::Result<()> {
     );
     for provider in [Runtime::Codex, Runtime::Claude] {
         for (arch, name) in [(Arch::Arm64, "arm64"), (Arch::X64, "x64")] {
-            let pin = runtime::bundled_pin(provider, arch);
+            let pin = runtime::bundled_pin_for(provider, arch, Os::Macos);
             let mut source = Archive {
                 pin: pin.clone(),
-                path: dir.join(format!("{}-{name}.tgz", provider.name())),
+                path: dir.join(format!("{}-darwin-{name}.tgz", provider.name())),
             };
             let root = dir.join(format!("verified-runtimes-{}-{name}", provider.name()));
             let binary = runtime::install(
