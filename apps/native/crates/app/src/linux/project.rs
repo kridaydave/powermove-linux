@@ -310,8 +310,11 @@ struct FileOpen {
 }
 
 fn file_open(profile: &Path, path: &Path) -> FileOpen {
+    let directory_ended = trailing_directory_syntax(path).is_some();
     let path = absolute_file_path(path);
-    if let Some(entry) = library_file_entry(profile, &path) {
+    if !directory_ended
+        && let Some(entry) = library_file_entry(profile, &path)
+    {
         return FileOpen {
             id: entry.id,
             path: entry.recorded,
@@ -982,6 +985,20 @@ mod tests {
                 shell(&kernel, ShellCall::DeferClose(reopened_session))
                     .await
                     .unwrap();
+            }
+            for suffix in ["/", "/."] {
+                let mut directory_spelling = linked.clone().into_os_string();
+                directory_spelling.push(suffix);
+                let result = open(
+                    &kernel,
+                    &profile,
+                    SessionSource::File(PathBuf::from(directory_spelling)),
+                )
+                .await;
+                assert!(
+                    result.is_err(),
+                    "a directory-ending file spelling must not open the recorded file"
+                );
             }
             actor.shutdown();
             std::fs::remove_dir_all(&base).unwrap();
