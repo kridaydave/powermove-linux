@@ -728,6 +728,12 @@ impl GizmoSurface {
     pub fn text_edit_ticket(&self) -> Option<TextEditTicket> {
         self.text.as_ref().map(TextSession::ticket)
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn text_input_value_for_test(&self) -> Option<String> {
+        self.text
+            .as_ref()
+            .and_then(|session| session.input.as_ref().map(|input| input.value()))
+    }
     /// Begins editing `layer` (existing text). The pose is read first so the
     /// editor starts with the layer's own text.
     pub fn edit_text(
@@ -737,7 +743,7 @@ impl GizmoSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text.is_some() {
+        if self.text.is_some() || !self.host.text_start_allowed(cx) {
             return;
         }
         let time = self.host.time(cx);
@@ -781,7 +787,7 @@ impl GizmoSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text.is_some() {
+        if self.text.is_some() || !self.host.text_start_allowed(cx) {
             return;
         }
         let time = self.host.time(cx);
@@ -817,7 +823,7 @@ impl GizmoSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text.is_some() {
+        if self.text.is_some() || !self.host.text_start_allowed(cx) {
             return;
         }
         let input = self.host.text_input(&initial, window, cx);
@@ -975,7 +981,8 @@ impl GizmoSurface {
         for event in input.take_events() {
             if matches!(event, TextEvent::Key("documentUndo" | "documentRedo")) {
                 let redo = matches!(event, TextEvent::Key("documentRedo"));
-                self.host.command(if redo { "redo" } else { "undo" }, cx);
+                let host = self.host.clone();
+                cx.defer(move |cx| host.command(if redo { "redo" } else { "undo" }, cx));
                 continue;
             }
             let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
@@ -1153,18 +1160,21 @@ impl GizmoSurface {
         true
     }
 
-    /// Detach an edit whose commit is no longer being awaited. No further
-    /// queued finish is sent; writes already accepted by the kernel remain
-    /// ordinary unsaved document edits.
+    /// Detach the keyboard from an edit whose commit is no longer being
+    /// awaited. The session stays until its queued finish reaches the kernel:
+    /// dropping it here would strand the open gesture the finish cancels or
+    /// commits.
     #[cfg(target_os = "linux")]
     pub fn abandon_text(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(mut session) = self.text.take() else {
+        let Some(session) = self.text.as_mut() else {
             return false;
         };
         if let Some(input) = session.input.take() {
             input.release_focus(cx);
         }
-        session.ticket.finish(false);
+        session.finishing = true;
+        session.ticket.request_finish();
+        self.text_pump(cx);
         self.refresh(cx);
         cx.notify();
         true

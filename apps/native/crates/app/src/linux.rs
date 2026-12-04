@@ -237,6 +237,7 @@ struct Editor {
     audio: audio::Audio,
     status: String,
     focus: FocusHandle,
+    shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
@@ -273,6 +274,7 @@ enum TextFinishOutcome {
 enum TextLifecycleAction {
     Close(CloseIntent),
     Quit,
+    Save(Destination),
 }
 
 const TEXT_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -518,6 +520,7 @@ impl Editor {
             audio,
             status: "Opening workspace…".into(),
             focus: cx.focus_handle(),
+            shell: None,
             menu_bar,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
@@ -685,16 +688,21 @@ impl Editor {
         handle: gpui::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        self.defer_with_window(handle, cx, move |editor, window, cx| {
-            editor.request_close(
-                match action {
-                    TextLifecycleAction::Close(intent) => intent,
-                    TextLifecycleAction::Quit => CloseIntent::Quit,
-                },
-                window,
-                cx,
-            );
-        });
+        match action {
+            TextLifecycleAction::Quit => {
+                cx.defer(routing::request_quit);
+            }
+            TextLifecycleAction::Save(destination) => {
+                if !self.finish_text_before_save(destination, handle, cx) {
+                    self.choose_destination(destination, cx);
+                }
+            }
+            TextLifecycleAction::Close(intent) => {
+                self.defer_with_window(handle, cx, move |editor, window, cx| {
+                    editor.request_close(intent, window, cx);
+                });
+            }
+        }
     }
 
     fn prompt_text_finish_timeout(
@@ -706,6 +714,7 @@ impl Editor {
         let noun = match action {
             TextLifecycleAction::Close(_) => "closing",
             TextLifecycleAction::Quit => "quitting",
+            TextLifecycleAction::Save(_) => "saving",
         };
         let answer = handle.update(cx, |_, window, cx| {
             window.prompt(
@@ -741,6 +750,28 @@ impl Editor {
             });
         })
         .detach();
+    }
+
+    fn finish_text_before_save(
+        &mut self,
+        destination: Destination,
+        handle: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.text_session_open(cx) {
+            return false;
+        }
+        self.finish_text_edits_then(cx, move |editor, outcome, cx| {
+            if outcome == TextFinishOutcome::TimedOut {
+                editor.prompt_text_finish_timeout(
+                    TextLifecycleAction::Save(destination),
+                    handle.clone(),
+                    cx,
+                );
+            } else {
+                editor.choose_destination(destination, cx);
+            }
+        })
     }
 
     fn finish_text_before_close(
@@ -830,7 +861,7 @@ impl Editor {
             if self.finish_text_before_quit(window, cx) {
                 return;
             }
-            routing::request_quit(cx);
+            cx.defer(routing::request_quit);
             return;
         }
         if self.finish_text_before_close(intent, window, cx) {
@@ -856,16 +887,19 @@ impl Editor {
         self.queued_undo = None;
         self.pause();
         self.closing = true;
-        let dirty = self
-            .published
+        let published = self.current_published();
+        let dirty = published
             .as_ref()
             .is_some_and(|published| published.dirty);
         if !dirty {
-            self.close_session(intent, false, None, window, cx);
+            let expectation = published.as_deref().map(|published| CloseExpectation::Clean {
+                document: published.snapshot.doc_id,
+                revision: published.revision(),
+            });
+            self.close_session(intent, false, expectation, window, cx);
             return;
         }
-        let name = self
-            .published
+        let name = published
             .as_ref()
             .and_then(|published| published.snapshot.root())
             .and_then(|root| root.get("name"))
@@ -988,7 +1022,11 @@ impl Editor {
                         Ok(project::CloseOutcome::Mismatch) => {
                             editor.closing = false;
                             cx.notify();
-                            cx.defer(move |cx| routing::close_mismatched(mismatch, cx));
+                            if intent == CloseIntent::Quit {
+                                cx.defer(move |cx| routing::close_mismatched(mismatch, cx));
+                            } else {
+                                editor.request_close(intent, window, cx);
+                            }
                         }
                         Err(error) => {
                             editor.closing = false;
@@ -2184,6 +2222,18 @@ impl Editor {
 
     pub(super) fn nudge_focus_lost(&mut self, cx: &mut Context<Self>) {
         self.request_nudge_close(false, cx);
+        if let Some(gizmo) = self
+            .viewer
+            .canvas
+            .as_ref()
+            .map(|canvas| canvas.read(cx).gizmo.clone())
+        {
+            cx.defer(move |cx| {
+                gizmo.update(cx, |gizmo, cx| {
+                    gizmo.finish_text(false, cx);
+                });
+            });
+        }
     }
 
     fn run_layer_plan(
@@ -2901,13 +2951,23 @@ impl Editor {
             }
             "quit" | pm_shell::menu::QUIT_ACTION => {
                 if !self.finish_text_before_quit(window, cx) {
-                    routing::request_quit(cx);
+                    cx.defer(routing::request_quit);
                 }
             }
             "closeWindow" => self.request_close(CloseIntent::Window, window, cx),
             "closeTab" => self.request_close(CloseIntent::Project, window, cx),
-            "save" => self.choose_destination(Destination::Project, cx),
-            "saveAs" => self.choose_destination(Destination::ProjectCopy, cx),
+            "save" => {
+                let handle = window.window_handle();
+                if !self.finish_text_before_save(Destination::Project, handle, cx) {
+                    self.choose_destination(Destination::Project, cx);
+                }
+            }
+            "saveAs" => {
+                let handle = window.window_handle();
+                if !self.finish_text_before_save(Destination::ProjectCopy, handle, cx) {
+                    self.choose_destination(Destination::ProjectCopy, cx);
+                }
+            }
             "import" => self.pick(Pick::Media, cx),
             "export" => self.choose_destination(Destination::Export, cx),
             "contextUndo" | "undo" => self.history(false, cx),
@@ -3461,6 +3521,195 @@ mod tests {
             assert!(expanded.contains(id), "missing {id}");
         }
         assert!(!expanded.contains("outside"));
+    }
+
+    struct TestCanvasRoot(Entity<viewer::Canvas>);
+
+    impl gpui::Render for TestCanvasRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    struct OpenedEditor {
+        actor: KernelActor,
+        kernel: KernelHandle,
+        session: SessionHandle,
+        editor: Entity<Editor>,
+        profile: PathBuf,
+        fonts: pm_render::text::host::RenderFonts,
+        audio: audio::Audio,
+        _temporary: tempfile::TempDir,
+    }
+
+    fn opened_editor(cx: &mut gpui::TestAppContext) -> OpenedEditor {
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let (session, published, _) = pollster::block_on(project::open(
+            &kernel,
+            &profile,
+            SessionSource::New(project::new_project()),
+        ))
+        .unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        let editor = cx.new(|cx| Editor::new(kernel.clone(), profile.clone(), fonts.clone(), audio.clone(), cx));
+        cx.update(|cx| {
+            editor.update(cx, |editor, cx| {
+                editor.ready = true;
+                editor.attachment = EditorAttachment::Ready;
+                editor.session = Some(session.clone());
+                editor.adopt(published, cx);
+            });
+        });
+        OpenedEditor {
+            actor,
+            kernel,
+            session,
+            editor,
+            profile,
+            fonts,
+            audio,
+            _temporary: temporary,
+        }
+    }
+
+    fn real_text_canvas(
+        fixture: &OpenedEditor,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<GizmoSurface>, Entity<viewer::Canvas>) {
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let gizmo = viewer::mount_test_real_canvas(editor, cx);
+                let canvas = editor.viewer.canvas.clone().expect("viewer canvas");
+                (gizmo, canvas)
+            })
+        })
+    }
+
+    fn layer_count(kernel: &KernelHandle, project: &str) -> usize {
+        kernel
+            .published(project)
+            .map(|published| {
+                published
+                    .snapshot
+                    .root()
+                    .map(|root| pm_kernel::model::list_layers(root, None).len())
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    #[gpui::test]
+    fn ctrl_z_behind_ctrl_enter_survives_the_real_gizmo_dispatch(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let (gizmo, canvas) = real_text_canvas(&fixture, cx);
+        let window = cx.add_window(move |_, _| TestCanvasRoot(canvas));
+        let any_window: gpui::AnyWindowHandle = window.into();
+        window
+            .update(cx, |_, window, cx| {
+                gizmo.update(cx, |gizmo, cx| {
+                    gizmo.new_text([100., 100.], None, window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes(any_window, "h e l l o");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| gizmo.read(cx).text_input_value_for_test()),
+            Some("hello".into()),
+            "the real canvas input received the typed text"
+        );
+        cx.simulate_keystrokes(any_window, "ctrl-enter ctrl-z");
+        cx.run_until_parked();
+
+        for _ in 0..400 {
+            cx.executor().advance_clock(Duration::from_millis(15));
+            cx.run_until_parked();
+            if layer_count(&fixture.kernel, &fixture.session.project) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            layer_count(&fixture.kernel, &fixture.session.project),
+            0,
+            "the queued document undo removed the committed text layer"
+        );
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn quit_after_a_text_finish_is_deferred_out_of_the_editor_update(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.set_global(routing::Router::new(
+            fixture.kernel.clone(),
+            fixture.profile.clone(),
+            fixture.fonts.clone(),
+            fixture.audio.clone(),
+        ));
+        let (gizmo, canvas) = real_text_canvas(&fixture, cx);
+        let window = cx.add_window(move |_, _| TestCanvasRoot(canvas));
+        let any_window: gpui::AnyWindowHandle = window.into();
+        cx.update(|cx| routing::add_test_window(1, any_window, &fixture.editor, cx));
+        window
+            .update(cx, |_, window, cx| {
+                gizmo.update(cx, |gizmo, cx| {
+                    gizmo.new_text([100., 100.], None, window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(any_window, "h ctrl-enter");
+        cx.run_until_parked();
+        let ticket = cx.update(|cx| {
+            fixture
+                .editor
+                .read(cx)
+                .text_edit_ticket(cx)
+                .expect("finish ticket")
+        });
+
+        window
+            .update(cx, |_, window, cx| {
+                fixture.editor.update(cx, |editor, cx| {
+                    editor.request_close(CloseIntent::Quit, window, cx)
+                })
+            })
+            .unwrap();
+
+        for _ in 0..200 {
+            cx.executor().advance_clock(Duration::from_millis(25));
+            cx.run_until_parked();
+            if cx.read(routing::quitting) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ticket.result(), Some(true));
+        let (text_open, closing, busy, quitting) = cx.update(|cx| {
+            let editor = fixture.editor.read(cx);
+            (
+                editor.text_session_open(cx),
+                editor.closing,
+                editor.busy,
+                routing::quitting(cx),
+            )
+        });
+        assert!(
+            quitting,
+            "quit routing resumed after the editor and window updates returned (text_open={text_open}, closing={closing}, busy={busy}, prompt={})",
+            cx.has_pending_prompt()
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        fixture.actor.shutdown();
     }
 
     #[gpui::test]

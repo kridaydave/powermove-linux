@@ -583,6 +583,20 @@ fn route_open(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn add_test_window(
+    key: u64,
+    handle: AnyWindowHandle,
+    editor: &gpui::Entity<Editor>,
+    cx: &mut App,
+) {
+    cx.global_mut::<Router>().windows.push(WindowEntry {
+        key,
+        handle,
+        editor: editor.downgrade(),
+    });
+}
+
 pub fn install_close_interceptor(window: &mut Window, editor: WeakEntity<Editor>, cx: &App) {
     window.on_window_should_close(cx, move |window, cx| {
         editor

@@ -11,6 +11,7 @@ pub(super) struct CanvasTextInput {
     state: Rc<RefCell<State>>,
     entity: Entity<CanvasText>,
     window: AnyWindowHandle,
+    restore_focus: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 struct State {
@@ -52,7 +53,12 @@ pub(super) struct CanvasText {
 }
 
 impl CanvasTextInput {
-    pub fn new(initial: &str, window: &mut Window, cx: &mut App) -> Self {
+    pub fn new(
+        initial: &str,
+        window: &mut Window,
+        cx: &mut App,
+        restore_focus: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    ) -> Self {
         let state = Rc::new(RefCell::new(State {
             text: initial.to_owned(),
             anchor: initial.len(),
@@ -83,6 +89,7 @@ impl CanvasTextInput {
             state,
             entity,
             window: window.window_handle(),
+            restore_focus,
         }
     }
 
@@ -816,10 +823,15 @@ impl TextInput for CanvasTextInput {
         }
         let focus = self.entity.read(cx).focus.clone();
         let window = self.window;
+        let restore_focus = self.restore_focus.clone();
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
                 if focus.is_focused(window) {
-                    window.blur(cx);
+                    if let Some(restore_focus) = &restore_focus {
+                        restore_focus(window, cx);
+                    } else {
+                        window.blur(cx);
+                    }
                 }
             });
         });

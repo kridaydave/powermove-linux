@@ -260,6 +260,10 @@ pub trait Host: 'static {
     }
     /// A canvas press leaves field/control keyboard focus behind.
     fn focus_canvas(&self, _: &mut Window, _: &mut App) {}
+    /// Lifecycle routing may refuse a new text gesture while a close is planned.
+    fn text_start_allowed(&self, _: &App) -> bool {
+        true
+    }
     /// Publish engine-drawn lines, normalized to the composition frame.
     /// The outline and handles, normalized to the composition, and where the
     /// composition sits in the viewer view (`None`: nothing to place them by).

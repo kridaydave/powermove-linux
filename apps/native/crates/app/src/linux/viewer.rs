@@ -52,11 +52,10 @@ impl Default for Viewer {
     }
 }
 
-pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
-    let (Some(published), Some(host)) = (&editor.published, &editor.panels.host) else {
+fn mount_with_tokens(editor: &mut Editor, tokens: pm_design::Tokens, cx: &mut Context<Editor>) {
+    let Some(published) = &editor.published else {
         return;
     };
-    let tokens = host.borrow().tokens().clone();
     let owner = cx.entity().downgrade();
     let kernel = editor.kernel.clone();
     let project = published.project.clone();
@@ -87,6 +86,30 @@ pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
     editor.viewer.canvas = Some(canvas);
     editor.viewer.clock = Some(clock);
     editor.refresh_gizmo(cx);
+}
+
+pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(host) = &editor.panels.host else {
+        return;
+    };
+    let tokens = host.borrow().tokens().clone();
+    mount_with_tokens(editor, tokens, cx);
+}
+
+#[cfg(test)]
+pub(super) fn mount_test_real_canvas(
+    editor: &mut Editor,
+    cx: &mut Context<Editor>,
+) -> Entity<GizmoSurface> {
+    mount_with_tokens(editor, pm_shell::scale().clone(), cx);
+    editor
+        .viewer
+        .canvas
+        .as_ref()
+        .expect("the real viewer canvas mounted")
+        .read(cx)
+        .gizmo
+        .clone()
 }
 
 #[cfg(test)]
@@ -407,12 +430,10 @@ impl Host for GizmoHost {
             .update(cx, |editor, cx| editor.navigate_viewer(change, cx));
     }
     fn focus_canvas(&self, window: &mut Window, cx: &mut App) {
-        window.blur(cx);
-        if let Some(editor) = self.owner.upgrade()
-            && let Some(host) = &editor.read(cx).panels.host
-        {
-            host.borrow_mut().focus_canvas();
-        }
+        Self::focus_owner_editor(&self.owner, window, cx);
+    }
+    fn text_start_allowed(&self, cx: &App) -> bool {
+        !super::routing::quitting(cx)
     }
     fn layer_menu(&self, layer: Option<String>, window: &mut Window, cx: &mut App) {
         use pm_shell::MenuEntry;
@@ -494,8 +515,15 @@ impl Host for GizmoHost {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Rc<dyn crate::gizmo::text::TextInput>> {
+        let owner = self.owner.clone();
+        let restore_focus = Rc::new(move |window: &mut Window, cx: &mut App| {
+            GizmoHost::focus_owner_editor(&owner, window, cx);
+        });
         Some(Rc::new(crate::linux::canvas_text::CanvasTextInput::new(
-            initial, window, cx,
+            initial,
+            window,
+            cx,
+            Some(restore_focus),
         )))
     }
 }
@@ -558,6 +586,29 @@ fn static_overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
 }
 
 impl GizmoHost {
+    fn focus_owner_editor(owner: &WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
+        let Some(entity) = owner.upgrade() else {
+            window.blur(cx);
+            return;
+        };
+        let (shell, focus, host) = {
+            let editor = entity.read(cx);
+            (
+                editor.shell.clone(),
+                editor.focus.clone(),
+                editor.panels.host.clone(),
+            )
+        };
+        if let Some(shell) = shell.and_then(|shell| shell.upgrade()) {
+            let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+        } else {
+            window.focus(&focus, cx);
+            if let Some(host) = host {
+                host.borrow_mut().focus_canvas();
+            }
+        }
+    }
+
     /// Static composition overlays owned by the viewer chrome. They use the
     /// same normalized geometry and colours as the macOS viewer.
     fn static_lines(&self, cx: &App) -> Vec<OverlayLine> {

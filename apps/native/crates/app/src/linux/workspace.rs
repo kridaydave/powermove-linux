@@ -199,6 +199,10 @@ impl Bridge {
 impl Integration for Bridge {
     fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
         cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
+        let shell = cx.entity().downgrade();
+        let _ = self.0.update(cx, |editor, _| {
+            editor.shell = Some(shell);
+        });
     }
 
     fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool {
