@@ -20,7 +20,7 @@ use pm_panel_viewerchrome::{
     Action, Effect, Navigation, Point as Pan, Size as Extent, ViewModel, Viewport,
 };
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 pub(super) struct Viewer {
     pub canvas: Option<Entity<Canvas>>,
@@ -35,10 +35,8 @@ pub(super) struct Viewer {
     guides: bool,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
-    /// Auto's measured playback quality, and the frame clock its run
-    /// detection runs on.
+    /// Auto's measured playback quality.
     quality: PlaybackQuality,
-    origin: Instant,
 }
 
 impl Default for Viewer {
@@ -57,7 +55,6 @@ impl Default for Viewer {
             navigation: None,
             save_navigation: None,
             quality: PlaybackQuality::new(policy::Quality::Auto),
-            origin: Instant::now(),
         }
     }
 }
@@ -83,12 +80,11 @@ impl Viewer {
         };
         self.quality.scale(moment)
     }
-    /// A playing frame drawn at [`Self::scale`]`(true)` took `cost_ms`
-    /// against the composition's `content_ms` frame; whether the next one
-    /// draws at another scale.
-    pub(super) fn measure_play(&mut self, cost_ms: f64, content_ms: f64) -> bool {
-        let at = self.origin.elapsed().as_secs_f64();
-        self.quality.measure_play(cost_ms, content_ms, at)
+    /// A playing frame of run `run` drawn at [`Self::scale`]`(true)` took
+    /// `cost_ms` against the composition's `content_ms` frame; whether the
+    /// next one draws at another scale.
+    pub(super) fn measure_play(&mut self, cost_ms: f64, content_ms: f64, run: u64) -> bool {
+        self.quality.measure_play(cost_ms, content_ms, run)
     }
 }
 

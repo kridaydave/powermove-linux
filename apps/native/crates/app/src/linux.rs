@@ -1996,13 +1996,19 @@ impl Editor {
                                         // Auto's pace: a played frame's cost
                                         // against the composition's own
                                         // content frame. A scale it changes
-                                        // draws the next frame at once.
+                                        // draws the next frame at once, and
+                                        // the chrome is told the new fact.
                                         let content_ms =
                                             1000. / editor.timeline.index.fps.max(1.);
                                         if playing
-                                            && editor.viewer.measure_play(cost_ms, content_ms)
+                                            && editor.viewer.measure_play(
+                                                cost_ms,
+                                                content_ms,
+                                                play_run,
+                                            )
                                         {
                                             editor.preview_requested = true;
+                                            editor.publish_panels();
                                         }
                                         if trace && playing {
                                             let host = pm_audio::clock::host_now_us();

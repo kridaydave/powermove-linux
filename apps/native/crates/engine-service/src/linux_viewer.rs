@@ -42,14 +42,22 @@ fn preview_size(width: u32, height: u32, quality_scale: f64) -> pm_protocol::com
 pub struct PlaybackQuality {
     choice: policy::Quality,
     auto: policy::AutoQuality,
+    /// The playback run the last sample came from, and the clock the policy's
+    /// run detection reads.
+    run: Option<u64>,
+    clock: f64,
 }
+
+/// One step of [`PlaybackQuality`]'s clock per sample: under
+/// [`policy::NEW_RUN_S`], so a run's slow frames stay one run.
+const SAMPLE_S: f64 = 0.1;
 impl PlaybackQuality {
     /// `choice` is the chrome's quality (`Auto`, `Full`, `½`, `¼`); a fixed
     /// one stands as what it says.
     pub fn new(choice: policy::Quality) -> Self {
         Self {
             choice,
-            auto: policy::AutoQuality::default(),
+            ..Self::default()
         }
     }
     pub fn set(&mut self, choice: policy::Quality) {
@@ -61,18 +69,28 @@ impl PlaybackQuality {
         self.choice.scale(&self.auto, moment)
     }
     /// A playing frame drawn at [`Self::scale`]`(Moment::Playing)` took
-    /// `cost_ms` against a `content_ms` content frame, `at_s` seconds into
-    /// this viewer's clock: whether the next playing frame draws at another
-    /// scale. The GPU's own share of that cost is not timed on this path, so
-    /// the whole cost is given as the part that scales with pixels: a
-    /// half-resolution frame is predicted to cost four times as much at full.
-    /// Auto therefore returns to full only when half resolution was under a
-    /// fifth of the content frame — conservative, late, never a cycle
-    /// between the two, and a genuine improvement still returns it.
-    pub fn measure_play(&mut self, cost_ms: f64, content_ms: f64, at_s: f64) -> bool {
+    /// `cost_ms` against a `content_ms` content frame, the `run`th run of
+    /// playback: whether the next playing frame draws at another scale. The
+    /// GPU's own share of that cost is not timed on this path, so the whole
+    /// cost is given as the part that scales with pixels: a half-resolution
+    /// frame is predicted to cost four times as much at full. Auto therefore
+    /// returns to full only when half resolution was under a fifth of the
+    /// content frame — conservative, late, never a cycle between the two, and
+    /// a genuine improvement still returns it.
+    pub fn measure_play(&mut self, cost_ms: f64, content_ms: f64, run: u64) -> bool {
         let before = self.scale(policy::Moment::Playing);
+        let mut step = SAMPLE_S;
+        if self.run != Some(run) {
+            // The policy tells a restart from a slow frame by the gap between
+            // sample times, which a run whose frames each outlast that gap
+            // never satisfies. The run is known here, so the clock steps past
+            // the gap on a new one instead of reading the wall clock.
+            self.run = Some(run);
+            step += policy::NEW_RUN_S;
+        }
+        self.clock += step;
         self.auto
-            .record_play(cost_ms, cost_ms, content_ms, before, at_s);
+            .record_play(cost_ms, cost_ms, content_ms, before, self.clock);
         self.scale(policy::Moment::Playing) != before
     }
 }
@@ -238,15 +256,12 @@ mod tests {
     #[test]
     fn auto_playback_goes_to_half_when_frames_miss_their_content_frame() {
         let content = 1000. / 24.;
-        let mut at = 0.;
-        let play = |quality: &mut PlaybackQuality, cost: f64, at: &mut f64| {
-            *at += content / 1000.;
-            quality.measure_play(cost, content, *at)
-        };
+        let play =
+            |quality: &mut PlaybackQuality, cost: f64| quality.measure_play(cost, content, 1);
         let mut auto = PlaybackQuality::new(policy::Quality::Auto);
         let mut late = 1;
         while auto.scale(Moment::Playing) == 1. && late < 40 {
-            play(&mut auto, 120., &mut at);
+            play(&mut auto, 120.);
             assert!(
                 late > 1 || auto.scale(Moment::Playing) == 1.,
                 "one late frame is a hitch, not a pace"
@@ -264,7 +279,7 @@ mod tests {
         // not fit. An untimed GPU share predicts 30 and would have returned,
         // then dropped again — the cycle this pins.
         for _ in 0..40 {
-            play(&mut auto, 30., &mut at);
+            play(&mut auto, 30.);
         }
         assert_eq!(
             auto.scale(Moment::Playing),
@@ -273,7 +288,7 @@ mod tests {
         );
         let mut cheap = 1;
         while auto.scale(Moment::Playing) < 1. && cheap < 120 {
-            play(&mut auto, 4., &mut at);
+            play(&mut auto, 4.);
             assert!(
                 cheap > 1 || auto.scale(Moment::Playing) < 1.,
                 "one cheap frame does not bring it back"
@@ -283,9 +298,49 @@ mod tests {
         assert_eq!(auto.scale(Moment::Playing), 1., "cheap reduced frames");
         let mut fixed = PlaybackQuality::new(policy::Quality::Quarter);
         for _ in 0..40 {
-            play(&mut fixed, 120., &mut at);
+            play(&mut fixed, 120.);
         }
         assert_eq!(fixed.scale(Moment::Playing), 0.25, "a fixed quality stays");
+    }
+
+    /// A run whose frames each outlast the policy's run gap is a slow run, not
+    /// a string of restarts: the sample clock counts samples, so Auto reaches
+    /// half instead of starting its warm-up on every frame. A new run still
+    /// warms up.
+    #[test]
+    fn a_slow_run_reaches_half_instead_of_restarting_its_warm_up() {
+        let content = 1000. / 24.;
+        let mut quality = PlaybackQuality::new(policy::Quality::Auto);
+        for _ in 0..40 {
+            quality.measure_play(600., content, 9);
+        }
+        assert_eq!(
+            quality.scale(Moment::Playing),
+            policy::AUTO_FLOOR,
+            "600 ms frames are a slow run, not a restart every frame"
+        );
+        let mut fresh = PlaybackQuality::new(policy::Quality::Auto);
+        fresh.measure_play(600., content, 10);
+        assert_eq!(fresh.scale(Moment::Playing), 1., "a new run starts at full");
+    }
+
+    /// The panel's fact moves only when Auto's scale does: the frame that
+    /// reports the change is the one the editor has to publish.
+    #[test]
+    fn a_scale_transition_is_reported_once() {
+        let content = 1000. / 24.;
+        let mut quality = PlaybackQuality::new(policy::Quality::Auto);
+        let mut reported = Vec::new();
+        for _ in 0..40 {
+            if quality.measure_play(120., content, 2) {
+                reported.push(quality.scale(Moment::Playing));
+            }
+        }
+        assert_eq!(
+            reported,
+            vec![policy::AUTO_FLOOR],
+            "the drop is reported once, and only the drop"
+        );
     }
 
     #[test]

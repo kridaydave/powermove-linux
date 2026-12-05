@@ -202,7 +202,8 @@ const LATE_PLAYS: u32 = 3;
 /// open media and fill caches: they say nothing about the pace, and are not
 /// judged. A run starts when a playing frame comes this long after the last.
 const WARMING_PLAYS: u32 = 12;
-const NEW_RUN_S: f64 = 0.5;
+/// A playing frame this long after the last starts a run.
+pub(crate) const NEW_RUN_S: f64 = 0.5;
 /// At the floor, a playing frame predicts what it would cost at full
 /// resolution: its GPU work grows with the pixels, the rest (CPU, waits for
 /// media) does not. Playback goes back to full when, of the last
