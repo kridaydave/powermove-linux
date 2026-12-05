@@ -210,10 +210,11 @@ pub fn skip_without_compiler() -> bool {
     let _ = std::io::Write::write_fmt(
         &mut std::io::stderr(),
         format_args!(
-            "skipped validate_effect: pm-glsl-compiler is not built; build it into the \
-             acceptance target dir with `CARGO_TARGET_DIR=apps/native/target cargo build \
-             --locked -p pm-glsl --bin pm-glsl-compiler` from engine/, or set \
-             POWERMOVE_GLSL_COMPILER\n"
+            "skipped validate_effect: pm-glsl-compiler is not built; from engine/ run \
+             `CARGO_TARGET_DIR=\"$PWD/../apps/native/target\" cargo build --locked \
+             -p pm-glsl --bin pm-glsl-compiler`, or set POWERMOVE_GLSL_COMPILER. The \
+             target dir must be the one the acceptance tests were built into, whose \
+             debug/ directory the scenario reads.\n"
         ),
     );
     true
@@ -304,9 +305,9 @@ pub fn validate_effect() -> Check {
         // A required inventory case with a missing prerequisite is a failed
         // case, never a pass; the test wrappers are what may skip, and they
         // print this reason.
-        return Err("blocked: pm-glsl-compiler is not built; build it into the acceptance \
-             target dir with `CARGO_TARGET_DIR=apps/native/target cargo build --locked \
-             -p pm-glsl --bin pm-glsl-compiler` from engine/, or set POWERMOVE_GLSL_COMPILER"
+        return Err("blocked: pm-glsl-compiler is not built; from engine/ run \
+             `CARGO_TARGET_DIR=\"$PWD/../apps/native/target\" cargo build --locked \
+             -p pm-glsl --bin pm-glsl-compiler`, or set POWERMOVE_GLSL_COMPILER"
             .into());
     }
     static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
