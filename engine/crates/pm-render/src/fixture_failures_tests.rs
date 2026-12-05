@@ -1,7 +1,7 @@
 //! Every Aero-eval fixture layer carries the transform block, and planning a
 //! fixture leaves no layer failure.
 //!
-//! A layer's channels are read as `L.p[key]` (`PM.ev`), and [`plan`] mirrors
+//! A layer's channels are read as `L.p[key]` (`PM.ev`), and [`crate::plan`] mirrors
 //! it: [`Evaluator::ev_key`](pm_eval::Evaluator::ev_key) throws
 //! `TypeError: Cannot read properties of undefined (reading 'opacity')` for a
 //! layer without `p`, and the layer never draws. The fixtures once left `p` out
@@ -73,6 +73,12 @@ struct Fixture {
 }
 
 fn fixture(path: &Path) -> Fixture {
+    fixture_where(path, |_| {})
+}
+
+/// [`fixture`] with its project edited first, for the tests that need a
+/// document the committed fixtures do not contain.
+fn fixture_where(path: &Path, edit: impl FnOnce(&mut pm_model::Value)) -> Fixture {
     let bytes = std::fs::read(path).unwrap();
     let container = read_container_bytes(
         &bytes,
@@ -81,11 +87,12 @@ fn fixture(path: &Path) -> Fixture {
         },
     )
     .unwrap();
-    let project = container
+    let mut project = container
         .project()
         .get("proj")
         .cloned()
         .unwrap_or_else(|| container.project().clone());
+    edit(&mut project);
     let scratch = tempfile::tempdir().unwrap();
     let mut media = crate::MapResolver::default();
     for record in &container.media {
@@ -198,109 +205,161 @@ fn sample_times(f: &Fixture) -> Vec<f64> {
     times
 }
 
+/// Plans `f` at every sampled time and asserts the rules that make a plan
+/// trustworthy: no layer failure, no routing except the harness's own two, and
+/// every layer on screen drawn or routed. Returns the draws the plan built.
+fn plan_fixture(f: &Fixture) -> usize {
+    let comp = pm_eval::Comp::resolve(&f.document, &f.comp).unwrap();
+    let mut evaluator = pm_eval::Evaluator::new();
+    let mut draws = 0;
+    for time in sample_times(f) {
+        let (plan, build) = build_with(
+            &mut evaluator,
+            &comp,
+            &comp,
+            time,
+            f.size.0,
+            f.size.1,
+            (1., 1.),
+            &f.media,
+            None,
+            crate::scene3d::Options3d::default(),
+            None,
+            BuildOptions::default(),
+            None,
+        );
+        assert!(
+            build.failures.is_empty(),
+            "{} at {time}s: {:#?}",
+            f.name,
+            build.failures
+        );
+        // Two routings are this harness's own doing and are expected: text
+        // content needs the host's font context (`Feature::Text`), and the
+        // effects of a fixture are prepared by a host this build is not given
+        // (`Feature::Effects`). Any other routing is a layer this test exists
+        // to plan, so it fails here.
+        for unsupported in &build.unsupported {
+            let id = unsupported.layer.clone().unwrap_or_default();
+            let layer = comp
+                .layers()
+                .iter()
+                .find(|layer| crate::js::layer_id(layer) == id);
+            let expected = match &unsupported.feature {
+                crate::Feature::Text(_) => {
+                    layer.is_some_and(|layer| crate::js::layer_type(layer) == "text")
+                }
+                crate::Feature::Effects => layer.is_some_and(|layer| {
+                    pm_eval::node::array(pm_eval::node::member(Some(layer), "fx"))
+                        .is_some_and(|fx| !fx.is_empty())
+                }),
+                _ => false,
+            };
+            assert!(
+                expected,
+                "{} at {time}s routes {:?} of layer {:?}",
+                f.name, unsupported.feature, unsupported.layer
+            );
+        }
+        // Every layer that is on screen at this time must be accounted for:
+        // drawn, or routed as one of the two above. A layer that is active and
+        // neither is the silent skip this test exists to catch.
+        let drawn: Vec<String> = plan
+            .draws
+            .iter()
+            .map(|draw| draw.layer.clone())
+            .collect();
+        let routed: Vec<String> = build
+            .unsupported
+            .iter()
+            .filter_map(|unsupported| unsupported.layer.clone())
+            .collect();
+        draws += plan.draws.len();
+        for layer in comp.layers() {
+            if crate::js::layer_type(layer) == "audio" {
+                continue;
+            }
+            let id = crate::js::layer_id(layer);
+            // An error here is a layer this test cannot account for, not a
+            // layer that is off screen.
+            if !evaluator
+                .active(&comp, Some(layer), time)
+                .expect("layer activity")
+            {
+                continue;
+            }
+            assert!(
+                drawn.contains(&id) || routed.contains(&id),
+                "{} at {time}s leaves layer {id} neither drawn nor routed",
+                f.name
+            );
+        }
+    }
+    draws
+}
+
+/// Whether `f` has a layer this harness can draw at all. Audio is never
+/// drawable, text needs the host's font context, and a layer with effects is
+/// refused without an effect host — `chart-mono.pmv` is the fixture left with
+/// none of those, so its empty frame is expected rather than a gap.
+fn drawable(f: &Fixture) -> bool {
+    let comp = pm_eval::Comp::resolve(&f.document, &f.comp).unwrap();
+    comp.layers().iter().any(|layer| {
+        let ty = crate::js::layer_type(layer);
+        ty != "audio"
+            && ty != "text"
+            && pm_eval::node::array(pm_eval::node::member(Some(layer), "fx"))
+                .is_none_or(|fx| fx.is_empty())
+    })
+}
+
+/// A fixture with a drawable layer must draw something, or the test has been
+/// planning an empty frame and calling it green.
+fn check_draw_total(name: &str, drawable: bool, draws: usize) -> Result<(), String> {
+    if drawable && draws == 0 {
+        return Err(format!("{name} planned no draw at any sampled time"));
+    }
+    Ok(())
+}
+
 /// The read that failed on the plate, before anything else about a layer is
-/// read: the frame's plan reports no layer failure, sampled where every
-/// enabled layer is drawn.
+/// read: the frame's plan reports no layer failure at the sampled times, and
+/// every fixture that can draw draws.
 #[test]
 fn every_fixture_plans_without_a_layer_failure() {
     for path in fixtures() {
         let f = fixture(&path);
-        let comp = pm_eval::Comp::resolve(&f.document, &f.comp).unwrap();
-        let mut evaluator = pm_eval::Evaluator::new();
-        let mut draws = 0;
-        for time in sample_times(&f) {
-            let (plan, build) = build_with(
-                &mut evaluator,
-                &comp,
-                &comp,
-                time,
-                f.size.0,
-                f.size.1,
-                (1., 1.),
-                &f.media,
-                None,
-                crate::scene3d::Options3d::default(),
-                None,
-                BuildOptions::default(),
-                None,
-            );
-            assert!(
-                build.failures.is_empty(),
-                "{} at {time}s: {:#?}",
-                f.name,
-                build.failures
-            );
-            // Two routings are this harness's own doing and are expected: text
-            // content needs the host's font context (`Feature::Text`), and the
-            // effects of a fixture are prepared by a host this build is not
-            // given (`Feature::Effects`). Any other routing is a layer this
-            // test exists to plan, so it fails here.
-            for unsupported in &build.unsupported {
-                let id = unsupported.layer.clone().unwrap_or_default();
-                let layer = comp
-                    .layers()
-                    .iter()
-                    .find(|layer| crate::js::layer_id(layer) == id);
-                let expected = match &unsupported.feature {
-                    crate::Feature::Text(_) => {
-                        layer.is_some_and(|layer| crate::js::layer_type(layer) == "text")
-                    }
-                    crate::Feature::Effects => layer.is_some_and(|layer| {
-                        pm_eval::node::array(pm_eval::node::member(Some(layer), "fx"))
-                            .is_some_and(|fx| !fx.is_empty())
-                    }),
-                    _ => false,
-                };
-                assert!(
-                    expected,
-                    "{} at {time}s routes {:?} of layer {:?}",
-                    f.name, unsupported.feature, unsupported.layer
-                );
-            }
-            // Every layer that is on screen at this time must be accounted for:
-            // drawn, or routed as one of the two above. A layer that is active
-            // and neither is the silent skip this test exists to catch.
-            let drawn: Vec<String> = plan
-                .draws
-                .iter()
-                .map(|draw| draw.layer.clone())
-                .collect();
-            let routed: Vec<String> = build
-                .unsupported
-                .iter()
-                .filter_map(|unsupported| unsupported.layer.clone())
-                .collect();
-            draws += plan.draws.len();
-            for layer in comp.layers() {
-                if crate::js::layer_type(layer) == "audio" {
-                    continue;
-                }
-                let id = crate::js::layer_id(layer);
-                // An error here is a layer this test cannot account for, not a
-                // layer that is off screen.
-                if !evaluator
-                    .active(&comp, Some(layer), time)
-                    .expect("layer activity")
-                {
-                    continue;
-                }
-                assert!(
-                    drawn.contains(&id) || routed.contains(&id),
-                    "{} at {time}s leaves layer {id} neither drawn nor routed",
-                    f.name
-                );
-            }
-        }
-        // `chart-mono.pmv` is the one fixture with no drawable layer: its single
-        // layer carries an effect, and without an effect host that layer is
-        // refused before any quad is built. Every other fixture must draw.
-        let drawable = comp.layers().iter().any(|layer| {
-            crate::js::layer_type(layer) != "audio"
-                && pm_eval::node::array(pm_eval::node::member(Some(layer), "fx"))
-                    .is_none_or(|fx| fx.is_empty())
-        });
-        if drawable {
-            assert!(draws > 0, "{} planned no draw at any sampled time", f.name);
-        }
+        let draws = plan_fixture(&f);
+        let can = drawable(&f);
+        check_draw_total(&f.name, can, draws).unwrap_or_else(|e| panic!("{e}"));
+        println!("{:<18} draws={draws} drawable={can}", f.name);
     }
+}
+
+/// The draw rule fires on a fixture that would otherwise pass: moving the
+/// plate past the end of its composition leaves every sampled time with no
+/// active layer, so nothing is drawn and nothing is routed — the empty frame
+/// the rule exists to catch.
+#[test]
+fn a_drawable_fixture_that_plans_nothing_fails_the_draw_rule() {
+    let path = fixtures()
+        .into_iter()
+        .find(|path| path.ends_with("chart-plate.pmv"))
+        .expect("chart-plate.pmv");
+    let f = fixture_where(&path, |project| {
+        let layer = project
+            .as_object_mut()
+            .and_then(|project| project.get_mut("layers"))
+            .and_then(|layers| layers.as_array_mut())
+            .and_then(|layers| layers.first_mut());
+        if let Some(layer) = layer.and_then(|layer| layer.as_object_mut()) {
+            layer.insert("from", pm_model::Value::Number(100.));
+            layer.insert("dur", pm_model::Value::Number(1.));
+        }
+    });
+    let draws = plan_fixture(&f);
+    assert_eq!(draws, 0, "{} still drew", f.name);
+    let error = check_draw_total(&f.name, drawable(&f), draws)
+        .expect_err("the draw rule did not fire");
+    assert!(error.contains("planned no draw"), "{error}");
 }
