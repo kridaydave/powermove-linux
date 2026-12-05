@@ -172,6 +172,16 @@ fn linux_ffmpeg() -> (Vec<PathBuf>, Option<PathBuf>) {
 /// `libavcodec.so.63` rather than the `.so` dev symlink, which another crate's
 /// search path may satisfy first.
 fn prefixed_soname(dir: &Path, name: &str) -> Option<String> {
+    // The dev symlink names the file this prefix was installed as, which is
+    // the release the headers belong to even when the directory was reused
+    // for a different one later.
+    if let Ok(target) = std::fs::read_link(dir.join(format!("lib{name}.so"))) {
+        if let Some(file) = target.file_name().and_then(|file| file.to_str()) {
+            if file.starts_with(&format!("lib{name}.so.")) {
+                return Some(file.to_owned());
+            }
+        }
+    }
     let stem = format!("lib{name}.so.");
     std::fs::read_dir(dir)
         .ok()?
@@ -187,6 +197,7 @@ fn prefixed_soname(dir: &Path, name: &str) -> Option<String> {
         .max_by_key(|(major, _)| *major)
         .map(|(_, file)| file)
 }
+
 fn linux_main(out: &Path) {
     println!("cargo:rerun-if-env-changed=PM_FFMPEG_DIR");
     let ff_packages = ["libavformat", "libavcodec", "libavutil", "libswscale"];
@@ -208,7 +219,7 @@ fn linux_main(out: &Path) {
             .map(|name| prefixed_soname(lib, name));
         if let Some(missing) = sonames.iter().position(Option::is_none) {
             println!(
-                "cargo:warning={} has no lib{}.so.<major>; linking by name is off for all four                  and search order decides again",
+                "cargo:warning={} has no lib{}.so.<major>; linking by name is off for all four and search order decides again",
                 lib.display(),
                 ["avformat", "avcodec", "avutil", "swscale"][missing]
             );
