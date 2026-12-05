@@ -20,6 +20,10 @@ Run with `python3 -I`. Subcommands:
   svg OUT                   write a small SVG with gradients and text-free shapes
   ramp-ppm OUT W H MAXVAL   write an RGB ramp as a binary PPM (P6), samples
                             0..MAXVAL across (red), down (green), constant blue
+  edit-list-media-time FILE SAMPLES
+                            set every non-empty edit's media_time to SAMPLES
+                            (the priming a fixture stands for, when the host's
+                            encoder declares a different number)
 
 Everything written is synthetic test media.
 """
@@ -243,6 +247,43 @@ def ramp_ppm(out, w, h, maxval):
     open(out, "wb").write(f"P6\n{w} {h}\n{m}\n".encode() + bytes(body))
 
 
+def edit_list_media_time(path, samples):
+    """Sets every non-empty edit's media_time in FILE's edit lists to SAMPLES.
+
+    A host without AudioToolbox encodes the priming fixture with FFmpeg's AAC,
+    which declares 1,024 samples where Apple's encoder declares 2,112. The
+    fixture is the edit-list case for that number, so it is rewritten rather
+    than shipped as a duplicate of the FFmpeg AAC case. Sizes do not change.
+    """
+    data = bytearray(open(path, "rb").read())
+    want = int(samples)
+
+    def walk(start, end):
+        found = 0
+        for off, size, hdr, kind in boxes(data, start, end):
+            if kind in CONTAINERS:
+                found += walk(off + hdr, off + size)
+            elif kind == b"elst":
+                version = data[off + hdr]
+                count = struct.unpack(">I", data[off + hdr + 4:off + hdr + 8])[0]
+                wide = 8 if version == 1 else 4
+                entry = wide * 2 + 4
+                for n in range(count):
+                    at = off + hdr + 8 + n * entry
+                    media_time = struct.unpack(
+                        ">q" if wide == 8 else ">i", data[at + wide:at + 2 * wide])[0]
+                    if media_time < 0:
+                        continue
+                    data[at + wide:at + 2 * wide] = struct.pack(
+                        ">q" if wide == 8 else ">i", want)
+                    found += 1
+        return found
+
+    if not walk(0, len(data)):
+        sys.exit(f"{path}: no edit list with a media time")
+    open(path, "wb").write(data)
+
+
 def main():
     cmd, *args = sys.argv[1:]
     if cmd == "mov-boxes":
@@ -263,6 +304,8 @@ def main():
         svg(*args)
     elif cmd == "ramp-ppm":
         ramp_ppm(*args)
+    elif cmd == "edit-list-media-time":
+        edit_list_media_time(*args)
     else:
         sys.exit(f"unknown command {cmd}")
 

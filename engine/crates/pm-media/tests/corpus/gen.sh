@@ -17,6 +17,7 @@
 # They only make test media; nothing here ships. Takes about three minutes at
 # -threads 4.
 set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   CACHE_HOME="$HOME/Library/Caches"
@@ -44,18 +45,30 @@ src() { # rate size [pixfmt]
 # prores_ks at the same pixel formats, so the corpus generates on a Linux box
 # too; the `-vt` names are the roles the tests look up, not a claim about
 # which encoder wrote the file.
-if "$FFMPEG" -hide_banner -encoders 2>/dev/null | grep -q ' hevc_videotoolbox'; then
-  VT=1
-else
-  VT=0
-  echo "note: no VideoToolbox encoders on this host; the -vt roles use libx265 and prores_ks" >&2
-fi
-# AudioToolbox's AAC encoder is macOS-only too; FFmpeg's own AAC stands in.
-if "$FFMPEG" -hide_banner -encoders 2>/dev/null | grep -q ' aac_at'; then
-  AAC_AT=(-c:a aac_at)
-else
-  AAC_AT=(-c:a aac)
-fi
+#
+# One listing, searched as a string: `grep -q` closes the pipe on its first
+# match, FFmpeg then dies on SIGPIPE, and `pipefail` reports the pipeline as a
+# failure — a present encoder would read as absent.
+ENCODERS="$("$FFMPEG" -hide_banner -encoders 2>/dev/null || true)"
+case "$ENCODERS" in
+  *hevc_videotoolbox*) VT=1 ;;
+  *)
+    VT=0
+    echo "note: no VideoToolbox encoders on this host; the -vt roles use libx265 and prores_ks" >&2
+    ;;
+esac
+# AudioToolbox's AAC encoder is macOS-only too; FFmpeg's own AAC stands in, and
+# the priming fixture's edit list is rewritten to the samples Apple writes.
+case "$ENCODERS" in
+  *aac_at*)
+    AAC_AT=(-c:a aac_at)
+    AAC_APPLE=1
+    ;;
+  *)
+    AAC_AT=(-c:a aac)
+    AAC_APPLE=0
+    ;;
+esac
 hevc_vt() { # rate size pixfmt frames out [encoder args]
   local rate="$1" size="$2" pix="$3" frames="$4" out="$5"
   shift 5
@@ -200,6 +213,13 @@ ff -f lavfi -i "$W25" -frames:v 75 -c:v libx264 -x264-params "bframes=2:keyint=2
 
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a libmp3lame -b:a 192k sine-lame.mp3
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 "${AAC_AT[@]}" -b:a 192k sine-aac-at.m4a
+# This file is the edit-list priming case and `corpus_probe_facts` pins the
+# 2,112 samples Apple's encoder declares; FFmpeg's own AAC writes 1,024, so
+# the fallback rewrites the edit list to the number the fixture stands for
+# instead of shipping a duplicate of the `sine-aac-ff.m4a` case.
+if (( ! AAC_APPLE )); then
+  python3 -I "$HERE/formats_tools.py" edit-list-media-time sine-aac-at.m4a 2112
+fi
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac -b:a 192k sine-aac-ff.m4a
 ff -f lavfi -i "$(src 30 $SMALL)" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 2 \
   -c:v libx264 -pix_fmt yuv420p "${AAC_AT[@]}" -b:a 128k h264-aac-at.mov
