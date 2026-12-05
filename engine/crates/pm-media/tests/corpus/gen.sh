@@ -14,8 +14,8 @@
 #
 # Encoders: FFmpeg with libx264, libx265, libvpx, SVT-AV1, prores_ks, dnxhd,
 # cfhd, dvvideo, mjpeg, mpeg2video, mpeg4, h263, wmv2 and flv, plus the
-# VideoToolbox encoders where the build has them. `$FFMPEG` wins, else ffmpeg on
-# the PATH, else the Homebrew path.
+# VideoToolbox encoders where the build has them. `$FFMPEG` wins; elsewhere
+# ffmpeg on the PATH is used off macOS and the Homebrew path on macOS.
 # They only make test media; nothing here ships. Takes about three minutes at
 # -threads 4.
 set -euo pipefail
