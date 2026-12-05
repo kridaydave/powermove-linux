@@ -1942,8 +1942,9 @@ impl Editor {
                 None => Arc::new(engine::Media::resolve(&published.snapshot, table)?),
             };
             let media_ms = media_started.elapsed().as_secs_f64() * 1000.;
-            // The frame's own submission is what costs time; warming the
-            // document and needing the device empty are not part of its pace.
+            // What costs time is the queue draining to this frame's
+            // submission: warming the document and syncing fonts are out of
+            // it, a window frame already executing ahead of it is still in it.
             let frame = engine.frame(
                 &snapshot,
                 &media.paths,

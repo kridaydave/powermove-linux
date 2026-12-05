@@ -84,6 +84,12 @@ impl PlaybackQuality {
     /// content frame — conservative, late, never a cycle between the two, and
     /// a genuine improvement still returns it.
     pub fn measure_play(&mut self, cost_ms: f64, content_ms: f64, run: u64) -> bool {
+        // The policy drops a sample it cannot use, and this clock must not move
+        // for one: six of them would step past the run gap and restart the
+        // warm-up in the middle of a run.
+        if !cost_ms.is_finite() || !content_ms.is_finite() {
+            return false;
+        }
         let before = self.scale(policy::Moment::Playing);
         let mut step = SAMPLE_S;
         if self.run != Some(run) {
@@ -178,10 +184,10 @@ impl Preview {
             }
         };
         // The preview draws on the window's device and queue, which GPUI also
-        // submits to, so a device-wide idle would time its frames as well:
-        // this submission's own completion is the frame's cost, the way macOS
-        // times a frame's completed handler. Warming the document, syncing
-        // fonts and checking the watchdog are not part of a frame's pace.
+        // submits to, so a device-wide idle would time its frames as well: a
+        // frame is timed from the submit to the queue drain that carries it.
+        // Warming the document, syncing fonts and the watchdog pass inside
+        // the wait are not part of a frame's pace.
         let started = Instant::now();
         let done = Arc::new(AtomicU64::new(u64::MAX));
         let signal = done.clone();
@@ -194,6 +200,11 @@ impl Preview {
             &slot.target,
             None,
         );
+        // Not a per-submission fence — wgpu has none: the callback hangs on
+        // this frame's submission index and fires once every submission up to
+        // it has finished, so a window frame still executing ahead of it is
+        // inside this number. Never the reverse, which is the direction that
+        // would raise the scale too early.
         self.renderer.queue().on_submitted_work_done(move || {
             signal.store(
                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX - 1),
@@ -385,10 +396,37 @@ mod tests {
         );
     }
 
-    /// The panel's fact moves only when Auto's scale does: the frame that
-    /// reports the change is the one the editor has to publish.
+    /// A sample the policy cannot use must not move the clock either: six of
+    /// them would step past the run gap and restart the warm-up mid-run.
     #[test]
-    fn a_scale_transition_is_reported_once() {
+    fn an_unmeasurable_sample_leaves_the_clock_alone() {
+        let content = 1000. / 24.;
+        let mut quality = PlaybackQuality::new(policy::Quality::Auto);
+        for _ in 0..12 {
+            quality.measure_play(120., content, 1);
+        }
+        quality.measure_play(120., content, 1);
+        quality.measure_play(120., content, 1);
+        assert_eq!(quality.scale(Moment::Playing), 1., "two late frames");
+        for _ in 0..6 {
+            assert!(
+                !quality.measure_play(f64::NAN, content, 1),
+                "an unmeasurable sample changes nothing"
+            );
+        }
+        quality.measure_play(120., content, 1);
+        assert_eq!(
+            quality.scale(Moment::Playing),
+            policy::AUTO_FLOOR,
+            "the run's pace is still judged, not restarted"
+        );
+    }
+
+    /// The panel's fact moves only when Auto's scale does: the sample that
+    /// reports the change through `measure_play`'s return is the one the
+    /// editor has to publish.
+    #[test]
+    fn measure_play_reports_a_scale_change_once() {
         let content = 1000. / 24.;
         let mut quality = PlaybackQuality::new(policy::Quality::Auto);
         let mut reported = Vec::new();
