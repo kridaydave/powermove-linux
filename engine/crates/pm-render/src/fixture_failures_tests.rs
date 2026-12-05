@@ -171,15 +171,38 @@ fn every_fixture_layer_carries_its_transform_channels() {
     }
 }
 
+/// The times the planning test samples: the start, the middle, and one inside
+/// each enabled layer's visible interval, so no layer's channels go unread.
+/// `interview.pmv` is why: its six layers cover 0–10 s, and the start and
+/// middle alone would plan only Takes 1 and 2.
+fn sample_times(f: &Fixture) -> Vec<f64> {
+    let mut times = vec![0., f.duration / 2.];
+    let comp = pm_eval::Comp::resolve(&f.document, &f.comp).unwrap();
+    for layer in comp.layers() {
+        let enabled = pm_eval::node::member(Some(layer), "on")
+            .is_none_or(|on| !matches!(on.kind(), NodeKind::Bool(false)));
+        let from = pm_eval::node::get(layer, b"from").to_js().to_number();
+        let dur = pm_eval::node::get(layer, b"dur").to_js().to_number();
+        if !enabled || !(from.is_finite() && dur.is_finite()) || dur <= 0. {
+            continue;
+        }
+        times.push((from + dur / 2.).clamp(0., (f.duration - 1e-3).max(0.)));
+    }
+    times.sort_by(f64::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    times
+}
+
 /// The read that failed on the plate, before anything else about a layer is
-/// read: the frame's plan reports no layer failure at the composition's times.
+/// read: the frame's plan reports no layer failure, sampled where every
+/// enabled layer is drawn.
 #[test]
 fn every_fixture_plans_without_a_layer_failure() {
     for path in fixtures() {
         let f = fixture(&path);
         let comp = pm_eval::Comp::resolve(&f.document, &f.comp).unwrap();
         let mut evaluator = pm_eval::Evaluator::new();
-        for time in [0., f.duration / 2., (f.duration - 0.5).max(0.)] {
+        for time in sample_times(&f) {
             let (_plan, build) = build_with(
                 &mut evaluator,
                 &comp,
