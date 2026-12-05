@@ -405,9 +405,14 @@ fn corpus_probe_facts() {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .probe
     };
+    // Apple's encoder declares 2,112 samples of priming in the edit list;
+    // FFmpeg's own AAC declares 1,024, and a host without AudioToolbox gets
+    // that encoder. The probe reads whichever the file carries — the value is
+    // the encoder's, not a number the fixture is made to claim.
+    let apple_priming = if cfg!(target_os = "macos") { 2112 } else { 1024 };
     assert_eq!(
         audio_priming(&c.join("sine-aac-at.m4a")),
-        Some((2112, PrimingSource::EditList))
+        Some((apple_priming, PrimingSource::EditList))
     );
     assert_eq!(
         audio_priming(&c.join("sine-lame.mp3")),
@@ -503,6 +508,13 @@ fn corpus_probe_facts() {
             ),
         );
     }
+    // The other side of the boundary: the same codec at 320x180 is S6's Medium
+    // decode in software, so the pair fails if the class stops following the
+    // size and hardware rules.
+    assert_eq!(
+        v("hevc-main10.mov").video.unwrap().decode.class,
+        CostClass::Medium
+    );
     assert_eq!(
         v("prores422hq-vt.mov").video.unwrap().decode.class,
         CostClass::Light
