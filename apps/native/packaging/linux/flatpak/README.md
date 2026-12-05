@@ -96,8 +96,8 @@ existing `PM_AGENT_LIVE` and keyring plumbing rather than this manifest.
 ### GPU: `--device=dri`
 
 `--device=dri` exposes the render and video nodes. wgpu picks a Vulkan adapter
-from the runtime's Mesa, and VA-API decode/encode uses the same nodes through
-the FFmpeg module's `--enable-vaapi --enable-libdrm`.
+from the runtime's Mesa, and the FFmpeg module's `--enable-vaapi
+--enable-libdrm` gives it the VA-API encoders to try on the same nodes.
 
 What breaks: `--device=dri` already carries the NVIDIA control, UVM and
 numbered GPU nodes when a matching driver extension is installed for the
@@ -118,12 +118,23 @@ prefix the build linked) and `ffmpeg`/`ffprobe` into `/app/bin`, where the app
 resolves helpers beside the editor binary. Licence texts are installed under
 `/app/share/licenses/ffmpeg`.
 
-What breaks: software H.264 and HEVC export use libx264/libx265, which this
-build deliberately omits — the same limitation the shipped macOS FFmpeg build
-documents in `engine/crates/pm-export/src/software.rs`. Hardware encoders from
-the same build (`h264_vaapi`, `hevc_vaapi`) work with `--device=dri`; NVIDIA's
-`*_nvenc` encoders need CUDA headers, which the SDK does not carry, so they are
-not built. A distributor who wants software export builds a GPL variant and
+The module also enables the encoders the format list needs: `--enable-libvpx`
+and `--enable-libopus` for WebM (VP9 and Opus), and `--enable-vaapi` for the
+hardware H.264/HEVC path. libvpx and opus are linked from the runtime's own
+libraries, which carry the same sonames the SDK builds against (`libvpx.so.11`,
+`libopus.so.0`).
+
+What breaks: MP4 export is the weak one. `libx264` and `libx265` are GPL and
+this build omits them, so `pm-export`'s software H.264/HEVC path
+(`engine/crates/pm-export/src/software.rs`) has nothing to encode with unless
+a VA-API encoder (`h264_vaapi`, `hevc_vaapi`) was picked — which needs
+`--device=dri` and a driver the runtime can use. On a host with no such driver
+(NVIDIA proprietary with no matching extension, or a GPU-less VM) MP4 export
+fails rather than falling back. Stage capture
+(`apps/native/crates/app/src/stage_capture.rs`) shells `-c:v libx264`
+unconditionally, so recording to a file fails in every install of this build.
+`*_nvenc` is not built either: it needs CUDA headers, which the SDK does not
+carry. A distributor who wants software MP4 export builds a GPL variant and
 carries the notices and corresponding source for it, exactly as
 [`docs/native/linux.md`](../../../../../docs/native/linux.md#linux-packages) says
 of the tarball's host FFmpeg.
@@ -163,8 +174,11 @@ Three of the editor's build dependencies are not in `org.freedesktop.Sdk`
   `OpenEXRCore`. The manifest builds Imath 3.2.3 and OpenEXR 3.5.5 from
   pinned, checksummed releases into `/app`, so the headers, the `.pc` file
   and the library are one version.
-- **Bun**, pinned to the version `.github/workflows/native-linux.yml`
-  installs, for the `apps/native/js/v4` bundle.
+- **Bun**, pinned to the version `.github/workflows/release-v2.yml` uses, for
+  the `apps/native/js/v4` bundle. It is a build tool: `builtins/build.rs` and
+  `compat-runner/build.rs` shell it, and nothing the shipped editor runs does,
+  so the manifest's `cleanup` removes it from the bundle instead of leaving
+  107 MB of interpreter on the sandbox `PATH`.
 
 ## Toolchain
 
@@ -175,3 +189,35 @@ version the manifest builds with; if it falls below the workspace's minimum
 supported Rust version the build stops in `cargo build` rather than producing a
 binary. Reproducing the exact 1.96.1 pin belongs to the tarball and AppImage
 scripts, which run on a host that has rustup.
+
+## What has been run, and what has not
+
+Run here, from this manifest:
+
+- `flatpak-builder --user --install --install-deps-from=flathub --force-clean`,
+  which finished `Finishing app` with exit 0 and installed
+  `app/com.powermove.native/x86_64/master`; `/app/bin` holds exactly
+  `powermove-native`, `pm-glsl-compiler`, `ffmpeg` and `ffprobe`, with no
+  `bun`.
+- Encoders in the installed bundle:
+  ```
+  $ flatpak run --command=sh com.powermove.native -c 'ffmpeg -hide_banner -encoders | grep -E "libvpx|libopus|vaapi"'
+   V....D h264_vaapi  H.264/AVC (VAAPI)
+   V....D hevc_vaapi  H.265/HEVC (VAAPI)
+   V....D libvpx      libvpx VP8
+   V....D libvpx-vp9  libvpx VP9
+   A....D libopus     libopus Opus
+  ```
+- VA-API encode, attempted from the same bundle with `/dev/dri/renderD128`
+  present: it **failed** here with `Error reinitializing filters! ... Function
+  not implemented (-38)` and `Could not open encoder before EOF`, so hardware
+  H.264 is not demonstrated on this machine, only compiled in. MP4 export on
+  a host in that state has no software encoder to fall back on — see the
+  FFmpeg section.
+
+Not run: any interactive session. No window was opened, no project was opened
+through the file chooser, saved, and reopened by absolute path to watch the
+unreadable case above, and no agent panel was exercised. Those parts of this
+README rest on the code paths they name — `gpui_linux/src/linux/platform.rs`
+for the chooser, `locks.rs` and `session.rs` for the locks — and on nothing
+observed.
