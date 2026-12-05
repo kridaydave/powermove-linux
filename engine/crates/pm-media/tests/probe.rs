@@ -466,9 +466,43 @@ fn corpus_probe_facts() {
     assert!(vfr.variable_rate);
     assert!(vfr.max_frame_duration > vfr.min_frame_duration);
     assert!(!v("h264-bpyramid.mp4").video.unwrap().variable_rate);
-    // Decode cost, poster, filmstrip.
+    // Decode cost, poster, filmstrip. `DecodeCost::hardware` is "the preferred
+    // backend decodes this codec in hardware on this machine" (`probe/mod.rs`),
+    // a property of the host rather than of the fixture, so the class asserted
+    // here is what the cost model must say for that capability: S6's Medium
+    // decode for 4K long-GOP HEVC where it is hardware-decoded, and Heavy where
+    // 4K long-GOP HEVC falls to software.
     let u = v("uhd-hevc-main10.mov").video.unwrap();
-    assert!(u.decode.hardware);
+    assert!(!u.decode.intra_only);
+    assert!(u.decode.pixels_per_frame > 1920 * 1080);
+    #[cfg(target_os = "macos")]
+    assert_eq!(u.decode.backend, pm_media::decode::Backend::VideoToolbox);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        u.decode.backend,
+        pm_media::decode::Backend::Ffmpeg,
+        "10-bit HEVC is the software path here: the hardware arm takes 8-bit 4:2:0 only"
+    );
+    assert_eq!(
+        u.decode.class,
+        if u.decode.hardware {
+            CostClass::Medium
+        } else {
+            CostClass::Heavy
+        }
+    );
+    if !u.decode.hardware {
+        // libtest captures `eprintln!` on a passing test; the descriptor keeps
+        // the missing capability visible in the suite's output.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "uhd-hevc-main10.mov: no hardware decode for hevc 10-bit on {:?}; \
+                 the cost class is Heavy (Medium applies where the backend decodes it)\n",
+                u.decode.backend
+            ),
+        );
+    }
     assert_eq!(
         v("prores422hq-vt.mov").video.unwrap().decode.class,
         CostClass::Light
