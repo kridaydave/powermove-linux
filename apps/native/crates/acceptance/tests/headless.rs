@@ -17,17 +17,11 @@ get_panel_layout, get_3d_scene }
 /// passing test.
 #[test]
 fn validate_effect() {
-    // Only scenario A532 needs the helper; the catalog spec and the session
-    // lifecycle are checked on every machine.
+    // Only scenario A532 needs the helper; the catalog spec, the session
+    // lifecycle and the definition refusals are checked on every machine.
     headless::contract("validate_effect").unwrap();
-    if !pm_acceptance::mcp_cases::glsl_compiler_ready() {
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!(
-                "skipped validate_effect: pm-glsl-compiler is not built; build it with \
-                 `cargo build -p pm-glsl --bin pm-glsl-compiler` or set POWERMOVE_GLSL_COMPILER\n"
-            ),
-        );
+    pm_acceptance::mcp_cases::validate_effect_refusals().unwrap();
+    if pm_acceptance::mcp_cases::skip_without_compiler() {
         return;
     }
     headless::scenarios("validate_effect").unwrap();
