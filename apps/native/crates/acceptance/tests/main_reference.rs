@@ -162,6 +162,19 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         if helper { 0 } else { 1 },
         "exactly one legacy failure names the missing helper"
     );
+    // The other failing cell is the frozen-catalog case, helper or not, so the
+    // pins above cannot absorb an unrelated one.
+    let other_failures: Vec<&str> = compat
+        .cases
+        .iter()
+        .filter(|c| c.status == Status::Fail && c.id != "A532")
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(
+        other_failures,
+        ["A494"],
+        "the stationary legacy failure is the frozen-catalog case"
+    );
     for id in ["A506", "W007.mcp-utf16-ingress"] {
         assert!(
             r.compatibility_required_ids
