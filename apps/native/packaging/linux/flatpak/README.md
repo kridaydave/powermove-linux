@@ -121,14 +121,15 @@ libraries into `/app` and `ffmpeg`/`ffprobe` into `/app/bin`, where the app
 resolves helpers beside the editor binary. Licence texts are installed under
 `/app/share/licenses/ffmpeg`.
 
-The editor must link *this* FFmpeg, not the SDK's. `pm-media`'s build script
-asks pkg-config for the AV* libraries and emits those `-L` paths before
-`/app/lib`, so the build sets
-`PKG_CONFIG_PATH=/app/lib/pkgconfig:/app/share/pkgconfig:…` and the `.pc`
-files in `/app` win; `PM_FFMPEG_DIR=/app` is the prefix bindgen reads. Both are
-load-bearing: with only one of them the bindings come from FFmpeg 9.0.2 while
-the link resolves to the SDK's 7.x, and every struct read past a field that
-moved between the two returns the wrong bytes.
+The editor must link *this* FFmpeg, not the SDK's, and search order does not
+settle it: `pm-media`'s build script asks pkg-config for the AV* libraries,
+and `alsa-sys`, `libdbus-sys` and `fontconfig-sys` put
+`/usr/lib/x86_64-linux-gnu` on the same link line, so `-lavcodec` resolves to
+whichever directory ld meets first. With `PM_FFMPEG_DIR` naming a prefix, the
+build script therefore links the prefix's files by name
+(`+verbatim=libavcodec.so.63`) instead of leaving the choice to search order,
+and adds an rpath for the run. The bindings come from that same prefix's
+headers, so the library and the struct layouts are one version.
 
 The module also enables the encoders the format list needs: `--enable-libvpx`
 and `--enable-libopus` for WebM (VP9 and Opus), and `--enable-vaapi` for the
@@ -137,17 +138,20 @@ libraries, which carry the same sonames the SDK builds against (`libvpx.so.11`,
 `libopus.so.0`).
 
 What breaks: MP4 export depends on a hardware encoder. `libx264` and `libx265`
-are GPL and this build omits them, so `pm-export`'s software H.264/HEVC path
-(`engine/crates/pm-export/src/software.rs`) has nothing to encode with; it
-falls back to NVENC (`h264_nvenc`, `hevc_nvenc`, which this build *does*
-carry — the SDK ships `ffnvcodec` and FFmpeg autodetects it) and then to
-VA-API (`h264_vaapi`, `hevc_vaapi`). Both need a driver the sandbox can reach
-through `--device=dri`, and NVENC additionally dlopens the proprietary
-driver at run time. On a host with neither — a GPU-less VM, or a proprietary
-NVIDIA driver with no matching extension — MP4 export fails rather than
-falling back to software. A distributor who wants software MP4 export builds
-a GPL variant and carries the notices and corresponding source for it,
-exactly as
+are GPL and this build omits them, so the software H.264/HEVC path in
+`engine/crates/pm-export/src/software.rs` has nothing to encode with and
+whatever the hardware list returns is the only way through. That list is
+VA-API first and then NVENC under the default `PM_HWACCEL=auto` (the order
+flips with `PM_GPU_ADAPTER=0x10de`), NVENC *is* built here — the SDK ships
+`ffnvcodec` and FFmpeg autodetects it — and both need a driver the sandbox can
+reach through `--device=dri`, NVENC by dlopening the proprietary driver at run
+time. So a GPU-less VM or a proprietary NVIDIA driver with no matching
+extension fails MP4 export rather than falling back to software, and some
+formats fail on every host: `hardware_encoder_candidates` returns an empty
+list for alpha output, any input that is not `V420`, top-left chroma siting,
+and 10-bit HEVC, all before a driver is consulted. A distributor who wants
+software MP4 export builds a GPL variant and carries the notices and
+corresponding source for it, exactly as
 [`docs/native/linux.md`](../../../../../docs/native/linux.md#linux-packages) says
 of the tarball's host FFmpeg.
 
@@ -204,7 +208,7 @@ scripts, which run on a host that has rustup.
 
 ## What has been run, and what has not
 
-Run here, from this manifest:
+Run here, from this manifest, at `a4fc6797c` (the metadata and the four binaries are from that build; the link-name change in the FFmpeg section came after it and is not yet built):
 
 - `flatpak-builder --user --install --install-deps-from=flathub --force-clean`,
   which finished `Finishing app` with exit 0 and installed
