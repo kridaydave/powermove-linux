@@ -90,8 +90,15 @@ prores_vt() { # rate size frames profile out [encoder args]
     ff -f lavfi -i "$(src "$rate" "$size" p210le)" -frames:v "$frames" -c:v prores_videotoolbox \
       -profile:v "$profile" "$@" "$out"
   else
-    local ks=3
-    case "$profile" in standard) ks=2 ;; xq) ks=5 ;; esac
+    local ks
+    case "$profile" in
+      standard) ks=2 ;;
+      hq) ks=3 ;;
+      *)
+        echo "error: prores_vt has no prores_ks mapping for profile '$profile'" >&2
+        return 1
+        ;;
+    esac
     ff -f lavfi -i "$(src "$rate" "$size" p210le)" -frames:v "$frames" -c:v prores_ks \
       -profile:v "$ks" -pix_fmt yuv422p10le "$@" "$out"
   fi
