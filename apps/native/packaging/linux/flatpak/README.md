@@ -95,7 +95,7 @@ What breaks: the host must run a Secret Service implementation (GNOME Keyring,
 KWallet, or an unlocked keyring in the session). Without one the store is
 unavailable, the app cannot save or read provider keys, and sign-in has to be
 redone per run; tests and headless hosts select their own store through the
-own test plumbing and keyring stores rather than this manifest.
+their own test plumbing and keyring stores rather than this manifest.
 
 ### GPU: `--device=dri`
 
@@ -128,6 +128,8 @@ and `alsa-sys`, `libdbus-sys` and `fontconfig-sys` put
 whichever directory ld meets first. With `PM_FFMPEG_DIR` naming a prefix, the
 build script therefore links the prefix's files by name
 (`+verbatim=libavcodec.so.63`) instead of leaving the choice to search order.
+That needs all four versioned files to resolve; if one is missing the build says
+so and falls back to plain `-lavcodec`.
 The editor binary carries no rpath of its own — `cargo:rustc-link-arg` reaches
 only the emitting crate's targets — and does not need one: the sandbox loader
 has `/app/lib` in its cache. The bindings come from that same prefix's headers,
