@@ -12,8 +12,10 @@
 # to the platform media-corpus cache; tests read it from
 # PM_MEDIA_CORPUS or that default.
 #
-# Encoders: Homebrew FFmpeg (libx264, libx265, libvpx, SVT-AV1, VideoToolbox,
-# prores_ks, dnxhd, cfhd, dvvideo, mjpeg, mpeg2video, mpeg4, h263, wmv2, flv).
+# Encoders: FFmpeg with libx264, libx265, libvpx, SVT-AV1, prores_ks, dnxhd,
+# cfhd, dvvideo, mjpeg, mpeg2video, mpeg4, h263, wmv2 and flv, plus the
+# VideoToolbox encoders where the build has them. `$FFMPEG` wins, else ffmpeg on
+# the PATH, else the Homebrew path.
 # They only make test media; nothing here ships. Takes about three minutes at
 # -threads 4.
 set -euo pipefail
@@ -31,7 +33,7 @@ if [[ -z "${FFMPEG:-}" && "$(uname -s)" != "Darwin" ]] && command -v ffmpeg >/de
 else
   FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
 fi
-[[ -x "$FFMPEG" ]] || { echo "error: needs Homebrew FFmpeg at $FFMPEG (brew install ffmpeg)" >&2; exit 1; }
+[[ -x "$FFMPEG" ]] || { echo "error: needs an FFmpeg binary at $FFMPEG (set FFMPEG=/path/to/ffmpeg)" >&2; exit 1; }
 mkdir -p "$OUT.partial"
 cd "$OUT.partial"
 
