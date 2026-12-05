@@ -127,9 +127,11 @@ and `alsa-sys`, `libdbus-sys` and `fontconfig-sys` put
 `/usr/lib/x86_64-linux-gnu` on the same link line, so `-lavcodec` resolves to
 whichever directory ld meets first. With `PM_FFMPEG_DIR` naming a prefix, the
 build script therefore links the prefix's files by name
-(`+verbatim=libavcodec.so.63`) instead of leaving the choice to search order,
-and adds an rpath for the run. The bindings come from that same prefix's
-headers, so the library and the struct layouts are one version.
+(`+verbatim=libavcodec.so.63`) instead of leaving the choice to search order.
+The editor binary carries no rpath of its own — `cargo:rustc-link-arg` reaches
+only the emitting crate's targets — and does not need one: the sandbox loader
+has `/app/lib` in its cache. The bindings come from that same prefix's headers,
+so the library and the struct layouts are one version.
 
 The module also enables the encoders the format list needs: `--enable-libvpx`
 and `--enable-libopus` for WebM (VP9 and Opus), and `--enable-vaapi` for the
