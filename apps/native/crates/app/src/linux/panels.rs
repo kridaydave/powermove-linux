@@ -75,6 +75,9 @@ struct PanelUpdate {
     stage: [f32; 2],
     frame_loading: bool,
     frame_failed: bool,
+    /// Auto's measured scale: the picture the viewer drew, which the chrome
+    /// shows rather than claiming the choice is exact.
+    effective_quality: f64,
     media: Option<Arc<engine::Media>>,
     profile: PathBuf,
 }
@@ -650,6 +653,7 @@ async fn publish(
                     "time": update.time, "playhead": update.time, "playing": update.playing,
                     "looping": update.looping, "stage": update.stage,
                     "frameLoading": update.frame_loading, "frameFailed": update.frame_failed,
+                    "effectiveQuality": update.effective_quality,
                 }));
                 if let Some(media) = update.media.clone() {
                     let stamp = pm_panel_media::Stamp {
@@ -884,6 +888,7 @@ impl Editor {
             ],
             frame_loading: self.picture.is_none() && self.preview_error.is_none(),
             frame_failed: self.picture.is_none() && self.preview_error.is_some(),
+            effective_quality: self.viewer.scale(self.playing.is_some()),
             media: self
                 .media
                 .clone()
