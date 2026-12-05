@@ -12,9 +12,8 @@ get_panel_layout, get_3d_scene }
 /// `validate_effect` compiles a real shader through `pm-glsl-compiler`, which
 /// `cargo test` does not build (the workflow builds it as its own step). The
 /// scenario reports the missing prerequisite as a failure, so an inventory run
-/// never counts it as a pass; this wrapper is the one place the gap may skip,
-/// and it names the variable because libtest captures `eprintln!` on a
-/// passing test.
+/// never counts it as a pass; the test wrappers are what skip, and they print
+/// the reason because libtest captures `eprintln!` on a passing test.
 #[test]
 fn validate_effect() {
     // Only scenario A532 needs the helper; the catalog spec, the session
