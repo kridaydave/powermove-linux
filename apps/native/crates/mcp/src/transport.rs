@@ -2,8 +2,12 @@
 //! loopback bridge ({id,method,name,arguments}, discovered by connection.json).
 use crate::{Automation, Error, McpSession, Result, catalog, failure};
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::{
-    fs::{DirBuilderExt, OpenOptionsExt},
+    fs::DirBuilderExt,
     net::{UnixListener, UnixStream},
 };
 use std::{
@@ -111,17 +115,493 @@ impl Listener {
     }
 }
 
-fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join("connection.lock"))?;
-    // Serialize recovery and publication across processes. The OS releases this
-    // lock on a crash; leave the lock file in place so all starters lock one inode.
-    lock.lock()?;
-    Ok(lock)
+#[cfg(target_os = "linux")]
+fn log_once(key: String, message: String) {
+    static LOGGED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if logged.lock().unwrap().insert(key) {
+        eprintln!("{message}");
+    }
+}
+
+/// The MCP publication directory. On Linux every descriptor file operation is
+/// relative to an already validated directory descriptor, so replacing the
+/// directory or one of its files with a symlink cannot redirect a client grant.
+struct DescriptorDirectory {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    directory: std::fs::File,
+}
+
+impl DescriptorDirectory {
+    fn open(path: &Path, create: bool) -> Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            let parent_path = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let Some(name) = path.file_name() else {
+                return Err(Error::invalid("Invalid MCP directory"));
+            };
+            if create {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent_path)?;
+            }
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::ffi::OsStrExt;
+            let parent_c = std::ffi::CString::new(parent_path.as_os_str().as_bytes())
+                .map_err(|_| Error::invalid("Invalid MCP directory"))?;
+            let parent_fd = unsafe {
+                libc::open(
+                    parent_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if parent_fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                ) {
+                    return Err(Error::invalid(format!(
+                        "Untrusted MCP directory '{}': path is not a real directory owned by the current user with mode 0700",
+                        path.display()
+                    )));
+                }
+                return Err(error.into());
+            }
+            let parent = unsafe { std::fs::File::from_raw_fd(parent_fd) };
+            let name_c = std::ffi::CString::new(name.as_bytes())
+                .map_err(|_| Error::invalid("Invalid MCP directory"))?;
+            if create
+                && unsafe { libc::mkdirat(parent.as_raw_fd(), name_c.as_ptr(), 0o700) } != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+            }
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                ) {
+                    return Err(Error::invalid(format!(
+                        "Untrusted MCP directory '{}': path is not a real directory owned by the current user with mode 0700",
+                        path.display()
+                    )));
+                }
+                return Err(error.into());
+            }
+            let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+            let metadata = directory.metadata()?;
+            let uid = unsafe { libc::geteuid() };
+            if metadata.uid() != uid {
+                return Err(Error::invalid(format!(
+                    "Untrusted MCP directory '{}': expected a real directory owned by uid {uid} with mode 0700",
+                    path.display()
+                )));
+            }
+            if metadata.mode() & 0o777 != 0o700 {
+                if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                log_once(
+                    format!("mcp-dir-repair:{}", path.display()),
+                    format!(
+                        "MCP directory '{}' had unsafe permissions; repaired mode to 0700",
+                        path.display()
+                    ),
+                );
+            }
+            return Ok(Some(Self {
+                path: path.to_path_buf(),
+                directory,
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if create {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
+            }
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            Ok(Some(Self {
+                path: path.to_path_buf(),
+            }))
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_at(&self, name: &str, flags: i32, mode: u32) -> std::io::Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let name = std::ffi::CString::new(name)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid name"))?;
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn lock(&self) -> std::io::Result<std::fs::File> {
+        #[cfg(target_os = "linux")]
+        let lock = self.open_at("connection.lock", libc::O_CREAT | libc::O_RDWR, 0o600)?;
+        #[cfg(not(target_os = "linux"))]
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.path("connection.lock"))?;
+        // Serialize recovery and publication across processes. The OS releases this
+        // lock on a crash; leave the lock file in place so all starters lock one inode.
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn create_temp(&self, name: &str) -> std::io::Result<std::fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            self.open_at(name, libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY, 0o600)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.path(name))
+        }
+    }
+
+    fn read_connection(&self) -> Result<Option<Vec<u8>>> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut file = match self
+                .open_at("connection.json", libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(Error::invalid(
+                        "Untrusted MCP descriptor: it must not be a symlink",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let metadata = file.metadata()?;
+            let uid = unsafe { libc::geteuid() };
+            if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+                return Err(Error::invalid(
+                    "Untrusted MCP descriptor: expected a private regular file owned by the current user",
+                ));
+            }
+            if !metadata.is_file() {
+                // O_NONBLOCK makes a FIFO or device open bounded. There are no
+                // descriptor bytes worth preserving; the empty record follows
+                // the normal stale/corrupt archive path instead of hanging here.
+                return Ok(Some(Vec::new()));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            return Ok(Some(bytes));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match std::fs::read(self.path("connection.json")) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let from = std::ffi::CString::new(from).unwrap();
+            let to = std::ffi::CString::new(to).unwrap();
+            if unsafe {
+                libc::linkat(
+                    self.directory.as_raw_fd(),
+                    from.as_ptr(),
+                    self.directory.as_raw_fd(),
+                    to.as_ptr(),
+                    0,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::hard_link(self.path(from), self.path(to))
+        }
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let name = std::ffi::CString::new(name).unwrap();
+            if unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::remove_file(self.path(name))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let from = std::ffi::CString::new(from).unwrap();
+        let to = std::ffi::CString::new(to).unwrap();
+        if unsafe {
+            libc::renameat(
+                self.directory.as_raw_fd(),
+                from.as_ptr(),
+                self.directory.as_raw_fd(),
+                to.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.directory.sync_all()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::File::open(&self.path)?.sync_all()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const HANDOFF_RESERVATION: &str = "handoff.json";
+#[cfg(target_os = "linux")]
+pub const HANDOFF_RESERVATION_WAIT_BUDGET: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct HandoffReservationRequest {
+    pid: u64,
+    nonce: String,
+}
+
+#[cfg(target_os = "linux")]
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(target_os = "linux")]
+fn parse_handoff_reservation(bytes: &[u8]) -> Option<(u64, String, u64)> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let pid = value["pid"].as_u64().filter(|pid| *pid > 0)?;
+    let nonce = value["nonce"]
+        .as_str()
+        .filter(|nonce| nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))?
+        .to_owned();
+    let expires_at = value["expiresAt"].as_u64()?;
+    Some((pid, nonce, expires_at))
+}
+
+#[cfg(target_os = "linux")]
+fn log_handoff_reservation_once(directory: &DescriptorDirectory, kind: &str, detail: impl std::fmt::Display) {
+    let path = directory.path(HANDOFF_RESERVATION);
+    log_once(
+        format!("mcp-handoff-reservation:{kind}:{}", path.display()),
+        format!(
+            "MCP handoff reservation '{}' is {kind} ({detail}); ignoring it",
+            path.display()
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_handoff_reservation(directory: &DescriptorDirectory) -> Result<Option<(u64, String, u64)>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut file = match directory.open_at(
+        HANDOFF_RESERVATION,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            log_handoff_reservation_once(directory, "unreadable", error);
+            return Ok(None);
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            log_handoff_reservation_once(directory, "unreadable", error);
+            return Ok(None);
+        }
+    };
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        log_handoff_reservation_once(
+            directory,
+            "unsafe",
+            "expected a private regular file owned by the current user",
+        );
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        log_handoff_reservation_once(directory, "unreadable", error);
+        return Ok(None);
+    }
+    let Some(parsed) = parse_handoff_reservation(&bytes) else {
+        log_handoff_reservation_once(directory, "malformed", "invalid JSON or fields");
+        return Ok(None);
+    };
+    Ok(Some(parsed))
+}
+
+#[cfg(target_os = "linux")]
+fn write_handoff_reservation(
+    directory: &DescriptorDirectory,
+    request: &HandoffReservationRequest,
+) -> Result<()> {
+    let expires_at = unix_millis() + HANDOFF_RESERVATION_WAIT_BUDGET.as_millis() as u64;
+    let temp = format!("handoff-{}-{}.tmp", std::process::id(), request.nonce);
+    let mut file = directory.create_temp(&temp)?;
+    let result = (|| {
+        file.write_all(
+            json!({
+                "version": 1,
+                "pid": request.pid,
+                "nonce": request.nonce,
+                "expiresAt": expires_at,
+            })
+            .to_string()
+            .as_bytes(),
+        )?;
+        file.sync_all()?;
+        directory.rename(&temp, HANDOFF_RESERVATION)?;
+        directory.sync()
+    })();
+    if result.is_err() {
+        let _ = directory.remove(&temp);
+    }
+    result.map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn clear_handoff_reservation_for_pid(directory: &DescriptorDirectory, pid: u64) {
+    if let Ok(Some((owner, _, _))) = read_handoff_reservation(directory)
+        && owner == pid
+    {
+        let _ = directory.remove(HANDOFF_RESERVATION);
+    }
+}
+
+/// Time for which a GUI-initiated headless-host transfer remains reserved.
+/// While some remains, stdio clients must wait for the GUI descriptor instead
+/// of racing the just-released library lock and becoming a replacement owner.
+#[cfg(target_os = "linux")]
+pub fn handoff_reservation_remaining(profile: &Path) -> Result<Option<Duration>> {
+    let Some(directory) = DescriptorDirectory::open(&profile.join("mcp"), false)? else {
+        return Ok(None);
+    };
+    let Some((pid, _, expires_at)) = read_handoff_reservation(&directory)? else {
+        return Ok(None);
+    };
+    let now = unix_millis();
+    let pid_dead = i32::try_from(pid).ok().is_none_or(pid_is_dead);
+    if expires_at <= now {
+        log_handoff_reservation_once(&directory, "expired", "its expiry time has passed");
+        let _ = directory.remove(HANDOFF_RESERVATION);
+        return Ok(None);
+    }
+    if pid_dead {
+        let _ = directory.remove(HANDOFF_RESERVATION);
+        return Ok(None);
+    }
+    Ok(Some(
+        Duration::from_millis(expires_at - now).min(HANDOFF_RESERVATION_WAIT_BUDGET),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_handoff_reservation_request(
+    message: &Value,
+) -> std::result::Result<Option<HandoffReservationRequest>, &'static str> {
+    let Some(value) = message.get("reservation") else {
+        return Ok(None);
+    };
+    let pid = value["pid"]
+        .as_u64()
+        .filter(|pid| *pid > 0 && *pid <= i32::MAX as u64);
+    let nonce = value["nonce"].as_str().filter(|nonce| {
+        nonce.len() == 64 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    match (pid, nonce) {
+        (Some(pid), Some(nonce)) => Ok(Some(HandoffReservationRequest {
+            pid,
+            nonce: nonce.to_owned(),
+        })),
+        _ => Err("Invalid MCP handoff reservation."),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parse_handoff_reservation_request(
+    message: &Value,
+) -> std::result::Result<Option<HandoffReservationRequest>, &'static str> {
+    let _ = message;
+    Ok(None)
 }
 
 fn pid_is_dead(pid: i32) -> bool {
@@ -160,34 +640,32 @@ fn descriptor_is_stale(bytes: &[u8]) -> bool {
     pid.is_none()
 }
 
-fn recover_descriptor(file: &Path) -> Result<()> {
-    let bytes = match std::fs::read(file) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+fn recover_descriptor(directory: &DescriptorDirectory) -> Result<()> {
+    let bytes = match directory.read_connection()? {
+        Some(bytes) => bytes,
+        None => return Ok(()),
     };
     if !descriptor_is_stale(&bytes) {
         return Err(Error::invalid(
             "MCP descriptor already exists; stop its owner before starting another host",
         ));
     }
-    let directory = file.parent().expect("descriptor directory");
     let mut timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     loop {
-        let archive = directory.join(format!("connection.stale-{timestamp}.json"));
+        let archive = format!("connection.stale-{timestamp}.json");
         // N4: preserve the exact bytes, including corrupt records, and never
         // overwrite a prior archive even if the clock repeats or moves backwards.
-        match std::fs::hard_link(file, archive) {
+        match directory.link("connection.json", &archive) {
             Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => timestamp += 1,
             Err(e) => return Err(e.into()),
         }
     }
-    std::fs::File::open(directory)?.sync_all()?;
-    std::fs::remove_file(file)?;
+    directory.sync()?;
+    directory.remove("connection.json")?;
     Ok(())
 }
 
@@ -195,21 +673,18 @@ fn recover_descriptor(file: &Path) -> Result<()> {
 /// not evidence of a running app. Use the same publication lock and conservative
 /// PID/socket checks as server startup; uncertain owners are left untouched.
 pub fn has_running_host(profile: &Path) -> Result<bool> {
-    let directory = profile.join("mcp");
-    if !directory.try_exists()? {
+    let Some(directory) = DescriptorDirectory::open(&profile.join("mcp"), false)? else {
         return Ok(false);
-    }
-    let _publication = descriptor_lock(&directory)?;
-    let file = directory.join("connection.json");
-    let bytes = match std::fs::read(&file) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
+    };
+    let _publication = directory.lock()?;
+    let bytes = match directory.read_connection()? {
+        Some(bytes) => bytes,
+        None => return Ok(false),
     };
     if !descriptor_is_stale(&bytes) {
         return Ok(true);
     }
-    recover_descriptor(&file)?;
+    recover_descriptor(&directory)?;
     Ok(false)
 }
 
@@ -423,13 +898,19 @@ pub enum HandoffOutcome {
 }
 
 fn remove_own_descriptor(file: &Path, instance: &str) {
-    if let Ok(_publication) = descriptor_lock(file.parent().expect("descriptor directory"))
-        && std::fs::read(file)
+    let directory_path = file.parent().expect("descriptor directory");
+    let Ok(Some(directory)) = DescriptorDirectory::open(directory_path, false) else {
+        return;
+    };
+    if let Ok(_publication) = directory.lock()
+        && directory
+            .read_connection()
             .ok()
+            .flatten()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .is_some_and(|v| v["instanceId"] == instance)
     {
-        let _ = std::fs::remove_file(file);
+        let _ = directory.remove("connection.json");
     }
 }
 
@@ -451,12 +932,25 @@ impl ServerHandoff {
         self.handler.check()
     }
 
-    fn perform(&self, client_id: u64) -> Result<()> {
+    fn perform(
+        &self,
+        client_id: u64,
+        reservation: Option<HandoffReservationRequest>,
+    ) -> Result<()> {
         let mut done = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if *done {
             return Ok(());
         }
         self.handler.check()?;
+        #[cfg(target_os = "linux")]
+        if let Some(reservation) = reservation {
+            let parent = self.file.parent().expect("descriptor directory");
+            let directory = DescriptorDirectory::open(parent, false)?
+                .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
+            write_handoff_reservation(&directory, &reservation)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = reservation;
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.accept_thread.get() {
@@ -581,6 +1075,13 @@ fn connection_with_handoff<T: ToolConnection>(
                     )?;
                     continue;
                 };
+                let reservation = match parse_handoff_reservation_request(&m) {
+                    Ok(reservation) => reservation,
+                    Err(message) => {
+                        write_json(&mut stream, &json!({"id":id,"error":message}))?;
+                        continue;
+                    }
+                };
                 if let Err(error) = handoff.check() {
                     write_json(&mut stream, &json!({"id":id,"error":error.message}))?;
                     continue;
@@ -588,7 +1089,7 @@ fn connection_with_handoff<T: ToolConnection>(
                 if let Some(mut active) = session.take() {
                     let _ = active.disconnect();
                 }
-                let reply = match handoff.perform(client_id) {
+                let reply = match handoff.perform(client_id, reservation) {
                     Ok(()) => json!({"id":id,"result":{"handedOff":true}}),
                     Err(error) => json!({"id":id,"error":error.message}),
                 };
@@ -686,14 +1187,12 @@ impl LoopbackServer {
         let factory = Arc::new(factory);
         let token = random_hex()?;
         let instance = pm_kernel::new_id("mcp-instance");
-        let directory = profile.join("mcp");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
-        let file = directory.join("connection.json");
-        let _publication = descriptor_lock(&directory)?;
-        recover_descriptor(&file)?;
+        let directory_path = profile.join("mcp");
+        let directory =
+            DescriptorDirectory::open(&directory_path, true)?.expect("created MCP directory");
+        let file = directory.path("connection.json");
+        let _publication = directory.lock()?;
+        recover_descriptor(&directory)?;
         let mut descriptor = json!({
             "version": 1,
             "role": role.as_str(),
@@ -705,7 +1204,7 @@ impl LoopbackServer {
             // A distinct name leaves a crashed instance's socket inert and
             // prevents shutdown from unlinking a replacement listener.
             let name = format!("{}.sock", std::process::id());
-            let path = directory.join(&name);
+            let path = directory.path(&name);
             if path.exists() {
                 return Err(Error::invalid("MCP socket path already exists"));
             }
@@ -720,20 +1219,18 @@ impl LoopbackServer {
             descriptor["port"] = json!(listener.local_addr()?.port());
             (Listener::Tcp(listener), None)
         };
-        let temp = directory.join(format!("connection-{instance}.tmp"));
-        let mut fd = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let temp = format!("connection-{instance}.tmp");
+        let mut fd = directory.create_temp(&temp)?;
         fd.write_all(descriptor.to_string().as_bytes())?;
         fd.sync_all()?;
         // hard_link atomically refuses an existing descriptor (two starters).
-        if let Err(e) = std::fs::hard_link(&temp, &file) {
-            let _ = std::fs::remove_file(temp);
+        if let Err(e) = directory.link(&temp, "connection.json") {
+            let _ = directory.remove(&temp);
             return Err(e.into());
         }
-        std::fs::remove_file(temp)?;
+        directory.remove(&temp)?;
+        #[cfg(target_os = "linux")]
+        clear_handoff_reservation_for_pid(&directory, u64::from(std::process::id()));
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
@@ -948,22 +1445,18 @@ pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Re
 /// process), ask it to flush, release `store/library.lock`, and remove its
 /// descriptor so the GUI app can attach.
 pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
-    let directory = profile.join("mcp");
-    if !directory.try_exists()? {
+    let directory_path = profile.join("mcp");
+    let Some(directory) = DescriptorDirectory::open(&directory_path, false)? else {
         return Ok(HandoffOutcome::NoHeadlessHost);
-    }
+    };
     let descriptor: Value = {
-        let _publication = descriptor_lock(&directory)?;
-        let file = directory.join("connection.json");
-        let bytes = match std::fs::read(&file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(HandoffOutcome::NoHeadlessHost);
-            }
-            Err(e) => return Err(e.into()),
+        let _publication = directory.lock()?;
+        let bytes = match directory.read_connection()? {
+            Some(bytes) => bytes,
+            None => return Ok(HandoffOutcome::NoHeadlessHost),
         };
         if descriptor_is_stale(&bytes) {
-            recover_descriptor(&file)?;
+            recover_descriptor(&directory)?;
             return Ok(HandoffOutcome::NoHeadlessHost);
         }
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -983,14 +1476,16 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
                 if let Some(pid) = pid
                     && terminate_legacy_headless_mcp(pid, timeout.min(Duration::from_secs(2)))
                 {
-                    if let Ok(_pub_lock) = descriptor_lock(&directory)
-                        && std::fs::read(&file)
+                    if let Ok(_pub_lock) = directory.lock()
+                        && directory
+                            .read_connection()
                             .ok()
+                            .flatten()
                             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                             .and_then(|v| v["pid"].as_u64())
                             == Some(pid as u64)
                     {
-                        let _ = std::fs::remove_file(&file);
+                        let _ = directory.remove("connection.json");
                     }
                     return Ok(HandoffOutcome::HandedOff);
                 }
@@ -1013,7 +1508,7 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
         if !valid {
             return Err(Error::invalid("Invalid MCP socket name"));
         }
-        match at_socket(&directory.join(socket), |path| UnixStream::connect(path)) {
+        match at_socket(&directory.path(socket), |path| UnixStream::connect(path)) {
             Ok(stream) => Stream::Unix(stream),
             Err(e)
                 if matches!(
@@ -1055,7 +1550,15 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
     if connect_reply["result"]["connected"] != true {
         return Err(Error::invalid("MCP host rejected handoff connection"));
     }
-    write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
+    let mut handoff = json!({"id":1,"method":"handoff"});
+    #[cfg(target_os = "linux")]
+    {
+        handoff["reservation"] = json!({
+            "pid": std::process::id(),
+            "nonce": random_hex()?,
+        });
+    }
+    write_json(&mut stream, &handoff)?;
     match line(&mut reader)? {
         Some(bytes) => {
             let reply: Value = serde_json::from_slice(&bytes)
@@ -1089,9 +1592,21 @@ pub fn proxy_stdio(profile: &Path, agent_run: Option<String>) -> Result<()> {
     )
 }
 fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, BufReader<Stream>)> {
+    #[cfg(target_os = "linux")]
+    let bytes = {
+        let directory = DescriptorDirectory::open(&profile.join("mcp"), false)?
+            .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
+        directory
+            .read_connection()?
+            .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let bytes = std::fs::read(profile.join("mcp/connection.json"))?;
+    #[cfg(target_os = "linux")]
+    let directory = DescriptorDirectory::open(&profile.join("mcp"), false)?
+        .ok_or_else(|| Error::invalid("MCP descriptor is missing"))?;
     let descriptor: Value =
-        serde_json::from_slice(&std::fs::read(profile.join("mcp/connection.json"))?)
-            .map_err(|_| Error::invalid("Invalid MCP descriptor"))?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::invalid("Invalid MCP descriptor"))?;
     let token = descriptor["token"]
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1106,7 +1621,11 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
         if !valid {
             return Err(Error::invalid("Invalid MCP socket name"));
         }
-        Stream::Unix(at_socket(&profile.join("mcp").join(socket), |path| {
+        #[cfg(target_os = "linux")]
+        let socket_path = directory.path(socket);
+        #[cfg(not(target_os = "linux"))]
+        let socket_path = profile.join("mcp").join(socket);
+        Stream::Unix(at_socket(&socket_path, |path| {
             UnixStream::connect(path)
         })?)
     } else {
@@ -1304,5 +1823,132 @@ mod teardown_tests {
         assert!(bridge.channel.is_some());
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
         worker.join().unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_descriptor_security_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn profile() -> (tempfile::TempDir, PathBuf) {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        (temporary, profile)
+    }
+
+    #[test]
+    fn a_symlinked_mcp_directory_is_refused() {
+        let (_temporary, profile) = profile();
+        let real = profile.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&real, profile.join("mcp")).unwrap();
+
+        let error = has_running_host(&profile).unwrap_err();
+        assert!(
+            error.message.contains("not a real directory"),
+            "unexpected error: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn an_owned_group_writable_mcp_directory_is_repaired() {
+        let (_temporary, profile) = profile();
+        let directory = profile.join("mcp");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+        assert!(!has_running_host(&profile).unwrap());
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+
+    #[test]
+    fn a_far_future_forged_reservation_is_capped_by_the_monotonic_budget() {
+        let (_temporary, profile) = profile();
+        let directory = profile.join("mcp");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nonce = "11".repeat(32);
+        let expires_at = unix_millis() + 3_600_000;
+        let reservation = directory.join("handoff.json");
+        std::fs::write(
+            &reservation,
+            json!({"version":1,"pid":std::process::id(),"nonce":nonce,"expiresAt":expires_at})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&reservation, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let remaining = handoff_reservation_remaining(&profile)
+            .unwrap()
+            .expect("a fresh forged reservation initially waits");
+        assert!(remaining <= HANDOFF_RESERVATION_WAIT_BUDGET);
+    }
+
+    #[test]
+    fn unsafe_or_malformed_reservations_are_absent_not_attachment_errors() {
+        for (bytes, mode) in [
+            (
+                json!({"version":1,"pid":std::process::id(),"nonce":"22".repeat(32),"expiresAt":unix_millis() + 60_000}).to_string().into_bytes(),
+                0o644,
+            ),
+            (b"not json".to_vec(), 0o600),
+        ] {
+            let (_temporary, profile) = profile();
+            let directory = profile.join("mcp");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let reservation = directory.join("handoff.json");
+            std::fs::write(&reservation, bytes).unwrap();
+            std::fs::set_permissions(&reservation, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            assert_eq!(handoff_reservation_remaining(&profile).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_symlinked_profile_directory_is_refused_before_permission_repair() {
+        let temporary = tempfile::tempdir().unwrap();
+        let real = temporary.path().join("real-profile");
+        std::fs::create_dir_all(real.join("mcp")).unwrap();
+        std::fs::set_permissions(real.join("mcp"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = temporary.path().join("profile-link");
+        symlink(&real, &profile).unwrap();
+
+        let error = has_running_host(&profile).unwrap_err();
+        assert!(
+            error.message.contains("not a real directory"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert_eq!(
+            std::fs::metadata(real.join("mcp")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn a_symlinked_descriptor_is_refused() {
+        let (_temporary, profile) = profile();
+        let directory = profile.join("mcp");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside = profile.join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        symlink(&outside, directory.join("connection.json")).unwrap();
+
+        let error = has_running_host(&profile).unwrap_err();
+        assert!(
+            error.message.contains("must not be a symlink"),
+            "unexpected error: {}",
+            error.message
+        );
     }
 }

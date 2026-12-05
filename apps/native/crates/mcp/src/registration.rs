@@ -168,6 +168,10 @@ pub struct Registration {
     profile: PathBuf,
     executable: PathBuf,
     applications: PathBuf,
+    #[cfg(target_os = "linux")]
+    claude_config_dir: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    codex_home: Option<PathBuf>,
     pub claude_cli: Option<Arc<dyn ClaudeCli>>,
 }
 pub struct Prepared {
@@ -196,12 +200,13 @@ fn config_relative(home: &Path, relative: &str) -> PathBuf {
         return home.join(relative);
     };
     let real_home = std::env::var_os("HOME").map(PathBuf::from);
-    let registration_is_real_home = real_home.as_ref().is_some_and(|real| {
-        match (real.canonicalize(), home.canonicalize()) {
-            (Ok(real), Ok(home)) => real == home,
-            _ => false,
-        }
-    });
+    let registration_is_real_home =
+        real_home
+            .as_ref()
+            .is_some_and(|real| match (real.canonicalize(), home.canonicalize()) {
+                (Ok(real), Ok(home)) => real == home,
+                _ => false,
+            });
     if registration_is_real_home
         && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -210,6 +215,13 @@ fn config_relative(home: &Path, relative: &str) -> PathBuf {
         return xdg.join(rest);
     }
     home.join(relative)
+}
+
+#[cfg(target_os = "linux")]
+fn nonempty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
 #[cfg(target_os = "linux")]
@@ -231,6 +243,22 @@ fn registration_executable(executable: PathBuf) -> PathBuf {
     executable
 }
 
+fn launch_args(profile: &Path) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        return vec![
+            FLAG.into(),
+            "--profile".into(),
+            profile.to_string_lossy().into_owned(),
+        ];
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = profile;
+        vec![FLAG.into()]
+    }
+}
+
 impl Registration {
     pub fn new(
         home: PathBuf,
@@ -249,8 +277,26 @@ impl Registration {
             profile: profile.canonicalize()?,
             executable: registration_executable(executable),
             applications,
+            #[cfg(target_os = "linux")]
+            claude_config_dir: nonempty_env_path("CLAUDE_CONFIG_DIR"),
+            #[cfg(target_os = "linux")]
+            codex_home: nonempty_env_path("CODEX_HOME"),
             claude_cli: None,
         })
+    }
+
+    /// Tests and native hosts may supply the provider-specific locations they
+    /// captured at launch. Precedence matches user MCP loading: explicit
+    /// CLAUDE_CONFIG_DIR/CODEX_HOME first, then HOME.
+    #[cfg(target_os = "linux")]
+    pub fn with_config_environment(
+        mut self,
+        claude_config_dir: Option<PathBuf>,
+        codex_home: Option<PathBuf>,
+    ) -> Self {
+        self.claude_config_dir = claude_config_dir.filter(|p| !p.as_os_str().is_empty());
+        self.codex_home = codex_home.filter(|p| !p.as_os_str().is_empty());
+        self
     }
     fn issuer(&self) -> String {
         pm_model::hash::sha256_hex(
@@ -272,6 +318,16 @@ impl Registration {
     fn file(&self, spec: &Spec) -> PathBuf {
         #[cfg(target_os = "linux")]
         {
+            if spec.id == "claude-code"
+                && let Some(config) = &self.claude_config_dir
+            {
+                return config.join(".claude.json");
+            }
+            if spec.id == "codex"
+                && let Some(codex) = &self.codex_home
+            {
+                return codex.join("config.toml");
+            }
             config_relative(&self.home, spec.config)
         }
         #[cfg(not(target_os = "linux"))]
@@ -284,22 +340,30 @@ impl Registration {
    let installed=s.installed.iter().any(|p|{
     let file=if let Some(name)=p.strip_prefix("/Applications/"){self.applications.join(name)}else{
      #[cfg(target_os = "linux")]
-     { config_relative(&self.home,p) }
+     {
+      if *p == ".codex" && let Some(codex) = &self.codex_home {
+       codex.clone()
+      } else if *p == ".claude" && let Some(config) = &self.claude_config_dir {
+       config.clone()
+      } else {
+       config_relative(&self.home,p)
+      }
+     }
      #[cfg(not(target_os = "linux"))]
      { self.home.join(p) }
     };
     fs::symlink_metadata(file).is_ok()
    });
-   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref(),&self.executable)){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
+   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref(),&self.executable,&self.profile)){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
    json!({"id":s.id,"name":s.name,"detail":s.detail,"state":state,"custom":custom,"configPath":self.file(s)})
-  }).collect::<Vec<_>>(),"command":self.executable,"args":[FLAG]})
+  }).collect::<Vec<_>>(),"command":self.executable,"args":launch_args(&self.profile)})
     }
     pub fn prepare(&self, id: &str, action: Action) -> Result<Prepared> {
         let spec = Self::spec(id)?;
         let path = self.file(spec);
         let before = read(&path).map_err(|_| unreadable(spec, &path))?;
-        let (connected, custom) =
-            state(spec, before.as_deref(), &self.executable).map_err(|_| unreadable(spec, &path))?;
+        let (connected, custom) = state(spec, before.as_deref(), &self.executable, &self.profile)
+            .map_err(|_| unreadable(spec, &path))?;
         if action == Action::Disconnect && custom {
             return Err(Error::invalid(format!(
                 "This connection was set up by hand. Remove it in {}’s settings.",
@@ -314,8 +378,14 @@ impl Registration {
             before.clone()
         } else {
             Some(
-                transform(spec, before.as_deref(), &self.executable, action)
-                    .map_err(|_| unreadable(spec, &path))?,
+                transform(
+                    spec,
+                    before.as_deref(),
+                    &self.executable,
+                    &self.profile,
+                    action,
+                )
+                .map_err(|_| unreadable(spec, &path))?,
             )
         };
         Ok(Prepared {
@@ -397,22 +467,24 @@ impl Registration {
                 cli.run_mcp(&["remove", "--scope", "user", "powermove"].map(str::to_owned))?;
             }
             if plan.review.action == Action::Connect {
-                cli.run_mcp(&[
+                let mut command = vec![
                     "add".into(),
                     "--scope".into(),
                     "user".into(),
                     "powermove".into(),
                     "--".into(),
                     self.executable.to_string_lossy().into_owned(),
-                    FLAG.into(),
-                ])?;
+                ];
+                command.extend(launch_args(&self.profile));
+                cli.run_mcp(&command)?;
             }
             let observed = object(read(&plan.review.path)?.as_deref())?;
             let entry = &observed["mcpServers"]["powermove"];
             let matches = if plan.review.action == Action::Disconnect {
                 observed["mcpServers"].get("powermove").is_none()
             } else {
-                own(spec.format, entry, &self.executable) && entry["command"].as_str() == self.executable.to_str()
+                own(spec.format, entry, &self.executable, &self.profile)
+                    && entry["command"].as_str() == self.executable.to_str()
             };
             if !matches {
                 return Err(conflict(
@@ -490,7 +562,8 @@ fn command_owned(value: &Value, executable: &Path) -> bool {
         #[cfg(target_os = "macos")]
         {
             let _ = executable;
-            let pattern = r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$";
+            let pattern =
+                r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$";
             return regex::Regex::new(pattern).unwrap().is_match(command);
         }
         #[cfg(target_os = "linux")]
@@ -515,14 +588,20 @@ fn command_owned(value: &Value, executable: &Path) -> bool {
         }
     })
 }
-fn own(format: Format, entry: &Value, executable: &Path) -> bool {
+fn own(format: Format, entry: &Value, executable: &Path, profile: &Path) -> bool {
     let Some(map) = entry.as_object() else {
         return false;
     };
+    let args = launch_args(profile);
     if format == Format::Opencode {
-        return entry["command"]
-            .as_array()
-            .is_some_and(|a| a.len() == 2 && command_owned(&a[0], executable) && a[1] == FLAG);
+        return entry["command"].as_array().is_some_and(|a| {
+            a.len() == args.len() + 1
+                && command_owned(&a[0], executable)
+                && a[1..]
+                    .iter()
+                    .zip(args.iter())
+                    .all(|(actual, expected)| actual == expected)
+        });
     }
     let allowed = if matches!(format, Format::Vscode | Format::ClaudeCode) {
         &["type", "command", "args", "env"][..]
@@ -530,19 +609,27 @@ fn own(format: Format, entry: &Value, executable: &Path) -> bool {
         &["command", "args"][..]
     };
     command_owned(&entry["command"], executable)
-        && entry["args"] == json!([FLAG])
+        && entry["args"] == json!(args)
         && map.keys().all(|k| allowed.contains(&k.as_str()))
         && entry
             .get("env")
             .is_none_or(|e| e.as_object().is_some_and(|m| m.is_empty()))
 }
-fn state(spec: &Spec, bytes: Option<&[u8]>, executable: &Path) -> Result<(bool, bool)> {
+fn state(
+    spec: &Spec,
+    bytes: Option<&[u8]>,
+    executable: &Path,
+    profile: &Path,
+) -> Result<(bool, bool)> {
     if spec.format == Format::Codex {
         let text = std::str::from_utf8(bytes.unwrap_or_default())
             .map_err(|_| Error::invalid("Unsupported configuration"))?;
         let table = codex_table(text);
         return Ok(if codex_mentioned(text) {
-            (true, table.is_none_or(|(_, _, b)| !codex_own(b, executable)))
+            (
+                true,
+                table.is_none_or(|(_, _, b)| !codex_own(b, executable, profile)),
+            )
         } else {
             (false, false)
         });
@@ -554,11 +641,17 @@ fn state(spec: &Spec, bytes: Option<&[u8]>, executable: &Path) -> Result<(bool, 
     let servers = servers
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid configuration"))?;
-    Ok(servers
-        .get("powermove")
-        .map_or((false, false), |entry| (true, !own(spec.format, entry, executable))))
+    Ok(servers.get("powermove").map_or((false, false), |entry| {
+        (true, !own(spec.format, entry, executable, profile))
+    }))
 }
-fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> Result<Vec<u8>> {
+fn transform(
+    spec: &Spec,
+    before: Option<&[u8]>,
+    exe: &Path,
+    profile: &Path,
+    action: Action,
+) -> Result<Vec<u8>> {
     if spec.format == Format::Codex {
         let text = std::str::from_utf8(before.unwrap_or_default())
             .map_err(|_| Error::invalid("Unsupported configuration"))?;
@@ -569,10 +662,16 @@ fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> 
         };
         let result = if action == Action::Connect {
             let base = without.trim_end();
+            let args = launch_args(profile)
+                .iter()
+                .map(|arg| serde_json::to_string(arg).unwrap())
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
-                "{base}{}[mcp_servers.powermove]\ncommand = {}\nargs = [\"{FLAG}\"]\n# The hidden editor takes a while to start the first time.\nstartup_timeout_sec = 60\n",
+                "{base}{}[mcp_servers.powermove]\ncommand = {}\nargs = [{}]\n# The hidden editor takes a while to start the first time.\nstartup_timeout_sec = 60\n",
                 if base.is_empty() { "" } else { "\n\n" },
-                serde_json::to_string(&exe.to_string_lossy()).unwrap()
+                serde_json::to_string(&exe.to_string_lossy()).unwrap(),
+                args
             )
         } else {
             format!(
@@ -596,12 +695,17 @@ fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> 
     if action == Action::Disconnect {
         servers.remove("powermove");
     } else {
+        let args = launch_args(profile);
         servers.insert(
             "powermove".into(),
             match spec.format {
-                Format::Vscode => json!({"type":"stdio","command":exe,"args":[FLAG]}),
-                Format::Opencode => json!({"type":"local","command":[exe,FLAG],"enabled":true}),
-                _ => json!({"command":exe,"args":[FLAG]}),
+                Format::Vscode => json!({"type":"stdio","command":exe,"args":args}),
+                Format::Opencode => {
+                    let mut command = vec![json!(exe)];
+                    command.extend(args.iter().map(|arg| json!(arg)));
+                    json!({"type":"local","command":command,"enabled":true})
+                }
+                _ => json!({"command":exe,"args":args}),
             },
         );
     }
@@ -632,7 +736,132 @@ fn codex_mentioned(text: &str) -> bool {
             .unwrap()
             .is_match(text)
 }
-fn codex_own(body: &str, executable: &Path) -> bool {
+#[cfg(target_os = "linux")]
+fn toml_hex(text: &str, digits: usize) -> Option<char> {
+    let value = u32::from_str_radix(text.get(..digits)?, 16).ok()?;
+    char::from_u32(value)
+}
+
+#[cfg(target_os = "linux")]
+fn toml_string_at(text: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(start)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut pos = start + 1;
+    let mut out = String::new();
+    while pos < text.len() {
+        let ch = text[pos..].chars().next()?;
+        pos += ch.len_utf8();
+        if quote == b'\'' {
+            if ch == '\'' {
+                return Some((out, pos));
+            }
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => return Some((out, pos)),
+            '\n' | '\r' => return None,
+            '\\' => {
+                let escaped = text[pos..].chars().next()?;
+                pos += escaped.len_utf8();
+                match escaped {
+                    'b' => out.push('\u{0008}'),
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'f' => out.push('\u{000c}'),
+                    'r' => out.push('\r'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'u' => {
+                        let c = toml_hex(&text[pos..], 4)?;
+                        pos += 4;
+                        out.push(c);
+                    }
+                    'U' => {
+                        let c = toml_hex(&text[pos..], 8)?;
+                        pos += 8;
+                        out.push(c);
+                    }
+                    _ => return None,
+                }
+            }
+            c if c < '\u{20}' => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn toml_space_comments(text: &str, mut pos: usize) -> usize {
+    loop {
+        while text.as_bytes().get(pos).is_some_and(u8::is_ascii_whitespace) {
+            pos += 1;
+        }
+        if text.as_bytes().get(pos) != Some(&b'#') {
+            return pos;
+        }
+        while pos < text.len() && text.as_bytes()[pos] != b'\n' {
+            pos += 1;
+        }
+    }
+}
+
+/// Parse the small TOML string-array form Codex uses for `args`. This is a
+/// real string parser, not whitespace normalization: brackets, spaces, quotes
+/// and escapes inside basic/literal strings round-trip exactly.
+#[cfg(target_os = "linux")]
+fn toml_string_array(text: &str) -> Option<(Vec<String>, usize)> {
+    let mut pos = toml_space_comments(text, 0);
+    if text.as_bytes().get(pos) != Some(&b'[') {
+        return None;
+    }
+    pos += 1;
+    let mut out = Vec::new();
+    loop {
+        pos = toml_space_comments(text, pos);
+        match text.as_bytes().get(pos) {
+            Some(b']') => return Some((out, pos + 1)),
+            Some(b'"') | Some(b'\'') => {
+                let (value, end) = toml_string_at(text, pos)?;
+                out.push(value);
+                pos = toml_space_comments(text, end);
+                match text.as_bytes().get(pos) {
+                    Some(b',') => pos += 1,
+                    Some(b']') => return Some((out, pos + 1)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn codex_args_assignment(body: &str, profile: &Path) -> Option<std::ops::Range<usize>> {
+    let found = regex::Regex::new(r"(?m)^\s*args\s*=").unwrap().find(body)?;
+    let (args, end) = toml_string_array(&body[found.end()..])?;
+    (args == launch_args(profile)).then_some(found.end()..found.end() + end)
+}
+
+#[cfg(target_os = "linux")]
+fn mask_codex_args_array(body: &str, range: std::ops::Range<usize>) -> String {
+    let mut bytes = body.as_bytes().to_vec();
+    for byte in &mut bytes[range] {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(bytes).expect("ASCII masking keeps TOML UTF-8 valid")
+}
+
+fn codex_own(body: &str, executable: &Path, profile: &Path) -> bool {
     let Some(command) =
         regex::Regex::new(r#"(?m)^\s*command\s*=\s*("[^"\\]*(?:\\.[^"\\]*)*")\s*$"#)
             .unwrap()
@@ -643,11 +872,28 @@ fn codex_own(body: &str, executable: &Path) -> bool {
     let Ok(command) = serde_json::from_str::<Value>(&command[1]) else {
         return false;
     };
-    command_owned(&command, executable)
-        && regex::Regex::new(r#"(?m)^\s*args\s*=\s*\[\s*"--powermove-mcp"\s*,?\s*\]\s*$"#)
+    #[cfg(target_os = "macos")]
+    let args_match = {
+        let _ = profile;
+        regex::Regex::new(r#"(?m)^\s*args\s*=\s*\[\s*"--powermove-mcp"\s*,?\s*\]\s*$"#)
             .unwrap()
             .is_match(body)
-        && body
+    };
+    #[cfg(target_os = "linux")]
+    let (args_match, validation_body) = {
+        let range = codex_args_assignment(body, profile);
+        (
+            range.is_some(),
+            range.map_or_else(|| body.to_owned(), |range| mask_codex_args_array(body, range)),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let validation_body = body.to_owned();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let args_match = false;
+    command_owned(&command, executable)
+        && args_match
+        && validation_body
             .lines()
             .skip(1)
             .map(str::trim)
@@ -873,12 +1119,14 @@ mod tests {
         .unwrap();
         assert_eq!(service.inspect()["command"], json!(image));
         service
-            .apply(service.prepare("cursor", super::Action::Connect).unwrap(), None)
+            .apply(
+                service.prepare("cursor", super::Action::Connect).unwrap(),
+                None,
+            )
             .unwrap();
-        let written: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join("home/.cursor/mcp.json")).unwrap(),
-        )
-        .unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("home/.cursor/mcp.json")).unwrap())
+                .unwrap();
         assert_eq!(written["mcpServers"]["powermove"]["command"], json!(image));
         let status = service.inspect()["clients"]
             .as_array()
@@ -903,6 +1151,40 @@ mod tests {
         );
         drop(restore);
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_codex_args_parse_toml_strings_with_spaces_brackets_and_quotes() {
+        use std::path::Path;
+        let executable = Path::new("/tmp/powermove-synthetic");
+        for (profile, encoded) in [
+            ("/tmp/Edit [A]", "\"/tmp/Edit [A]\""),
+            ("/tmp/Edit [A]", "'/tmp/Edit [A]'"),
+            ("/tmp/quo\"te", "\"/tmp/quo\\\"te\""),
+        ] {
+            let body = format!(
+                "command = \"/tmp/powermove-synthetic\"\nargs = [ \"--powermove-mcp\", \"--profile\", {encoded}, ]\n"
+            );
+            assert!(
+                super::codex_own(&body, executable, Path::new(profile)),
+                "failed for {profile}: {body}"
+            );
+        }
+        for body in [
+            "command = \"/tmp/powermove-synthetic\"\nargs = [\n  \"--powermove-mcp\",\n  \"--profile\",\n  \"/tmp/Edit [A]\",\n]\n",
+            "command = \"/tmp/powermove-synthetic\"\nargs = [\n  \"--powermove-mcp\", \"--profile\",\n  '/tmp/Edit [A]'\n]\n",
+        ] {
+            assert!(
+                super::codex_own(body, executable, Path::new("/tmp/Edit [A]")),
+                "multiline args should classify ownership: {body}"
+            );
+        }
+        let wrong = "command = \"/tmp/powermove-synthetic\"\nargs = [ \"--powermove-mcp\", \"--profile\", \"/tmp/Edit [B]\" ]\n";
+        assert!(!super::codex_own(
+            wrong,
+            executable,
+            Path::new("/tmp/Edit [A]")
+        ));
     }
 
 }

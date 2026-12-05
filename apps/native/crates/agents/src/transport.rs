@@ -9,6 +9,7 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::OpenOptions,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -20,12 +21,29 @@ use std::{
 mod startup_fallback;
 use startup_fallback::StartupFallback;
 pub(crate) use startup_fallback::{Direction, spawn_project};
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProcessSpec {
     pub executable: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+}
+impl fmt::Debug for ProcessSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessSpec")
+            .field("executable", &self.executable)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field(
+                "env",
+                &self
+                    .env
+                    .keys()
+                    .map(|key| (key, "<redacted>"))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .finish()
+    }
 }
 impl ProcessSpec {
     fn spawn(&self) -> io::Result<Child> {

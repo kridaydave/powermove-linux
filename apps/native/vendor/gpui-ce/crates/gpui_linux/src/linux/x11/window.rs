@@ -6,8 +6,8 @@ use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowKind, WindowParams, popup::PopupNotSupportedError, px,
+    TextInputConfiguration, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowKind, WindowParams, popup::PopupNotSupportedError, px,
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -271,6 +271,7 @@ pub struct X11WindowState {
     renderer: WgpuRenderer,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
+    pub(crate) text_input_password: bool,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
     maximized_vertical: bool,
@@ -851,6 +852,7 @@ impl X11WindowState {
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
                 accesskit_adapter: None,
+                text_input_password: false,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
             })
@@ -1219,6 +1221,10 @@ impl X11WindowStatePtr {
                 }
             }
         }
+    }
+
+    pub fn text_input_password(&self) -> bool {
+        self.state.borrow().text_input_password
     }
 
     pub fn handle_ime_commit(&self, text: String) {
@@ -1984,6 +1990,10 @@ impl PlatformWindow for X11Window {
         if let Some(appearance_changed) = callbacks.appearance_changed.as_mut() {
             appearance_changed();
         }
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        self.0.state.borrow_mut().text_input_password = configuration.password;
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {

@@ -97,6 +97,7 @@ schemars.workspace = true
 seahash = "4.1"
 serde.workspace = true
 serde_json.workspace = true
+zeroize = "1"
 slotmap.workspace = true
 smallvec.workspace = true
 async-channel.workspace = true

@@ -6,6 +6,7 @@ use crate::account::Model;
 use crate::edge::{Net, NetRequest, Secrets, fetch};
 use crate::launch::Environment;
 use serde_json::Value;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -72,25 +73,43 @@ pub fn mask(key: &str) -> String {
 pub fn anthropic_service(env: &Environment) -> String {
     format!("{} Anthropic API Key", env.keychain_prefix)
 }
-pub fn anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Result<Option<String>, String> {
+pub fn anthropic_key(
+    secrets: &dyn Secrets,
+    env: &Environment,
+) -> Result<Option<Zeroizing<String>>, String> {
     let Some(bytes) = secrets.read(&anthropic_service(env), "api-key")? else {
         return Ok(None);
     };
-    Ok(String::from_utf8(bytes).ok().filter(|k| !k.is_empty()))
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    // Never echo the stored bytes in the error: they may be credential material.
+    String::from_utf8(bytes)
+        .map(|key| Some(Zeroizing::new(key)))
+        .map_err(|error| {
+            let mut bytes = error.into_bytes();
+            bytes.zeroize();
+            "The saved Anthropic API key is unreadable.".into()
+        })
 }
 /// A plausible key: what a person pasted, trimmed, one line, no spaces.
 pub fn valid_key(key: &str) -> bool {
     (8..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+}
+/// OpenAI keys need no JSON escaping and contain no whitespace or punctuation
+/// beyond the key alphabet Codex expects.
+pub fn valid_openai_key(key: &str) -> bool {
+    valid_key(key)
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// GET `/models` with the Anthropic key: the models Claude Code can run on
 /// it (ids in the server's order), each with its levels.
 pub fn anthropic_models(net: &dyn Net, key: &str) -> Result<Vec<Model>, String> {
     let url = format!("{ANTHROPIC_API}/models?limit=100");
-    let headers = vec![
-        ("x-api-key".to_owned(), key.to_owned()),
-        ("anthropic-version".to_owned(), ANTHROPIC_VERSION.to_owned()),
-    ];
+    let headers = [("x-api-key", key), ("anthropic-version", ANTHROPIC_VERSION)];
     let (status, body) = fetch(
         net,
         &NetRequest {
@@ -151,6 +170,9 @@ mod tests {
         assert_eq!(mask("sk-ant-api03-abcdefa1b2"), "sk-…a1b2");
         assert_eq!(mask("short"), "••••");
         assert!(valid_key("sk-ant-fake-abcdef12") && !valid_key("two words here"));
+        assert!(valid_openai_key("sk-test_fake-abcdef12"));
+        assert!(!valid_openai_key("sk-test\"escaped"));
+        assert!(!valid_openai_key("sk-test spaces"));
     }
 
     /// One table decides Claude Code's levels on an Anthropic key.

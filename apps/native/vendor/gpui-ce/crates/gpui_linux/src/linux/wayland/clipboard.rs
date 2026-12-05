@@ -7,12 +7,13 @@ use std::{
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::Pipe;
 use strum::IntoEnumIterator;
+use zeroize::{Zeroize, Zeroizing};
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::{
     WaylandClientStatePtr,
-    platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout_limit},
+    platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout_limit, read_secure_fd_with_timeout_limit},
 };
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 
@@ -27,6 +28,8 @@ pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
 
 /// Clipboard transfers larger than this are refused rather than buffered without bound.
 const CLIPBOARD_READ_LIMIT: usize = 16 * 1024 * 1024;
+/// Secure paste is for credentials, not arbitrary large clipboard documents.
+const SECURE_CLIPBOARD_READ_LIMIT: usize = 4 * 1024;
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -125,6 +128,56 @@ impl<T: ReceiveData> DataOffer<T> {
         // lines, and that is super annoying.
         let result = text_content.replace("\r\n", "\n");
         Some(ClipboardItem::new_string(result))
+    }
+
+    fn read_secure_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Zeroizing<Vec<u8>>> {
+        let pipe = Pipe::new().unwrap();
+        self.inner.receive_data(mime_type.to_string(), unsafe {
+            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+        });
+        let fd = pipe.read;
+        drop(pipe.write);
+
+        connection.flush().unwrap();
+
+        match read_secure_fd_with_timeout_limit(fd, PIPE_READ_TIMEOUT, SECURE_CLIPBOARD_READ_LIMIT) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                log::error!("error reading secure clipboard pipe: {err:?}");
+                None
+            }
+        }
+    }
+
+    fn read_text_zeroizing(&self, connection: &Connection) -> Option<Zeroizing<String>> {
+        let mime_type = self.mime_types.iter().find(|&mime_type| {
+            ALLOWED_TEXT_MIME_TYPES
+                .iter()
+                .any(|&allowed| allowed == mime_type)
+        })?;
+        let mut bytes = self.read_secure_bytes(connection, mime_type)?;
+        // Move the bounded allocation into the string without copying it. On
+        // invalid UTF-8 recover and wipe the received bytes explicitly.
+        let mut text = match String::from_utf8(std::mem::take(&mut *bytes)) {
+            Ok(text) => Zeroizing::new(text),
+            Err(error) => {
+                let mut bytes = error.into_bytes();
+                bytes.zeroize();
+                return None;
+            }
+        };
+        if text.contains("\r\n") {
+            let mut normalized = Zeroizing::new(String::with_capacity(text.len()));
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch != '\r' || chars.peek() != Some(&'\n') {
+                    normalized.push(ch);
+                }
+            }
+            text.zeroize();
+            text = normalized;
+        }
+        Some(text)
     }
 
     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -265,6 +318,18 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    pub fn read_text_uncached_zeroizing(&mut self) -> Option<Zeroizing<String>> {
+        let offer = self.current_offer.as_ref()?;
+        if self.owns_clipboard() && offer.has_mime_type(&self.self_mime) {
+            return self
+                .contents
+                .as_ref()
+                .and_then(|contents| contents.text())
+                .map(Zeroizing::new);
+        }
+        offer.read_text_zeroizing(&self.connection)
     }
 
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {

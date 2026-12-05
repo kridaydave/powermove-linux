@@ -1,3 +1,4 @@
+use zeroize::Zeroizing;
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -663,6 +664,16 @@ impl X11Client {
             }
 
             for event in events.into_iter() {
+                let password_key_event = match &event {
+                    Event::KeyPress(event) | Event::KeyRelease(event) => self
+                        .get_window(event.event)
+                        .is_some_and(|window| window.text_input_password()),
+                    _ => false,
+                };
+                if password_key_event {
+                    self.handle_event(event);
+                    continue;
+                }
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -1077,7 +1088,14 @@ impl X11Client {
                         return Some(());
                     }
 
-                    if let Some(mut compose_state) = state.compose_state.take() {
+                    let password_input = window.text_input_password();
+                    if password_input {
+                        if let Some(compose_state) = state.compose_state.as_mut() {
+                            compose_state.reset();
+                        }
+                        state.pre_edit_text.take();
+                    }
+                    if !password_input && let Some(mut compose_state) = state.compose_state.take() {
                         compose_state.feed(keysym);
                         match compose_state.status() {
                             xkbc::Status::Composed => {
@@ -1799,6 +1817,15 @@ impl LinuxClient for X11Client {
             .clipboard
             .get_any(clipboard::ClipboardKind::Clipboard)
             .context("X11: Failed to read from clipboard (clipboard)")
+            .log_with_level(log::Level::Debug)
+    }
+
+    fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
+        self.0
+            .borrow_mut()
+            .clipboard
+            .get_text_zeroizing(clipboard::ClipboardKind::Clipboard)
+            .context("X11: Failed to read clipboard text")
             .log_with_level(log::Level::Debug)
     }
 

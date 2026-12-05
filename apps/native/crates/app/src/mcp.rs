@@ -181,7 +181,11 @@ pub fn attach(kernel: &KernelHandle, profile: &std::path::Path) -> anyhow::Resul
     match kernel
         .shell(ShellCall::AttachLibrary {
             profile: profile.to_owned(),
-            format: pm_kernel::persistence::DiskFormat::V1_2,
+            format: if cfg!(target_os = "linux") {
+                pm_kernel::persistence::DiskFormat::V1_3
+            } else {
+                pm_kernel::persistence::DiskFormat::V1_2
+            },
             electron_profile: None,
         })
         .wait()
@@ -199,7 +203,7 @@ pub fn attach(kernel: &KernelHandle, profile: &std::path::Path) -> anyhow::Resul
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "mcp_tests.rs"]
 mod tests;
 

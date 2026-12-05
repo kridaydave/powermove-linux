@@ -63,6 +63,7 @@ pm-scene3d = { path = "../scene3d" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+base64 = "0.22"
 pm-agents = { path = "../agents" }
 pm-mcp = { path = "../mcp" }
 pm-services = { path = "../services" }
@@ -128,7 +129,6 @@ name = "pm-corpus"
 path = "../../../../tools/corpus/main.rs"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-base64 = "0.22"
 pollster = "0.4"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies.pm-kernel]

@@ -6,11 +6,15 @@ use gpui::{
 };
 use pm_kernel::{
     KernelHandle,
-    session::{CloseExpectation, SaveExpectation, SessionDestination, SessionSource},
+    session::{
+        CloseExpectation, SaveExpectation, SessionDestination, SessionHandle, SessionSource,
+    },
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -83,7 +87,8 @@ impl QuitDecisionTracker {
         revision: CoveredRevision,
     ) -> DecisionProgress {
         if decision == QuitDecision::Cancel {
-            self.decisions.insert(key, CoveredDecision { decision, revision });
+            self.decisions
+                .insert(key, CoveredDecision { decision, revision });
             return DecisionProgress::Cancelled;
         }
         if self.pending.front().copied() == Some(key) {
@@ -97,7 +102,8 @@ impl QuitDecisionTracker {
         } else {
             self.pending.retain(|pending| *pending != key);
         }
-        self.decisions.insert(key, CoveredDecision { decision, revision });
+        self.decisions
+            .insert(key, CoveredDecision { decision, revision });
         if self.pending.is_empty() {
             DecisionProgress::Ready
         } else {
@@ -133,12 +139,11 @@ impl QuitDecisionTracker {
             DecisionProgress::Waiting
         })
     }
-
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuitStage {
+    KeySave,
     Collecting,
     Saving,
     Closing,
@@ -151,6 +156,7 @@ struct QuitState {
     saves: VecDeque<(u64, CoveredRevision)>,
     active_save: Option<u64>,
     closing: HashSet<u64>,
+    token: u64,
 }
 
 pub(super) enum QuitSaveOutcome {
@@ -205,10 +211,7 @@ enum QuitClosePlan {
     Close(Vec<PlannedQuitClose>),
 }
 
-fn plan_quit_closes(
-    windows: &[QuitWindowState],
-    tracker: &QuitDecisionTracker,
-) -> QuitClosePlan {
+fn plan_quit_closes(windows: &[QuitWindowState], tracker: &QuitDecisionTracker) -> QuitClosePlan {
     let mut prompt = Vec::new();
     let mut closes = Vec::new();
     for window in windows {
@@ -248,9 +251,11 @@ pub struct Router {
     profile: PathBuf,
     fonts: pm_render::text::host::RenderFonts,
     audio: audio::Audio,
+    mcp: Arc<crate::mcp::Host>,
     windows: Vec<WindowEntry>,
     next_window: u64,
     quit: Option<QuitState>,
+    next_quit_token: u64,
     recent: Vec<(String, String)>,
     recent_loading: bool,
 }
@@ -263,15 +268,18 @@ impl Router {
         profile: PathBuf,
         fonts: pm_render::text::host::RenderFonts,
         audio: audio::Audio,
+        mcp: Arc<crate::mcp::Host>,
     ) -> Self {
         Self {
             kernel,
             profile,
             fonts,
             audio,
+            mcp,
             windows: Vec::new(),
             next_window: 1,
             quit: None,
+            next_quit_token: 0,
             recent: Vec::new(),
             recent_loading: false,
         }
@@ -432,12 +440,9 @@ fn editor_matches(editor: &Editor, identity: &project::ProjectIdentity) -> bool 
                     .published
                     .as_ref()
                     .is_some_and(|published| published.project == *id)
-                || editor
-                    .published
-                    .as_ref()
-                    .is_some_and(|published| {
-                        published_identity(published).as_ref() == Some(identity)
-                    })
+                || editor.published.as_ref().is_some_and(|published| {
+                    published_identity(published).as_ref() == Some(identity)
+                })
         }
     }
 }
@@ -472,6 +477,14 @@ fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
         Err("Powermove is quitting".into())
     } else {
         Ok(())
+    }
+}
+
+pub fn publish_agent_client_facts(cx: &mut App) {
+    for editor in super::agent_client_editors() {
+        if let Some(editor) = editor.upgrade() {
+            let _ = editor.update(cx, |editor, cx| editor.update_agent_client_facts(cx));
+        }
     }
 }
 
@@ -614,20 +627,18 @@ pub fn install_close_interceptor(window: &mut Window, editor: WeakEntity<Editor>
     });
 }
 
-pub fn open_window(
-    source: Option<SessionSource>,
-    cx: &mut App,
-) -> anyhow::Result<AnyWindowHandle> {
+pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     if quitting(cx) {
         return Err(anyhow::anyhow!("Powermove is quitting"));
     }
-    let (kernel, profile, fonts, audio) = {
+    let (kernel, profile, fonts, audio, mcp) = {
         let router = cx.global::<Router>();
         (
             router.kernel.clone(),
             router.profile.clone(),
             router.fonts.clone(),
             router.audio.clone(),
+            router.mcp.clone(),
         )
     };
     let bounds = Bounds::centered(None, size(px(1190.), px(770.)), cx);
@@ -636,7 +647,8 @@ pub fn open_window(
         app_id: Some(pm_shell::linux::APP_ID.into()),
         ..Default::default()
     };
-    let (window, editor) = workspace::open(options, kernel, profile, fonts, audio, source, cx)?;
+    let (window, editor) =
+        workspace::open(options, kernel, profile, fonts, audio, mcp, source, cx)?;
     let weak = editor.downgrade();
     let _ = window.update(cx, |_, window, cx| {
         install_close_interceptor(window, weak.clone(), cx)
@@ -651,6 +663,56 @@ pub fn open_window(
         editor: weak,
     });
     Ok(handle)
+}
+
+/// Open a project MCP has already opened in a fresh workspace window.
+pub fn open_mcp_session(session: SessionHandle, cx: &mut App) {
+    let Ok(handle) = open_window(None, cx) else {
+        let Some(kernel) = cx
+            .try_global::<Router>()
+            .map(|router| router.kernel.clone())
+        else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let _ = kernel
+                .shell(pm_kernel::session::ShellCall::DeferClose(session))
+                .wait();
+        });
+        return;
+    };
+    let id = handle.window_id();
+    let mut adopted = false;
+    if let Some(editor) = cx
+        .try_global::<Router>()
+        .and_then(|router| {
+            router
+                .windows
+                .iter()
+                .find(|entry| entry.handle.window_id() == id)
+                .cloned()
+        })
+        .and_then(|entry| entry.editor.upgrade())
+    {
+        editor.update(cx, |editor, cx| {
+            editor.adopt_mcp_session(session.clone(), cx);
+        });
+        adopted = true;
+    }
+    if !adopted {
+        let kernel = cx
+            .try_global::<Router>()
+            .map(|router| router.kernel.clone());
+        if let Some(kernel) = kernel {
+            std::thread::spawn(move || {
+                let _ = kernel
+                    .shell(pm_kernel::session::ShellCall::DeferClose(session))
+                    .wait();
+            });
+        }
+        return;
+    }
+    activate_handle(&handle, None, cx);
 }
 
 pub fn window_closed(id: WindowId, cx: &mut App) {
@@ -697,6 +759,11 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
             }
         }
         Some(QuitStage::Saving) => abort_quit(cx),
+        Some(QuitStage::KeySave) => {
+            if key.is_some() {
+                abort_quit(cx);
+            }
+        }
         Some(QuitStage::Collecting) => {
             if key
                 .and_then(|key| invalidate_quit_window(key, cx))
@@ -745,21 +812,92 @@ pub fn refuse_individual_close(cx: &mut App) -> bool {
         .is_some_and(|router| router.quit.is_some())
 }
 
-pub fn request_quit(cx: &mut App) {
-    if cx.try_global::<Router>().is_none() {
-        cx.quit();
-        return;
+const QUIT_KEY_SAVE_WAIT: Duration = Duration::from_millis(1500);
+const QUIT_KEY_SAVE_CANCEL_GRACE: Duration = Duration::from_millis(500);
+const QUIT_KEY_SAVE_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeySaveWaitAction {
+    Wait,
+    Cancel,
+    Proceed,
+    Finished,
+}
+
+fn key_save_wait_action(elapsed: Duration, saving: bool, cancelled: bool) -> KeySaveWaitAction {
+    if !saving {
+        KeySaveWaitAction::Finished
+    } else if !cancelled && elapsed >= QUIT_KEY_SAVE_WAIT {
+        KeySaveWaitAction::Cancel
+    } else if cancelled && elapsed >= QUIT_KEY_SAVE_WAIT + QUIT_KEY_SAVE_CANCEL_GRACE {
+        KeySaveWaitAction::Proceed
+    } else {
+        KeySaveWaitAction::Wait
     }
-    if cx.global::<Router>().quit.is_some() {
-        return;
-    }
-    let entries = cx.global::<Router>().windows.clone();
-    if entries.is_empty() {
-        cx.quit();
-        return;
-    }
+}
+
+fn next_quit_token(cx: &mut App) -> u64 {
+    let router = cx.global_mut::<Router>();
+    router.next_quit_token += 1;
+    router.next_quit_token
+}
+
+fn quit_token_is_current(token: u64, cx: &App) -> bool {
+    cx.try_global::<Router>().is_some_and(|router| {
+        router
+            .quit
+            .as_ref()
+            .is_some_and(|quit| quit.token == token && quit.stage == QuitStage::KeySave)
+    })
+}
+
+fn start_key_save_quit(cx: &mut App) {
+    let token = next_quit_token(cx);
+    cx.global_mut::<Router>().quit = Some(QuitState {
+        tracker: QuitDecisionTracker::start([]),
+        stage: QuitStage::KeySave,
+        saves: VecDeque::new(),
+        active_save: None,
+        closing: HashSet::new(),
+        token,
+    });
+    cx.spawn(async move |cx| {
+        let started = Instant::now();
+        let mut cancelled = false;
+        loop {
+            cx.background_executor().timer(QUIT_KEY_SAVE_POLL).await;
+            let step = cx.update(|cx| {
+                if !quit_token_is_current(token, cx) {
+                    return KeySaveWaitAction::Finished;
+                }
+                let mut accounts = super::key_prompt::saving_openai_accounts(cx);
+                accounts.sort_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
+                accounts.dedup_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
+                let action =
+                    key_save_wait_action(started.elapsed(), !accounts.is_empty(), cancelled);
+                if action == KeySaveWaitAction::Cancel {
+                    for accounts in &accounts {
+                        accounts.cancel_openai_key_saves();
+                    }
+                }
+                action
+            });
+            match step {
+                KeySaveWaitAction::Wait => {}
+                KeySaveWaitAction::Cancel => cancelled = true,
+                KeySaveWaitAction::Proceed | KeySaveWaitAction::Finished => {
+                    cx.update(|cx| begin_quit_collection(token, cx));
+                    return;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+fn quit_collection_blocked(entries: &[WindowEntry], cx: &mut App) -> bool {
     let mut finishing_text = false;
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
@@ -774,18 +912,18 @@ pub fn request_quit(cx: &mut App) {
         });
     }
     if finishing_text {
-        return;
+        return true;
     }
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
         if editor.read(cx).closing {
             activate_entry(entry, None, cx);
-            return;
+            return true;
         }
     }
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
@@ -794,11 +932,15 @@ pub fn request_quit(cx: &mut App) {
                 editor.message("Finish the current operation before quitting", cx)
             });
             activate_entry(entry, None, cx);
-            return;
+            return true;
         }
     }
+    false
+}
+
+fn dirty_quit_windows(entries: &[WindowEntry], cx: &App) -> Vec<u64> {
     let mut dirty = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         let Some(editor) = entry.editor.upgrade() else {
             continue;
         };
@@ -806,14 +948,86 @@ pub fn request_quit(cx: &mut App) {
             dirty.push(entry.key);
         }
     }
-    cx.global_mut::<Router>().quit = Some(QuitState {
-        tracker: QuitDecisionTracker::start(dirty),
-        stage: QuitStage::Collecting,
-        saves: VecDeque::new(),
-        active_save: None,
-        closing: HashSet::new(),
-    });
+    dirty
+}
+
+fn collect_quit_decisions(token: Option<u64>, cx: &mut App) {
+    let waiting_for_key_save = match token {
+        Some(token) => {
+            if !quit_token_is_current(token, cx) {
+                return;
+            }
+            true
+        }
+        None => {
+            if cx.global::<Router>().quit.is_some() {
+                return;
+            }
+            false
+        }
+    };
+    let entries = cx.global::<Router>().windows.clone();
+    if entries.is_empty() {
+        cx.quit();
+        return;
+    }
+    if quit_collection_blocked(&entries, cx) {
+        if waiting_for_key_save {
+            abort_quit(cx);
+        }
+        return;
+    }
+    if token.is_none() && !super::key_prompt::saving_openai_accounts(cx).is_empty() {
+        start_key_save_quit(cx);
+        return;
+    }
+    let dirty = dirty_quit_windows(&entries, cx);
+    if let Some(token) = token {
+        let router = cx.global_mut::<Router>();
+        let Some(quit) = router.quit.as_mut() else {
+            return;
+        };
+        if quit.token != token || quit.stage != QuitStage::KeySave {
+            return;
+        }
+        quit.tracker = QuitDecisionTracker::start(dirty);
+        quit.stage = QuitStage::Collecting;
+    } else {
+        let token = next_quit_token(cx);
+        cx.global_mut::<Router>().quit = Some(QuitState {
+            tracker: QuitDecisionTracker::start(dirty),
+            stage: QuitStage::Collecting,
+            saves: VecDeque::new(),
+            active_save: None,
+            closing: HashSet::new(),
+            token,
+        });
+    }
     ask_next_quit_decision(cx);
+}
+
+fn begin_quit_collection(token: u64, cx: &mut App) {
+    collect_quit_decisions(Some(token), cx);
+}
+
+pub fn request_quit(cx: &mut App) {
+    if cx.try_global::<Router>().is_none() {
+        cx.quit();
+        return;
+    }
+    if cx.global::<Router>().quit.is_some() {
+        return;
+    }
+    let entries = cx.global::<Router>().windows.clone();
+    if entries.is_empty() {
+        if super::key_prompt::saving_openai_accounts(cx).is_empty() {
+            cx.quit();
+        } else {
+            start_key_save_quit(cx);
+        }
+        return;
+    }
+    collect_quit_decisions(None, cx);
 }
 
 fn ask_next_quit_decision(cx: &mut App) {
@@ -887,12 +1101,9 @@ fn dirty_for_quit(editor: &Editor) -> bool {
 }
 
 fn continue_quit_decisions(cx: &mut App) {
-    let ready = cx.try_global::<Router>().is_some_and(|router| {
-        router
-            .quit
-            .as_ref()
-            .is_some_and(QuitState::ready_to_save)
-    });
+    let ready = cx
+        .try_global::<Router>()
+        .is_some_and(|router| router.quit.as_ref().is_some_and(QuitState::ready_to_save));
     if ready {
         begin_quit_saves(cx);
     }
@@ -1340,6 +1551,30 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_waits_for_a_key_save_then_cancels_within_a_short_bound() {
+        assert_eq!(
+            key_save_wait_action(Duration::ZERO, true, false),
+            KeySaveWaitAction::Wait
+        );
+        assert_eq!(
+            key_save_wait_action(QUIT_KEY_SAVE_WAIT, true, false),
+            KeySaveWaitAction::Cancel
+        );
+        assert_eq!(
+            key_save_wait_action(QUIT_KEY_SAVE_WAIT, true, true),
+            KeySaveWaitAction::Wait
+        );
+        assert_eq!(
+            key_save_wait_action(QUIT_KEY_SAVE_WAIT + QUIT_KEY_SAVE_CANCEL_GRACE, true, true),
+            KeySaveWaitAction::Proceed
+        );
+        assert_eq!(
+            key_save_wait_action(Duration::ZERO, false, false),
+            KeySaveWaitAction::Finished
+        );
+    }
+
+    #[test]
     fn opening_is_rejected_once_quitting_starts() {
         assert_eq!(
             reject_open_if_quitting(true),
@@ -1430,7 +1665,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_single_window_close_mismatch_reprompts_after_the_close_turn(cx: &mut gpui::TestAppContext) {
+    fn a_single_window_close_mismatch_reprompts_after_the_close_turn(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use gpui::AppContext as _;
 
         cx.executor().allow_parking();
@@ -1452,6 +1689,7 @@ mod tests {
             profile.clone(),
             fonts.clone(),
             audio.clone(),
+            crate::mcp::Host::new(kernel.clone(), profile.clone()),
         ));
         let editor = cx.new(|cx| {
             Editor::new(
@@ -1491,6 +1729,7 @@ mod tests {
                 saves: VecDeque::new(),
                 active_save: None,
                 closing: HashSet::from([1]),
+                token: 0,
             });
         });
 
@@ -1535,7 +1774,11 @@ mod tests {
 
     fn bare_editor_fixture(
         cx: &mut gpui::TestAppContext,
-    ) -> (gpui::Entity<Editor>, pm_kernel::KernelActor, tempfile::TempDir) {
+    ) -> (
+        gpui::Entity<Editor>,
+        pm_kernel::KernelActor,
+        tempfile::TempDir,
+    ) {
         use gpui::AppContext as _;
 
         let temporary = tempfile::tempdir().unwrap();
@@ -1549,6 +1792,7 @@ mod tests {
             profile.clone(),
             fonts.clone(),
             audio.clone(),
+            crate::mcp::Host::new(kernel.clone(), profile.clone()),
         ));
         let editor = cx.new(|cx| Editor::new(kernel, profile, fonts, audio, cx));
         (editor, actor, temporary)
@@ -1582,6 +1826,7 @@ mod tests {
                 saves: VecDeque::new(),
                 active_save: Some(2),
                 closing: HashSet::from([1]),
+                token: 0,
             });
         });
 
@@ -1620,6 +1865,7 @@ mod tests {
                 saves: VecDeque::new(),
                 active_save: None,
                 closing: HashSet::from([1]),
+                token: 0,
             });
         });
 
@@ -1647,6 +1893,7 @@ mod tests {
             saves: VecDeque::new(),
             active_save: None,
             closing: HashSet::new(),
+            token: 0,
         };
 
         assert!(quit.reopen_decision(10));

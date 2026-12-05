@@ -620,7 +620,7 @@ fn claude(
         && let Some(secrets) = env.secrets.as_deref()
         && let Some(key) = crate::keys::anthropic_key(secrets, env)?
     {
-        vars.insert("ANTHROPIC_API_KEY".into(), key);
+        vars.insert("ANTHROPIC_API_KEY".into(), key.to_string());
     }
     #[cfg(not(target_os = "linux"))]
     if env.provider_keys()
@@ -633,7 +633,7 @@ fn claude(
             .as_deref()
             .and_then(|s| crate::keys::anthropic_key(s, env).ok().flatten())
     {
-        vars.insert("ANTHROPIC_API_KEY".into(), key);
+        vars.insert("ANTHROPIC_API_KEY".into(), key.to_string());
     }
     let (command, args) = env.mcp(token);
     let additional = request.additional();

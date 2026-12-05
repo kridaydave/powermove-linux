@@ -49,7 +49,11 @@ impl Net for SystemNet {
             pm_runtime_v8::FetchRequest {
                 url: request.url.into(),
                 method: request.method.into(),
-                headers: request.headers.to_vec(),
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
                 body: request.body.to_vec(),
                 max_response_bytes: 64 << 20,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),

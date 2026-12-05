@@ -130,7 +130,32 @@ pub fn spec(name: &str) -> Option<&'static Value> {
 }
 /// What a session lists: the pinned main catalog, then the native tools.
 pub fn served_tools() -> Vec<Value> {
-    tools().iter().chain(native_tools()).cloned().collect()
+    let served = tools()
+        .iter()
+        .chain(native_tools())
+        .cloned()
+        .collect::<Vec<_>>();
+    #[cfg(target_os = "linux")]
+    {
+        // Linux has no engine-service renderer/media job connection yet. Do
+        // not advertise tools whose only implementation is that missing engine.
+        const ENGINE_BACKED: &[&str] = &[
+            "render_frames",
+            "render_effect_lab",
+            "probe_media",
+            "sample_media_frames",
+            "media_contact_sheet",
+            "media_waveform",
+            "export_video",
+            "transcribe_media",
+        ];
+        return served
+            .into_iter()
+            .filter(|tool| !ENGINE_BACKED.contains(&tool["name"].as_str().unwrap_or("")))
+            .collect();
+    }
+    #[cfg(not(target_os = "linux"))]
+    served
 }
 /// Tools the native app serves beside the pinned main catalog (which they
 /// are not part of): the window's commands, by id.
@@ -154,14 +179,18 @@ pub fn native_tools() -> &'static Vec<Value> {
 }
 fn speed_catalog() -> &'static Value {
     static SPEED: OnceLock<Value> = OnceLock::new();
-    SPEED.get_or_init(|| serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
-        .expect("MCP speed catalog"))
+    SPEED.get_or_init(|| {
+        serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
+            .expect("MCP speed catalog")
+    })
 }
 pub fn permits(subset: &str, name: &str) -> bool {
     if name == "render_effect_lab" {
         return matches!(subset, "app" | "inspection");
     }
-    if subset == "app" && ["panel_begin", "panel_build"].contains(&name) { return true; }
+    if subset == "app" && ["panel_begin", "panel_build"].contains(&name) {
+        return true;
+    }
     catalog()[subset]
         .as_array()
         .unwrap()

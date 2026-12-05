@@ -1,12 +1,14 @@
 #[cfg(debug_assertions)]
 mod acceptance;
+mod agent_clients;
 mod agents;
 mod canvas_text;
-mod key_prompt;
 mod engine;
-mod export;
 pub(crate) mod entry;
+mod export;
 mod instance;
+mod key_prompt;
+pub(crate) mod mcp_host;
 mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
@@ -44,6 +46,23 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+thread_local! {
+    static AGENT_CLIENT_EDITORS: RefCell<Vec<gpui::WeakEntity<Editor>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn register_agent_client_editor(editor: gpui::WeakEntity<Editor>) {
+    AGENT_CLIENT_EDITORS.with(|editors| editors.borrow_mut().push(editor));
+}
+
+pub(super) fn agent_client_editors() -> Vec<gpui::WeakEntity<Editor>> {
+    AGENT_CLIENT_EDITORS.with(|editors| {
+        let mut editors = editors.borrow_mut();
+        editors.retain(|editor| editor.upgrade().is_some());
+        editors.clone()
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum EditorAttachment {
@@ -254,6 +273,7 @@ struct Editor {
     nudge_write: bool,
     layer_command_write: Option<LayerCommandIntent>,
     layer_command_replan: Option<LayerCommandIntent>,
+    mcp: Option<(Arc<crate::mcp::Host>, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -408,9 +428,7 @@ fn layer_plan_request(
     published: &Published,
 ) -> Option<Request> {
     if let Some(call) = crate::layer_commands::transaction(plan, Some(published.revision())) {
-        return Some(
-            Request::new(Caller::native(), call).with_document(published.snapshot.doc_id),
-        );
+        return Some(Request::new(Caller::native(), call).with_document(published.snapshot.doc_id));
     }
     let ids = plan.select.clone()?;
     Some(
@@ -467,6 +485,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.entity().downgrade();
+        register_agent_client_editor(editor.clone());
         let menu_bar = cx.new(|_| {
             pm_shell::linux::MenuBar::new(
                 {
@@ -536,6 +555,161 @@ impl Editor {
             nudge_write: false,
             layer_command_write: None,
             layer_command_replan: None,
+            mcp: None,
+        }
+    }
+
+    /// Bind this editor window to the GUI MCP host. Project placement and
+    /// focus then mean the same thing to stdio MCP clients as they do on macOS.
+    pub(super) fn install_mcp(
+        &mut self,
+        host: Arc<crate::mcp::Host>,
+        key: u64,
+        changes: async_channel::Receiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp = Some((host.clone(), key));
+        cx.on_release(move |_, _| host.detach_window(key)).detach();
+        cx.observe_window_activation(window, |editor, window, cx| {
+            if window.is_window_active() {
+                editor.activate_mcp_window();
+            } else {
+                editor.nudge_focus_lost(cx);
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                if this.update(cx, |editor, cx| editor.follow_mcp(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.activate_mcp_window();
+        self.follow_mcp(cx);
+    }
+
+    fn activate_mcp_window(&mut self) {
+        if let Some((host, key)) = &self.mcp {
+            host.activate_window(*key);
+        }
+    }
+
+    fn bind_mcp_current(&mut self) {
+        if let Some((host, key)) = &self.mcp {
+            host.bind_window(*key, self.session.clone());
+        }
+    }
+
+    fn retry_mcp_follow(&self, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(Duration::from_millis(50)).await;
+            let _ = this.update(cx, |editor, cx| editor.follow_mcp(cx));
+        })
+        .detach();
+    }
+
+    /// Adopt the project MCP placed in this window. In the shared workspace an
+    /// occupied window keeps its project: the MCP project moves to a fresh
+    /// window, preserving the one-project-per-window invariant.
+    fn follow_mcp(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.opening || self.closing {
+            self.retry_mcp_follow(cx);
+            return;
+        }
+        let Some((host, key)) = self.mcp.clone() else {
+            return;
+        };
+        if self.session.is_some() && self.simple_editor && let Some(placement) = host.placed(key) {
+            // A one-window editor may replace its project only through the same
+            // close flow as a person: clean projects close directly, dirty ones
+            // ask Save / Don't Save / Cancel first. The placement stays in the
+            // host until that close succeeds and clear_project follows it.
+            // This notification already runs inside this editor's lease, so the
+            // close must wait for the next update turn rather than re-entering it.
+            let handle = cx.windows().into_iter().find(|handle| {
+                handle
+                    .update(cx, |_, window, _| {
+                        window.window_handle().window_id().as_u64() == key
+                    })
+                    .unwrap_or(false)
+            });
+            if let Some(handle) = handle {
+                self.defer_with_window(handle, cx, move |editor, window, cx| {
+                    if window.window_handle().window_id().as_u64() == key
+                        && editor.session.is_some()
+                        && editor.simple_editor
+                        && host.placed(key).as_ref() == Some(&placement)
+                    {
+                        editor.request_close(CloseIntent::Project, window, cx);
+                    }
+                });
+            }
+            return;
+        }
+        let Some(session) = host.claim_placed(key) else {
+            return;
+        };
+        if self.session.is_some() && !self.simple_editor {
+            host.bind_window(key, self.session.clone());
+            cx.defer(move |cx| routing::open_mcp_session(session, cx));
+            return;
+        }
+        self.adopt_mcp_session(session, cx);
+    }
+
+    pub(super) fn adopt_mcp_session(&mut self, session: SessionHandle, cx: &mut Context<Self>) {
+        let Some(published) = self.kernel.published(&session.project) else {
+            self.bind_mcp_current();
+            return;
+        };
+        let previous = self
+            .session
+            .clone()
+            .filter(|previous| previous.project != session.project);
+        self.session = Some(session);
+        self.timeline_surface = None;
+        self.timeline_menu = None;
+        self.gesture_snapshot = None;
+        self.viewer = viewer::Viewer::default();
+        self.time = 0.;
+        self.media = None;
+        self.inspector = None;
+        self.picture = None;
+        self.preview_error = None;
+        self.adopt(published, cx);
+        timeline::mount(self, cx);
+        viewer::mount(self, cx);
+        self.mount_panels(true, cx);
+        self.load_recent(cx);
+        cx.defer(routing::persist_windows);
+        if let Some(previous) = previous {
+            let kernel = self.kernel.clone();
+            cx.spawn(async move |_, _| {
+                let _ = project::shell(&kernel, ShellCall::DeferClose(previous)).await;
+            })
+            .detach();
+        }
+    }
+
+    fn update_agent_client_facts(&mut self, cx: &mut Context<Self>) {
+        if let Some(application) = &self.panels.application {
+            application.runtime.update_facts(serde_json::json!({
+                "agentClients": agent_clients::fact(cx)
+            }));
+            for (_, ticket) in application.runtime.publish() {
+                cx.spawn(async move |_, _| {
+                    if let Ok(ticket) = ticket
+                        && let Err(error) = ticket.await
+                    {
+                        eprintln!("Settings publication: {error}");
+                    }
+                })
+                .detach();
+            }
         }
     }
 
@@ -851,7 +1025,9 @@ impl Editor {
             SessionDestination::File(path) => session_store::StoredProject::File {
                 path: project::absolute_file_path(path),
             },
-            SessionDestination::Library(id) => session_store::StoredProject::Library { id: id.clone() },
+            SessionDestination::Library(id) => {
+                session_store::StoredProject::Library { id: id.clone() }
+            }
         };
         Some(session_store::StoredWindow { project })
     }
@@ -1055,11 +1231,13 @@ impl Editor {
         self.time = 0.;
         self.playing = None;
         self.status.clear();
+        self.bind_mcp_current();
         if let Some(host) = &self.panels.host {
             host.borrow()
                 .set_document_metadata("Powermove", "", false, None);
         }
         cx.notify();
+        self.follow_mcp(cx);
     }
 
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
@@ -1106,11 +1284,12 @@ impl Editor {
         let profile = self.profile.clone();
         let previous = self.session.clone();
         let recovery_source = match &source {
-            SessionSource::Library { profile, project: id } => {
-                project::library_project_file(profile, id)
-                    .map(SessionSource::File)
-                    .unwrap_or_else(|| source.clone())
-            }
+            SessionSource::Library {
+                profile,
+                project: id,
+            } => project::library_project_file(profile, id)
+                .map(SessionSource::File)
+                .unwrap_or_else(|| source.clone()),
             _ => source.clone(),
         };
         cx.spawn(async move |this, cx| {
@@ -1127,10 +1306,7 @@ impl Editor {
                 }
                 (result, _) => result,
             };
-            let orphaned = result
-                .as_ref()
-                .ok()
-                .map(|(session, _, _)| session.clone());
+            let orphaned = result.as_ref().ok().map(|(session, _, _)| session.clone());
             let updated = this.update(cx, |editor, cx| {
                 editor.busy = false;
                 editor.opening = false;
@@ -1154,6 +1330,7 @@ impl Editor {
                         editor.message(notice.unwrap_or_default(), cx);
                         editor.load_recent(cx);
                         cx.defer(routing::persist_windows);
+                        editor.follow_mcp(cx);
                     }
                     Err(error) => editor.report_open_failure(recovery_source.clone(), error, cx),
                 }
@@ -1462,19 +1639,10 @@ impl Editor {
         .detach();
     }
 
-    fn save_for_quit(
-        &mut self,
-        key: u64,
-        expectation: SaveExpectation,
-        cx: &mut Context<Self>,
-    ) {
+    fn save_for_quit(&mut self, key: u64, expectation: SaveExpectation, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone().filter(|_| !self.busy) else {
             cx.defer(move |cx| {
-                routing::quit_save_finished(
-                    key,
-                    routing::QuitSaveOutcome::Failed,
-                    cx,
-                )
+                routing::quit_save_finished(key, routing::QuitSaveOutcome::Failed, cx)
             });
             return;
         };
@@ -1710,6 +1878,7 @@ impl Editor {
         self.disabled_commands = disabled_commands(&published);
         let quality_changed = old_quality != self.viewer.model.as_ref().map(preview_quality);
         self.published = Some(published);
+        self.bind_mcp_current();
         if end_nudge_burst {
             self.request_nudge_close(true, cx);
         }
@@ -1980,11 +2149,9 @@ impl Editor {
         if self.time + frame >= self.timeline.index.duration {
             self.time = 0.;
         }
-        self.play_run = self.audio.play(
-            published.snapshot.clone(),
-            media,
-            engine::ticks(self.time),
-        );
+        self.play_run =
+            self.audio
+                .play(published.snapshot.clone(), media, engine::ticks(self.time));
         self.playing = Some((Instant::now(), self.time));
         self.publish_panels();
         let executor = cx.background_executor().clone();
@@ -2200,10 +2367,9 @@ impl Editor {
             label: "Nudge Selection".into(),
             expected_revision: published.revision(),
         };
-        let pending = self.kernel.call(
-            &session.project,
-            Request::new(Caller::native(), squash),
-        );
+        let pending = self
+            .kernel
+            .call(&session.project, Request::new(Caller::native(), squash));
         cx.spawn(async move |_, _| {
             let _ = pending.await;
         })
@@ -2715,13 +2881,14 @@ impl Editor {
         );
         if expanded.is_empty()
             || cut
-                && layer_infos.iter().any(|layer| {
-                    expanded.contains(layer.id.as_str()) && layer.effectively_locked
-                })
+                && layer_infos
+                    .iter()
+                    .any(|layer| expanded.contains(layer.id.as_str()) && layer.effectively_locked)
         {
             return;
         }
-        let Some(comp) = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
+        let Some(comp) =
+            pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
         else {
             return;
         };
@@ -3205,13 +3372,7 @@ mod tests {
         let mut commands = Vec::new();
         for (index, id) in ["back", "front"].into_iter().enumerate() {
             let (_, pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(mut add))) =
-                project::add_layer(
-                    "solid",
-                    Some(id.into()),
-                    0.,
-                    Some(5.),
-                    Default::default(),
-                )
+                project::add_layer("solid", Some(id.into()), 0., Some(5.), Default::default())
             else {
                 unreachable!()
             };
@@ -3531,6 +3692,14 @@ mod tests {
         }
     }
 
+    struct EditorWindowRoot(Entity<Editor>);
+
+    impl gpui::Render for EditorWindowRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
     struct OpenedEditor {
         actor: KernelActor,
         kernel: KernelHandle,
@@ -3646,6 +3815,123 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_a_real_window_reroutes_its_unclaimed_mcp_placement(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let host = crate::mcp::Host::new(fixture.kernel.clone(), fixture.profile.clone());
+        let mut open_window = || {
+            let kernel = fixture.kernel.clone();
+            let profile = fixture.profile.clone();
+            let fonts = fixture.fonts.clone();
+            let audio = fixture.audio.clone();
+            let host = host.clone();
+            cx.add_window(move |window, cx| {
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                    let key = window.window_handle().window_id().as_u64();
+                    let changes = host.attach_window(key);
+                    editor.install_mcp(host.clone(), key, changes, window, cx);
+                    editor.busy = true; // keep the test placement unclaimed until window release
+                    editor
+                });
+                EditorWindowRoot(editor)
+            })
+        };
+        let first = open_window();
+        let second = open_window();
+        let first_key = first.window_id().as_u64();
+        let second_key = second.window_id().as_u64();
+        host.activate_window(first_key);
+        host.open(
+            "mcp-detach-placement".into(),
+            SessionSource::New(project::new_project()),
+        )
+        .unwrap();
+        assert!(host.placed(first_key).is_some());
+
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while host.placed(second_key).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the real window release did not reroute the placement"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert!(host.placed(first_key).is_none());
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn simple_editor_mcp_replacement_close_is_deferred_out_of_the_editor_update(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = opened_editor(cx);
+        let host = crate::mcp::Host::new(fixture.kernel.clone(), fixture.profile.clone());
+        let editor_slot = Rc::new(RefCell::new(None));
+        let editor_out = editor_slot.clone();
+        let kernel = fixture.kernel.clone();
+        let profile = fixture.profile.clone();
+        let fonts = fixture.fonts.clone();
+        let audio = fixture.audio.clone();
+        let host_for_window = host.clone();
+        let session = fixture.session.clone();
+        let window = cx.add_window(move |window, cx| {
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                let key = window.window_handle().window_id().as_u64();
+                let changes = host_for_window.attach_window(key);
+                editor.install_mcp(host_for_window.clone(), key, changes, window, cx);
+                editor.session = Some(session);
+                editor
+            });
+            *editor_out.borrow_mut() = Some(editor.clone());
+            EditorWindowRoot(editor)
+        });
+        let key = window.window_id().as_u64();
+        host.open(
+            "simple-editor-mcp-placement".into(),
+            SessionSource::New(project::new_project()),
+        )
+        .unwrap();
+        assert!(host.placed(key).is_some());
+        let editor = editor_slot.borrow().clone().expect("editor entity");
+
+        // This is the MCP notification shape: follow_mcp runs while the editor
+        // entity is already leased. Before deferral, re-entering that lease to
+        // request the close panicked here.
+        cx.update(|cx| {
+            editor.update(cx, |editor, cx| editor.follow_mcp(cx));
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            cx.run_until_parked();
+            let adopted = cx.update(|cx| {
+                editor
+                    .read(cx)
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.project == "simple-editor-mcp-placement")
+            });
+            if adopted {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deferred close did not adopt the MCP replacement"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.placed(key).is_none());
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
     fn quit_after_a_text_finish_is_deferred_out_of_the_editor_update(cx: &mut gpui::TestAppContext) {
         let fixture = opened_editor(cx);
         cx.set_global(routing::Router::new(
@@ -3653,6 +3939,7 @@ mod tests {
             fixture.profile.clone(),
             fixture.fonts.clone(),
             fixture.audio.clone(),
+            crate::mcp::Host::new(fixture.kernel.clone(), fixture.profile.clone()),
         ));
         let (gizmo, canvas) = real_text_canvas(&fixture, cx);
         let window = cx.add_window(move |_, _| TestCanvasRoot(canvas));
@@ -3858,10 +4145,13 @@ mod tests {
             });
             let kernel = actor.handle();
             project::attachment(&kernel, &profile).wait().unwrap();
-            let (session, opened, _) =
-                project::open(&kernel, &profile, SessionSource::New(project::new_project()))
-                    .await
-                    .unwrap();
+            let (session, opened, _) = project::open(
+                &kernel,
+                &profile,
+                SessionSource::New(project::new_project()),
+            )
+            .await
+            .unwrap();
             let (solid, add) = project::add_layer("solid", None, 0., None, Default::default());
             let changed = apply(
                 &kernel,

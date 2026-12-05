@@ -235,7 +235,11 @@ impl Automation {
         match kernel
             .shell(ShellCall::AttachLibrary {
                 profile: profile.clone(),
-                format: pm_kernel::persistence::DiskFormat::V1_2,
+                format: if cfg!(target_os = "linux") {
+                    pm_kernel::persistence::DiskFormat::V1_3
+                } else {
+                    pm_kernel::persistence::DiskFormat::V1_2
+                },
                 electron_profile: None,
             })
             .map_err(Error::kernel)?

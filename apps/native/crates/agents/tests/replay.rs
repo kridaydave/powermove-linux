@@ -261,10 +261,20 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let speed: Value = serde_json::from_slice(source).unwrap();
     let tools = catalog["tools"].as_array_mut().unwrap();
     let composition_tools = [
-        "apply_commands", "check_project", "edit_3d", "edit_layer_strips", "edit_video",
-        "export_captions", "export_video", "generate_captions", "get_3d_scene",
-        "get_project_state", "get_timeline", "import_media_to_timeline",
-        "render_frames", "select_layers",
+        "apply_commands",
+        "check_project",
+        "edit_3d",
+        "edit_layer_strips",
+        "edit_video",
+        "export_captions",
+        "export_video",
+        "generate_captions",
+        "get_3d_scene",
+        "get_project_state",
+        "get_timeline",
+        "import_media_to_timeline",
+        "render_frames",
+        "select_layers",
     ];
     for tool in tools.iter_mut() {
         let name = tool["name"].as_str().unwrap();
@@ -283,10 +293,16 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
             tool["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
         }
         if let Some(note) = overlay["note"].as_str() {
-            tool["description"] = json!(format!("{note}\n\n{}", tool["description"].as_str().unwrap()));
+            tool["description"] = json!(format!(
+                "{note}\n\n{}",
+                tool["description"].as_str().unwrap()
+            ));
         }
         if let Some(properties) = overlay["properties"].as_object() {
-            tool["inputSchema"]["properties"].as_object_mut().unwrap().extend(properties.clone());
+            tool["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .extend(properties.clone());
         }
     }
     tools.extend(speed["tools"].as_array().unwrap().iter().cloned());
@@ -303,6 +319,22 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
         "bc75fec554c8a82d0ba598cd76cfe997b039bc50facd0b22251075c042829802"
     );
     tools.push(serde_json::from_slice(lab).unwrap());
+    #[cfg(target_os = "linux")]
+    {
+        // Linux intentionally does not advertise tools whose only production
+        // implementation is the missing engine-service connection.
+        const ENGINE_BACKED: &[&str] = &[
+            "render_frames",
+            "render_effect_lab",
+            "probe_media",
+            "sample_media_frames",
+            "media_contact_sheet",
+            "media_waveform",
+            "export_video",
+            "transcribe_media",
+        ];
+        tools.retain(|tool| !ENGINE_BACKED.contains(&tool["name"].as_str().unwrap_or("")));
+    }
     let mut expected = Observations {
         wire: reference.wire.clone(),
         events: reference.events.clone(),

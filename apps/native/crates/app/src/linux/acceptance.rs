@@ -33,6 +33,7 @@ pub(super) fn run() -> Result<()> {
     let rendered_fonts = fonts.render();
     let kernel = actor.handle();
     let directory = profile.path().to_owned();
+    let mcp = crate::mcp::Host::new(kernel.clone(), directory.clone());
     let out = Rc::new(RefCell::new(None));
     let report = out.clone();
     pm_shell::linux::run(move |cx| {
@@ -44,6 +45,7 @@ pub(super) fn run() -> Result<()> {
             directory,
             rendered_fonts,
             audio,
+            mcp,
             None,
             cx,
         ) {

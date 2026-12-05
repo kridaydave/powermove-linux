@@ -2,7 +2,39 @@
 use super::panel_input::Field;
 use gpui::{prelude::*, *};
 use pm_agents::account::Accounts;
-use std::sync::Arc;
+use std::{sync::{mpsc, Arc}, time::Duration};
+use zeroize::Zeroizing;
+
+const OPENAI_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn receive_openai_key_save(
+    completion: mpsc::Receiver<Result<(), String>>,
+    timeout: Duration,
+) -> Result<(), String> {
+    match completion.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("Saving the key timed out".into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Codex couldn’t sign in with that API key.".into())
+        }
+    }
+}
+
+pub(super) fn saving_openai_accounts(cx: &App) -> Vec<Arc<Accounts>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| {
+            let window = window.downcast::<KeyPrompt>()?;
+            window
+                .read_with(cx, |prompt, _| {
+                    (prompt.kind == Kind::OpenAi && prompt.saving)
+                        .then(|| prompt.accounts.clone())
+                })
+                .ok()
+                .flatten()
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -20,13 +52,30 @@ pub(super) struct KeyPrompt {
     tokens: pm_design::Tokens,
 }
 
+fn install_close_guard(window: &mut Window, cx: &App) {
+    window.on_window_should_close(cx, |window, cx| {
+        let prompt = window.root::<KeyPrompt>().and_then(|root| root);
+        let Some(prompt) = prompt else { return true };
+        prompt.update(cx, |prompt, cx| {
+            if prompt.saving {
+                false
+            } else {
+                prompt.wipe_field(cx);
+                true
+            }
+        })
+    });
+}
+
 impl KeyPrompt {
     fn save(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.submit(window, cx);
     }
 
     fn cancel(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss(window, cx);
+        if !self.saving {
+            self.dismiss(window, cx);
+        }
     }
 
     fn wipe_field(&mut self, cx: &mut Context<Self>) {
@@ -38,18 +87,58 @@ impl KeyPrompt {
         window.remove_window();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_save(&mut self, result: Result<(), String>, cx: &mut Context<Self>) -> bool {
+        self.saving = false;
+        self.wipe_field(cx);
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn finish_when_ready(
+        &mut self,
+        write: impl Future<Output = Result<(), String>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.window;
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let close = this
+                .update(cx, |prompt, cx| prompt.finish_save(result, cx))
+                .unwrap_or(false);
+            if close {
+                let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+            }
+        })
+        .detach();
+    }
+
+    fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
-        let key = self.field.read(cx).text.trim().to_owned();
+        let source = self.field.read(cx).text.trim();
+        let mut key = Zeroizing::new(String::with_capacity(source.len()));
+        key.push_str(source);
+        self.wipe_field(cx);
         match self.kind {
             Kind::OpenAi => {
                 // Codex saves the key in its own operating-system credential
-                // store on the account worker.
-                self.accounts.connect_openai_key(key);
-                self.wipe_field(cx);
-                window.remove_window();
+                // store on the account worker. The job owns and wipes the key;
+                // this window stays vetoed until that completion arrives.
+                self.saving = true;
+                self.error = None;
+                cx.notify();
+                let completion = self.accounts.connect_openai_key_zeroizing(key);
+                let write = cx
+                    .background_executor()
+                    .spawn(async move { receive_openai_key_save(completion, OPENAI_SAVE_TIMEOUT) });
+                self.finish_when_ready(write, cx);
             }
             Kind::Anthropic => {
                 self.saving = true;
@@ -58,29 +147,8 @@ impl KeyPrompt {
                 let accounts = self.accounts.clone();
                 let write = cx
                     .background_executor()
-                    .spawn(async move { accounts.set_anthropic_key(key) });
-                let handle = self.window;
-                cx.spawn(async move |this, cx| {
-                    let result = write.await;
-                    let close = this
-                        .update(cx, |prompt, cx| {
-                            prompt.saving = false;
-                            prompt.wipe_field(cx);
-                            match result {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    prompt.error = Some(error);
-                                    cx.notify();
-                                    false
-                                }
-                            }
-                        })
-                        .unwrap_or(false);
-                    if close {
-                        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
-                    }
-                })
-                .detach();
+                    .spawn(async move { accounts.set_anthropic_key_zeroizing(key) });
+                self.finish_when_ready(write, cx);
             }
         }
     }
@@ -181,7 +249,14 @@ impl Render for KeyPrompt {
                             .flex()
                             .justify_end()
                             .gap(px(tokens.space.sm))
-                            .child(button("cancel", "Cancel", true, tokens, cx, KeyPrompt::cancel))
+                            .child(button(
+                                "cancel",
+                                "Cancel",
+                                !self.saving,
+                                tokens,
+                                cx,
+                                KeyPrompt::cancel,
+                            ))
                             .child(button(
                                 "save",
                                 if self.saving { "Saving…" } else { "Save" },
@@ -221,6 +296,7 @@ pub(super) fn open(
                 Kind::Anthropic => "Add Anthropic API Key",
             });
             cx.new(|cx| {
+                install_close_guard(window, cx);
                 let field = cx.new(|cx| {
                     let mut field = Field::new(String::new(), tokens.clone(), cx);
                     field.secure = true;
@@ -288,6 +364,7 @@ mod tests {
                 field
             });
             *install.borrow_mut() = Some(field.clone());
+            install_close_guard(window, cx);
             KeyPrompt {
                 kind,
                 accounts,
@@ -325,6 +402,114 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn cancel_is_inert_while_a_save_is_in_flight() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::Anthropic, accounts);
+        put(&field, &window, &mut app, "sk-ant-cancel-test");
+        window
+            .update(&mut app, |prompt, window, cx| {
+                prompt.saving = true;
+                prompt.cancel(&ClickEvent::default(), window, cx);
+                assert!(!prompt.field.read(cx).text.is_empty());
+                prompt.saving = false;
+                prompt.dismiss(window, cx);
+            })
+            .unwrap();
+        assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn closing_is_vetoed_while_saving_and_wipes_the_idle_key() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::Anthropic, accounts);
+        put(&field, &window, &mut app, "sk-ant-close-test");
+        let visual = gpui::VisualTestContext::from_window(*window, &app).into_mut();
+        window
+            .update(&mut app, |prompt, _, _| prompt.saving = true)
+            .unwrap();
+        assert!(!visual.simulate_close());
+        assert!(!app.read(|cx| field.read(cx).text.is_empty()));
+        window
+            .update(&mut app, |prompt, _, _| prompt.saving = false)
+            .unwrap();
+        assert!(visual.simulate_close());
+        assert!(app.read(|cx| field.read(cx).text.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn openai_timeout_is_sanitized_and_leaves_the_prompt_reusable() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::OpenAi, accounts);
+        put(&field, &window, &mut app, "sk-openai-timeout-test");
+        let (_keep_open, completion) = mpsc::channel();
+        let result = receive_openai_key_save(completion, Duration::from_millis(10));
+        window
+            .update(&mut app, |prompt, _, cx| {
+                prompt.saving = true;
+                prompt.wipe_field(cx);
+                let close = prompt.finish_save(result, cx);
+                assert!(!close);
+                assert!(!prompt.saving);
+                assert_eq!(prompt.error.as_deref(), Some("Saving the key timed out"));
+                assert!(prompt.field.read(cx).text.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn openai_disconnect_is_sanitized() {
+        let (sender, completion) = mpsc::channel();
+        drop(sender);
+        assert_eq!(
+            receive_openai_key_save(completion, Duration::from_millis(1)),
+            Err("Codex couldn’t sign in with that API key.".into())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn quit_planning_sees_an_openai_save_in_flight() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let expected = accounts.clone();
+        let (window, _) = open_prompt(&mut app, Kind::OpenAi, accounts);
+        assert!(app.read(|cx| saving_openai_accounts(cx)).is_empty());
+        window
+            .update(&mut app, |prompt, _, _| prompt.saving = true)
+            .unwrap();
+        let saving = app.read(|cx| saving_openai_accounts(cx));
+        assert_eq!(saving.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&saving[0], &expected));
+    }
+
+    #[::core::prelude::v1::test]
+    fn openai_failure_leaves_the_prompt_open_with_a_sanitized_error() {
+        let mut app = TestAppContext::single();
+        let (accounts, _) = accounts();
+        let (window, field) = open_prompt(&mut app, Kind::OpenAi, accounts);
+        put(&field, &window, &mut app, "sk-openai-failure-test");
+        window
+            .update(&mut app, |prompt, _, cx| {
+                prompt.saving = true;
+                prompt.wipe_field(cx);
+                let close = prompt.finish_save(
+                    Err("Codex couldn’t sign in with that API key.".into()),
+                    cx,
+                );
+                assert!(!close);
+                assert!(!prompt.saving);
+                assert_eq!(
+                    prompt.error.as_deref(),
+                    Some("Codex couldn’t sign in with that API key.")
+                );
+                assert!(prompt.field.read(cx).text.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn save_writes_off_the_ui_thread_and_wipes_the_key_buffer() {
         let mut app = TestAppContext::single();
         let (accounts, secrets) = accounts();
@@ -339,7 +524,7 @@ mod tests {
             .update(&mut app, |prompt, window, cx| {
                 prompt.submit(window, cx);
                 assert!(prompt.saving);
-                assert_eq!(prompt.field.read(cx).text.as_str(), "sk-ant-save-test");
+                assert!(prompt.field.read(cx).text.is_empty());
             })
             .unwrap();
         app.run_until_parked();

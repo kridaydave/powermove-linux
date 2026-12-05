@@ -19,11 +19,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 const REQUEST: Duration = Duration::from_secs(15);
 const MODELS: Duration = Duration::from_secs(30);
 const LOGIN: Duration = Duration::from_secs(600);
 const DETAIL_LIMIT: usize = 500;
+const KEY_LOGIN_FAILED: &str = "Codex couldn’t sign in with that API key.";
+const KEY_LOGIN_CANCELLED: &str = "The API-key sign-in was cancelled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -43,6 +46,9 @@ pub struct Status {
     /// Codex signed in with an OpenAI API key (its `account/read` says
     /// `apiKey`). Codex never hands out the key, so none is shown.
     pub api_key: bool,
+    /// A sign-in URL too long to show inline; Settings offers it as a copy
+    /// action instead. Never a credential.
+    pub copy_url: Option<String>,
 }
 impl Status {
     fn of(state: State, detail: Option<String>) -> Self {
@@ -52,6 +58,7 @@ impl Status {
             plan: None,
             detail: detail.map(|d| d.chars().take(DETAIL_LIMIT).collect()),
             api_key: false,
+            copy_url: None,
         }
     }
 }
@@ -174,8 +181,6 @@ pub struct Accounts {
 #[derive(Default)]
 struct Keys {
     anthropic: KeyState,
-    /// A key waiting for Codex to save it (`connect_openai_key`).
-    pending_openai: Option<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
@@ -185,13 +190,62 @@ pub struct KeyState {
     pub detail: Option<String>,
     pub checking: bool,
 }
+struct KeyLogin {
+    key: Zeroizing<String>,
+    completion: Option<mpsc::Sender<Result<(), String>>>,
+}
+impl KeyLogin {
+    fn wipe_key(&mut self) {
+        let mut key = std::mem::take(&mut *self.key);
+        key.zeroize();
+    }
+    fn finish(mut self, result: Result<(), String>) {
+        self.wipe_key();
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(result);
+        }
+    }
+}
+impl Drop for KeyLogin {
+    fn drop(&mut self) {
+        self.wipe_key();
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(Err(KEY_LOGIN_FAILED.into()));
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
+enum JobKind {
+    Refresh,
+    Connect,
+    Disconnect,
+    /// Sign Codex in with the OpenAI API key this job owns.
+    ConnectKey,
+}
 enum Job {
     Refresh,
     Connect,
     Disconnect,
-    /// Sign Codex in with the pending OpenAI API key.
-    ConnectKey,
+    ConnectKey(KeyLogin),
+}
+impl Job {
+    fn kind(&self) -> JobKind {
+        match self {
+            Self::Refresh => JobKind::Refresh,
+            Self::Connect => JobKind::Connect,
+            Self::Disconnect => JobKind::Disconnect,
+            Self::ConnectKey(_) => JobKind::ConnectKey,
+        }
+    }
+}
+fn drain_key_job(job: Option<Job>, reason: &str) -> Option<Job> {
+    match job {
+        Some(Job::ConnectKey(login)) => {
+            login.finish(Err(reason.into()));
+            None
+        }
+        job => job,
+    }
 }
 impl Accounts {
     pub fn new(
@@ -255,23 +309,46 @@ impl Accounts {
     }
     /// OpenAI's second way in: Codex saves `key` in the shared Keychain item.
     pub fn connect_openai_key(self: &Arc<Self>, key: String) {
-        self.keys.lock().unwrap().pending_openai = Some(key);
-        self.start(Provider::Chatgpt, Job::ConnectKey);
+        let _ = self.connect_openai_key_zeroizing(Zeroizing::new(key));
+    }
+    /// The zeroizing form secure fields use. The queued job owns the key until
+    /// it is handed to Codex or wiped; the receiver reports that completion.
+    pub fn connect_openai_key_zeroizing(
+        self: &Arc<Self>,
+        key: Zeroizing<String>,
+    ) -> mpsc::Receiver<Result<(), String>> {
+        let (completion, result) = mpsc::channel();
+        self.start(
+            Provider::Chatgpt,
+            Job::ConnectKey(KeyLogin {
+                key,
+                completion: Some(completion),
+            }),
+        );
+        result
     }
     pub fn anthropic(&self) -> KeyState {
         self.keys.lock().unwrap().anthropic.clone()
     }
     /// Saves the Anthropic API key in the Keychain and lists its models.
     pub fn set_anthropic_key(self: &Arc<Self>, key: String) -> Result<(), String> {
-        let key = key.trim().to_owned();
-        if !crate::keys::valid_key(&key) {
+        self.set_anthropic_key_zeroizing(Zeroizing::new(key))
+    }
+    /// The zeroizing form secure fields use. The trimmed key is borrowed all
+    /// the way to the credential-store write; no second plain string is made.
+    pub fn set_anthropic_key_zeroizing(
+        self: &Arc<Self>,
+        key: Zeroizing<String>,
+    ) -> Result<(), String> {
+        let key = key.trim();
+        if !crate::keys::valid_key(key) {
             return Err("That doesn’t look like an API key.".into());
         }
-        let secrets = self
-            .environment
-            .secrets
-            .clone()
-            .ok_or("The Keychain is unavailable.")?;
+        #[cfg(target_os = "linux")]
+        let unavailable = "The desktop Secret Service is unavailable.";
+        #[cfg(not(target_os = "linux"))]
+        let unavailable = "The Keychain is unavailable.";
+        let secrets = self.environment.secrets.clone().ok_or(unavailable)?;
         if let Err(error) = secrets.write(
             &crate::keys::anthropic_service(&self.environment),
             "api-key",
@@ -392,8 +469,21 @@ impl Accounts {
     /// Stops waiting logins. Workers exit on their own.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        for slot in self.slots.lock().unwrap().values() {
+        for slot in self.slots.lock().unwrap().values_mut() {
             slot.cancel.store(true, Ordering::Release);
+            if let Some(next) = slot.next.take() {
+                slot.next = drain_key_job(Some(next), KEY_LOGIN_CANCELLED);
+            }
+        }
+    }
+    pub fn cancel_openai_key_saves(&self) {
+        let mut slots = self.slots.lock().unwrap();
+        let Some(slot) = slots.get_mut(Provider::Chatgpt.name()) else {
+            return;
+        };
+        slot.cancel.store(true, Ordering::Release);
+        if let Some(next) = slot.next.take() {
+            slot.next = drain_key_job(Some(next), KEY_LOGIN_CANCELLED);
         }
     }
     fn start(self: &Arc<Self>, provider: Provider, job: Job) {
@@ -408,7 +498,10 @@ impl Accounts {
             }
             if slot.worker {
                 // Runs once the current worker finishes; a refresh then is redundant.
-                if job != Job::Refresh && slot.next != Some(Job::Disconnect) {
+                if !matches!(job, Job::Refresh) && !matches!(slot.next, Some(Job::Disconnect)) {
+                    if let Some(Job::ConnectKey(replaced)) = slot.next.take() {
+                        replaced.finish(Err("That API-key sign-in was replaced.".into()));
+                    }
                     slot.next = Some(job);
                 }
                 return;
@@ -417,21 +510,35 @@ impl Accounts {
             slot.cancel = Arc::default();
             slot.cancel.clone()
         };
-        if matches!(job, Job::Connect | Job::ConnectKey) {
+        if matches!(job, Job::Connect | Job::ConnectKey(_)) {
             self.publish(provider, Status::of(State::Checking, None));
         }
         let this = self.clone();
         let spawned = std::thread::Builder::new()
             .name("pm-agent-account".into())
             .spawn(move || {
-                let status = this.run(provider, job, &cancel);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.run(provider, job, &cancel)
+                }));
+                let panicked = outcome.is_err();
+                let status = outcome.unwrap_or_else(|_| {
+                    Status::of(
+                        State::Unavailable,
+                        Some("The account worker stopped unexpectedly.".into()),
+                    )
+                });
                 let next = {
                     let mut slots = this.slots.lock().unwrap();
                     let slot = slots.get_mut(provider.name()).unwrap();
                     slot.status = status;
                     slot.finding_models = false;
                     slot.worker = false;
-                    slot.next.take()
+                    let next = slot.next.take();
+                    if panicked {
+                        drain_key_job(next, KEY_LOGIN_FAILED)
+                    } else {
+                        next
+                    }
                 };
                 this.bump();
                 if let Some(next) = next {
@@ -439,7 +546,13 @@ impl Accounts {
                 }
             });
         if let Err(error) = spawned {
-            self.slots.lock().unwrap().get_mut(name).unwrap().worker = false;
+            let mut slots = self.slots.lock().unwrap();
+            let slot = slots.get_mut(name).unwrap();
+            slot.worker = false;
+            if let Some(next) = slot.next.take() {
+                slot.next = drain_key_job(Some(next), KEY_LOGIN_FAILED);
+            }
+            drop(slots);
             self.publish(
                 provider,
                 Status::of(State::Unavailable, Some(error.to_string())),
@@ -449,7 +562,7 @@ impl Accounts {
     fn run(&self, provider: Provider, job: Job, cancel: &AtomicBool) -> Status {
         let result = match provider {
             Provider::Chatgpt => self.chatgpt(job, cancel),
-            Provider::Claude => self.claude(job, cancel, MODELS),
+            Provider::Claude => self.claude(job.kind(), cancel, MODELS),
             Provider::Compatible | Provider::Aero => Ok(Status::of(State::Disconnected, None)),
         };
         result.unwrap_or_else(|detail| Status::of(State::Unavailable, Some(detail)))
@@ -475,19 +588,19 @@ impl Accounts {
         &self,
         provider: Provider,
         runtime: Runtime,
-        job: Job,
+        job: JobKind,
         cancel: &AtomicBool,
     ) -> Result<PathBuf, Status> {
         if let Some(binary) = self.environment.binary(runtime) {
             return Ok(binary);
         }
         match job {
-            Job::Refresh => return Err(Status::of(State::Disconnected, None)),
-            Job::Disconnect => {
+            JobKind::Refresh => return Err(Status::of(State::Disconnected, None)),
+            JobKind::Disconnect => {
                 self.set_models(provider, vec![]);
                 return Err(Status::of(State::Disconnected, None));
             }
-            Job::Connect | Job::ConnectKey => {}
+            JobKind::Connect | JobKind::ConnectKey => {}
         }
         let label = match runtime {
             Runtime::Codex => "ChatGPT",
@@ -538,6 +651,31 @@ impl Accounts {
         }
     }
     fn chatgpt(&self, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
+        let (kind, key_login) = match job {
+            Job::ConnectKey(login) => (JobKind::ConnectKey, Some(login)),
+            job => (job.kind(), None),
+        };
+        let key = key_login.as_ref().map(|login| login.key.as_str());
+        let result = self.chatgpt_work(kind, key, cancel);
+        if let Some(login) = key_login {
+            let success = matches!(
+                &result,
+                Ok(status) if status.state == State::Connected && status.api_key
+            );
+            login.finish(if success {
+                Ok(())
+            } else {
+                Err("Codex couldn’t sign in with that API key.".into())
+            });
+        }
+        result
+    }
+    fn chatgpt_work(
+        &self,
+        job: JobKind,
+        key: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Status, String> {
         let binary = match self.ensure_runtime(Provider::Chatgpt, Runtime::Codex, job, cancel) {
             Ok(binary) => binary,
             Err(status) => return Ok(status),
@@ -555,8 +693,8 @@ impl Accounts {
         )?;
         peer.notify("initialized", json!({}))?;
         match job {
-            Job::Refresh => {}
-            Job::Disconnect => {
+            JobKind::Refresh => {}
+            JobKind::Disconnect => {
                 peer.request("account/logout", json!({}), REQUEST)?;
                 // Signed out only once Codex itself says so (P1-4): live runs
                 // on the old sign-in stop when the identity generation moves.
@@ -572,16 +710,19 @@ impl Accounts {
                 self.set_models(Provider::Chatgpt, vec![]);
                 return Ok(Status::of(State::Disconnected, None));
             }
-            Job::ConnectKey => {
-                let Some(key) = self.keys.lock().unwrap().pending_openai.take() else {
+            JobKind::ConnectKey => {
+                let Some(key) = key else {
                     return chatgpt_status(&mut peer);
                 };
-                if !crate::keys::valid_key(key.trim()) {
+                let key = key.trim();
+                if !crate::keys::valid_openai_key(key) {
                     return Ok(Status::of(State::Disconnected, Some("That doesn’t look like an API key.".into())));
                 }
-                peer.request("account/login/start", json!({"type":"apiKey","apiKey":key.trim()}), REQUEST)?;
+                peer.request_api_key_login(key, REQUEST, cancel).map_err(|_| {
+                    "Codex couldn’t sign in with that API key.".to_owned()
+                })?;
             }
-            Job::Connect => {
+            JobKind::Connect => {
                 let status = chatgpt_status(&mut peer)?;
                 if status.state != State::Disconnected {
                     return Ok(status);
@@ -605,7 +746,15 @@ impl Accounts {
                     && self.environment.vars.get("PM_AGENT_FAKE_BROWSER").is_some_and(|v| v == "1")
                     && url.starts_with("http://127.0.0.1:");
                 let url = if fake { url.to_owned() } else { trusted_auth_url(url)? };
-                let mut browser = (self.open)(&url)?;
+                let mut browser = match (self.open)(&url) {
+                    Ok(browser) => browser,
+                    Err(error) => {
+                        // Do not leave Codex's OAuth login armed when no browser
+                        // ever reached the user.
+                        let _ = peer.request("account/login/cancel", json!({"loginId":login}), REQUEST);
+                        return Err(error);
+                    }
+                };
                 self.publish(
                     Provider::Chatgpt,
                     Status::of(
@@ -613,17 +762,16 @@ impl Accounts {
                         Some("Finish signing in in your browser.".into()),
                     ),
                 );
-                let manual = format!("Couldn't open a browser — open this URL manually: {url}");
+                let (manual, copy_url) = manual_sign_in_detail(&url);
                 if let Some(failure) = wait_for_login(
                     &mut peer,
                     login,
                     cancel,
                     &mut browser,
                     || {
-                        self.publish(
-                            Provider::Chatgpt,
-                            Status::of(State::Connecting, Some(manual.clone())),
-                        );
+                        let mut status = Status::of(State::Connecting, Some(manual.clone()));
+                        status.copy_url = copy_url.clone();
+                        self.publish(Provider::Chatgpt, status);
                     },
                 )? {
                     return Ok(Status::of(State::Disconnected, Some(failure)));
@@ -632,7 +780,7 @@ impl Accounts {
         }
         let mut status = chatgpt_status(&mut peer)?;
         // A new sign-in or key is a new identity: turns on the old one end.
-        if matches!(job, Job::Connect | Job::ConnectKey)
+        if matches!(job, JobKind::Connect | JobKind::ConnectKey)
             && status.state == State::Connected
             && self.environment.provider_keys()
         {
@@ -656,7 +804,7 @@ impl Accounts {
     }
     fn claude(
         &self,
-        job: Job,
+        job: JobKind,
         cancel: &AtomicBool,
         discovery_timeout: Duration,
     ) -> Result<Status, String> {
@@ -665,7 +813,7 @@ impl Accounts {
             Err(status) => return Ok(status),
         };
         let vars = self.environment.claude_vars()?;
-        if job == Job::Disconnect {
+        if job == JobKind::Disconnect {
             let (code, output) = run(&binary, &["auth", "logout"], &vars, REQUEST, cancel)?;
             if code != Some(0) {
                 // Still signed in: say so rather than show a sign-out that didn't happen.
@@ -682,7 +830,7 @@ impl Accounts {
             return Ok(Status::of(State::Disconnected, None));
         }
         let mut status = claude_status(&binary, &vars, cancel)?;
-        if job == Job::Connect && status.state == State::Disconnected {
+        if job == JobKind::Connect && status.state == State::Disconnected {
             self.publish(
                 Provider::Claude,
                 Status::of(
@@ -737,6 +885,23 @@ fn text(value: &Value, limit: usize) -> Option<String> {
         .filter(|s| !s.is_empty() && s.len() <= limit)
         .map(str::to_owned)
 }
+/// The manual-browser fallback: inline only when the whole detail fits the
+/// status limit and the URL itself is within the display cap. Longer URLs stay
+/// copyable out of band so the settings row never carries a truncated link.
+fn manual_sign_in_detail(url: &str) -> (String, Option<String>) {
+    const DISPLAYED_URL_LIMIT: usize = 500;
+    let inline = format!("Couldn't open a browser — open this URL manually: {url}");
+    if !cfg!(target_os = "linux")
+        || (url.chars().count() <= DISPLAYED_URL_LIMIT && inline.chars().count() <= DETAIL_LIMIT)
+    {
+        (inline, None)
+    } else {
+        (
+            "Couldn't open a browser — use Copy Sign-in URL.".into(),
+            Some(url.to_owned()),
+        )
+    }
+}
 fn trusted_auth_url(raw: &str) -> Result<String, String> {
     let url = url::Url::parse(raw).map_err(|e| e.to_string())?;
     let host = url.host_str().unwrap_or_default().to_lowercase();
@@ -768,6 +933,7 @@ fn chatgpt_status(peer: &mut Peer) -> Result<Status, String> {
         plan: text(&account["planType"], 80).map(|p| plan_name(&p)),
         detail: None,
         api_key: false,
+        copy_url: None,
     })
 }
 fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
@@ -926,6 +1092,7 @@ fn claude_status(
         plan: text(&value["subscriptionType"], 80).map(|p| plan_name(&p)),
         detail: None,
         api_key: false,
+        copy_url: None,
     })
 }
 /// Claude Code answers an initialize control request without a user prompt.
@@ -1150,13 +1317,18 @@ impl Peer {
             .and_then(|_| stdin.flush())
             .map_err(|_| "The agent runtime stopped responding.".to_owned())
     }
+    fn write_bytes(&mut self, message: &[u8]) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("The agent runtime stopped responding.")?;
+        stdin
+            .write_all(message)
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|_| "The agent runtime stopped responding.".to_owned())
+    }
     pub(crate) fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.write(&json!({"method":method,"params":params}))
     }
-    pub(crate) fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
-        let id = self.next;
-        self.next += 1;
-        self.write(&json!({"method":method,"id":id,"params":params}))?;
+    fn response(&mut self, id: u64, wait: Duration) -> Result<Value, String> {
         let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1173,6 +1345,104 @@ impl Peer {
                 None => Ok(message["result"].clone()),
             };
         }
+    }
+    pub(crate) fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
+        let id = self.next;
+        self.next += 1;
+        self.write(&json!({"method":method,"id":id,"params":params}))?;
+        self.response(id, wait)
+    }
+    /// Read an API-key login response without copying an echoed key or peer
+    /// error text out of the received line. `IgnoredAny` skips nested strings.
+    fn response_api_key_login(
+        &mut self,
+        id: u64,
+        wait: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct LoginResponse {
+            #[serde(default)]
+            id: Option<u64>,
+            #[serde(default)]
+            error: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            result: Option<serde::de::IgnoredAny>,
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Sign-in was cancelled.".to_owned());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("The agent runtime stopped responding.".to_owned());
+            }
+            let line = match self.lines.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("The agent runtime stopped responding.".to_owned());
+                }
+            };
+            let line = Zeroizing::new(line);
+            let message = serde_json::from_str::<LoginResponse>(&line).unwrap_or(LoginResponse {
+                id: None,
+                error: None,
+                result: None,
+            });
+            if message.id != Some(id) {
+                continue;
+            }
+            return if message.error.is_some() {
+                Err("Codex couldn’t sign in with that API key.".to_owned())
+            } else {
+                let _ = message.result;
+                Ok(())
+            };
+        }
+    }
+    /// Serialize an API-key login straight from the borrowed key into a
+    /// zeroizing byte buffer: no serde `Value` or display `String` owns it.
+    fn request_api_key_login(
+        &mut self,
+        key: &str,
+        wait: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        #[derive(serde::Serialize)]
+        struct Params<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            #[serde(rename = "apiKey")]
+            api_key: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Login<'a> {
+            method: &'static str,
+            id: u64,
+            params: Params<'a>,
+        }
+        let id = self.next;
+        self.next += 1;
+        let mut message = Zeroizing::new(Vec::with_capacity(key.len().saturating_mul(6) + 128));
+        serde_json::to_writer(
+            &mut *message,
+            &Login {
+                method: "account/login/start",
+                id,
+                params: Params {
+                    kind: "apiKey",
+                    api_key: key,
+                },
+            },
+        )
+        .map_err(|_| "The agent runtime stopped responding.".to_owned())?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Sign-in was cancelled.".to_owned());
+        }
+        self.write_bytes(&message)?;
+        self.response_api_key_login(id, wait, cancel)
     }
 }
 impl Drop for Peer {
@@ -1490,7 +1760,7 @@ esac
             } else {
                 MODELS
             };
-            let status = accounts.claude(Job::Refresh, &cancel, timeout).unwrap();
+            let status = accounts.claude(JobKind::Refresh, &cancel, timeout).unwrap();
             assert_eq!(accounts.models(provider), good, "{answer}");
             assert_eq!(status.state, State::Connected);
             let detail = status.detail.unwrap();
@@ -1632,6 +1902,239 @@ for line in sys.stdin:
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn long_manual_sign_in_urls_move_to_the_copy_channel() {
+        let short = "https://chatgpt.com/auth";
+        let (detail, copy) = manual_sign_in_detail(short);
+        assert!(detail.contains(short));
+        assert_eq!(copy, None);
+        let long = format!("https://chatgpt.com/auth?state={}", "x".repeat(600));
+        let (detail, copy) = manual_sign_in_detail(&long);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(copy, Some(long.clone()));
+            assert!(!detail.contains(&long));
+            assert!(detail.contains("Copy Sign-in URL"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(copy, None);
+            assert!(detail.contains(&long));
+        }
+    }
+
+    #[test]
+    fn a_browser_spawn_failure_cancels_codex_login() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pm-account-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let codex = root.join("codex");
+        std::fs::write(&codex, r#"#!/usr/bin/python3
+import json, os, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m, i = r.get('method'), r.get('id')
+    if m == 'account/read':
+        print(json.dumps({'id': i, 'result': {'account': None}}), flush=True)
+    elif m == 'account/login/start':
+        print(json.dumps({'id': i, 'result': {'loginId': 'l', 'authUrl': 'https://chatgpt.com/auth'}}), flush=True)
+    elif m == 'account/login/cancel':
+        open(os.path.join(os.environ['CODEX_HOME'], 'login-cancelled'), 'w').close()
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+    elif i is not None:
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environment = Environment {
+            profile: root.join("profile"),
+            vars: BTreeMap::from([
+                ("HOME".into(), root.join("home").display().to_string()),
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("CODEX_BINARY".into(), codex.display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let accounts = Accounts::new(
+            environment,
+            Arc::new(|_| Err("spawn failed".into())),
+            Arc::new(|| {}),
+        );
+        let status = accounts.run(Provider::Chatgpt, Job::Connect, &AtomicBool::new(false));
+        assert_eq!(status.state, State::Unavailable);
+        assert_eq!(status.detail.as_deref(), Some("spawn failed"));
+        assert!(root.join("profile/codex-runtime/login-cancelled").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn fake_codex_root(name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "pm-account-{name}-{}",
+            crate::runtime::unique()
+        ));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let codex = root.join("codex");
+        std::fs::write(&codex, script).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        root
+    }
+
+    fn fake_codex_environment(root: &std::path::Path) -> Environment {
+        Environment {
+            profile: root.join("profile"),
+            vars: BTreeMap::from([
+                ("HOME".into(), root.join("home").display().to_string()),
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("CODEX_BINARY".into(), root.join("codex").display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    fn wait_for_slot(name: &'static str, accounts: &Accounts, worker: bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while accounts.slots.lock().unwrap()[name].worker != worker {
+            assert!(Instant::now() < deadline, "worker state never became {worker}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn close_fails_a_queued_key_login_and_wipes_its_owner() {
+        let root = fake_codex_root("close-queued-key", SLOW_CODEX);
+        let accounts = Accounts::new(
+            fake_codex_environment(&root),
+            Arc::new(|_| panic!("a refresh never opens a browser")),
+            Arc::new(|| {}),
+        );
+        accounts.refresh(Provider::Chatgpt);
+        wait_for_slot("chatgpt", &accounts, true);
+        let result = accounts.connect_openai_key_zeroizing(Zeroizing::new(
+            "sk-test-queued-close".to_owned(),
+        ));
+        assert!(matches!(
+            accounts.slots.lock().unwrap()["chatgpt"].next,
+            Some(Job::ConnectKey(_))
+        ));
+        accounts.close();
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(2)),
+            Ok(Err("The API-key sign-in was cancelled.".into()))
+        );
+        assert!(accounts.slots.lock().unwrap()["chatgpt"].next.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_worker_panic_fails_a_queued_key_login_and_frees_the_slot() {
+        let root = fake_codex_root("panic-queued-key", SLOW_CODEX);
+        let (entered, opener_entered) = mpsc::channel();
+        let (release, opener_release) = mpsc::channel();
+        let opener_release = Mutex::new(opener_release);
+        let accounts = Accounts::new(
+            fake_codex_environment(&root),
+            Arc::new(move |_| {
+                entered.send(()).unwrap();
+                opener_release.lock().unwrap().recv().unwrap();
+                panic!("intentional test panic in the account worker")
+            }),
+            Arc::new(|| {}),
+        );
+        accounts.connect(Provider::Chatgpt);
+        opener_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker reached the browser opener");
+        let result = accounts.connect_openai_key_zeroizing(Zeroizing::new(
+            "sk-test-queued-panic".to_owned(),
+        ));
+        assert!(matches!(
+            accounts.slots.lock().unwrap()["chatgpt"].next,
+            Some(Job::ConnectKey(_))
+        ));
+        release.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)),
+            Ok(Err(KEY_LOGIN_FAILED.into()))
+        );
+        wait_for_slot("chatgpt", &accounts, false);
+        assert!(accounts.slots.lock().unwrap()["chatgpt"].next.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_api_key_login_error_never_echoes_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pm-account-key-error-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let codex = root.join("codex");
+        std::fs::write(&codex, r#"#!/usr/bin/python3
+import json, os, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m, i = r.get('method'), r.get('id')
+    if m == 'initialize':
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+    elif m == 'account/login/start':
+        open(os.path.join(os.environ['CODEX_HOME'], 'login-request'), 'w').write(line)
+        key = r.get('params', {}).get('apiKey', '')
+        print(json.dumps({'id': i, 'error': {'code': -32000, 'message': 'refused key ' + key}}), flush=True)
+    elif m == 'account/read':
+        print(json.dumps({'id': i, 'result': {'account': None}}), flush=True)
+    elif i is not None:
+        print(json.dumps({'id': i, 'result': {}}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environment = Environment {
+            profile: root.join("profile"),
+            vars: BTreeMap::from([
+                ("HOME".into(), root.join("home").display().to_string()),
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                ("CODEX_BINARY".into(), codex.display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let accounts = Accounts::new(
+            environment,
+            Arc::new(|_| panic!("an API-key login never opens a browser")),
+            Arc::new(|| {}),
+        );
+        let key = "sk-test-not-a-real-key";
+        let (completion, result) = mpsc::channel();
+        let status = accounts.run(
+            Provider::Chatgpt,
+            Job::ConnectKey(KeyLogin {
+                key: Zeroizing::new(key.to_owned()),
+                completion: Some(completion),
+            }),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result.recv_timeout(REQUEST), Ok(Err(_))));
+        assert_eq!(status.state, State::Unavailable);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("Codex couldn’t sign in with that API key.")
+        );
+        assert!(!status.detail.as_deref().unwrap().contains(key));
+        let request = std::fs::read_to_string(root.join("profile/codex-runtime/login-request")).unwrap();
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["method"], "account/login/start");
+        assert_eq!(request["params"]["type"], "apiKey");
+        assert_eq!(request["params"]["apiKey"], key);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_browser_helper_failure_is_reported_while_login_keeps_polling() {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("pm-account-browser-{}", std::process::id()));
@@ -1645,6 +2148,10 @@ for line in sys.stdin:
                 ("HOME".into(), root.join("home").display().to_string()),
                 ("PATH".into(), std::env::var("PATH").unwrap()),
                 ("CODEX_BINARY".into(), codex.display().to_string()),
+                (
+                    "PM_AGENT_FAKE_KEYCHAIN".into(),
+                    root.join("fake-keychain.json").display().to_string(),
+                ),
             ]),
             ..Default::default()
         };

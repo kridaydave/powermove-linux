@@ -3293,6 +3293,7 @@ dependencies = [
  "web-time",
  "windows 0.61.3",
  "windows 0.62.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3383,6 +3384,7 @@ dependencies = [
  "x11rb",
  "xkbcommon",
  "zed-xim",
+ "zeroize",
 ]
 
 [[package]]
@@ -6544,6 +6546,7 @@ dependencies = [
  "sha2",
  "toml_edit",
  "url",
+ "zeroize",
 ]
 
 [[package]]
