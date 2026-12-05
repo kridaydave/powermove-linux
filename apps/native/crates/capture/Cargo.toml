@@ -1,0 +1,20 @@
+[package]
+name = "pm-capture"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The ScreenCast portal is the only route to a screen on Wayland, and the
+# `screencast` feature is where its proxy, its source kinds and its persist mode
+# live. `async-io` keeps the tree on the runtime the vendored gpui already uses,
+# so no second zbus executor arrives with it.
+ashpd = { version = "0.13", default-features = false, features = [
+  "async-io",
+  "screencast",
+] }
+# One `block_on` on the probe's own worker, and no runtime of our own to keep.
+futures-executor = "0.3"
+# `dlopen`/`dlsym` for PipeWire: loaded at run time, never linked.
+libc = "0.2"

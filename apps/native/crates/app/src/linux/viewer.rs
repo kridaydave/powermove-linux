@@ -9,7 +9,11 @@ use gpui::{prelude::*, *};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::{
     OverlayLine,
-    linux_viewer::overlay::{Primitive, Renderer},
+    linux_viewer::{
+        PlaybackQuality,
+        overlay::{Primitive, Renderer},
+    },
+    policy,
 };
 use pm_kernel::{Caller, state::StateTransaction};
 use pm_panel_viewerchrome::{
@@ -31,6 +35,8 @@ pub(super) struct Viewer {
     guides: bool,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
+    /// Auto's measured playback quality.
+    quality: PlaybackQuality,
 }
 
 impl Default for Viewer {
@@ -48,7 +54,37 @@ impl Default for Viewer {
             guides: false,
             navigation: None,
             save_navigation: None,
+            quality: PlaybackQuality::new(policy::Quality::Auto),
         }
+    }
+}
+
+impl Viewer {
+    /// The chrome's quality choice, as Auto's measurement applies it: choosing
+    /// Auto resets nothing, a fixed choice is always what it says.
+    pub(super) fn sync_quality(&mut self) {
+        let choice = match self.model.as_ref().map(|model| model.chrome.quality) {
+            Some(pm_panel_viewerchrome::state::Quality::Full) => policy::Quality::Full,
+            Some(pm_panel_viewerchrome::state::Quality::Half) => policy::Quality::Half,
+            Some(pm_panel_viewerchrome::state::Quality::Quarter) => policy::Quality::Quarter,
+            Some(pm_panel_viewerchrome::state::Quality::Auto) | None => policy::Quality::Auto,
+        };
+        self.quality.set(choice);
+    }
+    /// The render scale for a frame drawn now.
+    pub(super) fn scale(&self, playing: bool) -> f64 {
+        let moment = if playing {
+            policy::Moment::Playing
+        } else {
+            policy::Moment::Paused
+        };
+        self.quality.scale(moment)
+    }
+    /// A playing frame of run `run` drawn at [`Self::scale`]`(true)` took
+    /// `cost_ms` against the composition's `content_ms` frame; whether the
+    /// next one draws at another scale.
+    pub(super) fn measure_play(&mut self, cost_ms: f64, content_ms: f64, run: u64) -> bool {
+        self.quality.measure_play(cost_ms, content_ms, run)
     }
 }
 
