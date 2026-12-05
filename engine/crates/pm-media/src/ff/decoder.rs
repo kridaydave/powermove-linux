@@ -200,34 +200,42 @@ pub struct HardwareStats {
     pub transfers: u64,
     pub transfer_us: u64,
     pub transfer_max_us: u64,
-    /// The call executing now ([`CALL_NONE`] when none is).
-    pub in_flight: u64,
+    /// Decoders inside each call right now, indexed by `CALL_*`.
+    pub active: [u64; CALL_SLOTS],
 }
 
-/// The call that is executing right now, so a reader that finds the decoder
-/// stuck names the call instead of the slowest one seen so far. Process-wide:
-/// with several decoders running, the last entered call wins.
+/// The calls this module instruments, numbered for the active counters.
 #[cfg(target_os = "linux")]
-static HW_IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub const CALL_DEVICE_OPEN: usize = 1;
+#[cfg(target_os = "linux")]
+pub const CALL_DECODER_OPEN: usize = 2;
+#[cfg(target_os = "linux")]
+pub const CALL_FLUSH: usize = 3;
+#[cfg(target_os = "linux")]
+pub const CALL_SEND: usize = 4;
+#[cfg(target_os = "linux")]
+pub const CALL_RECEIVE: usize = 5;
+#[cfg(target_os = "linux")]
+pub const CALL_TRANSFER: usize = 6;
+/// One counter per call, plus index 0 which nothing uses.
+#[cfg(target_os = "linux")]
+pub const CALL_SLOTS: usize = 7;
+
+/// How many decoders are inside each call right now. A reader that finds one
+/// stuck reads which call it is in, and more than one running counter means
+/// the process has overlapping decoders and the answer is ambiguous.
+#[cfg(target_os = "linux")]
+static HW_ACTIVE: [std::sync::atomic::AtomicU64; CALL_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; CALL_SLOTS];
 
 #[cfg(target_os = "linux")]
-pub const CALL_NONE: u64 = 0;
-#[cfg(target_os = "linux")]
-pub const CALL_DEVICE_OPEN: u64 = 1;
-#[cfg(target_os = "linux")]
-pub const CALL_DECODER_OPEN: u64 = 2;
-#[cfg(target_os = "linux")]
-pub const CALL_FLUSH: u64 = 3;
-#[cfg(target_os = "linux")]
-pub const CALL_SEND: u64 = 4;
-#[cfg(target_os = "linux")]
-pub const CALL_RECEIVE: u64 = 5;
-#[cfg(target_os = "linux")]
-pub const CALL_TRANSFER: u64 = 6;
+fn enter(call: usize) {
+    HW_ACTIVE[call].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 #[cfg(target_os = "linux")]
-fn in_flight(call: u64) {
-    HW_IN_FLIGHT.store(call, std::sync::atomic::Ordering::Relaxed);
+fn leave(call: usize) {
+    HW_ACTIVE[call].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(target_os = "linux")]
@@ -263,11 +271,51 @@ static HW_TRANSFER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 #[cfg(target_os = "linux")]
 static HW_TRANSFER_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Releases a hardware device reference and counts the close, so the success
+/// path and every construction failure release through the same place.
+#[cfg(target_os = "linux")]
+fn close_device(device: &mut *mut ff::AVBufferRef) {
+    if !device.is_null() {
+        HW_DEVICES_CLOSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    unsafe { ff::av_buffer_unref(device) };
+}
+
 #[cfg(target_os = "linux")]
 fn note_us(us: u64, sum: &std::sync::atomic::AtomicU64, max: &std::sync::atomic::AtomicU64) {
     use std::sync::atomic::Ordering::Relaxed;
     sum.fetch_add(us, Relaxed);
     max.fetch_max(us, Relaxed);
+}
+
+/// Zeroes every counter and active count. For a harness that must not mix a
+/// software reference decode's calls into the arm it measures.
+#[cfg(target_os = "linux")]
+pub fn reset_hardware_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for c in [
+        &HW_DEVICES_OPENED,
+        &HW_DEVICES_CLOSED,
+        &HW_DEVICE_OPEN_MAX_US,
+        &HW_DECODER_OPEN_MAX_US,
+        &HW_FLUSHES,
+        &HW_FLUSH_US,
+        &HW_FLUSH_MAX_US,
+        &HW_SENDS,
+        &HW_SEND_US,
+        &HW_SEND_MAX_US,
+        &HW_RECEIVES,
+        &HW_RECEIVE_US,
+        &HW_RECEIVE_MAX_US,
+        &HW_TRANSFERS,
+        &HW_TRANSFER_US,
+        &HW_TRANSFER_MAX_US,
+    ] {
+        c.store(0, Relaxed);
+    }
+    for c in HW_ACTIVE.iter() {
+        c.store(0, Relaxed);
+    }
 }
 
 /// The hardware counters as they stand. Safe to read from another thread
@@ -292,7 +340,7 @@ pub fn hardware_stats() -> HardwareStats {
         transfers: HW_TRANSFERS.load(Relaxed),
         transfer_us: HW_TRANSFER_US.load(Relaxed),
         transfer_max_us: HW_TRANSFER_MAX_US.load(Relaxed),
-        in_flight: HW_IN_FLIGHT.load(Relaxed),
+        active: std::array::from_fn(|i| HW_ACTIVE[i].load(Relaxed)),
     }
 }
 
@@ -600,7 +648,7 @@ impl FfDecoder {
                     };
                     let mut device = ptr::null_mut();
                     let t = std::time::Instant::now();
-                    in_flight(CALL_DEVICE_OPEN);
+                    enter(CALL_DEVICE_OPEN);
                     let opened = check(
                         ff::av_hwdevice_ctx_create(
                             &mut device,
@@ -612,7 +660,7 @@ impl FfDecoder {
                         "open hardware device",
                     );
                     let us = t.elapsed().as_micros() as u64;
-                    in_flight(CALL_NONE);
+                    leave(CALL_DEVICE_OPEN);
                     HW_DEVICE_OPEN_MAX_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
                     if opened.is_ok() {
                         HW_DEVICES_OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -627,9 +675,7 @@ impl FfDecoder {
             let mut ctx = ff::avcodec_alloc_context3(codec);
             if ctx.is_null() {
                 #[cfg(target_os = "linux")]
-                if !hw_device.is_null() {
-                    ff::av_buffer_unref(&mut hw_device);
-                }
+                close_device(&mut hw_device);
                 return Err(MediaError::OutOfMemory(0));
             }
             if let Err(e) = check(
@@ -638,9 +684,7 @@ impl FfDecoder {
             ) {
                 ff::avcodec_free_context(&mut ctx);
                 #[cfg(target_os = "linux")]
-                if !hw_device.is_null() {
-                    ff::av_buffer_unref(&mut hw_device);
-                }
+                close_device(&mut hw_device);
                 return Err(e);
             }
             #[cfg(target_os = "linux")]
@@ -648,7 +692,7 @@ impl FfDecoder {
                 (*ctx).hw_device_ctx = ff::av_buffer_ref(hw_device);
                 if (*ctx).hw_device_ctx.is_null() {
                     ff::avcodec_free_context(&mut ctx);
-                    ff::av_buffer_unref(&mut hw_device);
+                    close_device(&mut hw_device);
                     return Err(MediaError::OutOfMemory(0));
                 }
             }
@@ -683,7 +727,7 @@ impl FfDecoder {
             #[cfg(target_os = "linux")]
             let opened_at = std::time::Instant::now();
             #[cfg(target_os = "linux")]
-            in_flight(CALL_DECODER_OPEN);
+            enter(CALL_DECODER_OPEN);
             if let Err(e) = check(
                 ff::avcodec_open2(ctx, codec, ptr::null_mut()),
                 "open decoder",
@@ -691,11 +735,9 @@ impl FfDecoder {
                 ff::avcodec_free_context(&mut ctx);
                 drop(Box::from_raw(op));
                 #[cfg(target_os = "linux")]
-                in_flight(CALL_NONE);
+                leave(CALL_DECODER_OPEN);
                 #[cfg(target_os = "linux")]
-                if !hw_device.is_null() {
-                    ff::av_buffer_unref(&mut hw_device);
-                }
+                close_device(&mut hw_device);
                 return Err(e);
             }
             let name = cstr((*codec).name).unwrap_or_default();
@@ -706,7 +748,7 @@ impl FfDecoder {
                 device: hw_device,
             });
             #[cfg(target_os = "linux")]
-            in_flight(CALL_NONE);
+            leave(CALL_DECODER_OPEN);
             #[cfg(target_os = "linux")]
             if hardware.is_some() {
                 HW_DECODER_OPEN_MAX_US.fetch_max(
@@ -763,10 +805,7 @@ impl FfDecoder {
             ff::av_packet_free(&mut self.pkt);
             ff::av_frame_free(&mut self.frame);
             if let Some(mut hardware) = self.hardware.take() {
-                if !hardware.device.is_null() {
-                    HW_DEVICES_CLOSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                ff::av_buffer_unref(&mut hardware.device);
+                close_device(&mut hardware.device);
             }
         }
         self.dr1 = false;
@@ -838,14 +877,14 @@ impl FfDecoder {
                     #[cfg(target_os = "linux")]
                     let t = std::time::Instant::now();
                     #[cfg(target_os = "linux")]
-                    in_flight(CALL_SEND);
+                    enter(CALL_SEND);
                     let r = ff::avcodec_send_packet(self.ctx, self.pkt);
                     #[cfg(target_os = "linux")]
                     {
                         use std::sync::atomic::Ordering::Relaxed;
                         HW_SENDS.fetch_add(1, Relaxed);
                         note_us(t.elapsed().as_micros() as u64, &HW_SEND_US, &HW_SEND_MAX_US);
-                        in_flight(CALL_NONE);
+                        leave(CALL_SEND);
                     }
                     // Damaged packets are reported per frame; a decoder that
                     // rejects one keeps going with the next.
@@ -855,7 +894,18 @@ impl FfDecoder {
                 }
                 None => {
                     if !self.draining {
+                        #[cfg(target_os = "linux")]
+                        let t = std::time::Instant::now();
+                        #[cfg(target_os = "linux")]
+                        enter(CALL_SEND);
                         let r = ff::avcodec_send_packet(self.ctx, ptr::null());
+                        #[cfg(target_os = "linux")]
+                        {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            HW_SENDS.fetch_add(1, Relaxed);
+                            note_us(t.elapsed().as_micros() as u64, &HW_SEND_US, &HW_SEND_MAX_US);
+                            leave(CALL_SEND);
+                        }
                         if r != ff::AVERROR_EOF {
                             check(r, "drain")?;
                         }
@@ -867,14 +917,14 @@ impl FfDecoder {
                 #[cfg(target_os = "linux")]
                 let t = std::time::Instant::now();
                 #[cfg(target_os = "linux")]
-                in_flight(CALL_RECEIVE);
+                enter(CALL_RECEIVE);
                 let r = ff::avcodec_receive_frame(self.ctx, self.frame);
                 #[cfg(target_os = "linux")]
                 {
                     use std::sync::atomic::Ordering::Relaxed;
                     HW_RECEIVES.fetch_add(1, Relaxed);
                     note_us(t.elapsed().as_micros() as u64, &HW_RECEIVE_US, &HW_RECEIVE_MAX_US);
-                    in_flight(CALL_NONE);
+                    leave(CALL_RECEIVE);
                 }
                 if r == ff::averror(libc::EAGAIN) || r == ff::AVERROR_EOF {
                     break;
@@ -1085,14 +1135,14 @@ impl FfDecoder {
             #[cfg(target_os = "linux")]
             let t = std::time::Instant::now();
             #[cfg(target_os = "linux")]
-            in_flight(CALL_FLUSH);
+            enter(CALL_FLUSH);
             unsafe { ff::avcodec_flush_buffers(self.ctx) };
             #[cfg(target_os = "linux")]
             {
                 use std::sync::atomic::Ordering::Relaxed;
                 HW_FLUSHES.fetch_add(1, Relaxed);
                 note_us(t.elapsed().as_micros() as u64, &HW_FLUSH_US, &HW_FLUSH_MAX_US);
-                in_flight(CALL_NONE);
+                leave(CALL_FLUSH);
             }
         }
         self.draining = false;
@@ -1111,10 +1161,7 @@ impl Drop for FfDecoder {
             ff::av_frame_free(&mut self.frame);
             #[cfg(target_os = "linux")]
             if let Some(mut hardware) = self.hardware.take() {
-                if !hardware.device.is_null() {
-                    HW_DEVICES_CLOSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                ff::av_buffer_unref(&mut hardware.device);
+                close_device(&mut hardware.device);
             }
         }
     }
@@ -1157,9 +1204,9 @@ fn transfer_hardware_frame(input: FfFrame) -> Result<FfFrame> {
             return Err(MediaError::OutOfMemory(0));
         }
         let t = std::time::Instant::now();
-        in_flight(CALL_TRANSFER);
+        enter(CALL_TRANSFER);
         let transferred = check(ff::av_hwframe_transfer_data(sw, input.0, 0), "transfer hardware frame");
-        in_flight(CALL_NONE);
+        leave(CALL_TRANSFER);
         HW_TRANSFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         note_us(
             t.elapsed().as_micros() as u64,

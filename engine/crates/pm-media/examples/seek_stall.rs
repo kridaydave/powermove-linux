@@ -17,10 +17,11 @@
 //! `examples/seek_bench.rs` (the LCG at `seek_bench.rs:64-67`, seed 7), so the
 //! latencies compare with that harness and with the app's tracer measurement.
 //!
-//! Exit codes: 0 pass, 1 stall, 2 wrong frame, 3 the requested arm did not run
-//! here (no device, or the session fell back to software; the printed reason
-//! says which), 4 bad arguments and 5 a seek returned an error. A run with no
-//! completed seek is never a pass.
+//! Exit codes: 0 pass, 1 stall — including one that hangs before the first
+//! seek returns — 2 wrong frame, 3 the requested arm did not run here (no
+//! device, or a session fell back to software; the printed reason says which),
+//! 4 bad arguments and 5 a seek returned an error. A run with no completed seek
+//! is never a pass.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -37,7 +38,6 @@ fn main() {
 fn run() -> i32 {
     use pm_media::decode::Backend;
     use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
-    use pm_media::frame::{DecodedFrame, Pixels};
     use pm_media::vt::DecodePurpose;
     use std::sync::Arc;
     use std::sync::mpsc;
@@ -86,6 +86,15 @@ fn run() -> i32 {
                     return 4;
                 }
             };
+        let info = session.info();
+        if info.hardware || info.backend != Backend::Ffmpeg {
+            eprintln!(
+                "seek_stall: the reference decode opened {:?} ({}), not the software decoder; \
+                 nothing here would be a software baseline",
+                info.backend, info.name
+            );
+            return 3;
+        }
         session.set_skip_disposable(false);
         let mut hashes = Vec::with_capacity(frames);
         for n in 0..frames {
@@ -100,6 +109,10 @@ fn run() -> i32 {
         hashes
     };
     println!("reference: {frames} frames hashed in software");
+    // The reference ran on the same counters: start the arm's numbers from
+    // zero so its summary is the arm's calls and not the baseline's too.
+    pm_media::ff::decoder::reset_hardware_stats();
+    let mut last = pm_media::ff::decoder::hardware_stats();
 
     let service = Arc::new(DecodeService::new(ServiceConfig {
         cache_bytes: 0,
@@ -120,35 +133,24 @@ fn run() -> i32 {
     let mut latencies = vec![];
     let mut stalls = 0;
     let mut wrong = 0;
+    // Setup (session open, reopen) and the measured seek have their own
+    // deadlines: `recv_timeout` would otherwise time the hash and the reopen
+    // as part of the decode.
+    let setup = Duration::from_millis(args.timeout_ms.max(30_000));
+    let mut deadline = std::time::Instant::now() + setup;
+    let mut pending: Option<(usize, usize)> = None;
     let mut backend = None;
     let mut verdict = 0;
-    let mut last = pm_media::ff::decoder::hardware_stats();
     loop {
-        match rx.recv_timeout(Duration::from_millis(args.timeout_ms)) {
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(Event::Begin { at, frame }) => {
+                pending = Some((at, frame));
+                deadline = std::time::Instant::now() + Duration::from_millis(args.timeout_ms);
+            }
             Ok(Event::Arm(arm)) => {
                 println!("arm: backend {:?} ({}, hardware {}, zero copy {})", arm.backend, arm.name, arm.hardware, arm.zero_copy);
-                // A named hardware arm that opened software has not been
-                // measured: say so instead of reporting a software pass.
-                if let Some(want) = requested_hardware_arm() {
-                    if !arm.hardware {
-                        eprintln!(
-                            "seek_stall: PM_HWACCEL={want} opened the {} backend, not a hardware decoder; \
-                             this run measures software and is not a {want} arm",
-                            format_args!("{:?}", arm.backend),
-                        );
-                        return 3;
-                    }
-                }
                 backend = Some(arm);
-            }
-            Ok(Event::Unavailable(reason)) => {
-                eprintln!("seek_stall: the decode service could not open a session: {reason}");
-                return 3;
-            }
-            Ok(Event::Failed(reason)) => {
-                eprintln!("seek_stall: {reason}");
-                verdict = 5;
-                break;
             }
             Ok(Event::Seek(done)) => {
                 if !done.exact {
@@ -160,6 +162,8 @@ fn run() -> i32 {
                 let recv = (done.stats.receive_us - last.receive_us) as f64 / 1e3;
                 let transfer = (done.stats.transfer_us - last.transfer_us) as f64 / 1e3;
                 last = done.stats;
+                pending = None;
+                deadline = std::time::Instant::now() + setup;
                 println!(
                     "seek {:2} frame {:4}: {:7.1} ms  flush {:6.1} send {:6.1} recv {:6.1} transfer {:6.1} ms  fed {:3} skipped {:3} out {:3}{}",
                     done.at,
@@ -175,55 +179,37 @@ fn run() -> i32 {
                     if done.exact { "" } else { "  WRONG FRAME" },
                 );
             }
-            Ok(Event::Stall(at, frame, elapsed_ms, stats)) => {
-                stalls += 1;
-                eprintln!(
-                    "STALL: seek {at} to frame {frame} did not return within {elapsed_ms} ms; the decoder is inside {} \
-                     (flush max {:.1} ms of {} calls, send max {:.1} ms of {}, receive max {:.1} ms of {}, \
-                     transfer max {:.1} ms of {}, device open max {:.1} ms of {} opened, decoder open max {:.1} ms)",
-                    hold(stats),
-                    stats.flush_max_us as f64 / 1e3,
-                    stats.flushes,
-                    stats.send_max_us as f64 / 1e3,
-                    stats.sends,
-                    stats.receive_max_us as f64 / 1e3,
-                    stats.receives,
-                    stats.transfer_max_us as f64 / 1e3,
-                    stats.transfers,
-                    stats.device_open_max_us as f64 / 1e3,
-                    stats.devices_opened,
-                    stats.decoder_open_max_us as f64 / 1e3,
-                );
+            Ok(Event::Unavailable(reason)) => {
+                eprintln!("seek_stall: the requested arm did not run: {reason}");
+                return 3;
+            }
+            Ok(Event::Failed(reason)) => {
+                eprintln!("seek_stall: {reason}");
+                verdict = 5;
+                break;
             }
             Ok(Event::Done) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Nothing came back: the worker is stuck in the decoder. Its
-                // counters are still readable, and they name the call.
+                // The worker is inside a phase we watch: name the call it is
+                // in from the live counters, and keep the historical maxima
+                // separate so a finished call is never blamed for this one.
                 let stats = pm_media::ff::decoder::hardware_stats();
-                let at = latencies.len();
-                let mut seed = args.seed;
-                for _ in 0..at {
-                    args.target_at(frames, &mut seed);
+                match pending {
+                    Some((at, frame)) => eprintln!(
+                        "STALL: seek {at} to frame {frame} did not return within {} ms; {}; slowest \
+                         seen so far: {}",
+                        args.timeout_ms,
+                        live_calls(&stats),
+                        maxima(&stats),
+                    ),
+                    None => eprintln!(
+                        "STALL: no seek began within {} ms of the previous step (session open, reopen \
+                         or teardown); {}; slowest seen so far: {}",
+                        setup.as_millis(),
+                        live_calls(&stats),
+                        maxima(&stats),
+                    ),
                 }
-                let frame = args.target_at(frames, &mut seed);
-                eprintln!(
-                    "STALL: seek {at} to frame {frame} did not return within {} ms; the decoder is inside {} \
-                     (flush max {:.1} ms of {}, send max {:.1} ms of {}, receive max {:.1} ms of {}, \
-                     transfer max {:.1} ms of {}, device open max {:.1} ms of {} opened, decoder open max {:.1} ms)",
-                    args.timeout_ms,
-                    hold(stats),
-                    stats.flush_max_us as f64 / 1e3,
-                    stats.flushes,
-                    stats.send_max_us as f64 / 1e3,
-                    stats.sends,
-                    stats.receive_max_us as f64 / 1e3,
-                    stats.receives,
-                    stats.transfer_max_us as f64 / 1e3,
-                    stats.transfers,
-                    stats.device_open_max_us as f64 / 1e3,
-                    stats.devices_opened,
-                    stats.decoder_open_max_us as f64 / 1e3,
-                );
                 stalls += 1;
                 verdict = 1;
                 break;
@@ -243,13 +229,16 @@ fn run() -> i32 {
         println!("VERDICT: fail (a seek returned an error)");
         return 5;
     }
-    if latencies.is_empty() {
-        eprintln!("seek_stall: no seek completed, so nothing was measured");
-        return 3;
-    }
+    // A stall is a result about the decoder, even when it stopped the run
+    // before a single seek completed; only a run that never stalled and never
+    // measured anything is an unavailable arm.
     if stalls > 0 {
         println!("VERDICT: fail ({stalls} stalls)");
         return 1;
+    }
+    if latencies.is_empty() {
+        eprintln!("seek_stall: no seek completed and no stall was seen, so nothing was measured");
+        return 3;
     }
     if wrong > 0 {
         println!("VERDICT: fail ({wrong} wrong frames)");
@@ -280,6 +269,22 @@ fn run() -> i32 {
     0
 }
 
+/// Why this decoder is not the arm `PM_HWACCEL` asked for, if it is not.
+/// Checked on every open, initial and reopened: a fallback can happen later
+/// than the first session.
+#[cfg(target_os = "linux")]
+fn arm_mismatch(info: &pm_media::decode::DecoderInfo) -> Option<String> {
+    let want = requested_hardware_arm()?;
+    if info.hardware {
+        return None;
+    }
+    Some(format!(
+        "PM_HWACCEL={want} opened the {:?} backend ({}), not a hardware decoder; \
+         this run would measure software and is not a {want} arm",
+        info.backend, info.name
+    ))
+}
+
 /// The hardware arm `PM_HWACCEL` names, if it names one: `vaapi` or `nvdec`.
 /// `auto` and unset may legitimately decode in software.
 #[cfg(target_os = "linux")]
@@ -291,35 +296,55 @@ fn requested_hardware_arm() -> Option<&'static str> {
     }
 }
 
-/// The call a stalled decoder is inside, from whichever counter last moved
-/// the furthest: the point of the instrumentation is to name it.
+/// What the decoders are inside right now, from the live per-call counts. With
+/// more than one call running the answer is ambiguous and says so; with none,
+/// the watch expired somewhere the counters do not cover.
 #[cfg(target_os = "linux")]
-fn hold(stats: pm_media::ff::decoder::HardwareStats) -> &'static str {
+fn live_calls(stats: &pm_media::ff::decoder::HardwareStats) -> String {
     use pm_media::ff::decoder::{
         CALL_DECODER_OPEN, CALL_DEVICE_OPEN, CALL_FLUSH, CALL_RECEIVE, CALL_SEND, CALL_TRANSFER,
     };
-    match stats.in_flight {
-        CALL_DEVICE_OPEN => return "av_hwdevice_ctx_create (CUDA/VA-API device)",
-        CALL_DECODER_OPEN => return "avcodec_open2 (decoder open)",
-        CALL_FLUSH => return "avcodec_flush_buffers (a reset)",
-        CALL_SEND => return "avcodec_send_packet",
-        CALL_RECEIVE => return "avcodec_receive_frame",
-        CALL_TRANSFER => return "av_hwframe_transfer_data (download)",
-        _ => {}
-    }
     let calls = [
-        (stats.flush_max_us, "avcodec_flush_buffers (a reset)"),
-        (stats.send_max_us, "avcodec_send_packet"),
-        (stats.receive_max_us, "avcodec_receive_frame"),
-        (stats.transfer_max_us, "av_hwframe_transfer_data (download)"),
-        (stats.device_open_max_us, "av_hwdevice_ctx_create (CUDA device)"),
-        (stats.decoder_open_max_us, "avcodec_open2 (decoder open)"),
+        (CALL_DEVICE_OPEN, "av_hwdevice_ctx_create"),
+        (CALL_DECODER_OPEN, "avcodec_open2"),
+        (CALL_FLUSH, "avcodec_flush_buffers"),
+        (CALL_SEND, "avcodec_send_packet"),
+        (CALL_RECEIVE, "avcodec_receive_frame"),
+        (CALL_TRANSFER, "av_hwframe_transfer_data"),
     ];
-    calls
+    let running: Vec<&str> = calls
         .iter()
-        .max_by_key(|(us, _)| *us)
+        .filter(|(id, _)| stats.active[*id] > 0)
         .map(|(_, name)| *name)
-        .unwrap_or("an uninstrumented call")
+        .collect();
+    match running.as_slice() {
+        [] => "no instrumented call is in flight (the watch expired outside the decoder: \
+               frame hashing, session teardown, or I/O)"
+            .to_string(),
+        [one] => format!("the decoder is inside {one}"),
+        many => format!("ambiguous: {} instrumented calls are in flight ({})", many.len(), many.join(", ")),
+    }
+}
+
+/// The slowest completed call of each kind. Kept apart from [`live_calls`]:
+/// these are calls that finished, and none of them is the one a stall is in.
+#[cfg(target_os = "linux")]
+fn maxima(stats: &pm_media::ff::decoder::HardwareStats) -> String {
+    format!(
+        "flush {:.1} ms of {}, send {:.1} ms of {}, receive {:.1} ms of {}, transfer {:.1} ms of {}, \
+         device open {:.1} ms of {} opened, decoder open {:.1} ms",
+        stats.flush_max_us as f64 / 1e3,
+        stats.flushes,
+        stats.send_max_us as f64 / 1e3,
+        stats.sends,
+        stats.receive_max_us as f64 / 1e3,
+        stats.receives,
+        stats.transfer_max_us as f64 / 1e3,
+        stats.transfers,
+        stats.device_open_max_us as f64 / 1e3,
+        stats.devices_opened,
+        stats.decoder_open_max_us as f64 / 1e3,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -380,8 +405,10 @@ impl Args {
 #[cfg(target_os = "linux")]
 enum Event {
     Arm(pm_media::decode::DecoderInfo),
+    /// The measured call is starting: the seek deadline runs from here, not
+    /// from the moment the previous result was read.
+    Begin { at: usize, frame: usize },
     Seek(SeekDone),
-    Stall(usize, usize, u64, pm_media::ff::decoder::HardwareStats),
     /// The requested arm could not be opened on this host.
     Unavailable(String),
     /// A seek failed: an error, not an unavailable arm.
@@ -421,6 +448,10 @@ fn seek_loop(
             return;
         }
     };
+    if let Some(reason) = arm_mismatch(&session.info()) {
+        let _ = tx.send(Event::Unavailable(reason));
+        return;
+    }
     if tx.send(Event::Arm(session.info())).is_err() {
         return;
     }
@@ -433,13 +464,29 @@ fn seek_loop(
             session = match service.session(&src, 1, DecodePurpose::Display) {
                 Ok(session) => session,
                 Err(e) => {
-                    let _ = tx.send(Event::Failed(format!("reopen at seek {at}: {e}")));
+                    let _ = tx.send(Event::Unavailable(format!(
+                        "reopening the session at seek {at} failed: {e}"
+                    )));
                     return;
                 }
             };
+            // A reopened session can fall back to software where the first
+            // one did not; the arm verdict has to hold for every seek.
+            if let Some(reason) = arm_mismatch(&session.info()) {
+                let _ = tx.send(Event::Unavailable(format!(
+                    "reopened at seek {at}: {reason}"
+                )));
+                return;
+            }
         }
         session.set_skip_disposable(args.skip);
         let before = session.stats();
+        if tx
+            .send(Event::Begin { at, frame })
+            .is_err()
+        {
+            return;
+        }
         let t = Instant::now();
         let decoded = match session.frame(frame) {
             Ok(decoded) => decoded,
