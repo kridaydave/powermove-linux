@@ -181,6 +181,11 @@ impl PlanarLayout {
 /// took to open, how long a reset's flush holds the decoder, and the slowest
 /// send, receive and download seen. Read by the random-access repro
 /// (`examples/seek_stall.rs`): a seek that stalls shows up in one of these.
+///
+/// Only hardware decoders are timed and counted. The send, receive and flush
+/// sites check the decoder's own [`HwApi`](super::hw::HwApi) before touching
+/// a clock, so a software decode pays nothing for this, and a software arm of
+/// the repro reports zero here.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardwareStats {
@@ -818,6 +823,13 @@ impl FfDecoder {
         self.ctx.is_null()
     }
 
+    /// Whether this decoder's calls are timed: only a hardware session is, so
+    /// the software path pays no clock or atomic for the diagnostics.
+    #[cfg(target_os = "linux")]
+    fn timed(&self) -> bool {
+        self.hardware.is_some()
+    }
+
     /// The decoder writes its output into pool frames itself.
     pub fn direct(&self) -> bool {
         self.dr1
@@ -875,12 +887,16 @@ impl FfDecoder {
                         ptr::copy_nonoverlapping(a.as_ptr(), sd.add(8), a.len());
                     }
                     #[cfg(target_os = "linux")]
-                    let t = std::time::Instant::now();
+                    let timed = self.timed();
                     #[cfg(target_os = "linux")]
-                    enter(CALL_SEND);
+                    let t = timed.then(std::time::Instant::now);
+                    #[cfg(target_os = "linux")]
+                    if timed {
+                        enter(CALL_SEND);
+                    }
                     let r = ff::avcodec_send_packet(self.ctx, self.pkt);
                     #[cfg(target_os = "linux")]
-                    {
+                    if let Some(t) = t {
                         use std::sync::atomic::Ordering::Relaxed;
                         HW_SENDS.fetch_add(1, Relaxed);
                         note_us(t.elapsed().as_micros() as u64, &HW_SEND_US, &HW_SEND_MAX_US);
@@ -895,12 +911,16 @@ impl FfDecoder {
                 None => {
                     if !self.draining {
                         #[cfg(target_os = "linux")]
-                        let t = std::time::Instant::now();
+                        let timed = self.timed();
                         #[cfg(target_os = "linux")]
-                        enter(CALL_SEND);
+                        let t = timed.then(std::time::Instant::now);
+                        #[cfg(target_os = "linux")]
+                        if timed {
+                            enter(CALL_SEND);
+                        }
                         let r = ff::avcodec_send_packet(self.ctx, ptr::null());
                         #[cfg(target_os = "linux")]
-                        {
+                        if let Some(t) = t {
                             use std::sync::atomic::Ordering::Relaxed;
                             HW_SENDS.fetch_add(1, Relaxed);
                             note_us(t.elapsed().as_micros() as u64, &HW_SEND_US, &HW_SEND_MAX_US);
@@ -915,12 +935,16 @@ impl FfDecoder {
             }
             loop {
                 #[cfg(target_os = "linux")]
-                let t = std::time::Instant::now();
+                let timed = self.timed();
                 #[cfg(target_os = "linux")]
-                enter(CALL_RECEIVE);
+                let t = timed.then(std::time::Instant::now);
+                #[cfg(target_os = "linux")]
+                if timed {
+                    enter(CALL_RECEIVE);
+                }
                 let r = ff::avcodec_receive_frame(self.ctx, self.frame);
                 #[cfg(target_os = "linux")]
-                {
+                if let Some(t) = t {
                     use std::sync::atomic::Ordering::Relaxed;
                     HW_RECEIVES.fetch_add(1, Relaxed);
                     note_us(t.elapsed().as_micros() as u64, &HW_RECEIVE_US, &HW_RECEIVE_MAX_US);
@@ -1133,12 +1157,16 @@ impl FfDecoder {
     pub fn flush(&mut self) {
         if !self.ctx.is_null() {
             #[cfg(target_os = "linux")]
-            let t = std::time::Instant::now();
+            let timed = self.timed();
             #[cfg(target_os = "linux")]
-            enter(CALL_FLUSH);
+            let t = timed.then(std::time::Instant::now);
+            #[cfg(target_os = "linux")]
+            if timed {
+                enter(CALL_FLUSH);
+            }
             unsafe { ff::avcodec_flush_buffers(self.ctx) };
             #[cfg(target_os = "linux")]
-            {
+            if let Some(t) = t {
                 use std::sync::atomic::Ordering::Relaxed;
                 HW_FLUSHES.fetch_add(1, Relaxed);
                 note_us(t.elapsed().as_micros() as u64, &HW_FLUSH_US, &HW_FLUSH_MAX_US);

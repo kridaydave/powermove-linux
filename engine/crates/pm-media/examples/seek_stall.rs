@@ -4,18 +4,30 @@
 //! The harness is the same in every arm; only `PM_HWACCEL` differs:
 //!
 //! ```sh
-//! cargo run --release -p pm-media --example seek_stall -- FILE
-//! PM_HWACCEL=off   cargo run --release -p pm-media --example seek_stall -- FILE
+//! cargo run -p pm-media --example seek_stall -- FILE [--seeks N] [--fresh|--keep-session]
+//!     [--timeout-ms T] [--call-budget-ms B] [--reference-timeout-ms R] [--fail-frame N]
+//! PM_HWACCEL=off   cargo run -p pm-media --example seek_stall -- FILE
 //! PM_HWACCEL=vaapi cargo run --release -p pm-media --example seek_stall -- FILE
 //! PM_HWACCEL=nvdec cargo run --release -p pm-media --example seek_stall -- FILE
 //! ```
 //!
-//! Each seek runs under a watchdog: a request that does not return within
-//! `--timeout-ms` is reported as a stall with the decoder's live hardware
-//! counters, so a hang names the call it is stuck in instead of just hanging.
-//! Frame targets use the same generator as
-//! `examples/seek_bench.rs` (the LCG at `seek_bench.rs:64-67`, seed 7), so the
-//! latencies compare with that harness and with the app's tracer measurement.
+//! Each seek runs under a watchdog: `--timeout-ms` bounds the measured call
+//! (from `Begin`, just before `session.frame()`), and `--call-budget-ms` bounds
+//! any single instrumented FFmpeg call, so a 1 s block inside
+//! `avcodec_send_packet` is reported even when the seek finished. A watchdog
+//! expiry is reported with the live per-call counters and names the call it is
+//! stuck in. Two phases are watched separately and not by that limit: opening
+//! the source and the software reference decode run under
+//! `--reference-timeout-ms`, and a session open or reopen under the setup
+//! deadline. Nothing is silently unwatched; there is simply no hang detector
+//! outside a phase.
+//!
+//! Frame targets use the same generator as `examples/seek_bench.rs` (the LCG at
+//! `seek_bench.rs:64-67`, seed 7), so `--keep-session` latencies compare with
+//! that harness and with the app's tracer measurement. Under `--fresh` they do
+//! not: `seek_bench` starts its clock before reopening the session, and this
+//! harness starts it after the reopen, on purpose, so a reopen is never
+//! reported as decode time.
 //!
 //! Exit codes: 0 pass, 1 stall — including one that hangs before the first
 //! seek returns — 2 wrong frame, 3 the requested arm did not run here (no
@@ -36,7 +48,6 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn run() -> i32 {
-    use pm_media::decode::Backend;
     use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
     use pm_media::vt::DecodePurpose;
     use std::sync::Arc;
@@ -71,43 +82,59 @@ fn run() -> i32 {
     );
 
     // The reference is always software, whatever the arm: the same harness
-    // checks every arm against the same frames.
-    let reference_service = Arc::new(DecodeService::new(ServiceConfig {
-        cache_bytes: 0,
-        ..Default::default()
-    }));
-    let reference = {
-        let mut session =
-            match reference_service.session_with(&src, 9, DecodePurpose::Display, Some(Backend::Ffmpeg))
-            {
-                Ok(session) => session,
-                Err(e) => {
-                    eprintln!("seek_stall: software reference: {e}");
-                    return 4;
-                }
-            };
-        let info = session.info();
-        if info.hardware || info.backend != Backend::Ffmpeg {
-            eprintln!(
-                "seek_stall: the reference decode opened {:?} ({}), not the software decoder; \
-                 nothing here would be a software baseline",
-                info.backend, info.name
-            );
-            return 3;
+    // checks every arm against the same frames. It runs on its own thread so a
+    // demuxer or software-decoder hang is reported against a deadline instead
+    // of printing nothing.
+    let (rtx, rrx) = mpsc::channel();
+    {
+        let src = src.clone();
+        std::thread::Builder::new()
+            .name("reference".into())
+            .spawn(move || {
+                let _ = rtx.send(reference_frames(src, frames));
+            })
+            .expect("spawn the reference decode");
+    }
+    let mut reference = match rrx.recv_timeout(Duration::from_millis(args.reference_timeout_ms)) {
+        Ok(Ok(hashes)) => hashes,
+        Ok(Err((code, why))) => {
+            eprintln!("seek_stall: {why}");
+            return code;
         }
-        session.set_skip_disposable(false);
-        let mut hashes = Vec::with_capacity(frames);
-        for n in 0..frames {
-            match session.frame(n) {
-                Ok(frame) => hashes.push(hash_frame(&frame)),
-                Err(e) => {
-                    eprintln!("seek_stall: software reference frame {n}: {e}");
-                    return 4;
-                }
+        Err(_) => {
+            eprintln!(
+                "STALL: the source open and software reference decode did not finish within {} ms; \
+                 nothing was measured",
+                args.reference_timeout_ms
+            );
+            return 1;
+        }
+    };
+    if let Some(at) = args.fail_frame {
+        // The frame seek `at` will ask for, replayed from the generator, so the
+        // self-test always perturbs a hash this run actually compares.
+        if at >= args.seeks {
+            eprintln!("seek_stall: --fail-frame {at} is past the {} seeks", args.seeks);
+            return 4;
+        }
+        let mut seed = args.seed;
+        let mut target = 0;
+        for _ in 0..=at {
+            target = args.target_at(frames, &mut seed);
+        }
+        // A deliberate self-test of the wrong-frame path, so exit 2 is proved
+        // rather than assumed. It only ever turns a match into a mismatch.
+        match reference.get_mut(target) {
+            Some(h) => {
+                *h ^= 1;
+                eprintln!("seek_stall: --fail-frame {at}: reference hash of frame {target} perturbed on purpose");
+            }
+            None => {
+                eprintln!("seek_stall: --fail-frame {at}: frame {target} is outside the clip");
+                return 4;
             }
         }
-        hashes
-    };
+    }
     println!("reference: {frames} frames hashed in software");
     // The reference ran on the same counters: start the arm's numbers from
     // zero so its summary is the arm's calls and not the baseline's too.
@@ -236,6 +263,30 @@ fn run() -> i32 {
         println!("VERDICT: fail ({stalls} stalls)");
         return 1;
     }
+    let stats_now = pm_media::ff::decoder::hardware_stats();
+    match slowest_call(&stats_now) {
+        Some((us, name)) => {
+            println!(
+                "max instrumented call: {name} {:.1} ms (budget {} ms, seek p95 {:.1} ms)",
+                us as f64 / 1e3,
+                args.call_budget_ms,
+                percentile(&latencies, 0.95),
+            );
+            if us / 1000 > args.call_budget_ms {
+                eprintln!(
+                    "STALL: {name} blocked {:.1} ms, over the {}-ms budget for a single FFmpeg call, \
+                     whatever the seek latency",
+                    us as f64 / 1e3,
+                    args.call_budget_ms
+                );
+                println!("VERDICT: fail (a single decoder call over budget)");
+                return 1;
+            }
+        }
+        None => println!(
+            "max instrumented call: none (this arm is not decoding on hardware, so no call is timed)"
+        ),
+    }
     if latencies.is_empty() {
         eprintln!("seek_stall: no seek completed and no stall was seen, so nothing was measured");
         return 3;
@@ -246,7 +297,8 @@ fn run() -> i32 {
     }
     let stats = pm_media::ff::decoder::hardware_stats();
     println!(
-        "hardware: devices {} opened / {} closed, device open max {:.1} ms, decoder open max {:.1} ms, \
+        "hardware (this arm only; a software arm counts nothing here): \
+         devices {} opened / {} closed, device open max {:.1} ms, decoder open max {:.1} ms, \
          flushes {} max {:.1} ms, sends {} max {:.1} ms, receives {} max {:.1} ms, transfers {} max {:.1} ms",
         stats.devices_opened,
         stats.devices_closed,
@@ -294,6 +346,66 @@ fn requested_hardware_arm() -> Option<&'static str> {
         "nvdec" => Some("nvdec"),
         _ => None,
     }
+}
+
+/// The software decode every arm is checked against. Runs on its own thread:
+/// its result or its error goes back over the channel, and the caller holds the
+/// deadline. The exit code travels with an error so a non-software reference
+/// keeps its own meaning.
+#[cfg(target_os = "linux")]
+fn reference_frames(
+    src: std::sync::Arc<pm_media::decode::service::MediaSource>,
+    frames: usize,
+) -> Result<Vec<u64>, (i32, String)> {
+    use pm_media::decode::Backend;
+    use pm_media::decode::service::{DecodeService, ServiceConfig};
+    use pm_media::vt::DecodePurpose;
+
+    let service = DecodeService::new(ServiceConfig {
+        cache_bytes: 0,
+        ..Default::default()
+    });
+    let mut session = service
+        .session_with(&src, 9, DecodePurpose::Display, Some(Backend::Ffmpeg))
+        .map_err(|e| (4, format!("software reference: {e}")))?;
+    let info = session.info();
+    if info.hardware || info.backend != Backend::Ffmpeg {
+        return Err((
+            3,
+            format!(
+                "the reference decode opened {:?} ({}), not the software decoder; nothing here \
+                 would be a software baseline",
+                info.backend, info.name
+            ),
+        ));
+    }
+    session.set_skip_disposable(false);
+    let mut hashes = Vec::with_capacity(frames);
+    for n in 0..frames {
+        let frame = session
+            .frame(n)
+            .map_err(|e| (4, format!("software reference frame {n}: {e}")))?;
+        hashes.push(hash_frame(&frame));
+    }
+    Ok(hashes)
+}
+
+/// The slowest single instrumented call, with its name.
+#[cfg(target_os = "linux")]
+fn slowest_call(
+    stats: &pm_media::ff::decoder::HardwareStats,
+) -> Option<(u64, &'static str)> {
+    [
+        (stats.flush_max_us, "avcodec_flush_buffers"),
+        (stats.send_max_us, "avcodec_send_packet"),
+        (stats.receive_max_us, "avcodec_receive_frame"),
+        (stats.transfer_max_us, "av_hwframe_transfer_data"),
+        (stats.device_open_max_us, "av_hwdevice_ctx_create"),
+        (stats.decoder_open_max_us, "avcodec_open2"),
+    ]
+    .into_iter()
+    .filter(|(us, _)| *us > 0)
+    .max_by_key(|(us, _)| *us)
 }
 
 /// What the decoders are inside right now, from the live per-call counts. With
@@ -354,6 +466,13 @@ struct Args {
     seeks: usize,
     seed: f64,
     timeout_ms: u64,
+    /// A single instrumented FFmpeg call may not exceed this.
+    call_budget_ms: u64,
+    /// The source open plus the software reference decode.
+    reference_timeout_ms: u64,
+    /// Self-test of the wrong-frame path: perturb the reference hash of the
+    /// frame this seek index will request.
+    fail_frame: Option<usize>,
     fresh: bool,
     skip: bool,
 }
@@ -371,6 +490,9 @@ impl Args {
             seeks: 60,
             seed: 7.0,
             timeout_ms: 10_000,
+            call_budget_ms: 1_000,
+            reference_timeout_ms: 120_000,
+            fail_frame: None,
             fresh: true,
             skip: true,
         };
@@ -381,6 +503,20 @@ impl Args {
                 "--seed" => parsed.seed = value()?.parse().map_err(|e| format!("--seed: {e}"))?,
                 "--timeout-ms" => {
                     parsed.timeout_ms = value()?.parse().map_err(|e| format!("--timeout-ms: {e}"))?
+                }
+                "--call-budget-ms" => {
+                    parsed.call_budget_ms = value()?
+                        .parse()
+                        .map_err(|e| format!("--call-budget-ms: {e}"))?
+                }
+                "--reference-timeout-ms" => {
+                    parsed.reference_timeout_ms = value()?
+                        .parse()
+                        .map_err(|e| format!("--reference-timeout-ms: {e}"))?
+                }
+                "--fail-frame" => {
+                    parsed.fail_frame =
+                        Some(value()?.parse().map_err(|e| format!("--fail-frame: {e}"))?)
                 }
                 "--fresh" => parsed.fresh = true,
                 "--keep-session" => parsed.fresh = false,
@@ -464,7 +600,9 @@ fn seek_loop(
             session = match service.session(&src, 1, DecodePurpose::Display) {
                 Ok(session) => session,
                 Err(e) => {
-                    let _ = tx.send(Event::Unavailable(format!(
+                    // An I/O or decoder failure at seek k is not "no device":
+                    // it exits 5, like any other seek that errored.
+                    let _ = tx.send(Event::Failed(format!(
                         "reopening the session at seek {at} failed: {e}"
                     )));
                     return;
@@ -496,6 +634,14 @@ fn seek_loop(
             }
         };
         let ms = t.elapsed().as_secs_f64() * 1e3;
+        // The service's own recovery can swap the decoder mid-run (a hardware
+        // frame that fails to download is replaced, and a failed hardware
+        // replacement falls back to software). A seek served by a different
+        // backend is not a number for the arm the run names.
+        if let Some(reason) = arm_mismatch(&session.info()) {
+            let _ = tx.send(Event::Unavailable(format!("after seek {at}: {reason}")));
+            return;
+        }
         let after = session.stats();
         let exact = reference.get(frame) == Some(&hash_frame(&decoded));
         drop(decoded);
@@ -539,6 +685,17 @@ fn hash_frame(f: &pm_media::frame::DecodedFrame) -> u64 {
         }
     }
     h
+}
+
+/// The `p` quantile of `xs`, without sorting the caller's order needs.
+#[cfg(target_os = "linux")]
+fn percentile(xs: &[f64], p: f64) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[((v.len() - 1) as f64 * p + 1e-9).floor() as usize]
 }
 
 #[cfg(target_os = "linux")]
