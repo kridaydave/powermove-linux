@@ -139,13 +139,69 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
             "{id}"
         );
     }
-    // Two legacy cases run A532's body, so the same helper moves two cells:
-    // away from the pass column without it, never onto it.
+    // The legacy run keeps its size either way; the helper decides whether
+    // A532 joins the pre-existing catalog-contract failure or stands alone.
+    // It never enters the pass column without the helper.
+    let (cpass, cfail, cblocked) = r.compatibility.as_ref().unwrap().counts();
     assert_eq!(
-        r.compatibility.as_ref().unwrap().counts(),
-        if helper { (1426, 0, 3178) } else { (1424, 2, 3178) },
-        "both A532 runs fail without the helper, never pass"
+        (cpass + cfail, cblocked),
+        (1426, 3178),
+        "the legacy run keeps its size"
     );
+    assert_eq!(
+        (cpass, cfail),
+        if helper { (1425, 1) } else { (1424, 2) },
+        "A532 fails only without the helper; the other failure is the catalog contract"
+    );
+    assert_eq!(r.specs.len(), 397);
+    assert_eq!(r.specs.iter().filter(|s| s.in_legacy_396).count(), 396);
+    assert_eq!(r.specs.iter().filter(|s| s.in_370_roster).count(), 370);
+    assert_eq!(r.specs.iter().filter(|s| s.in_main).count(), 314);
+    assert_eq!(
+        r.cases
+            .iter()
+            .filter(|c| c.kind == "main-e2e-declaration")
+            .count(),
+        719
+    );
+    assert_eq!(
+        r.cases
+            .iter()
+            .filter(|c| c.kind == "main-workflow-contract" && c.status == Status::BlockedBy)
+            .count(),
+        83
+    );
+    for id in ["MAIN.MCP.edit_3d.catalog", "MAIN.MCP.tools.identity"] {
+        assert_eq!(
+            r.cases.iter().find(|c| c.id == id).unwrap().status,
+            Status::Pass,
+            "{id}"
+        );
+    }
+    for id in [
+        "MAIN.curve.set",
+        "MAIN.KEY.133.definition",
+        "MAIN.KEY.196.definition",
+        "MAIN.KEY.196.route-normal",
+        "MAIN.KEY.196.route-held",
+        "MAIN.KEY.196.route-extra-modifier",
+        "MAIN.KEY.196.route-input",
+        "MAIN.KEY.196.route-contenteditable",
+        "MAIN.KEY.196.route-prior-decline",
+        "MAIN.KEY.196.route-key-up",
+        "MAIN.KEY.198.definition",
+        "MAIN.MCP.export_video.catalog",
+        "MAIN.MCP.get_project_state.catalog",
+        "MAIN.MCP.project_memory.catalog",
+        "MAIN.A07.project-memory-call",
+        "MAIN.A07.memory-index",
+    ] {
+        assert_eq!(
+            r.cases.iter().find(|case| case.id == id).unwrap().status,
+            Status::Pass,
+            "{id}"
+        );
+    }
     for id in ["A506", "W007.mcp-utf16-ingress"] {
         assert!(
             r.compatibility_required_ids
