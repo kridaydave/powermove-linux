@@ -49,7 +49,16 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         .filter(|c| c.status == Status::Fail)
         .map(|c| (&c.id, &c.reason))
         .collect();
-    assert_eq!(r.exit_code(true), 2, "failing cases: {failing:?}");
+    // A532's compiling half needs `pm-glsl-compiler`. With the helper the run
+    // has no failing case and the blocked inventory makes the strict exit 2;
+    // without it the case fails with the reason naming the missing helper,
+    // which is exit 1 — a visible failure, never a silent pass.
+    let helper = pm_acceptance::mcp_cases::glsl_compiler_ready();
+    assert_eq!(
+        r.exit_code(true),
+        if helper { 2 } else { 1 },
+        "failing cases: {failing:?}"
+    );
     let retired = r
         .cases
         .iter()
@@ -60,7 +69,25 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         retired.blocked_by.as_deref(),
         Some("delta-data:archived-web-export-preferences")
     );
-    assert_eq!(r.counts(), (1701, 0, 2644));
+    assert_eq!(
+        r.counts(),
+        if helper { (1701, 0, 2644) } else { (1700, 1, 2644) },
+        "A532 is one pass with the helper and one named failure without it"
+    );
+    if !helper {
+        let only = r
+            .cases
+            .iter()
+            .filter(|c| c.status == Status::Fail)
+            .collect::<Vec<_>>();
+        assert_eq!(only.len(), 1, "only A532 fails here");
+        assert_eq!(only[0].id, "MAIN.MCP.validate_effect.behavior");
+        assert!(
+            only[0].reason.contains("blocked: pm-glsl-compiler is not built"),
+            "{}",
+            only[0].reason
+        );
+    }
     assert_eq!(r.specs.len(), 397);
     assert_eq!(r.specs.iter().filter(|s| s.in_legacy_396).count(), 396);
     assert_eq!(r.specs.iter().filter(|s| s.in_370_roster).count(), 370);
@@ -110,7 +137,56 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
             "{id}"
         );
     }
-    assert_eq!(r.compatibility.as_ref().unwrap().counts(), (1426, 0, 3178));
+    // The legacy run keeps its size either way; the helper decides whether
+    // A532 joins the pre-existing catalog-contract failure or stands alone.
+    let compat = r.compatibility.as_ref().unwrap();
+    let (cpass, cfail, cblocked) = compat.counts();
+    assert_eq!(
+        (cpass + cfail, cblocked),
+        (1426, 3178),
+        "the legacy run keeps its size"
+    );
+    // Linux drops seven IMPLEMENTED tools from the served set, so the frozen
+    // catalog case A494 fails there and passes elsewhere; A532 fails exactly
+    // when the helper is missing.
+    let stationary = usize::from(cfg!(target_os = "linux"));
+    let moving = usize::from(!helper);
+    assert_eq!(
+        (cpass, cfail),
+        (1426 - stationary - moving, stationary + moving),
+        "A532 fails only without the helper; A494 is the Linux catalog failure"
+    );
+    // Name the cell that moves, so a same-count substitution cannot pass.
+    let compiler_failures = compat
+        .cases
+        .iter()
+        .filter(|c| c.status == Status::Fail && c.reason.contains("pm-glsl-compiler"))
+        .count();
+    assert_eq!(
+        compiler_failures,
+        if helper { 0 } else { 1 },
+        "exactly one legacy failure names the missing helper"
+    );
+    // The other failing cell is the frozen-catalog case, helper or not, so the
+    // pins above cannot absorb an unrelated one.
+    let other_failures: Vec<&str> = compat
+        .cases
+        .iter()
+        .filter(|c| c.status == Status::Fail && c.id != "A532")
+        .map(|c| c.id.as_str())
+        .collect();
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            other_failures,
+            ["A494"],
+            "the stationary legacy failure is the frozen-catalog case"
+        );
+    } else {
+        assert!(
+            other_failures.is_empty(),
+            "no other legacy case fails off Linux: {other_failures:?}"
+        );
+    }
     for id in ["A506", "W007.mcp-utf16-ingress"] {
         assert!(
             r.compatibility_required_ids
@@ -175,8 +251,14 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         .skip(1)
         .map(|row| row[0].as_str())
         .collect::<BTreeSet<_>>();
+    let mut want_failures = failure_ids.clone();
+    if !helper {
+        // A532's compiling half has no helper on this host, and the case says
+        // so by failing with the reason that names it.
+        want_failures.insert("MAIN.MCP.validate_effect.behavior");
+    }
     assert_eq!(
-        failure_ids,
+        want_failures,
         r.cases
             .iter()
             .filter(|c| c.status == Status::Fail)
@@ -212,6 +294,43 @@ fn main_filtered_pass_blocker_and_invalid_filters_are_distinct() {
     assert_eq!(blocked.exit_code(true), 2);
     assert!(one("A517").is_err());
     assert!(one("MAIN.nonexistent").is_err());
+}
+
+/// The region-pan camera captions declare three parameter variants
+/// (`timeline`, `top-edge outward`, `media and shadow`) and no native check
+/// runs any of them: the pan/zoom controller is a named backing, not a test
+/// that quietly vanished. A lane reading "0 of 3" here gets the missing
+/// capability and the reason with it.
+#[test]
+fn camera_region_variants_stay_blocked_by_the_viewer_navigation_backing() {
+    let c = Catalog::embedded().unwrap();
+    let report = main_reference::run(
+        &c,
+        &Filter {
+            workflow: None,
+            case: Some("MAIN.E2E.apps/desktop/e2e/region-pan-performance.spec.ts#L9".into()),
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.counts(), (0, 0, 1));
+    assert_eq!(report.exit_code(true), 2);
+    let case = &report.cases[0];
+    assert_eq!(case.status, Status::BlockedBy);
+    assert_eq!(
+        case.blocked_by.as_deref(),
+        Some("native-app:native-viewer-navigation")
+    );
+    assert!(case.needs_macos);
+    assert!(
+        case.reason.contains("timeline")
+            && case.reason.contains("top-edge outward")
+            && case.reason.contains("media and shadow"),
+        "all three camera variants are named: {}",
+        case.reason
+    );
+    assert!(case.reason.contains("wheel/trackpad/pinch/pan/fit"));
 }
 #[test]
 fn cli_defaults_to_main_and_requires_explicit_legacy_selection() {
