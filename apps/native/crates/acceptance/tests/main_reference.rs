@@ -146,10 +146,15 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         (1426, 3178),
         "the legacy run keeps its size"
     );
+    // Linux drops seven IMPLEMENTED tools from the served set, so the frozen
+    // catalog case A494 fails there and passes elsewhere; A532 fails exactly
+    // when the helper is missing.
+    let stationary = usize::from(cfg!(target_os = "linux"));
+    let moving = usize::from(!helper);
     assert_eq!(
         (cpass, cfail),
-        if helper { (1425, 1) } else { (1424, 2) },
-        "A532 fails only without the helper; the other failure is the catalog contract"
+        (1426 - stationary - moving, stationary + moving),
+        "A532 fails only without the helper; A494 is the Linux catalog failure"
     );
     // Name the cell that moves, so a same-count substitution cannot pass.
     let compiler_failures = compat
@@ -170,11 +175,18 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         .filter(|c| c.status == Status::Fail && c.id != "A532")
         .map(|c| c.id.as_str())
         .collect();
-    assert_eq!(
-        other_failures,
-        ["A494"],
-        "the stationary legacy failure is the frozen-catalog case"
-    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            other_failures,
+            ["A494"],
+            "the stationary legacy failure is the frozen-catalog case"
+        );
+    } else {
+        assert!(
+            other_failures.is_empty(),
+            "no other legacy case fails off Linux: {other_failures:?}"
+        );
+    }
     for id in ["A506", "W007.mcp-utf16-ingress"] {
         assert!(
             r.compatibility_required_ids
