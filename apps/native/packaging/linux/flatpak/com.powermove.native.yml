@@ -1,6 +1,7 @@
 # Flatpak manifest for Powermove on Linux.
 #
-#   flatpak-builder --user --install --force-clean build-dir com.powermove.native.yml
+#   flatpak-builder --user --install --install-deps-from=flathub --force-clean \
+#     build-dir com.powermove.native.yml
 #
 # README.md beside this file records every sandbox decision this manifest
 # makes, and what breaks when the runtime or the host does not supply it.
@@ -106,7 +107,6 @@ modules:
       - -DOPENEXR_INSTALL_EXAMPLES=OFF
       - -DOPENEXR_BUILD_PYTHON=OFF
       - -DOPENEXR_INSTALL_PYTHON=OFF
-      - -DOPENEXR_BUILD_UTILS=OFF
     post-install:
       - install -Dm644 LICENSE.md /app/share/licenses/openexr/LICENSE.md
     sources:
@@ -127,6 +127,13 @@ modules:
         CARGO_TARGET_DIR: /run/build/powermove/target
         PM_FFMPEG_DIR: /app
         LIBCLANG_PATH: /usr/lib/sdk/llvm20/lib
+        # pm-media's build script asks pkg-config for the AV* libraries and
+        # emits those -L paths before /app/lib. Without this the .pc files in
+        # /app are not consulted, the link resolves to the SDK's FFmpeg 7.x
+        # (libavcodec.so.61) while bindgen read this module's 9.0.2 headers
+        # (libavcodec.so.63), and the bindings no longer match the object the
+        # loaded library writes.
+        PKG_CONFIG_PATH: /app/lib/pkgconfig:/app/share/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig
     build-commands:
       - cd apps/native/js/v4 && bun install --frozen-lockfile
       - cargo build --locked --release --manifest-path apps/native/Cargo.toml -p pm-native-app

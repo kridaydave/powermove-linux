@@ -117,10 +117,18 @@ The FFmpeg module builds release 9.0.2, the release
 `engine/third_party/ffmpeg/sources.lock` pins, with the same LGPL posture as
 `engine/third_party/ffmpeg/build.sh`: `--disable-gpl --disable-nonfree
 --disable-version3`, no libx264 and no libx265. It installs headers and shared
-libraries into `/app` (so `PM_FFMPEG_DIR=/app`, set as a finish-arg, is the same
-prefix the build linked) and `ffmpeg`/`ffprobe` into `/app/bin`, where the app
+libraries into `/app` and `ffmpeg`/`ffprobe` into `/app/bin`, where the app
 resolves helpers beside the editor binary. Licence texts are installed under
 `/app/share/licenses/ffmpeg`.
+
+The editor must link *this* FFmpeg, not the SDK's. `pm-media`'s build script
+asks pkg-config for the AV* libraries and emits those `-L` paths before
+`/app/lib`, so the build sets
+`PKG_CONFIG_PATH=/app/lib/pkgconfig:/app/share/pkgconfig:…` and the `.pc`
+files in `/app` win; `PM_FFMPEG_DIR=/app` is the prefix bindgen reads. Both are
+load-bearing: with only one of them the bindings come from FFmpeg 9.0.2 while
+the link resolves to the SDK's 7.x, and every struct read past a field that
+moved between the two returns the wrong bytes.
 
 The module also enables the encoders the format list needs: `--enable-libvpx`
 and `--enable-libopus` for WebM (VP9 and Opus), and `--enable-vaapi` for the
@@ -128,18 +136,18 @@ hardware H.264/HEVC path. libvpx and opus are linked from the runtime's own
 libraries, which carry the same sonames the SDK builds against (`libvpx.so.11`,
 `libopus.so.0`).
 
-What breaks: MP4 export is the weak one. `libx264` and `libx265` are GPL and
-this build omits them, so `pm-export`'s software H.264/HEVC path
-(`engine/crates/pm-export/src/software.rs`) has nothing to encode with unless
-a VA-API encoder (`h264_vaapi`, `hevc_vaapi`) was picked — which needs
-`--device=dri` and a driver the runtime can use. On a host with no such driver
-(NVIDIA proprietary with no matching extension, or a GPU-less VM) MP4 export
-fails rather than falling back. Stage capture
-(`apps/native/crates/app/src/stage_capture.rs`) shells `-c:v libx264`
-unconditionally, so recording to a file fails in every install of this build.
-`*_nvenc` is not built either: it needs CUDA headers, which the SDK does not
-carry. A distributor who wants software MP4 export builds a GPL variant and
-carries the notices and corresponding source for it, exactly as
+What breaks: MP4 export depends on a hardware encoder. `libx264` and `libx265`
+are GPL and this build omits them, so `pm-export`'s software H.264/HEVC path
+(`engine/crates/pm-export/src/software.rs`) has nothing to encode with; it
+falls back to NVENC (`h264_nvenc`, `hevc_nvenc`, which this build *does*
+carry — the SDK ships `ffnvcodec` and FFmpeg autodetects it) and then to
+VA-API (`h264_vaapi`, `hevc_vaapi`). Both need a driver the sandbox can reach
+through `--device=dri`, and NVENC additionally dlopens the proprietary
+driver at run time. On a host with neither — a GPU-less VM, or a proprietary
+NVIDIA driver with no matching extension — MP4 export fails rather than
+falling back to software. A distributor who wants software MP4 export builds
+a GPL variant and carries the notices and corresponding source for it,
+exactly as
 [`docs/native/linux.md`](../../../../../docs/native/linux.md#linux-packages) says
 of the tarball's host FFmpeg.
 
