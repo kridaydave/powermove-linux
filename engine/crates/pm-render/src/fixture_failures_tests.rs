@@ -203,7 +203,7 @@ fn every_fixture_plans_without_a_layer_failure() {
         let comp = pm_eval::Comp::resolve(&f.document, &f.comp).unwrap();
         let mut evaluator = pm_eval::Evaluator::new();
         for time in sample_times(&f) {
-            let (_plan, build) = build_with(
+            let (plan, build) = build_with(
                 &mut evaluator,
                 &comp,
                 &comp,
@@ -224,6 +224,60 @@ fn every_fixture_plans_without_a_layer_failure() {
                 f.name,
                 build.failures
             );
+            // Two routings are this harness's own doing and are expected: text
+            // content needs the host's font context (`Feature::Text`), and the
+            // effects of a fixture are prepared by a host this build is not
+            // given (`Feature::Effects`). Any other routing is a layer this
+            // test exists to plan, so it fails here.
+            for unsupported in &build.unsupported {
+                let id = unsupported.layer.clone().unwrap_or_default();
+                let layer = comp
+                    .layers()
+                    .iter()
+                    .find(|layer| crate::js::layer_id(layer) == id);
+                let expected = match &unsupported.feature {
+                    crate::Feature::Text(_) => {
+                        layer.is_some_and(|layer| crate::js::layer_type(layer) == "text")
+                    }
+                    crate::Feature::Effects => layer.is_some_and(|layer| {
+                        pm_eval::node::array(pm_eval::node::member(Some(layer), "fx"))
+                            .is_some_and(|fx| !fx.is_empty())
+                    }),
+                    _ => false,
+                };
+                assert!(
+                    expected,
+                    "{} at {time}s routes {:?} of layer {:?}",
+                    f.name, unsupported.feature, unsupported.layer
+                );
+            }
+            // Every layer that is on screen at this time must be accounted for:
+            // drawn, or routed as one of the two above. A layer that is active
+            // and neither is the silent skip this test exists to catch.
+            let drawn: Vec<String> = plan
+                .draws
+                .iter()
+                .map(|draw| draw.layer.clone())
+                .collect();
+            let routed: Vec<String> = build
+                .unsupported
+                .iter()
+                .filter_map(|unsupported| unsupported.layer.clone())
+                .collect();
+            for layer in comp.layers() {
+                if crate::js::layer_type(layer) == "audio" {
+                    continue;
+                }
+                let id = crate::js::layer_id(layer);
+                if !evaluator.active(&comp, Some(layer), time).unwrap_or(false) {
+                    continue;
+                }
+                assert!(
+                    drawn.contains(&id) || routed.contains(&id),
+                    "{} at {time}s leaves layer {id} neither drawn nor routed",
+                    f.name
+                );
+            }
         }
     }
 }
