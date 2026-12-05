@@ -2,7 +2,7 @@
 //! fixture leaves no layer failure.
 //!
 //! A layer's channels are read as `L.p[key]` (`PM.ev`), and [`plan`] mirrors
-//! it: [`Evaluator::ev_ordinary`](pm_eval::Evaluator::ev_key) throws
+//! it: [`Evaluator::ev_key`](pm_eval::Evaluator::ev_key) throws
 //! `TypeError: Cannot read properties of undefined (reading 'opacity')` for a
 //! layer without `p`, and the layer never draws. The fixtures once left `p` out
 //! on the belief that the kernel filled it in on open; nothing does, so every
@@ -186,7 +186,12 @@ fn sample_times(f: &Fixture) -> Vec<f64> {
         if !enabled || !(from.is_finite() && dur.is_finite()) || dur <= 0. {
             continue;
         }
-        times.push((from + dur / 2.).clamp(0., (f.duration - 1e-3).max(0.)));
+        // Inside the layer's own interval first, then inside the composition:
+        // a layer that starts after the composition ends is never on screen.
+        let mid = (from + dur / 2.).min(from + dur - 1e-3).max(from);
+        if mid < f.duration {
+            times.push(mid.max(0.));
+        }
     }
     times.sort_by(f64::total_cmp);
     times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
@@ -202,6 +207,7 @@ fn every_fixture_plans_without_a_layer_failure() {
         let f = fixture(&path);
         let comp = pm_eval::Comp::resolve(&f.document, &f.comp).unwrap();
         let mut evaluator = pm_eval::Evaluator::new();
+        let mut draws = 0;
         for time in sample_times(&f) {
             let (plan, build) = build_with(
                 &mut evaluator,
@@ -264,12 +270,18 @@ fn every_fixture_plans_without_a_layer_failure() {
                 .iter()
                 .filter_map(|unsupported| unsupported.layer.clone())
                 .collect();
+            draws += plan.draws.len();
             for layer in comp.layers() {
                 if crate::js::layer_type(layer) == "audio" {
                     continue;
                 }
                 let id = crate::js::layer_id(layer);
-                if !evaluator.active(&comp, Some(layer), time).unwrap_or(false) {
+                // An error here is a layer this test cannot account for, not a
+                // layer that is off screen.
+                if !evaluator
+                    .active(&comp, Some(layer), time)
+                    .expect("layer activity")
+                {
                     continue;
                 }
                 assert!(
@@ -278,6 +290,17 @@ fn every_fixture_plans_without_a_layer_failure() {
                     f.name
                 );
             }
+        }
+        // `chart-mono.pmv` is the one fixture with no drawable layer: its single
+        // layer carries an effect, and without an effect host that layer is
+        // refused before any quad is built. Every other fixture must draw.
+        let drawable = comp.layers().iter().any(|layer| {
+            crate::js::layer_type(layer) != "audio"
+                && pm_eval::node::array(pm_eval::node::member(Some(layer), "fx"))
+                    .is_none_or(|fx| fx.is_empty())
+        });
+        if drawable {
+            assert!(draws > 0, "{} planned no draw at any sampled time", f.name);
         }
     }
 }
