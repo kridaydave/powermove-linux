@@ -168,6 +168,22 @@ fn linux_ffmpeg() -> (Vec<PathBuf>, Option<PathBuf>) {
     (include, None)
 }
 
+
+/// The file name of `lib<name>.so.<major>` inside a prefix, if it is there:
+/// `libavcodec.so.63` rather than the `.so` dev symlink, which another crate's
+/// search path may satisfy first.
+fn prefixed_soname(dir: &Path, name: &str) -> Option<String> {
+    let stem = format!("lib{name}.so.");
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|file| {
+            file.strip_prefix(&stem)
+                .is_some_and(|major| !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()))
+        })
+        .min()
+}
 fn linux_main(out: &Path) {
     println!("cargo:rerun-if-env-changed=PM_FFMPEG_DIR");
     let ff_packages = ["libavformat", "libavcodec", "libavutil", "libswscale"];
@@ -180,8 +196,27 @@ fn linux_main(out: &Path) {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
         println!("cargo:ffmpeg_lib={}", lib.display());
     }
-    for lib in ["avformat", "avcodec", "avutil", "swscale"] {
-        println!("cargo:rustc-link-lib=dylib={lib}");
+    // Another crate in this build puts the SDK's library directory on the
+    // search path too, and ld takes the first directory that holds
+    // `-lavcodec`: the SDK's FFmpeg, not the prefix these bindings came from.
+    // When a prefix was given, name its files so search order cannot decide.
+    let prefixed = custom_ff_lib.as_deref().and_then(|lib| {
+        ["avformat", "avcodec", "avutil", "swscale"]
+            .into_iter()
+            .map(|name| prefixed_soname(lib, name))
+            .collect::<Option<Vec<_>>>()
+    });
+    match prefixed {
+        Some(sonames) => {
+            for soname in sonames {
+                println!("cargo:rustc-link-lib=dylib:+verbatim={soname}");
+            }
+        }
+        None => {
+            for lib in ["avformat", "avcodec", "avutil", "swscale"] {
+                println!("cargo:rustc-link-lib=dylib={lib}");
+            }
+        }
     }
 
     bindings(
