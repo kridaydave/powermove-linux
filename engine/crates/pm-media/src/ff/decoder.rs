@@ -742,7 +742,9 @@ impl FfDecoder {
                 ff::avcodec_free_context(&mut ctx);
                 drop(Box::from_raw(op));
                 #[cfg(target_os = "linux")]
-                leave(CALL_DECODER_OPEN);
+                if opened_at.is_some() {
+                    leave(CALL_DECODER_OPEN);
+                }
                 #[cfg(target_os = "linux")]
                 close_device(&mut hw_device);
                 return Err(e);

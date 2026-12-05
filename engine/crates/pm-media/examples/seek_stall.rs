@@ -48,8 +48,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn run() -> i32 {
-    use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
-    use pm_media::vt::DecodePurpose;
+    use pm_media::decode::service::{DecodeService, ServiceConfig};
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -159,7 +158,6 @@ fn run() -> i32 {
     let setup = Duration::from_millis(args.timeout_ms.max(30_000));
     let mut deadline = std::time::Instant::now() + setup;
     let mut pending: Option<(usize, usize)> = None;
-    let mut hardware_arm = false;
     let mut verdict = 0;
     loop {
         let wait = deadline.saturating_duration_since(std::time::Instant::now());
@@ -170,7 +168,6 @@ fn run() -> i32 {
             }
             Ok(Event::Arm(arm)) => {
                 println!("arm: backend {:?} ({}, hardware {}, zero copy {})", arm.backend, arm.name, arm.hardware, arm.zero_copy);
-                hardware_arm = arm.hardware;
             }
             Ok(Event::Seek(done)) => {
                 if !done.exact {
@@ -224,14 +221,14 @@ fn run() -> i32 {
                         "STALL: seek {at} to frame {frame} did not return within {} ms; {}; slowest \
                          seen so far: {}",
                         args.timeout_ms,
-                        live_calls(&stats, hardware_arm),
+                        live_calls(&stats, requested_hardware_arm()),
                         maxima(&stats),
                     ),
                     None => eprintln!(
                         "STALL: no seek began within {} ms of the previous step (session open, reopen \
                          or teardown); {}; slowest seen so far: {}",
                         setup.as_millis(),
-                        live_calls(&stats, hardware_arm),
+                        live_calls(&stats, requested_hardware_arm()),
                         maxima(&stats),
                     ),
                 }
@@ -414,7 +411,7 @@ fn slowest_call(
 /// more than one call running the answer is ambiguous and says so; with none,
 /// the watch expired somewhere the counters do not cover.
 #[cfg(target_os = "linux")]
-fn live_calls(stats: &pm_media::ff::decoder::HardwareStats, hardware_arm: bool) -> String {
+fn live_calls(stats: &pm_media::ff::decoder::HardwareStats, requested: Option<&str>) -> String {
     use pm_media::ff::decoder::{
         CALL_DECODER_OPEN, CALL_DEVICE_OPEN, CALL_FLUSH, CALL_RECEIVE, CALL_SEND, CALL_TRANSFER,
     };
@@ -432,7 +429,7 @@ fn live_calls(stats: &pm_media::ff::decoder::HardwareStats, hardware_arm: bool) 
         .map(|(_, name)| *name)
         .collect();
     match running.as_slice() {
-        [] if !hardware_arm => "this arm decodes in software, which is not instrumented, so the \
+        [] if requested.is_none() => "this arm decodes in software, which is not instrumented, so the \
                                 blocked call cannot be named; the seek is inside the decoder or in \
                                 hashing/teardown/I/O"
             .to_string(),
