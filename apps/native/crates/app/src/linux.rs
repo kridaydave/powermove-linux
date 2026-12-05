@@ -1942,15 +1942,19 @@ impl Editor {
                 None => Arc::new(engine::Media::resolve(&published.snapshot, table)?),
             };
             let media_ms = media_started.elapsed().as_secs_f64() * 1000.;
-            let started = Instant::now();
-            let rendered = engine.frame(
+            // The frame's own submission is what costs time; warming the
+            // document and needing the device empty are not part of its pace.
+            let frame = engine.frame(
                 &snapshot,
                 &media.paths,
                 engine::ticks(time),
                 playing,
                 quality_scale,
             );
-            let cost_ms = started.elapsed().as_secs_f64() * 1000.;
+            let cost_ms = frame
+                .as_ref()
+                .map_or(f64::NAN, |(_, _, cost_ms)| *cost_ms);
+            let rendered = frame.map(|(texture, failure, _)| (texture, failure));
             if trace {
                 eprintln!(
                     "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={} new_ms={new_ms:.3} prewarm_ms={prewarm_ms:.3} media_ms={media_ms:.3} total_ms={:.3}",

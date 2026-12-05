@@ -7,7 +7,13 @@ use pm_gpu::target::Target;
 use pm_kernel::project_io::{MediaSource, MediaTable};
 use pm_protocol::{color::Precision, common::Ticks};
 use pm_render::{RenderRequest, Renderer, text::host::RenderFonts};
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 struct PreviewTarget {
     target: Target,
@@ -126,6 +132,8 @@ impl Preview {
         Ok(())
     }
 
+    /// A frame at `time` scaled by `quality_scale`, the cost of this
+    /// submission in milliseconds, and the first failure.
     pub fn frame(
         &mut self,
         snapshot: &Snapshot,
@@ -133,7 +141,7 @@ impl Preview {
         time: Ticks,
         playing: bool,
         quality_scale: f64,
-    ) -> Result<(Arc<wgpu::Texture>, Option<String>)> {
+    ) -> Result<(Arc<wgpu::Texture>, Option<String>, f64)> {
         self.prewarm(snapshot)?;
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
@@ -169,6 +177,14 @@ impl Preview {
                 self.targets.last().unwrap()
             }
         };
+        // The preview draws on the window's device and queue, which GPUI also
+        // submits to, so a device-wide idle would time its frames as well:
+        // this submission's own completion is the frame's cost, the way macOS
+        // times a frame's completed handler. Warming the document, syncing
+        // fonts and checking the watchdog are not part of a frame's pace.
+        let started = Instant::now();
+        let done = Arc::new(AtomicU64::new(u64::MAX));
+        let signal = done.clone();
         let result = self.renderer.render_into(
             &snapshot.document,
             &composition,
@@ -178,9 +194,19 @@ impl Preview {
             &slot.target,
             None,
         );
+        self.renderer.queue().on_submitted_work_done(move || {
+            signal.store(
+                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX - 1),
+                Ordering::Release,
+            );
+        });
         // Bound the number of preview submissions in flight and let the engine
         // check the shader watchdog before handing the surface to GPUI.
         self.renderer.wait_idle();
+        let cost_ms = match done.load(Ordering::Acquire) {
+            u64::MAX => None,
+            micros => Some(micros as f64 / 1000.),
+        };
         if let Some(error) = self.renderer.watchdog_stopped() {
             bail!("{error}");
         }
@@ -191,7 +217,10 @@ impl Preview {
             .failures
             .first()
             .map(|failure| format!("{failure:?}"));
-        Ok((slot.texture.clone(), failure))
+        // A queue waited out to empty always runs this submission's callback;
+        // a device that never reported it gives no measurement rather than a
+        // made-up one, and Auto leaves the scale where it was.
+        Ok((slot.texture.clone(), failure, cost_ms.unwrap_or(f64::NAN)))
     }
 }
 
@@ -322,6 +351,38 @@ mod tests {
         let mut fresh = PlaybackQuality::new(policy::Quality::Auto);
         fresh.measure_play(600., content, 10);
         assert_eq!(fresh.scale(Moment::Playing), 1., "a new run starts at full");
+    }
+
+    /// A new run is a restart even when it follows the last sample closely:
+    /// its first frames are warming, and its pace is judged after them.
+    #[test]
+    fn a_new_run_starts_the_warm_up_over() {
+        let content = 1000. / 24.;
+        let mut quality = PlaybackQuality::new(policy::Quality::Auto);
+        for _ in 0..12 {
+            quality.measure_play(120., content, 1);
+        }
+        quality.measure_play(120., content, 1);
+        quality.measure_play(120., content, 1);
+        assert_eq!(
+            quality.scale(Moment::Playing),
+            1.,
+            "two late frames are a pace, not a drop"
+        );
+        for _ in 0..12 {
+            quality.measure_play(120., content, 2);
+        }
+        assert_eq!(
+            quality.scale(Moment::Playing),
+            1.,
+            "a new run's first frames are not judged"
+        );
+        quality.measure_play(120., content, 2);
+        assert_eq!(
+            quality.scale(Moment::Playing),
+            policy::AUTO_FLOOR,
+            "and its pace is judged after them"
+        );
     }
 
     /// The panel's fact moves only when Auto's scale does: the frame that
