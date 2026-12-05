@@ -168,7 +168,6 @@ fn linux_ffmpeg() -> (Vec<PathBuf>, Option<PathBuf>) {
     (include, None)
 }
 
-
 /// The file name of `lib<name>.so.<major>` inside a prefix, if it is there:
 /// `libavcodec.so.63` rather than the `.so` dev symlink, which another crate's
 /// search path may satisfy first.
@@ -178,11 +177,15 @@ fn prefixed_soname(dir: &Path, name: &str) -> Option<String> {
         .ok()?
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|file| {
-            file.strip_prefix(&stem)
-                .is_some_and(|major| !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()))
+        .filter_map(|file| {
+            let major = file.strip_prefix(&stem)?;
+            if major.is_empty() || !major.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some((major.parse::<u64>().ok()?, file))
         })
-        .min()
+        .max_by_key(|(major, _)| *major)
+        .map(|(_, file)| file)
 }
 fn linux_main(out: &Path) {
     println!("cargo:rerun-if-env-changed=PM_FFMPEG_DIR");
@@ -201,10 +204,17 @@ fn linux_main(out: &Path) {
     // `-lavcodec`: the SDK's FFmpeg, not the prefix these bindings came from.
     // When a prefix was given, name its files so search order cannot decide.
     let prefixed = custom_ff_lib.as_deref().and_then(|lib| {
-        ["avformat", "avcodec", "avutil", "swscale"]
-            .into_iter()
-            .map(|name| prefixed_soname(lib, name))
-            .collect::<Option<Vec<_>>>()
+        let sonames = ["avformat", "avcodec", "avutil", "swscale"]
+            .map(|name| prefixed_soname(lib, name));
+        if let Some(missing) = sonames.iter().position(Option::is_none) {
+            println!(
+                "cargo:warning={} has no lib{}.so.<major>; linking by name is off for all four                  and search order decides again",
+                lib.display(),
+                ["avformat", "avcodec", "avutil", "swscale"][missing]
+            );
+            return None;
+        }
+        sonames.into_iter().collect::<Option<Vec<_>>>()
     });
     match prefixed {
         Some(sonames) => {
