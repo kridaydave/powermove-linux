@@ -14,6 +14,10 @@ sdk-extensions:
   - org.freedesktop.Sdk.Extension.llvm20
 command: powermove-native
 separate-locales: false
+# Bun is a build-time tool (apps/native/crates/builtins/build.rs and
+# compat-runner/build.rs shell it); the shipped editor never runs it.
+cleanup:
+  - /bin/bun
 finish-args:
   # Windowing: Wayland first, X11 through the compatibility socket.
   - --socket=wayland
@@ -32,7 +36,9 @@ finish-args:
   - --env=PM_FFMPEG_DIR=/app
 modules:
   # The JavaScript bundle in apps/native/js/v4 is built with Bun, pinned to
-  # the version .github/workflows/native-linux.yml installs.
+  # the version .github/workflows/release-v2.yml uses. It is a build tool only:
+  # nothing the shipped app runs invokes it, so the top-level cleanup below
+  # drops it from the bundle once the editor's build scripts are done.
   - name: bun
     buildsystem: simple
     build-commands:
@@ -61,6 +67,11 @@ modules:
       - --disable-version3
       - --enable-vaapi
       - --enable-libdrm
+      # WebM export encodes VP9 and Opus; both libraries are in the SDK and in
+      # the Platform runtime with the same sonames (libvpx.so.11,
+      # libopus.so.0), so the module links them and nothing is bundled.
+      - --enable-libvpx
+      - --enable-libopus
     post-install:
       - install -Dm644 COPYING.LGPLv2.1 /app/share/licenses/ffmpeg/COPYING.LGPLv2.1
       - install -Dm644 LICENSE.md /app/share/licenses/ffmpeg/LICENSE.md
