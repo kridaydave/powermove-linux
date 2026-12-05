@@ -2358,17 +2358,27 @@ fn group_3d_layers_auto_enables_3d_and_centers_depth_pivot() {
 }
 
 /// A 2D group inside a 3D parent is not itself 3D: `is_3d_layer` says yes
-/// through the ancestor, so the placement must read the group's own flag and
-/// leave the depth channels alone.
+/// through the ancestor, and the depth write must read the group's own flag
+/// instead. A member sits at `z` 300 next to one at 100, so the ancestor-aware
+/// answer puts `anchor.z` at 200; the group's own flag keeps both depth
+/// channels at 0 while the pivot still centres on the members' x. The affine
+/// union does not invert under a 3D ancestor, so this is the one case that
+/// exercises the projective fallback: drop it and the pivot is 0.
 #[test]
-fn group_inside_a_3d_parent_keeps_the_affine_pivot() {
+fn group_inside_a_3d_parent_gets_a_pivot_and_no_depth() {
     let mut s = store_with(|p| {
         p.as_object_mut().unwrap().insert(
             "layers",
             parse(
                 r#"[
                     {"id":"g3d","type":"group","name":"Stack","threeD":true,
-                     "from":0,"dur":4,"on":true,"p":{},"d":{},"fx":[]},
+                     "from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},
+                          "position.z":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},
+                          "anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},
+                          "rotation":{"v":0,"kf":[]},"rotation.x":{"v":0,"kf":[]},
+                          "rotation.y":{"v":0,"kf":[]},"perspective":{"v":50,"kf":[]}},
+                     "d":{},"fx":[]},
                     {"id":"a","type":"shape","name":"A","group":"g3d","from":0,"dur":4,"on":true,
                      "p":{"position.x":{"v":400,"kf":[]},"position.y":{"v":300,"kf":[]},
                           "position.z":{"v":100,"kf":[]},"anchor.z":{"v":0,"kf":[]}},
@@ -2399,10 +2409,16 @@ fn group_inside_a_3d_parent_keeps_the_affine_pivot() {
     );
     assert_eq!(num(&g, &["p", "anchor.z", "v"]), 0.0);
     assert_eq!(num(&g, &["p", "position.z", "v"]), 0.0);
-    // The group still gets a pivot (the affine union under a 3D ancestor cannot
-    // be inverted, so the projective union supplies x and y), and never a depth.
+    // The group still gets a pivot from its members' x: 100 wide at 400 and at
+    // 600 spans 350..650 and centres at 500. Reading `is_3d_layer` instead of
+    // the group's own flag would land on the same union here — the affine one
+    // fails to invert under the 3D ancestor either way — so what this pins is
+    // the pivot and the depth gate, not the choice between the two unions.
     let anchor_x = num(&g, &["p", "anchor.x", "v"]);
-    assert_ne!(anchor_x, 0.0, "the nested group still centres its pivot");
+    assert!(
+        (anchor_x - 500.0).abs() < 1e-6,
+        "anchor.x is {anchor_x}, want the union centre 500.0"
+    );
     assert_eq!(anchor_x, num(&g, &["p", "position.x", "v"]));
 }
 

@@ -396,6 +396,26 @@ fn packed_and_paletted_rgb_video_reads_as_rgb() {
     }
 }
 
+/// The AAC encoder `gen.sh` used for the platform-role files, recorded beside
+/// the corpus in `CORPUS.txt`. The priming is the encoder's, and a macOS FFmpeg
+/// built without AudioToolbox writes FFmpeg's AAC exactly like a Linux host
+/// does, which no `cfg!(target_os)` test can see.
+fn corpus_aac_encoder(dir: &Path) -> &'static str {
+    let manifest = dir.join("CORPUS.txt");
+    let text = std::fs::read_to_string(&manifest).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; regenerate the corpus with tests/corpus/gen.sh so it records \
+             which AAC encoder it used",
+            manifest.display()
+        )
+    });
+    match text.lines().find_map(|line| line.strip_prefix("aac_encoder=")) {
+        Some("aac_at") => "aac_at",
+        Some("aac") => "aac",
+        other => panic!("{}: unknown aac_encoder {other:?}", manifest.display()),
+    }
+}
+
 #[test]
 #[ignore]
 fn corpus_probe_facts() {
@@ -406,14 +426,32 @@ fn corpus_probe_facts() {
             .probe
     };
     // Apple's encoder declares 2,112 samples of priming in the edit list;
-    // FFmpeg's own AAC declares 1,024, and a host without AudioToolbox gets
-    // that encoder. The probe reads whichever the file carries — the value is
-    // the encoder's, not a number the fixture is made to claim.
-    let apple_priming = if cfg!(target_os = "macos") { 2112 } else { 1024 };
+    // FFmpeg's own AAC declares 1,024. The probe reads whichever the file
+    // carries — the value is the encoder's, not a number the fixture is made to
+    // claim — so the expectation comes from the encoder `gen.sh` recorded, not
+    // from the platform the test happens to run on.
+    let aac = corpus_aac_encoder(&c);
+    let apple_priming = if aac == "aac_at" { 2112 } else { 1024 };
     assert_eq!(
         audio_priming(&c.join("sine-aac-at.m4a")),
         Some((apple_priming, PrimingSource::EditList))
     );
+    if aac == "aac" {
+        // A host without AudioToolbox gets FFmpeg's encoder for both AAC roles,
+        // so the Apple edit-list case has no distinct fixture here: assert that
+        // sameness instead of letting the name imply coverage it has not got.
+        assert_eq!(
+            audio_priming(&c.join("sine-aac-at.m4a")),
+            audio_priming(&c.join("sine-aac-ff.m4a"))
+        );
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "sine-aac-at.m4a: no AudioToolbox AAC on this host; both AAC roles carry \
+                 FFmpeg's {apple_priming} samples of priming\n"
+            ),
+        );
+    }
     assert_eq!(
         audio_priming(&c.join("sine-lame.mp3")),
         Some((1105, PrimingSource::LameHeader))
@@ -508,12 +546,18 @@ fn corpus_probe_facts() {
             ),
         );
     }
-    // The other side of the boundary: the same codec at 320x180 is S6's Medium
-    // decode in software, so the pair fails if the class stops following the
-    // size and hardware rules.
+    // The other side of the boundary: the same codec at 320x180, where
+    // `decode_cost` takes the hardware arm, so the class is Light on a host
+    // that decodes HEVC in hardware and Medium where it falls to software. The
+    // pair fails if the class stops following the size and the hardware rules.
+    let hd = v("hevc-main10.mov").video.unwrap();
     assert_eq!(
-        v("hevc-main10.mov").video.unwrap().decode.class,
-        CostClass::Medium
+        hd.decode.class,
+        if hd.decode.hardware {
+            CostClass::Light
+        } else {
+            CostClass::Medium
+        }
     );
     assert_eq!(
         v("prores422hq-vt.mov").video.unwrap().decode.class,

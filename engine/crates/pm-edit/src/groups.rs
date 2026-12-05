@@ -917,10 +917,10 @@ pub fn group_placement(
             .ok_or_else(|| JsThrow::type_error("Group not found"))?;
         // A 3D group centers its pivot in depth too, and only the projective
         // union (`PM.groupBounds`) carries `z`; the affine tools' 2D union
-        // would leave `anchor.z` at zero. A 2D group keeps the affine union,
-        // falling back to the projective one only when the affine matrix under
-        // a 3D ancestor cannot be inverted — its members then get a pivot in
-        // x and y, and the depth write below stays off.
+        // would leave `anchor.z` at zero. A 2D group keeps the affine union it
+        // had, and takes the projective one only when the affine matrix under
+        // a 3D ancestor does not invert (it does not: the placement then still
+        // gets a pivot in x and y, and the depth write below stays off).
         if own_three_d {
             s.group_bounds(g, time, measure, host)
         } else if let Some(b) = s.editor_bounds(g, time, measure, host)? {

@@ -17,7 +17,6 @@
 # They only make test media; nothing here ships. Takes about three minutes at
 # -threads 4.
 set -euo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   CACHE_HOME="$HOME/Library/Caches"
@@ -59,10 +58,19 @@ case "$ENCODERS" in
 esac
 # AudioToolbox's AAC encoder is macOS-only too; FFmpeg's own AAC stands in, so
 # `sine-aac-at.m4a` carries FFmpeg's 1,024-sample priming off macOS instead of
-# Apple's 2,112 and the probe test expects whichever the encoder wrote.
+# Apple's 2,112. Which encoder this run used is a fact about the build, not
+# about the platform — a macOS FFmpeg without AudioToolbox gets the same file a
+# Linux host does — so it goes into `CORPUS.txt` beside the fixtures and the
+# probe test reads it there instead of guessing from `uname`.
 case "$ENCODERS" in
-  *aac_at*) AAC_AT=(-c:a aac_at) ;;
-  *) AAC_AT=(-c:a aac) ;;
+  *aac_at*)
+    AAC_AT=(-c:a aac_at)
+    AAC_ENCODER=aac_at
+    ;;
+  *)
+    AAC_AT=(-c:a aac)
+    AAC_ENCODER=aac
+    ;;
 esac
 hevc_vt() { # rate size pixfmt frames out [encoder args]
   local rate="$1" size="$2" pix="$3" frames="$4" out="$5"
@@ -211,6 +219,11 @@ ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 "${AAC_AT[@]}" -b:a 
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac -b:a 192k sine-aac-ff.m4a
 ff -f lavfi -i "$(src 30 $SMALL)" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 2 \
   -c:v libx264 -pix_fmt yuv420p "${AAC_AT[@]}" -b:a 128k h264-aac-at.mov
+
+# The encoders that made the platform-role fixtures, for the tests that assert
+# what those files carry. `CORPUS.txt` has no media extension, so the corpus
+# walkers (`common::videos`) skip it.
+printf 'aac_encoder=%s\n' "$AAC_ENCODER" > CORPUS.txt
 
 cd /
 rm -rf "$OUT"
