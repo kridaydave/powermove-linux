@@ -25,9 +25,13 @@ The runtime provides glibc, Wayland and X11 client libraries, libxkbcommon,
 fontconfig, Mesa (Vulkan and GL), libva, ALSA and PipeWire. The manifest ships
 no copy of any of them, so the distribution dependencies in
 [`docs/native/linux.md`](../../../../../docs/native/linux.md#linux-packages) remain
-the list of what the tarball and AppImage need. The one library the manifest
-builds itself is FFmpeg, because the editor links the AV* libraries it was
-compiled against and spawns the matching `ffmpeg`/`ffprobe`.
+the list of what the tarball and AppImage need. The libraries the manifest
+does build itself are its own: FFmpeg, because the editor links the AV*
+libraries it was compiled against and spawns the matching `ffmpeg`/`ffprobe`,
+and Imath with OpenEXR, because the SDK has no OpenEXR headers for `pm-media`
+to bind (see [Build inputs the SDK does not carry](#build-inputs-the-sdk-does-not-carry)).
+Bun is built into the bundle's build, not into the app, and `cleanup` drops it
+before the app is finished.
 
 ## Sandbox decisions
 
@@ -199,14 +203,19 @@ Run here, from this manifest:
   `app/com.powermove.native/x86_64/master`; `/app/bin` holds exactly
   `powermove-native`, `pm-glsl-compiler`, `ffmpeg` and `ffprobe`, with no
   `bun`.
-- Encoders in the installed bundle:
+- Encoders in the installed bundle, verbatim:
   ```
   $ flatpak run --command=sh com.powermove.native -c 'ffmpeg -hide_banner -encoders | grep -E "libvpx|libopus|vaapi"'
-   V....D h264_vaapi  H.264/AVC (VAAPI)
-   V....D hevc_vaapi  H.265/HEVC (VAAPI)
-   V....D libvpx      libvpx VP8
-   V....D libvpx-vp9  libvpx VP9
-   A....D libopus     libopus Opus
+   V....D av1_vaapi            AV1 (VAAPI) (codec av1)
+   V....D h264_vaapi           H.264/AVC (VAAPI) (codec h264)
+   V....D hevc_vaapi           H.265/HEVC (VAAPI) (codec hevc)
+   V....D mjpeg_vaapi          MJPEG (VAAPI) (codec mjpeg)
+   V....D mpeg2_vaapi          MPEG-2 (VAAPI) (codec mpeg2video)
+   V....D libvpx               libvpx VP8 (codec vp8)
+   V....D vp8_vaapi            VP8 (VAAPI) (codec vp8)
+   V....D libvpx-vp9           libvpx VP9 (codec vp9)
+   V....D vp9_vaapi            VP9 (VAAPI) (codec vp9)
+   A....D libopus              libopus Opus (codec opus)
   ```
 - VA-API encode, attempted from the same bundle with `/dev/dri/renderD128`
   present: it **failed** here with `Error reinitializing filters! ... Function
