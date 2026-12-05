@@ -838,8 +838,14 @@ fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCo
     #[cfg(not(target_os = "macos"))]
     // The backend's own answer, so a Linux host that picked `FfmpegHw` (VA-API
     // or NVDEC in `decode::backends`) reports a hardware decode instead of the
-    // `false` this used to hardcode for every non-Apple target.
-    let hardware = crate::decode::uses_hardware_decode(backend);
+    // `false` this used to hardcode for every non-Apple target — and only when
+    // the API it named found a device: `PM_HWACCEL=vaapi` with no render node
+    // still lists the hardware arm first, decodes in software, and is reported
+    // as software.
+    let hardware = match backend {
+        Backend::FfmpegHw => !crate::ff::hw::candidates().is_empty(),
+        other => crate::decode::uses_hardware_decode(other),
+    };
     let syncs: Vec<usize> = (0..idx.samples.len())
         .filter(|&k| idx.samples[k].key)
         .collect();
