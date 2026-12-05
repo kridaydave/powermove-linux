@@ -176,11 +176,8 @@ pub fn manage() -> Check {
     Ok(())
 }
 
-/// `validate_effect` spends a real shader through the `pm-glsl-compiler`
-/// helper, which `cargo test` does not build. A lane without it (a fresh
-/// box, a runner that skipped the workflow's helper step) says which variable
-/// supplies it and stops, instead of reporting the missing helper as a
-/// product failure.
+/// The `pm-glsl-compiler` helper `validate_effect` spawns, when the machine
+/// has one: `POWERMOVE_GLSL_COMPILER`, else the copy beside the test binary.
 fn glsl_compiler() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("POWERMOVE_GLSL_COMPILER") {
         return Some(path.into());
@@ -196,20 +193,21 @@ fn glsl_compiler() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Whether scenario A532's shader helper is built on this machine.
+pub fn glsl_compiler_ready() -> bool {
+    glsl_compiler().is_some()
+}
+
 /// Effect admission compiles the shader without registering it or editing the project.
 pub fn validate_effect() -> Check {
-    let Some(_compiler) = glsl_compiler() else {
-        // libtest captures `eprintln!` on a passing test; write to the
-        // descriptor so the reason is visible in the suite's output.
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!(
-                "skipped validate_effect: pm-glsl-compiler is not built; build it with \
-                 `cargo build -p pm-glsl --bin pm-glsl-compiler` or set POWERMOVE_GLSL_COMPILER\n"
-            ),
-        );
-        return Ok(());
-    };
+    if !glsl_compiler_ready() {
+        // The scenario is a required inventory case: a missing prerequisite is
+        // a failed case, never a pass. The test wrapper in `tests/headless.rs`
+        // is the one place that may skip, and it prints this reason.
+        return Err("blocked: pm-glsl-compiler is not built; build it with \
+             `cargo build -p pm-glsl --bin pm-glsl-compiler` or set POWERMOVE_GLSL_COMPILER"
+            .into());
+    }
     static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = Fixture::new()?;
