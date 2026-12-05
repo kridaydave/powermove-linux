@@ -131,3 +131,19 @@ modules:
     sources:
       - type: dir
         path: ../../../../..
+        # A checkout's build output is not source: flatpak-builder copies this
+        # directory recursively, and an existing target/ or node_modules/ would
+        # be copied into the build, taking disk and time and landing under the
+        # module's own CARGO_TARGET_DIR. Each entry is a literal path relative
+        # to the checkout — flatpak-builder resolves these with
+        # g_file_resolve_relative_path and does no globbing, so a pattern like
+        # "*/target" silently matches nothing. The two workspaces, the JS
+        # bundle and the packaging output are listed explicitly.
+        skip:
+          - .git
+          - target
+          - dist
+          - node_modules
+          - apps/native/target
+          - apps/native/js/v4/node_modules
+          - engine/target
