@@ -80,7 +80,9 @@ pub enum AlphaSource {
 #[serde(rename_all = "camelCase")]
 pub struct DecodeCost {
     pub backend: Backend,
-    /// The preferred backend decodes in hardware on this machine.
+    /// The preferred backend decodes this codec in hardware on this machine,
+    /// and for `FfmpegHw` that a device it can open exists. It is what the
+    /// decoder will try first, not a frame that already came out of it.
     pub hardware: bool,
     pub intra_only: bool,
     /// Decode-order samples between sync samples: the longest and the mean.
