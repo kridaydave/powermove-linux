@@ -17,6 +17,9 @@ get_panel_layout, get_3d_scene }
 /// passing test.
 #[test]
 fn validate_effect() {
+    // Only scenario A532 needs the helper; the catalog spec and the session
+    // lifecycle are checked on every machine.
+    headless::contract("validate_effect").unwrap();
     if !pm_acceptance::mcp_cases::glsl_compiler_ready() {
         let _ = std::io::Write::write_fmt(
             &mut std::io::stderr(),
@@ -27,7 +30,7 @@ fn validate_effect() {
         );
         return;
     }
-    headless::check("validate_effect").unwrap();
+    headless::scenarios("validate_effect").unwrap();
 }
 
 #[test]

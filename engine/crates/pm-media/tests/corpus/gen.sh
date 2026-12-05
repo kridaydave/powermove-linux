@@ -57,17 +57,12 @@ case "$ENCODERS" in
     echo "note: no VideoToolbox encoders on this host; the -vt roles use libx265 and prores_ks" >&2
     ;;
 esac
-# AudioToolbox's AAC encoder is macOS-only too; FFmpeg's own AAC stands in, and
-# the priming fixture's edit list is rewritten to the samples Apple writes.
+# AudioToolbox's AAC encoder is macOS-only too; FFmpeg's own AAC stands in, so
+# `sine-aac-at.m4a` carries FFmpeg's 1,024-sample priming off macOS instead of
+# Apple's 2,112 and the probe test expects whichever the encoder wrote.
 case "$ENCODERS" in
-  *aac_at*)
-    AAC_AT=(-c:a aac_at)
-    AAC_APPLE=1
-    ;;
-  *)
-    AAC_AT=(-c:a aac)
-    AAC_APPLE=0
-    ;;
+  *aac_at*) AAC_AT=(-c:a aac_at) ;;
+  *) AAC_AT=(-c:a aac) ;;
 esac
 hevc_vt() { # rate size pixfmt frames out [encoder args]
   local rate="$1" size="$2" pix="$3" frames="$4" out="$5"
@@ -213,13 +208,6 @@ ff -f lavfi -i "$W25" -frames:v 75 -c:v libx264 -x264-params "bframes=2:keyint=2
 
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a libmp3lame -b:a 192k sine-lame.mp3
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 "${AAC_AT[@]}" -b:a 192k sine-aac-at.m4a
-# This file is the edit-list priming case and `corpus_probe_facts` pins the
-# 2,112 samples Apple's encoder declares; FFmpeg's own AAC writes 1,024, so
-# the fallback rewrites the edit list to the number the fixture stands for
-# instead of shipping a duplicate of the `sine-aac-ff.m4a` case.
-if (( ! AAC_APPLE )); then
-  python3 -I "$HERE/formats_tools.py" edit-list-media-time sine-aac-at.m4a 2112
-fi
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac -b:a 192k sine-aac-ff.m4a
 ff -f lavfi -i "$(src 30 $SMALL)" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 2 \
   -c:v libx264 -pix_fmt yuv420p "${AAC_AT[@]}" -b:a 128k h264-aac-at.mov
