@@ -15,9 +15,9 @@ flatpak run com.powermove.native
 `org.freedesktop.Platform` and `org.freedesktop.Sdk` 25.08 with the
 `rust-stable` and `llvm20` extensions. Adding the remote alone installs
 nothing, and `--install` on its own installs only the finished application.
-Installing the manifest is per-user, so nothing here needs root. The bundle it produces is a packaging
-input only: this repository publishes no Flatpak bundle, no tag and no update
-channel from it.
+Installing the manifest is per-user, so nothing here needs root. The bundle it
+produces is a packaging input only: this repository publishes no Flatpak bundle,
+no tag and no update channel from it.
 
 ## What it does not vendor
 
@@ -95,7 +95,7 @@ What breaks: the host must run a Secret Service implementation (GNOME Keyring,
 KWallet, or an unlocked keyring in the session). Without one the store is
 unavailable, the app cannot save or read provider keys, and sign-in has to be
 redone per run; tests and headless hosts select their own store through the
-existing `PM_AGENT_LIVE` and keyring plumbing rather than this manifest.
+own test plumbing and keyring stores rather than this manifest.
 
 ### GPU: `--device=dri`
 
@@ -144,7 +144,7 @@ are GPL and this build omits them, so the software H.264/HEVC path in
 `engine/crates/pm-export/src/software.rs` has nothing to encode with and
 whatever the hardware list returns is the only way through. That list is
 VA-API first and then NVENC under the default `PM_HWACCEL=auto` (the order
-flips with `PM_GPU_ADAPTER=0x10de`), NVENC *is* built here — the SDK ships
+flips with `PM_GPU_ADAPTER=nvidia`), NVENC *is* built here — the SDK ships
 `ffnvcodec` and FFmpeg autodetects it — and both need a driver the sandbox can
 reach through `--device=dri`, NVENC by dlopening the proprietary driver at run
 time. So a GPU-less VM or a proprietary NVIDIA driver with no matching
@@ -210,7 +210,9 @@ scripts, which run on a host that has rustup.
 
 ## What has been run, and what has not
 
-Run here, from this manifest, at `a4fc6797c` (the metadata and the four binaries are from that build; the link-name change in the FFmpeg section came after it and is not yet built):
+Run here, from this manifest, at `a4fc6797c`. The metadata and the four
+binaries below are from that build; the link-name change described above came
+after it and has not been built:
 
 - `flatpak-builder --user --install --install-deps-from=flathub --force-clean`,
   which finished `Finishing app` with exit 0 and installed
