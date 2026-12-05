@@ -177,7 +177,7 @@ fn prefixed_soname(dir: &Path, name: &str) -> Option<String> {
     // for a different one later.
     if let Ok(target) = std::fs::read_link(dir.join(format!("lib{name}.so"))) {
         if let Some(file) = target.file_name().and_then(|file| file.to_str()) {
-            if file.starts_with(&format!("lib{name}.so.")) {
+            if file.starts_with(&format!("lib{name}.so.")) && dir.join(file).is_file() {
                 return Some(file.to_owned());
             }
         }
