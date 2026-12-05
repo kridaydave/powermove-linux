@@ -62,14 +62,37 @@ fn run() -> i32 {
         }
     };
 
-    let src = match MediaSource::open(&args.path) {
-        Ok(src) => src,
-        Err(e) => {
-            eprintln!("seek_stall: {}: {e}", args.path.display());
-            return 4;
+    let frames;
+    // The source open and the software reference decode both run on their own
+    // thread, so a demuxer or software-decoder hang is reported against a
+    // deadline instead of printing nothing. The reference is always software,
+    // whatever the arm: every arm is checked against the same frames.
+    let (rtx, rrx) = mpsc::channel();
+    {
+        let path = args.path.clone();
+        std::thread::Builder::new()
+            .name("source".into())
+            .spawn(move || {
+                let _ = rtx.send(open_and_reference(&path));
+            })
+            .expect("spawn the source thread");
+    }
+    let (src, mut reference) = match rrx.recv_timeout(Duration::from_millis(args.reference_timeout_ms)) {
+        Ok(Ok(opened)) => opened,
+        Ok(Err((code, why))) => {
+            eprintln!("seek_stall: {why}");
+            return code;
+        }
+        Err(_) => {
+            eprintln!(
+                "STALL: opening the source and decoding the software reference did not finish \
+                 within {} ms; nothing was measured",
+                args.reference_timeout_ms
+            );
+            return 1;
         }
     };
-    let frames = src.index.frames.len();
+    frames = src.index.frames.len();
     if frames < 2 {
         eprintln!("seek_stall: {} has {frames} frames", args.path.display());
         return 4;
@@ -80,36 +103,6 @@ fn run() -> i32 {
         src.index.samples.iter().filter(|s| s.key).count(),
         std::env::var("PM_HWACCEL").unwrap_or_else(|_| "auto".into()),
     );
-
-    // The reference is always software, whatever the arm: the same harness
-    // checks every arm against the same frames. It runs on its own thread so a
-    // demuxer or software-decoder hang is reported against a deadline instead
-    // of printing nothing.
-    let (rtx, rrx) = mpsc::channel();
-    {
-        let src = src.clone();
-        std::thread::Builder::new()
-            .name("reference".into())
-            .spawn(move || {
-                let _ = rtx.send(reference_frames(src, frames));
-            })
-            .expect("spawn the reference decode");
-    }
-    let mut reference = match rrx.recv_timeout(Duration::from_millis(args.reference_timeout_ms)) {
-        Ok(Ok(hashes)) => hashes,
-        Ok(Err((code, why))) => {
-            eprintln!("seek_stall: {why}");
-            return code;
-        }
-        Err(_) => {
-            eprintln!(
-                "STALL: the source open and software reference decode did not finish within {} ms; \
-                 nothing was measured",
-                args.reference_timeout_ms
-            );
-            return 1;
-        }
-    };
     if let Some(at) = args.fail_frame {
         // The frame seek `at` will ask for, replayed from the generator, so the
         // self-test always perturbs a hash this run actually compares.
@@ -166,7 +159,7 @@ fn run() -> i32 {
     let setup = Duration::from_millis(args.timeout_ms.max(30_000));
     let mut deadline = std::time::Instant::now() + setup;
     let mut pending: Option<(usize, usize)> = None;
-    let mut backend = None;
+    let mut hardware_arm = false;
     let mut verdict = 0;
     loop {
         let wait = deadline.saturating_duration_since(std::time::Instant::now());
@@ -177,7 +170,7 @@ fn run() -> i32 {
             }
             Ok(Event::Arm(arm)) => {
                 println!("arm: backend {:?} ({}, hardware {}, zero copy {})", arm.backend, arm.name, arm.hardware, arm.zero_copy);
-                backend = Some(arm);
+                hardware_arm = arm.hardware;
             }
             Ok(Event::Seek(done)) => {
                 if !done.exact {
@@ -192,7 +185,7 @@ fn run() -> i32 {
                 pending = None;
                 deadline = std::time::Instant::now() + setup;
                 println!(
-                    "seek {:2} frame {:4}: {:7.1} ms  flush {:6.1} send {:6.1} recv {:6.1} transfer {:6.1} ms  fed {:3} skipped {:3} out {:3}{}",
+                    "seek {:2} frame {:4}: {:7.1} ms  flush {:6.1} send {:6.1} recv {:6.1} transfer {:6.1} ms  fed {:>9} skipped {:>9} out {:>9}{}",
                     done.at,
                     done.frame,
                     done.ms,
@@ -200,13 +193,18 @@ fn run() -> i32 {
                     send,
                     recv,
                     transfer,
-                    done.samples_fed,
-                    done.disposable_skipped,
-                    done.frames_out,
+                    count(done.samples_fed),
+                    count(done.disposable_skipped),
+                    count(done.frames_out),
                     if done.exact { "" } else { "  WRONG FRAME" },
                 );
             }
             Ok(Event::Unavailable(reason)) => {
+                if wrong > 0 {
+                    eprintln!("seek_stall: the requested arm did not run: {reason}");
+                    println!("VERDICT: fail ({wrong} wrong frames before the arm changed)");
+                    return 2;
+                }
                 eprintln!("seek_stall: the requested arm did not run: {reason}");
                 return 3;
             }
@@ -226,14 +224,14 @@ fn run() -> i32 {
                         "STALL: seek {at} to frame {frame} did not return within {} ms; {}; slowest \
                          seen so far: {}",
                         args.timeout_ms,
-                        live_calls(&stats),
+                        live_calls(&stats, hardware_arm),
                         maxima(&stats),
                     ),
                     None => eprintln!(
                         "STALL: no seek began within {} ms of the previous step (session open, reopen \
                          or teardown); {}; slowest seen so far: {}",
                         setup.as_millis(),
-                        live_calls(&stats),
+                        live_calls(&stats, hardware_arm),
                         maxima(&stats),
                     ),
                 }
@@ -251,7 +249,6 @@ fn run() -> i32 {
         worker.join().ok();
     }
 
-    let _ = backend.map(|b| b.hardware);
     if verdict == 5 {
         println!("VERDICT: fail (a seek returned an error)");
         return 5;
@@ -264,28 +261,29 @@ fn run() -> i32 {
         return 1;
     }
     let stats_now = pm_media::ff::decoder::hardware_stats();
-    match slowest_call(&stats_now) {
-        Some((us, name)) => {
-            println!(
-                "max instrumented call: {name} {:.1} ms (budget {} ms, seek p95 {:.1} ms)",
-                us as f64 / 1e3,
-                args.call_budget_ms,
-                percentile(&latencies, 0.95),
-            );
-            if us / 1000 > args.call_budget_ms {
-                eprintln!(
-                    "STALL: {name} blocked {:.1} ms, over the {}-ms budget for a single FFmpeg call, \
-                     whatever the seek latency",
-                    us as f64 / 1e3,
-                    args.call_budget_ms
-                );
-                println!("VERDICT: fail (a single decoder call over budget)");
-                return 1;
-            }
-        }
+    let slowest = slowest_call(&stats_now);
+    match slowest {
+        Some((us, name)) => println!(
+            "max instrumented call: {name} {:.1} ms (budget {} ms, seek p95 {:.1} ms)",
+            us as f64 / 1e3,
+            args.call_budget_ms,
+            percentile(&latencies, 0.95),
+        ),
         None => println!(
             "max instrumented call: none (this arm is not decoding on hardware, so no call is timed)"
         ),
+    }
+    if let Some((us, name)) = slowest {
+        if us / 1000 > args.call_budget_ms {
+            eprintln!(
+                "STALL: {name} blocked {:.1} ms, over the {}-ms budget for a single FFmpeg call, \
+                 whatever the seek latency",
+                us as f64 / 1e3,
+                args.call_budget_ms
+            );
+            println!("VERDICT: fail (a single decoder call over budget)");
+            return 1;
+        }
     }
     if latencies.is_empty() {
         eprintln!("seek_stall: no seek completed and no stall was seen, so nothing was measured");
@@ -353,14 +351,18 @@ fn requested_hardware_arm() -> Option<&'static str> {
 /// deadline. The exit code travels with an error so a non-software reference
 /// keeps its own meaning.
 #[cfg(target_os = "linux")]
-fn reference_frames(
-    src: std::sync::Arc<pm_media::decode::service::MediaSource>,
-    frames: usize,
-) -> Result<Vec<u64>, (i32, String)> {
+fn open_and_reference(
+    path: &std::path::Path,
+) -> Result<(std::sync::Arc<pm_media::decode::service::MediaSource>, Vec<u64>), (i32, String)> {
     use pm_media::decode::Backend;
-    use pm_media::decode::service::{DecodeService, ServiceConfig};
+    use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
     use pm_media::vt::DecodePurpose;
 
+    let src = MediaSource::open(path).map_err(|e| (4, format!("{}: {e}", path.display())))?;
+    let frames = src.index.frames.len();
+    if frames < 2 {
+        return Err((4, format!("{} has {frames} frames", path.display())));
+    }
     let service = DecodeService::new(ServiceConfig {
         cache_bytes: 0,
         ..Default::default()
@@ -387,7 +389,7 @@ fn reference_frames(
             .map_err(|e| (4, format!("software reference frame {n}: {e}")))?;
         hashes.push(hash_frame(&frame));
     }
-    Ok(hashes)
+    Ok((src, hashes))
 }
 
 /// The slowest single instrumented call, with its name.
@@ -412,7 +414,7 @@ fn slowest_call(
 /// more than one call running the answer is ambiguous and says so; with none,
 /// the watch expired somewhere the counters do not cover.
 #[cfg(target_os = "linux")]
-fn live_calls(stats: &pm_media::ff::decoder::HardwareStats) -> String {
+fn live_calls(stats: &pm_media::ff::decoder::HardwareStats, hardware_arm: bool) -> String {
     use pm_media::ff::decoder::{
         CALL_DECODER_OPEN, CALL_DEVICE_OPEN, CALL_FLUSH, CALL_RECEIVE, CALL_SEND, CALL_TRANSFER,
     };
@@ -430,6 +432,10 @@ fn live_calls(stats: &pm_media::ff::decoder::HardwareStats) -> String {
         .map(|(_, name)| *name)
         .collect();
     match running.as_slice() {
+        [] if !hardware_arm => "this arm decodes in software, which is not instrumented, so the \
+                                blocked call cannot be named; the seek is inside the decoder or in \
+                                hashing/teardown/I/O"
+            .to_string(),
         [] => "no instrumented call is in flight (the watch expired outside the decoder: \
                frame hashing, session teardown, or I/O)"
             .to_string(),
@@ -483,7 +489,11 @@ impl Args {
         let mut args = std::env::args().skip(1);
         let path = std::path::PathBuf::from(
             args.next()
-                .ok_or("usage: seek_stall FILE [--seeks N] [--seed S] [--timeout-ms T] [--fresh] [--no-skip]")?,
+                .ok_or(
+                    "usage: seek_stall FILE [--seeks N] [--seed S] [--timeout-ms T] \
+                     [--call-budget-ms B] [--reference-timeout-ms R] [--fail-frame N] \
+                     [--fresh|--keep-session] [--no-skip]",
+                )?,
         );
         let mut parsed = Args {
             path,
@@ -559,9 +569,12 @@ struct SeekDone {
     ms: f64,
     exact: bool,
     stats: pm_media::ff::decoder::HardwareStats,
-    samples_fed: usize,
-    disposable_skipped: usize,
-    frames_out: usize,
+    /// Session counters can restart mid-seek when the service recovers by
+    /// replacing the session, so these deltas are signed and a negative one
+    /// means exactly that.
+    samples_fed: i64,
+    disposable_skipped: i64,
+    frames_out: i64,
 }
 
 #[cfg(target_os = "linux")]
@@ -651,9 +664,9 @@ fn seek_loop(
             ms,
             exact,
             stats: pm_media::ff::decoder::hardware_stats(),
-            samples_fed: after.samples_fed - before.samples_fed,
-            disposable_skipped: after.disposable_skipped - before.disposable_skipped,
-            frames_out: after.frames_out - before.frames_out,
+            samples_fed: after.samples_fed as i64 - before.samples_fed as i64,
+            disposable_skipped: after.disposable_skipped as i64 - before.disposable_skipped as i64,
+            frames_out: after.frames_out as i64 - before.frames_out as i64,
         };
         if let Err(SendError(_)) = tx.send(Event::Seek(done)) {
             return;
@@ -685,6 +698,17 @@ fn hash_frame(f: &pm_media::frame::DecodedFrame) -> u64 {
         }
     }
     h
+}
+
+/// A session counter delta: negative means the service replaced the session
+/// inside this seek, so the counters restarted and there is no honest delta.
+#[cfg(target_os = "linux")]
+fn count(n: i64) -> String {
+    if n < 0 {
+        "recovered".to_string()
+    } else {
+        n.to_string()
+    }
 }
 
 /// The `p` quantile of `xs`, without sorting the caller's order needs.

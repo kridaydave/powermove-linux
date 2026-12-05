@@ -730,9 +730,11 @@ impl FfDecoder {
             (*ctx).get_format = Some(get_format);
             (*ctx).get_buffer2 = Some(get_buffer2);
             #[cfg(target_os = "linux")]
-            let opened_at = std::time::Instant::now();
+            let opened_at = hw_api.is_some().then(std::time::Instant::now);
             #[cfg(target_os = "linux")]
-            enter(CALL_DECODER_OPEN);
+            if opened_at.is_some() {
+                enter(CALL_DECODER_OPEN);
+            }
             if let Err(e) = check(
                 ff::avcodec_open2(ctx, codec, ptr::null_mut()),
                 "open decoder",
@@ -753,13 +755,10 @@ impl FfDecoder {
                 device: hw_device,
             });
             #[cfg(target_os = "linux")]
-            leave(CALL_DECODER_OPEN);
-            #[cfg(target_os = "linux")]
-            if hardware.is_some() {
-                HW_DECODER_OPEN_MAX_US.fetch_max(
-                    opened_at.elapsed().as_micros() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            if let Some(opened_at) = opened_at {
+                leave(CALL_DECODER_OPEN);
+                HW_DECODER_OPEN_MAX_US
+                    .fetch_max(opened_at.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             let dr1 = (*codec).capabilities & ff::AV_CODEC_CAP_DR1 as c_int != 0
                 && !internal_copy
