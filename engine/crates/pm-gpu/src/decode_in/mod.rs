@@ -602,16 +602,17 @@ impl DecodeImporter {
                 continue;
             }
             let src = unsafe { std::slice::from_raw_parts(plane.ptr(), needed) };
-            let (data, bytes_per_row): (std::borrow::Cow<'_, [u8]>, u32) = if plane.stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize == 0 {
-                (std::borrow::Cow::Borrowed(src), plane.stride as u32)
-            } else {
-                let mut packed = vec![0u8; row_bytes * desc.height];
-                for y in 0..desc.height {
-                    packed[y * row_bytes..(y + 1) * row_bytes]
-                        .copy_from_slice(&src[y * plane.stride..y * plane.stride + row_bytes]);
-                }
-                (std::borrow::Cow::Owned(packed), row_bytes as u32)
-            };
+            let (data, bytes_per_row): (std::borrow::Cow<'_, [u8]>, u32) =
+                if plane.stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize == 0 {
+                    (std::borrow::Cow::Borrowed(src), plane.stride as u32)
+                } else {
+                    let mut packed = vec![0u8; row_bytes * desc.height];
+                    for y in 0..desc.height {
+                        packed[y * row_bytes..(y + 1) * row_bytes]
+                            .copy_from_slice(&src[y * plane.stride..y * plane.stride + row_bytes]);
+                    }
+                    (std::borrow::Cow::Owned(packed), row_bytes as u32)
+                };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,

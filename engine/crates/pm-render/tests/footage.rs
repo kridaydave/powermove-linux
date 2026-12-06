@@ -36,7 +36,6 @@ use std::path::{Path, PathBuf};
 use support::doc::*;
 use support::ticks;
 
-
 fn reference_ffmpeg() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -52,7 +51,9 @@ fn reference_ffmpeg() -> PathBuf {
 fn formats(rel: &str) -> Option<PathBuf> {
     let base = std::env::var_os("PM_MEDIA_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"))
+        .unwrap_or_else(|| {
+            pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home")
+        })
         .join("formats");
     let p = base.join(rel);
     if p.exists() {
@@ -1933,7 +1934,8 @@ fn other_camera_logs_take_the_perceptual_tone_map_in_an_sdr_project() {
         assert!(worst < 2e-3, "{transfer}: {worst}");
         let grey = pm_color::perceptual::map_scene(apply(&to709, [0.18; 3]), peak);
         assert!(
-            grey.iter().all(|v| (T::Srgb.from_linear(*v) * 255.0).round() == 104.0),
+            grey.iter()
+                .all(|v| (T::Srgb.from_linear(*v) * 255.0).round() == 104.0),
             "{transfer}: grey {grey:?}"
         );
     }

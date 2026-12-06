@@ -409,7 +409,10 @@ fn corpus_aac_encoder(dir: &Path) -> &'static str {
             manifest.display()
         )
     });
-    match text.lines().find_map(|line| line.strip_prefix("aac_encoder=")) {
+    match text
+        .lines()
+        .find_map(|line| line.strip_prefix("aac_encoder="))
+    {
         Some("aac_at") => "aac_at",
         Some("aac") => "aac",
         other => panic!("{}: unknown aac_encoder {other:?}", manifest.display()),

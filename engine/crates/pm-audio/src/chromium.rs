@@ -125,23 +125,23 @@ fn locate() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-    unsafe extern "C" {
-        fn _dyld_image_count() -> u32;
-        fn _dyld_get_image_name(index: u32) -> *const c_char;
-    }
-    // SAFETY: dyld's image list; names are NUL-terminated paths it owns.
-    unsafe {
-        for i in 0.._dyld_image_count() {
-            let name = _dyld_get_image_name(i);
-            if name.is_null() {
-                continue;
-            }
-            let path = CStr::from_ptr(name).to_string_lossy();
-            if path.ends_with("/Libraries/libffmpeg.dylib") {
-                return Some(PathBuf::from(path.into_owned()));
+        unsafe extern "C" {
+            fn _dyld_image_count() -> u32;
+            fn _dyld_get_image_name(index: u32) -> *const c_char;
+        }
+        // SAFETY: dyld's image list; names are NUL-terminated paths it owns.
+        unsafe {
+            for i in 0.._dyld_image_count() {
+                let name = _dyld_get_image_name(i);
+                if name.is_null() {
+                    continue;
+                }
+                let path = CStr::from_ptr(name).to_string_lossy();
+                if path.ends_with("/Libraries/libffmpeg.dylib") {
+                    return Some(PathBuf::from(path.into_owned()));
+                }
             }
         }
-    }
     }
     None
 }

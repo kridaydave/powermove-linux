@@ -476,7 +476,8 @@ fn record(temp: &Path, folder: bool) -> Option<PathBuf> {
     let mut file = fs::File::create(&entry).ok()?;
     let kind = if folder { "folder" } else { "file" };
     let pid = std::process::id();
-    file.write_all(format!("{kind}\n{}\n{pid}\n", temp.display()).as_bytes()).ok()?;
+    file.write_all(format!("{kind}\n{}\n{pid}\n", temp.display()).as_bytes())
+        .ok()?;
     file.sync_all().ok()?;
     if let Ok(d) = fs::File::open(&dir) {
         let _ = d.sync_all();

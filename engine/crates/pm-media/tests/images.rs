@@ -54,7 +54,10 @@ fn e2e_still_fixtures() {
     #[cfg(target_os = "linux")]
     {
         let preview = image::imageio::read_preview(&f.join("still-red.png"), &pool, 32).unwrap();
-        assert_eq!((preview.frame.format.width, preview.frame.format.height), (32, 18));
+        assert_eq!(
+            (preview.frame.format.width, preview.frame.format.height),
+            (32, 18)
+        );
         assert_eq!(px8(&preview.frame, 1, 1), r);
     }
     let a = image::read(&f.join("still-alpha.png"), &pool).unwrap();
@@ -748,7 +751,10 @@ fn hdr_heic_stills_are_read_with_their_transfer() {
 /// content peak the headroom. Read for their SDR base only, they are the
 /// base image their own decoder gives.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HDR gain-map composition")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires ImageIO HDR gain-map composition"
+)]
 fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
     let pool = FramePool::new(0);
     let dir = fixtures_dir().join("hdr-stills");

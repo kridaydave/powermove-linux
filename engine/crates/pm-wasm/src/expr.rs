@@ -12,7 +12,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
-use pm_eval::{Comp, CompiledExpression, ExprContext, ExprDeps, ExprError, ExpressionEngine, JsValue};
+use pm_eval::{
+    Comp, CompiledExpression, ExprContext, ExprDeps, ExprError, ExpressionEngine, JsValue,
+};
 use pm_expr::{Context, Dialect, Expression, GeneralBinding, Host, JsStr, Object, Shape, Value};
 use pm_model::{JsString, Node, NodeKind};
 

@@ -32,7 +32,9 @@ pub fn fixtures_dir() -> PathBuf {
 pub fn corpus_dir() -> PathBuf {
     let dir = std::env::var_os("PM_MEDIA_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"));
+        .unwrap_or_else(|| {
+            pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home")
+        });
     assert!(
         dir.join("h264-bpyramid.mp4").is_file(),
         "the media corpus is missing at {}; run engine/crates/pm-media/tests/corpus/gen.sh",

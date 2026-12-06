@@ -42,7 +42,13 @@ fn steady(r: &mut Renderer, v: &Value) -> (Vec<f32>, u64) {
     let req = RenderRequest::at_scale(Size::new(128, 96), 1., Precision::Float16);
     let mut draw = || {
         let f = r
-            .render(&doc, "Ptest-root", ticks(0.25), &req, &MapResolver::default())
+            .render(
+                &doc,
+                "Ptest-root",
+                ticks(0.25),
+                &req,
+                &MapResolver::default(),
+            )
             .unwrap();
         assert!(f.failures.is_empty(), "{:?}", f.failures);
         f
@@ -59,7 +65,10 @@ fn compositing_ops_allocate_no_buffer_per_op() {
     let mut r = Renderer::headless().unwrap();
     let (few_pixels, few) = steady(&mut r, &scene(2));
     let (many_pixels, many) = steady(&mut r, &scene(8));
-    assert_eq!(few, many, "buffers allocated grow with the ops a frame runs");
+    assert_eq!(
+        few, many,
+        "buffers allocated grow with the ops a frame runs"
+    );
     // The ops drew (a blend of every layer over the background).
     assert_ne!(few_pixels, many_pixels);
 }

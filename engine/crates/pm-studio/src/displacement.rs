@@ -78,14 +78,18 @@ impl Displacement {
                             (m.uvs[a][0] + m.uvs[b][0]) * 0.5,
                             (m.uvs[a][1] + m.uvs[b][1]) * 0.5,
                         ]);
-                        if !m.colors.is_empty() { m.colors.push((m.colors[a]+m.colors[b])*0.5); }
+                        if !m.colors.is_empty() {
+                            m.colors.push((m.colors[a] + m.colors[b]) * 0.5);
+                        }
                         i
                     })
                 };
                 let ab = midpoint(a, b);
                 let bc = midpoint(b, c);
                 let ca = midpoint(c, a);
-                if let Some(&material)=old_materials.get(face) { m.triangle_materials.extend([material;4]); }
+                if let Some(&material) = old_materials.get(face) {
+                    m.triangle_materials.extend([material; 4]);
+                }
                 m.indices
                     .extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
             }

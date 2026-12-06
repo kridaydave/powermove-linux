@@ -604,10 +604,22 @@ fn coded_sequence_at(rate: [u32; 2]) -> CodedSequence {
 fn sequence_proxy_codec() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]
     return &[
-        "-c:v", "prores_videotoolbox", "-profile:v", "4444", "-pix_fmt", "p416le",
+        "-c:v",
+        "prores_videotoolbox",
+        "-profile:v",
+        "4444",
+        "-pix_fmt",
+        "p416le",
     ];
     #[cfg(not(target_os = "macos"))]
-    &["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuv444p10le"]
+    &[
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "4",
+        "-pix_fmt",
+        "yuv444p10le",
+    ]
 }
 
 fn sequence_movie(sequence: &CodedSequence, name: &str, codec: &[&str]) -> std::path::PathBuf {
@@ -703,11 +715,7 @@ fn shown_in(
 #[test]
 fn an_in_place_sequence_is_trimmed_retimed_reversed_and_remapped_to_the_exact_file() {
     let sequence = coded_sequence();
-    let proxy = sequence_movie(
-        &sequence,
-        "proxy.mov",
-        sequence_proxy_codec(),
-    );
+    let proxy = sequence_movie(&sequence, "proxy.mov", sequence_proxy_codec());
     let base = json!({"asset":"clip","w":16,"h":16,"fit":"stretch"});
     let with = |pairs: &[(&str, serde_json::Value)]| {
         let mut d = base.clone();
@@ -798,12 +806,7 @@ fn an_in_place_sequence_is_trimmed_retimed_reversed_and_remapped_to_the_exact_fi
 #[test]
 fn a_conformed_sequence_and_its_proxy_show_the_same_file() {
     let sequence = coded_sequence_at([24, 1]);
-    let proxy = sequence_movie_at(
-        &sequence,
-        "proxy.mov",
-        "24",
-        sequence_proxy_codec(),
-    );
+    let proxy = sequence_movie_at(&sequence, "proxy.mov", "24", sequence_proxy_codec());
     // A 24 fps sequence conformed to 24/1 at speed 0.9: composition frame 1
     // (1/24 s) is source 0.0375 s, 0.9 of a frame: frame 2 has not started,
     // and file 1 shows, from the files as from the proxy (whose movie
@@ -1144,7 +1147,10 @@ fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
 /// half and the 3 × SDR white half alike). An EXR sequence's carrier is
 /// not marked and stays untone mapped, as its frames are.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HDR HEIC decoding")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires ImageIO HDR HEIC decoding"
+)]
 fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
     use pm_protocol::color::Transfer;
     use pm_protocol::priority::{ProxyFormat, ProxySize};

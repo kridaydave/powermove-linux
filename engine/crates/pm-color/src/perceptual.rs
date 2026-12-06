@@ -797,7 +797,10 @@ mod tests {
             }
             // The scene peak reaches SDR white.
             let top = map_scene([peak / SDR_WHITE; 3], peak);
-            assert!(top.iter().all(|v| (v - 1.0).abs() < 1e-9), "{peak}: {top:?}");
+            assert!(
+                top.iter().all(|v| (v - 1.0).abs() < 1e-9),
+                "{peak}: {top:?}"
+            );
             let mut last = -1.0;
             for i in 0..=4096 {
                 let y = (peak / SDR_WHITE) * (f64::from(i) / 4096.0).powi(3);

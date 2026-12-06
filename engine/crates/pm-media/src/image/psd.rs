@@ -114,7 +114,10 @@ fn packbits(packed: &[u8], expected: usize) -> Result<Vec<u8>> {
 fn image_resources(cursor: &mut Cursor) -> Result<Option<Vec<u8>>> {
     let len = cursor.u32()? as usize;
     let block = cursor.take(len)?;
-    let mut c = Cursor { bytes: block, at: 0 };
+    let mut c = Cursor {
+        bytes: block,
+        at: 0,
+    };
     let mut profile = None;
     while c.at < block.len() {
         if c.take(4)? != b"8BIM" {
@@ -172,8 +175,8 @@ fn merged_transparency(cursor: &mut Cursor, version: u16) -> Result<bool> {
         c.skip(mask_len)?;
     }
     const WIDE_KEYS: &[&[u8; 4]] = &[
-        b"LMsk", b"Lr16", b"Lr32", b"Layr", b"Mt16", b"Mt32", b"Mtrn", b"Alph", b"FMsk",
-        b"lnk2", b"lnk3", b"lnkE", b"FEid", b"FXid", b"PxSD", b"cinf", b"pths",
+        b"LMsk", b"Lr16", b"Lr32", b"Layr", b"Mt16", b"Mt32", b"Mtrn", b"Alph", b"FMsk", b"lnk2",
+        b"lnk3", b"lnkE", b"FEid", b"FXid", b"PxSD", b"cinf", b"pths",
     ];
     while c.at < section.len() {
         if section.len() - c.at < 12 {
@@ -272,12 +275,16 @@ fn decode(bytes: &[u8]) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     };
     let mut channel_data: Vec<Vec<Vec<u8>>> = allocated(
         channels,
-        channels.checked_mul(std::mem::size_of::<Vec<Vec<u8>>>()).unwrap_or(channels),
+        channels
+            .checked_mul(std::mem::size_of::<Vec<Vec<u8>>>())
+            .unwrap_or(channels),
     )?;
     for channel in 0..channels {
         let mut scanlines = allocated(
             height,
-            height.checked_mul(std::mem::size_of::<Vec<u8>>()).unwrap_or(height),
+            height
+                .checked_mul(std::mem::size_of::<Vec<u8>>())
+                .unwrap_or(height),
         )?;
         for y in 0..height {
             let row = if compression == 0 {

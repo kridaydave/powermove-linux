@@ -1491,9 +1491,18 @@ mod stop_transport_tests {
         };
 
         let mut values = pm_eval::evaluator::Content::new();
-        values.insert(pm_model::JsString::from("fx.fx1.amount"), JsValue::Number(24.0));
-        values.insert(pm_model::JsString::from("fx.fx1.tint"), JsValue::from("#ff0000"));
-        values.insert(pm_model::JsString::from("fx.fx1.invert"), JsValue::Bool(true));
+        values.insert(
+            pm_model::JsString::from("fx.fx1.amount"),
+            JsValue::Number(24.0),
+        );
+        values.insert(
+            pm_model::JsString::from("fx.fx1.tint"),
+            JsValue::from("#ff0000"),
+        );
+        values.insert(
+            pm_model::JsString::from("fx.fx1.invert"),
+            JsValue::Bool(true),
+        );
 
         let anim = pm_eval::text_anim::AnimatorState {
             id: JsValue::from("ta1"),

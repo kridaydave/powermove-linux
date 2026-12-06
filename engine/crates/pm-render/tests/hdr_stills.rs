@@ -92,7 +92,10 @@ fn close(got: [f32; 4], want: [f64; 3], tolerance: f64) -> bool {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HDR HEIC and gain-map composition")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires ImageIO HDR HEIC and gain-map composition"
+)]
 fn hdr_stills_are_tone_mapped_in_a_standard_project_and_kept_in_an_hdr_one() {
     // (file, signal, content peak in cd/m²)
     let cases = [
@@ -157,7 +160,10 @@ fn hdr_stills_are_tone_mapped_in_a_standard_project_and_kept_in_an_hdr_one() {
 /// `gainMap: "sdrBase"` reads the base image only: an SDR still, the same
 /// in either project, never brighter than SDR white.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HEIC and gain-map composition")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires ImageIO HEIC and gain-map composition"
+)]
 fn a_gain_map_still_read_for_its_sdr_base_is_an_sdr_still() {
     for name in [
         "still-gainmap.heic",
@@ -193,7 +199,10 @@ fn a_gain_map_still_read_for_its_sdr_base_is_an_sdr_still() {
 /// gain-map still its headroom (609 cd/m²), a PQ HEIC its 1000 cd/m², and
 /// nothing for a gain-map still read for its SDR base.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires ImageIO HEIC and gain-map metadata")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires ImageIO HEIC and gain-map metadata"
+)]
 fn a_documents_hdr_content_counts_its_hdr_stills() {
     use support::doc::*;
     for (name, interpret, peak) in [

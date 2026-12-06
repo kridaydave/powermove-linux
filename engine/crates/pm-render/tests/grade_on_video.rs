@@ -208,7 +208,10 @@ fn wheels_curve_and_lut_on_one_clip_apply_in_their_order() {
     std::fs::write(&lut, format!("LUT_3D_SIZE 2\n{cube}")).unwrap();
     let wheels = named(
         "wheels",
-        effect("colorWheels", &json!({"gammaRed": 0.12, "gammaBlue": -0.08})),
+        effect(
+            "colorWheels",
+            &json!({"gammaRed": 0.12, "gammaBlue": -0.08}),
+        ),
     );
     let curve = named(
         "curve",
@@ -236,7 +239,10 @@ fn wheels_curve_and_lut_on_one_clip_apply_in_their_order() {
         ),
     );
     // In turn: each block on a still of what the one before it made.
-    let mut step = render(&mut renderer, document("video", &clip, vec![wheels.clone()], &lut));
+    let mut step = render(
+        &mut renderer,
+        document("video", &clip, vec![wheels.clone()], &lut),
+    );
     for (i, fx) in [curve.clone(), look.clone()].into_iter().enumerate() {
         let still = dir.path().join(format!("step{i}.png"));
         write_png(&still, &step);
@@ -252,7 +258,10 @@ fn wheels_curve_and_lut_on_one_clip_apply_in_their_order() {
         document("video", &clip, vec![look, curve, wheels], &lut),
     );
     let moved = mean_abs(&stacked, &reversed);
-    assert!(moved > 4. * apart.max(1e-3), "reordering moved the picture by {moved}");
+    assert!(
+        moved > 4. * apart.max(1e-3),
+        "reordering moved the picture by {moved}"
+    );
 }
 
 /// PM-482: the same gamma reaches paused preview and export, including the

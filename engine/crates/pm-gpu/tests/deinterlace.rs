@@ -13,7 +13,9 @@ use std::path::PathBuf;
 fn corpus() -> PathBuf {
     let d = std::env::var_os("PM_MEDIA_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"));
+        .unwrap_or_else(|| {
+            pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home")
+        });
     assert!(
         d.is_dir(),
         "run engine/crates/pm-media/tests/corpus/gen.sh first"

@@ -1014,18 +1014,46 @@ mod tests {
         // Mid grey lands on the BT.709 OETF's code 0.409 (104 of 255) as the
         // engine shows Rec.709 codes, in light for every display encoding.
         let standard = e_decode(0.409);
-        for (ot, enc) in [(0, 0.409), (2, standard.powf(1. / 2.2)), (3, standard.powf(1. / 2.4))] {
-            let grey = transform(encode(10, [0.18; 3]), &Settings { output_transfer: ot, ..slog });
-            assert!(grey.iter().all(|v| (v - enc).abs() < 2e-4), "{ot}: {grey:?} {enc}");
+        for (ot, enc) in [
+            (0, 0.409),
+            (2, standard.powf(1. / 2.2)),
+            (3, standard.powf(1. / 2.4)),
+        ] {
+            let grey = transform(
+                encode(10, [0.18; 3]),
+                &Settings {
+                    output_transfer: ot,
+                    ..slog
+                },
+            );
+            assert!(
+                grey.iter().all(|v| (v - enc).abs() < 2e-4),
+                "{ot}: {grey:?} {enc}"
+            );
         }
         // To Rec. 709 (camera), the OETF already carries the system gamma:
         // scene grey encodes as the OETF's 0.409 with no OOTF applied.
-        let camera = transform(encode(10, [0.18; 3]), &Settings { output_transfer: 4, ..slog });
-        assert!(camera.iter().all(|v| (v - 0.409).abs() < 2e-4), "{camera:?}");
+        let camera = transform(
+            encode(10, [0.18; 3]),
+            &Settings {
+                output_transfer: 4,
+                ..slog
+            },
+        );
+        assert!(
+            camera.iter().all(|v| (v - 0.409).abs() < 2e-4),
+            "{camera:?}"
+        );
         // Linear input is display light as the engine reads it: no OOTF.
-        let linear = Settings { input_transfer: 1, ..s };
+        let linear = Settings {
+            input_transfer: 1,
+            ..s
+        };
         let grey = transform([0.18; 3], &linear);
-        assert!(grey.iter().all(|v| (v - e_encode(0.18)).abs() < 1e-9), "{grey:?}");
+        assert!(
+            grey.iter().all(|v| (v - e_encode(0.18)).abs() < 1e-9),
+            "{grey:?}"
+        );
     }
 
     /// The Apple Log look in the transform is Interpret Footage's: Apple Log

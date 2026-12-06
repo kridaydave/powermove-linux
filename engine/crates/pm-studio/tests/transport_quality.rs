@@ -17,7 +17,7 @@ fn receiver() -> Scene {
         normals: vec![Vec3::Y; 4],
         uvs: vec![[0., 0.]; 4],
         indices: vec![[0, 2, 1], [0, 3, 2]],
-            ..Default::default()
+        ..Default::default()
     };
     Scene {
         meters_per_unit: 1.,
@@ -47,21 +47,31 @@ fn receiver() -> Scene {
 }
 #[test]
 fn zero_normals_and_degenerate_triangles_keep_healthy_pixels_lit() {
-    let original=receiver();
-    let mut broken=original.clone();
+    let original = receiver();
+    let mut broken = original.clone();
     broken.objects[0].mesh.normals.fill(Vec3::ZERO);
-    broken.objects[0].mesh.indices.push([0,0,0]);
+    broken.objects[0].mesh.indices.push([0, 0, 0]);
     broken.validate().unwrap();
-    let mut renderer=Renderer::new(24,24).expect("GPU");
-    for hardware in [false,true] {
-        renderer.hardware_rt=hardware;
-        renderer.set_scene(&original,&original.prepare());renderer.trace(8,2,true,1000);
-        let expected=renderer.linear_beauty();
-        renderer.set_scene(&broken,&broken.prepare());renderer.trace(8,2,true,1000);
-        let actual=renderer.linear_beauty();
-        assert!(actual.iter().all(|v|v.is_finite()));
-        let difference=expected.iter().zip(&actual).map(|(a,b)|(a-b).abs()).sum::<f32>()/actual.len() as f32;
-        assert!(difference<0.001,"zero normals changed healthy lighting by {difference} (hardware={hardware})");
+    let mut renderer = Renderer::new(24, 24).expect("GPU");
+    for hardware in [false, true] {
+        renderer.hardware_rt = hardware;
+        renderer.set_scene(&original, &original.prepare());
+        renderer.trace(8, 2, true, 1000);
+        let expected = renderer.linear_beauty();
+        renderer.set_scene(&broken, &broken.prepare());
+        renderer.trace(8, 2, true, 1000);
+        let actual = renderer.linear_beauty();
+        assert!(actual.iter().all(|v| v.is_finite()));
+        let difference = expected
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / actual.len() as f32;
+        assert!(
+            difference < 0.001,
+            "zero normals changed healthy lighting by {difference} (hardware={hardware})"
+        );
     }
 }
 #[test]
@@ -414,11 +424,18 @@ fn live_fog_does_not_invent_ambient_light_inside_an_opaque_atmosphere() {
     r.live = true;
     r.trace(32, 8, true, 1000000);
     let live = r.linear_beauty();
-    let rgb_mean = |p: &[f32]| p.chunks_exact(4).map(|p|p[0]+p[1]+p[2]).sum::<f32>() / (24.*24.*3.);
-    let (a,b) = (rgb_mean(&quality),rgb_mean(&live));
+    let rgb_mean =
+        |p: &[f32]| p.chunks_exact(4).map(|p| p[0] + p[1] + p[2]).sum::<f32>() / (24. * 24. * 3.);
+    let (a, b) = (rgb_mean(&quality), rgb_mean(&live));
     eprintln!("opaque atmosphere quality={a:.6}, live={b:.6}");
-    assert!(a<0.005, "the reference atmosphere should block external light");
-    assert!(b<0.005, "Live adds ambient light that cannot reach the fog: {b}");
+    assert!(
+        a < 0.005,
+        "the reference atmosphere should block external light"
+    );
+    assert!(
+        b < 0.005,
+        "Live adds ambient light that cannot reach the fog: {b}"
+    );
 }
 
 #[test]
@@ -720,15 +737,43 @@ fn sheen_reserves_the_same_energy_for_reflection_and_emission() {
 
 #[test]
 fn near_mirror_bsdf_sampling_preserves_finite_emitter_energy() {
-    let mut scene=receiver();scene.extra_lights.clear();scene.environment=(Vec3::ZERO,Vec3::ZERO);
-    scene.camera=Camera::lens(v3(0.,0.,5.),Vec3::ZERO,70.,0.);
-    scene.objects[0].mesh=Mesh {positions:vec![v3(-4.,-4.,0.),v3(4.,-4.,0.),v3(4.,4.,0.),v3(-4.,4.,0.)],normals:vec![v3(0.,0.,1.);4],uvs:vec![[0.,0.];4],indices:vec![[0,1,2],[0,2,3]],..Default::default()};
-    scene.materials[0]=Material::metal(Vec3::splat(0.95),0.02);
-    scene.lights=vec![pm_studio::scene::Softbox::aimed(Vec3::ZERO,0.,0.,3.,8.,8.,Vec3::splat(2.))];
-    let mut r=Renderer::new(24,24).unwrap();
-    for hardware in [false,true] {
-        r.hardware_rt=hardware;r.set_scene(&scene,&scene.prepare());r.trace(64,2,true,0);
-        let pixels=r.linear_beauty();let center=(12*24+12)*4;
-        assert!((pixels[center]-1.9).abs()<0.025,"finite emitter energy hardware={hardware}: {:?}",&pixels[center..center+3]);
+    let mut scene = receiver();
+    scene.extra_lights.clear();
+    scene.environment = (Vec3::ZERO, Vec3::ZERO);
+    scene.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 70., 0.);
+    scene.objects[0].mesh = Mesh {
+        positions: vec![
+            v3(-4., -4., 0.),
+            v3(4., -4., 0.),
+            v3(4., 4., 0.),
+            v3(-4., 4., 0.),
+        ],
+        normals: vec![v3(0., 0., 1.); 4],
+        uvs: vec![[0., 0.]; 4],
+        indices: vec![[0, 1, 2], [0, 2, 3]],
+        ..Default::default()
+    };
+    scene.materials[0] = Material::metal(Vec3::splat(0.95), 0.02);
+    scene.lights = vec![pm_studio::scene::Softbox::aimed(
+        Vec3::ZERO,
+        0.,
+        0.,
+        3.,
+        8.,
+        8.,
+        Vec3::splat(2.),
+    )];
+    let mut r = Renderer::new(24, 24).unwrap();
+    for hardware in [false, true] {
+        r.hardware_rt = hardware;
+        r.set_scene(&scene, &scene.prepare());
+        r.trace(64, 2, true, 0);
+        let pixels = r.linear_beauty();
+        let center = (12 * 24 + 12) * 4;
+        assert!(
+            (pixels[center] - 1.9).abs() < 0.025,
+            "finite emitter energy hardware={hardware}: {:?}",
+            &pixels[center..center + 3]
+        );
     }
 }

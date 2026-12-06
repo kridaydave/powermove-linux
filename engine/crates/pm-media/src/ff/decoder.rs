@@ -12,9 +12,9 @@
 //! own allocators) and pixel formats the importer cannot sample are copied
 //! into a pool frame once; such frames report `copied`.
 
-use super::{Input, Packet, check, cstr};
 #[cfg(target_os = "linux")]
 use super::hw::{Candidate as HwCandidate, HwApi};
+use super::{Input, Packet, check, cstr};
 use crate::error::{MediaError, Result};
 use crate::frame::{
     DecodedFrame, Layout, PixelFormat, Pixels, PlaneDesc, PlaneFormat, PoolFrame, PoolPlane,
@@ -23,10 +23,10 @@ use crate::pool::{FramePool, PAGE, ROW_ALIGN, SlotRef, ceil_rshift};
 use crate::sys::ffmpeg as ff;
 use pm_protocol::color::{Range, SampleAlignment};
 use std::ffi::{CString, c_int, c_void};
-use std::ptr;
-use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+use std::ptr;
+use std::sync::Arc;
 
 /// Planar layout of a pixel format the importer samples directly: every
 /// component on its own plane, LSB-aligned, little-endian, one depth.
@@ -759,8 +759,10 @@ impl FfDecoder {
             #[cfg(target_os = "linux")]
             if let Some(opened_at) = opened_at {
                 leave(CALL_DECODER_OPEN);
-                HW_DECODER_OPEN_MAX_US
-                    .fetch_max(opened_at.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                HW_DECODER_OPEN_MAX_US.fetch_max(
+                    opened_at.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
             let dr1 = (*codec).capabilities & ff::AV_CODEC_CAP_DR1 as c_int != 0
                 && !internal_copy
@@ -948,7 +950,11 @@ impl FfDecoder {
                 if let Some(t) = t {
                     use std::sync::atomic::Ordering::Relaxed;
                     HW_RECEIVES.fetch_add(1, Relaxed);
-                    note_us(t.elapsed().as_micros() as u64, &HW_RECEIVE_US, &HW_RECEIVE_MAX_US);
+                    note_us(
+                        t.elapsed().as_micros() as u64,
+                        &HW_RECEIVE_US,
+                        &HW_RECEIVE_MAX_US,
+                    );
                     leave(CALL_RECEIVE);
                 }
                 if r == ff::averror(libc::EAGAIN) || r == ff::AVERROR_EOF {
@@ -1142,10 +1148,7 @@ impl FfDecoder {
             #[cfg(target_os = "linux")]
             if let Some(converted) = convert_nv12_to_planar(&self.pool, f, range) {
                 self.copies += 1;
-                return Ok(DecodedFrame {
-                    pts,
-                    ..converted?
-                });
+                return Ok(DecodedFrame { pts, ..converted? });
             }
             let converted = convert_to_planar(&self.pool, f, range, label)?;
             self.copies += 1;
@@ -1170,7 +1173,11 @@ impl FfDecoder {
             if let Some(t) = t {
                 use std::sync::atomic::Ordering::Relaxed;
                 HW_FLUSHES.fetch_add(1, Relaxed);
-                note_us(t.elapsed().as_micros() as u64, &HW_FLUSH_US, &HW_FLUSH_MAX_US);
+                note_us(
+                    t.elapsed().as_micros() as u64,
+                    &HW_FLUSH_US,
+                    &HW_FLUSH_MAX_US,
+                );
                 leave(CALL_FLUSH);
             }
         }
@@ -1234,7 +1241,10 @@ fn transfer_hardware_frame(input: FfFrame) -> Result<FfFrame> {
         }
         let t = std::time::Instant::now();
         enter(CALL_TRANSFER);
-        let transferred = check(ff::av_hwframe_transfer_data(sw, input.0, 0), "transfer hardware frame");
+        let transferred = check(
+            ff::av_hwframe_transfer_data(sw, input.0, 0),
+            "transfer hardware frame",
+        );
         leave(CALL_TRANSFER);
         HW_TRANSFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         note_us(
@@ -1314,11 +1324,7 @@ unsafe fn convert_nv12_to_planar(
             alpha: false,
             log2_chroma_w: 1,
             log2_chroma_h: 1,
-            planes: vec![
-                plane(w, h, 0, 0),
-                plane(cw, ch, 1, 1),
-                plane(cw, ch, 1, 1),
-            ],
+            planes: vec![plane(w, h, 0, 0), plane(cw, ch, 1, 1), plane(cw, ch, 1, 1)],
             total: 0,
         };
         layout.pad_to(w, h, &[0; 8]);
@@ -1329,14 +1335,19 @@ unsafe fn convert_nv12_to_planar(
         for y in 0..h {
             ptr::copy_nonoverlapping(
                 (*f).data[0].offset(y as isize * (*f).linesize[0] as isize),
-                slot.ptr().add(layout.planes[0].offset + y * layout.planes[0].stride),
+                slot.ptr()
+                    .add(layout.planes[0].offset + y * layout.planes[0].stride),
                 w,
             );
         }
         for y in 0..ch {
             let src = (*f).data[1].offset(y as isize * (*f).linesize[1] as isize);
-            let cb = slot.ptr().add(layout.planes[1].offset + y * layout.planes[1].stride);
-            let cr = slot.ptr().add(layout.planes[2].offset + y * layout.planes[2].stride);
+            let cb = slot
+                .ptr()
+                .add(layout.planes[1].offset + y * layout.planes[1].stride);
+            let cr = slot
+                .ptr()
+                .add(layout.planes[2].offset + y * layout.planes[2].stride);
             for x in 0..cw {
                 *cb.add(x) = *src.add(2 * x);
                 *cr.add(x) = *src.add(2 * x + 1);

@@ -76,21 +76,22 @@ fn run() -> i32 {
             })
             .expect("spawn the source thread");
     }
-    let (src, mut reference) = match rrx.recv_timeout(Duration::from_millis(args.reference_timeout_ms)) {
-        Ok(Ok(opened)) => opened,
-        Ok(Err((code, why))) => {
-            eprintln!("seek_stall: {why}");
-            return code;
-        }
-        Err(_) => {
-            eprintln!(
-                "STALL: opening the source and decoding the software reference did not finish \
+    let (src, mut reference) =
+        match rrx.recv_timeout(Duration::from_millis(args.reference_timeout_ms)) {
+            Ok(Ok(opened)) => opened,
+            Ok(Err((code, why))) => {
+                eprintln!("seek_stall: {why}");
+                return code;
+            }
+            Err(_) => {
+                eprintln!(
+                    "STALL: opening the source and decoding the software reference did not finish \
                  within {} ms; nothing was measured",
-                args.reference_timeout_ms
-            );
-            return 1;
-        }
-    };
+                    args.reference_timeout_ms
+                );
+                return 1;
+            }
+        };
     frames = src.index.frames.len();
     if frames < 2 {
         eprintln!("seek_stall: {} has {frames} frames", args.path.display());
@@ -106,7 +107,10 @@ fn run() -> i32 {
         // The frame seek `at` will ask for, replayed from the generator, so the
         // self-test always perturbs a hash this run actually compares.
         if at >= args.seeks {
-            eprintln!("seek_stall: --fail-frame {at} is past the {} seeks", args.seeks);
+            eprintln!(
+                "seek_stall: --fail-frame {at} is past the {} seeks",
+                args.seeks
+            );
             return 4;
         }
         let mut seed = args.seed;
@@ -119,7 +123,9 @@ fn run() -> i32 {
         match reference.get_mut(target) {
             Some(h) => {
                 *h ^= 1;
-                eprintln!("seek_stall: --fail-frame {at}: reference hash of frame {target} perturbed on purpose");
+                eprintln!(
+                    "seek_stall: --fail-frame {at}: reference hash of frame {target} perturbed on purpose"
+                );
             }
             None => {
                 eprintln!("seek_stall: --fail-frame {at}: frame {target} is outside the clip");
@@ -167,7 +173,10 @@ fn run() -> i32 {
                 deadline = std::time::Instant::now() + Duration::from_millis(args.timeout_ms);
             }
             Ok(Event::Arm(arm)) => {
-                println!("arm: backend {:?} ({}, hardware {}, zero copy {})", arm.backend, arm.name, arm.hardware, arm.zero_copy);
+                println!(
+                    "arm: backend {:?} ({}, hardware {}, zero copy {})",
+                    arm.backend, arm.name, arm.hardware, arm.zero_copy
+                );
             }
             Ok(Event::Seek(done)) => {
                 if !done.exact {
@@ -336,7 +345,12 @@ fn arm_mismatch(info: &pm_media::decode::DecoderInfo) -> Option<String> {
 /// `auto` and unset may legitimately decode in software.
 #[cfg(target_os = "linux")]
 fn requested_hardware_arm() -> Option<&'static str> {
-    match std::env::var("PM_HWACCEL").ok()?.trim().to_ascii_lowercase().as_str() {
+    match std::env::var("PM_HWACCEL")
+        .ok()?
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "vaapi" => Some("vaapi"),
         "nvdec" => Some("nvdec"),
         _ => None,
@@ -350,7 +364,13 @@ fn requested_hardware_arm() -> Option<&'static str> {
 #[cfg(target_os = "linux")]
 fn open_and_reference(
     path: &std::path::Path,
-) -> Result<(std::sync::Arc<pm_media::decode::service::MediaSource>, Vec<u64>), (i32, String)> {
+) -> Result<
+    (
+        std::sync::Arc<pm_media::decode::service::MediaSource>,
+        Vec<u64>,
+    ),
+    (i32, String),
+> {
     use pm_media::decode::Backend;
     use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
     use pm_media::vt::DecodePurpose;
@@ -391,9 +411,7 @@ fn open_and_reference(
 
 /// The slowest single instrumented call, with its name.
 #[cfg(target_os = "linux")]
-fn slowest_call(
-    stats: &pm_media::ff::decoder::HardwareStats,
-) -> Option<(u64, &'static str)> {
+fn slowest_call(stats: &pm_media::ff::decoder::HardwareStats) -> Option<(u64, &'static str)> {
     [
         (stats.flush_max_us, "avcodec_flush_buffers"),
         (stats.send_max_us, "avcodec_send_packet"),
@@ -429,15 +447,21 @@ fn live_calls(stats: &pm_media::ff::decoder::HardwareStats, requested: Option<&s
         .map(|(_, name)| *name)
         .collect();
     match running.as_slice() {
-        [] if requested.is_none() => "this arm decodes in software, which is not instrumented, so the \
+        [] if requested.is_none() => {
+            "this arm decodes in software, which is not instrumented, so the \
                                 blocked call cannot be named; the seek is inside the decoder or in \
                                 hashing/teardown/I/O"
-            .to_string(),
+                .to_string()
+        }
         [] => "no instrumented call is in flight (the watch expired outside the decoder: \
                frame hashing, session teardown, or I/O)"
             .to_string(),
         [one] => format!("the decoder is inside {one}"),
-        many => format!("ambiguous: {} instrumented calls are in flight ({})", many.len(), many.join(", ")),
+        many => format!(
+            "ambiguous: {} instrumented calls are in flight ({})",
+            many.len(),
+            many.join(", ")
+        ),
     }
 }
 
@@ -484,14 +508,11 @@ struct Args {
 impl Args {
     fn parse() -> Result<Args, String> {
         let mut args = std::env::args().skip(1);
-        let path = std::path::PathBuf::from(
-            args.next()
-                .ok_or(
-                    "usage: seek_stall FILE [--seeks N] [--seed S] [--timeout-ms T] \
+        let path = std::path::PathBuf::from(args.next().ok_or(
+            "usage: seek_stall FILE [--seeks N] [--seed S] [--timeout-ms T] \
                      [--call-budget-ms B] [--reference-timeout-ms R] [--fail-frame N] \
                      [--fresh|--keep-session] [--no-skip]",
-                )?,
-        );
+        )?);
         let mut parsed = Args {
             path,
             seeks: 60,
@@ -506,10 +527,13 @@ impl Args {
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
-                "--seeks" => parsed.seeks = value()?.parse().map_err(|e| format!("--seeks: {e}"))?,
+                "--seeks" => {
+                    parsed.seeks = value()?.parse().map_err(|e| format!("--seeks: {e}"))?
+                }
                 "--seed" => parsed.seed = value()?.parse().map_err(|e| format!("--seed: {e}"))?,
                 "--timeout-ms" => {
-                    parsed.timeout_ms = value()?.parse().map_err(|e| format!("--timeout-ms: {e}"))?
+                    parsed.timeout_ms =
+                        value()?.parse().map_err(|e| format!("--timeout-ms: {e}"))?
                 }
                 "--call-budget-ms" => {
                     parsed.call_budget_ms = value()?
@@ -542,7 +566,6 @@ impl Args {
         *seed = (*seed * 1103515245.0 + 12345.0) % 2147483648.0;
         1 + (*seed / 2147483648.0 * span as f64).floor() as usize
     }
-
 }
 
 #[cfg(target_os = "linux")]
@@ -550,7 +573,10 @@ enum Event {
     Arm(pm_media::decode::DecoderInfo),
     /// The measured call is starting: the seek deadline runs from here, not
     /// from the moment the previous result was read.
-    Begin { at: usize, frame: usize },
+    Begin {
+        at: usize,
+        frame: usize,
+    },
     Seek(SeekDone),
     /// The requested arm could not be opened on this host.
     Unavailable(String),
@@ -629,10 +655,7 @@ fn seek_loop(
         }
         session.set_skip_disposable(args.skip);
         let before = session.stats();
-        if tx
-            .send(Event::Begin { at, frame })
-            .is_err()
-        {
+        if tx.send(Event::Begin { at, frame }).is_err() {
             return;
         }
         let t = Instant::now();

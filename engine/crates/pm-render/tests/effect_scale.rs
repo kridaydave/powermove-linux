@@ -90,7 +90,12 @@ const CELLS: &str = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nin 
 /// only follow the frame's density by drawing at the composition's.
 const FRAGMENT: &str = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex;\nout vec4 o;\nvoid main(){ float k = 0.5 + 0.5 * sin(gl_FragCoord.x * 0.25) * sin(gl_FragCoord.y * 0.25); o = texture(u_tex, v_st) * vec4(vec3(0.25 + 0.75 * k), 1.0); }\n";
 
-fn extension(id: &str, source: &str, params: Value, origin: DefinitionOrigin) -> DefinitionSnapshot {
+fn extension(
+    id: &str,
+    source: &str,
+    params: Value,
+    origin: DefinitionOrigin,
+) -> DefinitionSnapshot {
     let mut def: DefinitionSnapshot = serde_json::from_value(json!({
         "id": id, "kind": "effect", "version": 0, "origin": "local", "renderer": null,
         "glsl": { "source": source, "bodyLineOffset": 0, "bodyUtf16Len": source.encode_utf16().count(), "bodyUtf8Len": source.len() },
@@ -194,7 +199,8 @@ fn on_grid(px: &[f32], scale: f64, grid: f64) -> Vec<f64> {
 fn binomial(px: &[f64], w: usize) -> Vec<f64> {
     let h = px.len() / 4 / w;
     let at = |x: isize, y: isize, c: usize| {
-        px[((y.clamp(0, h as isize - 1) as usize) * w + x.clamp(0, w as isize - 1) as usize) * 4 + c]
+        px[((y.clamp(0, h as isize - 1) as usize) * w + x.clamp(0, w as isize - 1) as usize) * 4
+            + c]
     };
     let mut out = vec![0.; px.len()];
     for y in 0..h as isize {
@@ -252,7 +258,12 @@ fn measure(definitions: Vec<DefinitionSnapshot>, ids: &[String]) -> Vec<Measured
     let sources: HashMap<String, String> = set
         .definitions
         .iter()
-        .map(|d| (d.id.0.clone(), d.glsl.as_ref().map_or(String::new(), |g| g.source.clone())))
+        .map(|d| {
+            (
+                d.id.0.clone(),
+                d.glsl.as_ref().map_or(String::new(), |g| g.source.clone()),
+            )
+        })
         .collect();
     let mut r = Renderer::headless().expect("a GPU");
     let _ = r.set_definitions(&set).unwrap();
@@ -271,7 +282,11 @@ fn measure(definitions: Vec<DefinitionSnapshot>, ids: &[String]) -> Vec<Measured
             };
             at.push((scale, sampled_difference(&full, &other, scale)));
         }
-        out.push(Measured { id: id.clone(), source: sources[id].clone(), at });
+        out.push(Measured {
+            id: id.clone(),
+            source: sources[id].clone(),
+            at,
+        });
     }
     out
 }
@@ -294,7 +309,10 @@ fn assert_resampled(results: &[Measured], names: &HashMap<String, String>) {
             over.push((name.clone(), ceiling, m.at.clone()));
         }
     }
-    assert!(over.is_empty(), "a scaled viewer frame is not Full resampled: {over:?}");
+    assert!(
+        over.is_empty(),
+        "a scaled viewer frame is not Full resampled: {over:?}"
+    );
 }
 
 #[test]
@@ -309,7 +327,10 @@ fn scaled_viewer_frames_of_pixel_sized_extensions_are_the_full_frame_resampled()
             ),
             extension("synthetic.fragment", FRAGMENT, json!([]), origin),
         ];
-        let ids = ["synthetic.cells".to_string(), "synthetic.fragment".to_string()];
+        let ids = [
+            "synthetic.cells".to_string(),
+            "synthetic.fragment".to_string(),
+        ];
         let results = measure(definitions, &ids);
         assert_eq!(results.len(), 2, "the extensions draw natively");
         assert_resampled(&results, &HashMap::new());
@@ -325,7 +346,10 @@ fn scaled_viewer_frames_of_every_built_in_effect_are_the_full_frame_resampled() 
         .map(|d| d.id.0.clone())
         .collect();
     let results = measure(Vec::new(), &ids);
-    assert!(results.len() * 2 > ids.len(), "most built-ins draw natively");
+    assert!(
+        results.len() * 2 > ids.len(),
+        "most built-ins draw natively"
+    );
     assert_resampled(&results, &HashMap::new());
 }
 
@@ -366,8 +390,7 @@ fn scaled_viewer_frames_of_every_corpus_effect_are_the_full_frame_resampled() {
         if case["kind"].as_str() != Some("effect") || case["definition"].is_null() {
             continue;
         }
-        let Ok(mut def) =
-            serde_json::from_value::<DefinitionSnapshot>(case["definition"].clone())
+        let Ok(mut def) = serde_json::from_value::<DefinitionSnapshot>(case["definition"].clone())
         else {
             continue;
         };

@@ -792,7 +792,6 @@ fn probe_failure_never_publishes_or_replaces_user_output() {
     assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
 }
 
-
 #[cfg(target_os = "linux")]
 #[test]
 fn small_dimensions_fall_back_to_software_encode() {
@@ -857,7 +856,10 @@ fn hardware_h264_and_hevc_encode_when_available() {
             .unwrap();
         }
         let d = job.finish().unwrap();
-        eprintln!("codec {:?}: hardware {:?}", codec, d.report.hardware_encoder);
+        eprintln!(
+            "codec {:?}: hardware {:?}",
+            codec, d.report.hardware_encoder
+        );
         if d.report.hardware_encoder == Some(true) {
             accelerated += 1;
             assert_eq!(d.report.frames, 2);

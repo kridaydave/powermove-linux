@@ -4,7 +4,9 @@ use pm_studio::{gpu::Renderer, scene::preset};
 fn resized_targets_keep_the_scene_and_match_a_fresh_final_render() {
     let scene = preset("hero", "blue", 0.).unwrap();
     let prepared = scene.prepare();
-    let Ok(mut resized) = Renderer::new(128, 72) else { return };
+    let Ok(mut resized) = Renderer::new(128, 72) else {
+        return;
+    };
     resized.set_scene(&scene, &prepared);
     resized.trace(4, 4, true, 64);
     resized.finish(0);
@@ -28,8 +30,12 @@ fn resized_targets_keep_the_scene_and_match_a_fresh_final_render() {
 #[test]
 fn live_resolution_steps_keep_metalfx_output_at_the_requested_size() {
     let scene = preset("hero", "blue", 0.).unwrap();
-    let Ok(mut renderer) = Renderer::new(64, 36) else { return };
-    if !renderer.metalfx_enabled { return; }
+    let Ok(mut renderer) = Renderer::new(64, 36) else {
+        return;
+    };
+    if !renderer.metalfx_enabled {
+        return;
+    }
     renderer.set_scene(&scene, &scene.prepare());
     renderer.live = true;
     for (width, height) in [(64, 36), (48, 27), (56, 32), (64, 36)] {

@@ -17,9 +17,9 @@
 #[cfg(target_os = "macos")]
 use crate::apple::cf::*;
 use crate::error::{MediaError, Result};
+use crate::ff::CodecInfo;
 #[cfg(target_os = "macos")]
 use crate::ff::Packet;
-use crate::ff::CodecInfo;
 #[cfg(target_os = "macos")]
 use crate::frame::{CvBuffer, DecodedFrame, Pixels, corevideo_format, fourcc::*};
 use crate::index::FrameIndex;
@@ -556,364 +556,376 @@ pub fn annexb_to_length_prefixed(b: &[u8]) -> Vec<u8> {
 /// One output callback: (status, info flags, buffer, presentation time value).
 #[cfg(target_os = "macos")]
 mod macos_impl {
-use super::*;
+    use super::*;
 
-type Output = (OSStatus, u32, Option<Cf>, CMTime);
+    type Output = (OSStatus, u32, Option<Cf>, CMTime);
 
-struct Collector {
-    frames: Mutex<Vec<Output>>,
-    eos_callbacks: AtomicUsize,
-}
-
-/// `sourceFrameRefCon` of end-of-sequence samples.
-const EOS_REFCON: usize = 1;
-const ASYNC: u32 = 1; // kVTDecodeFrame_EnableAsynchronousDecompression
-
-unsafe extern "C" fn on_output(
-    refcon: *mut c_void,
-    src: *mut c_void,
-    status: OSStatus,
-    flags: u32,
-    image: CVPixelBufferRef,
-    pts: CMTime,
-    _dur: CMTime,
-) {
-    let c = unsafe { &*(refcon as *const Collector) };
-    if src as usize == EOS_REFCON {
-        // The end-of-sequence sample has no picture; VideoToolbox reports it
-        // as bad data (−12909). Counted, never surfaced as a frame.
-        c.eos_callbacks.fetch_add(1, Ordering::Relaxed);
-        return;
+    struct Collector {
+        frames: Mutex<Vec<Output>>,
+        eos_callbacks: AtomicUsize,
     }
-    let buf = unsafe { Cf::retain(image as CFTypeRef) };
-    c.frames.lock().unwrap().push((status, flags, buf, pts));
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NalKind {
-    H264,
-    Hevc,
-}
+    /// `sourceFrameRefCon` of end-of-sequence samples.
+    const EOS_REFCON: usize = 1;
+    const ASYNC: u32 = 1; // kVTDecodeFrame_EnableAsynchronousDecompression
 
-/// One VideoToolbox decompression session.
-pub struct VtDecoder {
-    session: VTDecompressionSessionRef,
-    format: Cf,
-    collector: Box<Collector>,
-    /// CMTime timescale: the media timebase's denominator. Timestamps in
-    /// media units are multiplied by `unit` (the timebase's numerator) so
-    /// VideoToolbox sees real durations; outputs are divided back.
-    timescale: i32,
-    unit: i64,
-    annexb: bool,
-    nal: Option<(NalKind, usize)>,
-    hardware: bool,
-    requested: u32,
-    prores_header: bool,
-    /// Frames whose decode failed: (PTS, OSStatus).
-    pub failures: Vec<(i64, OSStatus)>,
-}
-
-unsafe impl Send for VtDecoder {}
-
-impl VtDecoder {
-    /// `allow_hardware` false asks for VideoToolbox's software decoder
-    /// (when the hardware arbiter has no session to give).
-    /// `timebase` is the media timebase of the timestamps fed in (and out).
-    pub fn new(cfg: &VtConfig, timebase: Rational, allow_hardware: bool) -> Result<Self> {
-        let timescale = i32::try_from(timebase.den())
-            .map_err(|_| MediaError::unsupported("timescale too large for CMTime"))?;
-        let unit = timebase.num();
-        if unit <= 0 {
-            return Err(MediaError::invalid(format!("timebase {timebase:?}")));
+    unsafe extern "C" fn on_output(
+        refcon: *mut c_void,
+        src: *mut c_void,
+        status: OSStatus,
+        flags: u32,
+        image: CVPixelBufferRef,
+        pts: CMTime,
+        _dur: CMTime,
+    ) {
+        let c = unsafe { &*(refcon as *const Collector) };
+        if src as usize == EOS_REFCON {
+            // The end-of-sequence sample has no picture; VideoToolbox reports it
+            // as bad data (−12909). Counted, never surfaced as a frame.
+            c.eos_callbacks.fetch_add(1, Ordering::Relaxed);
+            return;
         }
-        unsafe {
-            let format = cfg
-                .format
-                .clone()
-                .ok_or_else(|| MediaError::invalid("configuration without a format description"))?;
-            let spec = cf_dict(&[(
-                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-                cf_bool(allow_hardware),
-            )]);
-            let pixfmt = cf_i32(cfg.format_fcc as i32);
-            let iosurface = cf_dict(&[]);
-            let attrs = cf_dict(&[
-                (kCVPixelBufferPixelFormatTypeKey, pixfmt.as_ptr()),
-                (kCVPixelBufferMetalCompatibilityKey, cf_bool(true)),
-                (kCVPixelBufferIOSurfacePropertiesKey, iosurface.as_ptr()),
-            ]);
-            let collector = Box::new(Collector {
-                frames: Mutex::new(Vec::new()),
-                eos_callbacks: AtomicUsize::new(0),
-            });
-            let rec = VTDecompressionOutputCallbackRecord {
-                callback: on_output,
-                refcon: &*collector as *const Collector as *mut c_void,
-            };
-            let mut session: VTDecompressionSessionRef = std::ptr::null_mut();
-            let st = VTDecompressionSessionCreate(
-                kCFAllocatorDefault,
-                format.as_mut_ptr(),
-                spec.as_ptr(),
-                attrs.as_ptr(),
-                &rec,
-                &mut session,
-            );
-            if st != 0 {
-                return Err(MediaError::VideoToolbox {
-                    what: format!(
-                        "create session ({} to {})",
-                        cfg.codec_type, cfg.pixel_format
-                    ),
-                    status: st,
+        let buf = unsafe { Cf::retain(image as CFTypeRef) };
+        c.frames.lock().unwrap().push((status, flags, buf, pts));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum NalKind {
+        H264,
+        Hevc,
+    }
+
+    /// One VideoToolbox decompression session.
+    pub struct VtDecoder {
+        session: VTDecompressionSessionRef,
+        format: Cf,
+        collector: Box<Collector>,
+        /// CMTime timescale: the media timebase's denominator. Timestamps in
+        /// media units are multiplied by `unit` (the timebase's numerator) so
+        /// VideoToolbox sees real durations; outputs are divided back.
+        timescale: i32,
+        unit: i64,
+        annexb: bool,
+        nal: Option<(NalKind, usize)>,
+        hardware: bool,
+        requested: u32,
+        prores_header: bool,
+        /// Frames whose decode failed: (PTS, OSStatus).
+        pub failures: Vec<(i64, OSStatus)>,
+    }
+
+    unsafe impl Send for VtDecoder {}
+
+    impl VtDecoder {
+        /// `allow_hardware` false asks for VideoToolbox's software decoder
+        /// (when the hardware arbiter has no session to give).
+        /// `timebase` is the media timebase of the timestamps fed in (and out).
+        pub fn new(cfg: &VtConfig, timebase: Rational, allow_hardware: bool) -> Result<Self> {
+            let timescale = i32::try_from(timebase.den())
+                .map_err(|_| MediaError::unsupported("timescale too large for CMTime"))?;
+            let unit = timebase.num();
+            if unit <= 0 {
+                return Err(MediaError::invalid(format!("timebase {timebase:?}")));
+            }
+            unsafe {
+                let format = cfg.format.clone().ok_or_else(|| {
+                    MediaError::invalid("configuration without a format description")
+                })?;
+                let spec = cf_dict(&[(
+                    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+                    cf_bool(allow_hardware),
+                )]);
+                let pixfmt = cf_i32(cfg.format_fcc as i32);
+                let iosurface = cf_dict(&[]);
+                let attrs = cf_dict(&[
+                    (kCVPixelBufferPixelFormatTypeKey, pixfmt.as_ptr()),
+                    (kCVPixelBufferMetalCompatibilityKey, cf_bool(true)),
+                    (kCVPixelBufferIOSurfacePropertiesKey, iosurface.as_ptr()),
+                ]);
+                let collector = Box::new(Collector {
+                    frames: Mutex::new(Vec::new()),
+                    eos_callbacks: AtomicUsize::new(0),
                 });
-            }
-            let mut hw: CFTypeRef = std::ptr::null();
-            let hardware = VTSessionCopyProperty(
-                session,
-                kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                kCFAllocatorDefault,
-                &mut hw as *mut CFTypeRef as *mut c_void,
-            ) == 0
-                && !hw.is_null()
-                && CFBooleanGetValue(hw) != 0;
-            if !hw.is_null() {
-                CFRelease(hw);
-            }
-            let atom = |n: &[u8; 4]| cfg.atoms.iter().find(|a| &a.0 == n).map(|a| a.1.as_slice());
-            let nal = match &cfg.codec_fcc.to_be_bytes() {
-                b"avc1" if cfg.annexb => Some((NalKind::H264, 4)),
-                b"avc1" => atom(b"avcC")
-                    .filter(|c| c.len() > 4)
-                    .map(|c| (NalKind::H264, (c[4] & 3) as usize + 1)),
-                b"hvc1" => atom(b"hvcC")
-                    .filter(|c| c.len() > 21)
-                    .map(|c| (NalKind::Hevc, (c[21] & 3) as usize + 1)),
-                _ => None,
-            };
-            Ok(VtDecoder {
-                session,
-                format,
-                collector,
-                timescale,
-                unit,
-                annexb: cfg.annexb,
-                nal,
-                hardware,
-                requested: cfg.format_fcc,
-                prores_header: cfg.prores_header,
-                failures: vec![],
-            })
-        }
-    }
-
-    pub fn hardware(&self) -> bool {
-        self.hardware
-    }
-
-    /// Submits one sample (asynchronous decompression).
-    pub fn send(&mut self, p: &Packet, out: &mut Vec<DecodedFrame>) -> Result<()> {
-        let converted;
-        let data: &[u8] = if self.annexb {
-            converted = annexb_to_length_prefixed(&p.data);
-            &converted
-        } else if self.prores_header && p.data.get(4..8) != Some(b"icpf") {
-            let mut v = Vec::with_capacity(p.data.len() + 8);
-            v.extend_from_slice(&((p.data.len() + 8) as u32).to_be_bytes());
-            v.extend_from_slice(b"icpf");
-            v.extend_from_slice(&p.data);
-            converted = v;
-            &converted
-        } else {
-            &p.data
-        };
-        let st = self.submit(data, p, ASYNC, 0)?;
-        if st != 0 {
-            self.failures.push((p.pts, st));
-        }
-        self.collect(out)
-    }
-
-    /// Waits for every submitted sample and outputs its frame.
-    pub fn sync(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
-        unsafe {
-            VTDecompressionSessionFinishDelayedFrames(self.session);
-            VTDecompressionSessionWaitForAsynchronousFrames(self.session);
-        }
-        self.collect(out)
-    }
-
-    /// Starts a new coded video sequence before the next sample (a seek
-    /// within the session). VideoToolbox has no reference-flush call, and an
-    /// H.264 decoder keeps its short-term references across a non-IDR I
-    /// picture, so an open-GOP random-access point decoded after unrelated
-    /// pictures would build reference lists from stale pictures (S6: 35 of
-    /// 150 seeks wrong). An end-of-sequence NAL unit (H.264 type 10, HEVC
-    /// type 36) submitted as its own sample ends the previous sequence.
-    /// Other codecs need nothing.
-    pub fn start_sequence(&mut self) -> Result<()> {
-        unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session) };
-        self.collector.frames.lock().unwrap().clear();
-        self.failures.clear();
-        let Some((kind, ls)) = self.nal else {
-            return Ok(());
-        };
-        let eos: &[u8] = match kind {
-            NalKind::H264 => &[0x0A],
-            NalKind::Hevc => &[36 << 1, 0x01],
-        };
-        let mut v = Vec::with_capacity(ls + eos.len());
-        v.extend_from_slice(&(eos.len() as u64).to_be_bytes()[8 - ls..]);
-        v.extend_from_slice(eos);
-        let timing = Packet::default();
-        // EOS has no output picture. Synchronous EOS submission stalled in
-        // the remote hardware decoder during HD scrubbing. Allow asynchronous
-        // decompression, as for subsequent samples.
-        self.submit(&v, &timing, ASYNC, EOS_REFCON)?;
-        Ok(())
-    }
-
-    /// End-of-sequence samples whose callbacks arrived.
-    pub fn eos_callbacks(&self) -> usize {
-        self.collector.eos_callbacks.load(Ordering::Relaxed)
-    }
-
-    fn submit(&mut self, data: &[u8], pkt: &Packet, flags: u32, refcon: usize) -> Result<OSStatus> {
-        unsafe {
-            let mut bb: CMBlockBufferRef = std::ptr::null_mut();
-            let st = CMBlockBufferCreateWithMemoryBlock(
-                kCFAllocatorDefault,
-                std::ptr::null_mut(),
-                data.len(),
-                kCFAllocatorDefault,
-                std::ptr::null(),
-                0,
-                data.len(),
-                kCMBlockBufferAssureMemoryNowFlag,
-                &mut bb,
-            );
-            if st != 0 {
-                return Err(MediaError::VideoToolbox {
-                    what: "block buffer".into(),
-                    status: st,
-                });
-            }
-            let bb = Cf::from_create(bb as CFTypeRef).unwrap();
-            let st =
-                CMBlockBufferReplaceDataBytes(data.as_ptr() as _, bb.as_mut_ptr(), 0, data.len());
-            if st != 0 {
-                return Err(MediaError::VideoToolbox {
-                    what: "block buffer copy".into(),
-                    status: st,
-                });
-            }
-            let at = |v: i64| {
-                v.checked_mul(self.unit)
-                    .map(|v| CMTime::new(v, self.timescale))
-                    .ok_or_else(|| MediaError::invalid(format!("timestamp {v} overflows CMTime")))
-            };
-            let timing = CMSampleTimingInfo {
-                duration: at(pkt.duration)?,
-                pts: at(pkt.pts)?,
-                dts: match pkt.dts {
-                    Some(d) => at(d)?,
-                    None => CMTime::invalid(),
-                },
-            };
-            let size = data.len();
-            let mut sb: CMSampleBufferRef = std::ptr::null_mut();
-            let st = CMSampleBufferCreateReady(
-                kCFAllocatorDefault,
-                bb.as_mut_ptr(),
-                self.format.as_mut_ptr(),
-                1,
-                1,
-                &timing,
-                1,
-                &size,
-                &mut sb,
-            );
-            if st != 0 {
-                return Err(MediaError::VideoToolbox {
-                    what: "sample buffer".into(),
-                    status: st,
-                });
-            }
-            let sb = Cf::from_create(sb as CFTypeRef).unwrap();
-            let mut info = 0u32;
-            Ok(VTDecompressionSessionDecodeFrame(
-                self.session,
-                sb.as_mut_ptr(),
-                flags,
-                refcon as *mut c_void,
-                &mut info,
-            ))
-        }
-    }
-
-    /// Moves every arrived output into `out` (failed frames are recorded).
-    fn collect(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
-        let got = std::mem::take(&mut *self.collector.frames.lock().unwrap());
-        for (status, flags, buf, pts) in got {
-            if flags & kVTDecodeInfo_FrameDropped != 0 {
-                continue;
-            }
-            if !pts.is_valid() || pts.timescale != self.timescale || pts.value % self.unit != 0 {
-                return Err(MediaError::decode(format!(
-                    "VideoToolbox output time {pts:?}"
-                )));
-            }
-            match buf {
-                Some(pb) if status == 0 => {
-                    let got_fmt = unsafe { CVPixelBufferGetPixelFormatType(pb.as_mut_ptr()) };
-                    if got_fmt != self.requested {
-                        return Err(MediaError::decode(format!(
-                            "VideoToolbox returned {} for a {} request",
-                            fourcc(got_fmt),
-                            fourcc(self.requested)
-                        )));
-                    }
-                    if unsafe { CVPixelBufferGetIOSurface(pb.as_mut_ptr()) }.is_null() {
-                        return Err(MediaError::decode(
-                            "VideoToolbox buffer without an IOSurface",
-                        ));
-                    }
-                    let format = corevideo_format(&pb)?;
-                    out.push(DecodedFrame {
-                        pts: pts.value / self.unit,
-                        format: Arc::new(format),
-                        pixels: Pixels::CoreVideo(CvBuffer::untracked(pb)),
-                        color: None,
+                let rec = VTDecompressionOutputCallbackRecord {
+                    callback: on_output,
+                    refcon: &*collector as *const Collector as *mut c_void,
+                };
+                let mut session: VTDecompressionSessionRef = std::ptr::null_mut();
+                let st = VTDecompressionSessionCreate(
+                    kCFAllocatorDefault,
+                    format.as_mut_ptr(),
+                    spec.as_ptr(),
+                    attrs.as_ptr(),
+                    &rec,
+                    &mut session,
+                );
+                if st != 0 {
+                    return Err(MediaError::VideoToolbox {
+                        what: format!(
+                            "create session ({} to {})",
+                            cfg.codec_type, cfg.pixel_format
+                        ),
+                        status: st,
                     });
                 }
-                _ => self.failures.push((pts.value / self.unit, status)),
+                let mut hw: CFTypeRef = std::ptr::null();
+                let hardware = VTSessionCopyProperty(
+                    session,
+                    kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                    kCFAllocatorDefault,
+                    &mut hw as *mut CFTypeRef as *mut c_void,
+                ) == 0
+                    && !hw.is_null()
+                    && CFBooleanGetValue(hw) != 0;
+                if !hw.is_null() {
+                    CFRelease(hw);
+                }
+                let atom =
+                    |n: &[u8; 4]| cfg.atoms.iter().find(|a| &a.0 == n).map(|a| a.1.as_slice());
+                let nal = match &cfg.codec_fcc.to_be_bytes() {
+                    b"avc1" if cfg.annexb => Some((NalKind::H264, 4)),
+                    b"avc1" => atom(b"avcC")
+                        .filter(|c| c.len() > 4)
+                        .map(|c| (NalKind::H264, (c[4] & 3) as usize + 1)),
+                    b"hvc1" => atom(b"hvcC")
+                        .filter(|c| c.len() > 21)
+                        .map(|c| (NalKind::Hevc, (c[21] & 3) as usize + 1)),
+                    _ => None,
+                };
+                Ok(VtDecoder {
+                    session,
+                    format,
+                    collector,
+                    timescale,
+                    unit,
+                    annexb: cfg.annexb,
+                    nal,
+                    hardware,
+                    requested: cfg.format_fcc,
+                    prores_header: cfg.prores_header,
+                    failures: vec![],
+                })
             }
         }
-        Ok(())
-    }
-}
 
-impl VtDecoder {
-    /// Invalidates the session the way a GPU reset or a sleep and wake
-    /// does: every later sample fails with `kVTInvalidSessionErr`. For
-    /// tests of recovery.
-    #[doc(hidden)]
-    pub fn invalidate(&mut self) {
-        unsafe { VTDecompressionSessionInvalidate(self.session) };
-    }
-}
+        pub fn hardware(&self) -> bool {
+            self.hardware
+        }
 
-impl Drop for VtDecoder {
-    fn drop(&mut self) {
-        unsafe {
-            VTDecompressionSessionWaitForAsynchronousFrames(self.session);
-            VTDecompressionSessionInvalidate(self.session);
-            CFRelease(self.session as CFTypeRef);
+        /// Submits one sample (asynchronous decompression).
+        pub fn send(&mut self, p: &Packet, out: &mut Vec<DecodedFrame>) -> Result<()> {
+            let converted;
+            let data: &[u8] = if self.annexb {
+                converted = annexb_to_length_prefixed(&p.data);
+                &converted
+            } else if self.prores_header && p.data.get(4..8) != Some(b"icpf") {
+                let mut v = Vec::with_capacity(p.data.len() + 8);
+                v.extend_from_slice(&((p.data.len() + 8) as u32).to_be_bytes());
+                v.extend_from_slice(b"icpf");
+                v.extend_from_slice(&p.data);
+                converted = v;
+                &converted
+            } else {
+                &p.data
+            };
+            let st = self.submit(data, p, ASYNC, 0)?;
+            if st != 0 {
+                self.failures.push((p.pts, st));
+            }
+            self.collect(out)
+        }
+
+        /// Waits for every submitted sample and outputs its frame.
+        pub fn sync(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
+            unsafe {
+                VTDecompressionSessionFinishDelayedFrames(self.session);
+                VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+            }
+            self.collect(out)
+        }
+
+        /// Starts a new coded video sequence before the next sample (a seek
+        /// within the session). VideoToolbox has no reference-flush call, and an
+        /// H.264 decoder keeps its short-term references across a non-IDR I
+        /// picture, so an open-GOP random-access point decoded after unrelated
+        /// pictures would build reference lists from stale pictures (S6: 35 of
+        /// 150 seeks wrong). An end-of-sequence NAL unit (H.264 type 10, HEVC
+        /// type 36) submitted as its own sample ends the previous sequence.
+        /// Other codecs need nothing.
+        pub fn start_sequence(&mut self) -> Result<()> {
+            unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session) };
+            self.collector.frames.lock().unwrap().clear();
+            self.failures.clear();
+            let Some((kind, ls)) = self.nal else {
+                return Ok(());
+            };
+            let eos: &[u8] = match kind {
+                NalKind::H264 => &[0x0A],
+                NalKind::Hevc => &[36 << 1, 0x01],
+            };
+            let mut v = Vec::with_capacity(ls + eos.len());
+            v.extend_from_slice(&(eos.len() as u64).to_be_bytes()[8 - ls..]);
+            v.extend_from_slice(eos);
+            let timing = Packet::default();
+            // EOS has no output picture. Synchronous EOS submission stalled in
+            // the remote hardware decoder during HD scrubbing. Allow asynchronous
+            // decompression, as for subsequent samples.
+            self.submit(&v, &timing, ASYNC, EOS_REFCON)?;
+            Ok(())
+        }
+
+        /// End-of-sequence samples whose callbacks arrived.
+        pub fn eos_callbacks(&self) -> usize {
+            self.collector.eos_callbacks.load(Ordering::Relaxed)
+        }
+
+        fn submit(
+            &mut self,
+            data: &[u8],
+            pkt: &Packet,
+            flags: u32,
+            refcon: usize,
+        ) -> Result<OSStatus> {
+            unsafe {
+                let mut bb: CMBlockBufferRef = std::ptr::null_mut();
+                let st = CMBlockBufferCreateWithMemoryBlock(
+                    kCFAllocatorDefault,
+                    std::ptr::null_mut(),
+                    data.len(),
+                    kCFAllocatorDefault,
+                    std::ptr::null(),
+                    0,
+                    data.len(),
+                    kCMBlockBufferAssureMemoryNowFlag,
+                    &mut bb,
+                );
+                if st != 0 {
+                    return Err(MediaError::VideoToolbox {
+                        what: "block buffer".into(),
+                        status: st,
+                    });
+                }
+                let bb = Cf::from_create(bb as CFTypeRef).unwrap();
+                let st = CMBlockBufferReplaceDataBytes(
+                    data.as_ptr() as _,
+                    bb.as_mut_ptr(),
+                    0,
+                    data.len(),
+                );
+                if st != 0 {
+                    return Err(MediaError::VideoToolbox {
+                        what: "block buffer copy".into(),
+                        status: st,
+                    });
+                }
+                let at = |v: i64| {
+                    v.checked_mul(self.unit)
+                        .map(|v| CMTime::new(v, self.timescale))
+                        .ok_or_else(|| {
+                            MediaError::invalid(format!("timestamp {v} overflows CMTime"))
+                        })
+                };
+                let timing = CMSampleTimingInfo {
+                    duration: at(pkt.duration)?,
+                    pts: at(pkt.pts)?,
+                    dts: match pkt.dts {
+                        Some(d) => at(d)?,
+                        None => CMTime::invalid(),
+                    },
+                };
+                let size = data.len();
+                let mut sb: CMSampleBufferRef = std::ptr::null_mut();
+                let st = CMSampleBufferCreateReady(
+                    kCFAllocatorDefault,
+                    bb.as_mut_ptr(),
+                    self.format.as_mut_ptr(),
+                    1,
+                    1,
+                    &timing,
+                    1,
+                    &size,
+                    &mut sb,
+                );
+                if st != 0 {
+                    return Err(MediaError::VideoToolbox {
+                        what: "sample buffer".into(),
+                        status: st,
+                    });
+                }
+                let sb = Cf::from_create(sb as CFTypeRef).unwrap();
+                let mut info = 0u32;
+                Ok(VTDecompressionSessionDecodeFrame(
+                    self.session,
+                    sb.as_mut_ptr(),
+                    flags,
+                    refcon as *mut c_void,
+                    &mut info,
+                ))
+            }
+        }
+
+        /// Moves every arrived output into `out` (failed frames are recorded).
+        fn collect(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
+            let got = std::mem::take(&mut *self.collector.frames.lock().unwrap());
+            for (status, flags, buf, pts) in got {
+                if flags & kVTDecodeInfo_FrameDropped != 0 {
+                    continue;
+                }
+                if !pts.is_valid() || pts.timescale != self.timescale || pts.value % self.unit != 0
+                {
+                    return Err(MediaError::decode(format!(
+                        "VideoToolbox output time {pts:?}"
+                    )));
+                }
+                match buf {
+                    Some(pb) if status == 0 => {
+                        let got_fmt = unsafe { CVPixelBufferGetPixelFormatType(pb.as_mut_ptr()) };
+                        if got_fmt != self.requested {
+                            return Err(MediaError::decode(format!(
+                                "VideoToolbox returned {} for a {} request",
+                                fourcc(got_fmt),
+                                fourcc(self.requested)
+                            )));
+                        }
+                        if unsafe { CVPixelBufferGetIOSurface(pb.as_mut_ptr()) }.is_null() {
+                            return Err(MediaError::decode(
+                                "VideoToolbox buffer without an IOSurface",
+                            ));
+                        }
+                        let format = corevideo_format(&pb)?;
+                        out.push(DecodedFrame {
+                            pts: pts.value / self.unit,
+                            format: Arc::new(format),
+                            pixels: Pixels::CoreVideo(CvBuffer::untracked(pb)),
+                            color: None,
+                        });
+                    }
+                    _ => self.failures.push((pts.value / self.unit, status)),
+                }
+            }
+            Ok(())
         }
     }
-}
 
+    impl VtDecoder {
+        /// Invalidates the session the way a GPU reset or a sleep and wake
+        /// does: every later sample fails with `kVTInvalidSessionErr`. For
+        /// tests of recovery.
+        #[doc(hidden)]
+        pub fn invalidate(&mut self) {
+            unsafe { VTDecompressionSessionInvalidate(self.session) };
+        }
+    }
+
+    impl Drop for VtDecoder {
+        fn drop(&mut self) {
+            unsafe {
+                VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+                VTDecompressionSessionInvalidate(self.session);
+                CFRelease(self.session as CFTypeRef);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

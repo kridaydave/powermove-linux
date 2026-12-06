@@ -442,7 +442,12 @@ impl Encoder {
         self.held = false;
         // A failed flush can report a more specific error on its callback.
         if st != 0
-            && let Some(error) = self.output.lock().unwrap_or_else(|p| p.into_inner()).error.take()
+            && let Some(error) = self
+                .output
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .take()
         {
             return Err(error);
         }
@@ -490,7 +495,10 @@ mod tests {
     fn optional_vt_key_resolves_present_and_missing_symbols_dynamically() {
         let avg = optional_vt_key(c"kVTCompressionPropertyKey_AverageBitRate")
             .expect("AverageBitRate is exported on every supported macOS");
-        assert_eq!(cf::ns(avg), cf::ns(unsafe { kVTCompressionPropertyKey_AverageBitRate }));
+        assert_eq!(
+            cf::ns(avg),
+            cf::ns(unsafe { kVTCompressionPropertyKey_AverageBitRate })
+        );
 
         assert!(
             optional_vt_key(c"kVTCompressionPropertyKey_NonexistentPowermoveTestKey").is_none(),

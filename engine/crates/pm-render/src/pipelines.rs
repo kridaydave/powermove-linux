@@ -187,12 +187,14 @@ pub(crate) fn warm_parallel<P: Send + Sync>(pipelines: &[Arc<LazyPipeline<P>>]) 
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(pipeline) = pipelines.get(index) else {
-                    break;
-                };
-                pipeline.get();
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(pipeline) = pipelines.get(index) else {
+                        break;
+                    };
+                    pipeline.get();
+                }
             });
         }
     });

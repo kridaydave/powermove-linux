@@ -88,8 +88,9 @@ impl BindCache {
         for view in views {
             self.textures.remove(view);
         }
-        self.resamples
-            .retain(|(image, intermediate), _| !views.contains(image) && !views.contains(intermediate));
+        self.resamples.retain(|(image, intermediate), _| {
+            !views.contains(image) && !views.contains(intermediate)
+        });
         self.retained = None;
     }
 

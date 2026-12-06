@@ -1130,12 +1130,22 @@ impl Engine {
                 };
                 let v = try_js!(scope.ev.ev_p(&comp, Some(l), prop, t, &key));
                 if op == "expressionRuntimeDiagnostic" {
-                    let layer_id = l.get("id").map(Node::to_value).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-                    match scope.ev.expression_error(&comp.id().to_string_lossy(), &layer_id, &key.to_string_lossy()) {
+                    let layer_id = l
+                        .get("id")
+                        .map(Node::to_value)
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    match scope.ev.expression_error(
+                        &comp.id().to_string_lossy(),
+                        &layer_id,
+                        &key.to_string_lossy(),
+                    ) {
                         Some(error) => out.str(error),
                         None => out.raw("null"),
                     }
-                } else { out.js(&v); }
+                } else {
+                    out.js(&v);
+                }
             }
             "active" => {
                 let l = layer!();

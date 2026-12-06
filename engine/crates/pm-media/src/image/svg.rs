@@ -269,9 +269,8 @@ fn collect_group(
                 let (stroke, stroke_width, stroke_opacity) = match p.stroke() {
                     Some(stroke) => {
                         let (color, paint_a) = paint_color(stroke.paint());
-                        let alpha =
-                            (f64::from(stroke.opacity().get()) * paint_a * opacity * 100.0)
-                                .clamp(0.0, 100.0);
+                        let alpha = (f64::from(stroke.opacity().get()) * paint_a * opacity * 100.0)
+                            .clamp(0.0, 100.0);
                         let width = if alpha > 0.0 {
                             f64::from(stroke.width().get()) * scale
                         } else {

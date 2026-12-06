@@ -24,11 +24,11 @@
 pub mod decode_in;
 
 pub mod device;
-pub mod pipeline_cache;
 #[cfg(feature = "glsl")]
 pub mod glsl;
 #[cfg(feature = "glsl")]
 pub mod msl;
+pub mod pipeline_cache;
 pub mod readback;
 pub mod target;
 

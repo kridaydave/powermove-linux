@@ -163,7 +163,8 @@ fn every_fixture_layer_carries_its_transform_channels() {
                     f.name
                 );
                 assert!(
-                    pm_eval::node::member(Some(channel), "expr").is_some_and(|e| pm_eval::node::is_nullish(Some(e))),
+                    pm_eval::node::member(Some(channel), "expr")
+                        .is_some_and(|e| pm_eval::node::is_nullish(Some(e))),
                     "{} layer {id}: `p.{key}` carries no expression",
                     f.name
                 );
@@ -264,11 +265,7 @@ fn plan_fixture(f: &Fixture) -> usize {
         // Every layer that is on screen at this time must be accounted for:
         // drawn, or routed as one of the two above. A layer that is active and
         // neither is the silent skip this test exists to catch.
-        let drawn: Vec<String> = plan
-            .draws
-            .iter()
-            .map(|draw| draw.layer.clone())
-            .collect();
+        let drawn: Vec<String> = plan.draws.iter().map(|draw| draw.layer.clone()).collect();
         let routed: Vec<String> = build
             .unsupported
             .iter()
@@ -359,7 +356,7 @@ fn a_drawable_fixture_that_plans_nothing_fails_the_draw_rule() {
     });
     let draws = plan_fixture(&f);
     assert_eq!(draws, 0, "{} still drew", f.name);
-    let error = check_draw_total(&f.name, drawable(&f), draws)
-        .expect_err("the draw rule did not fire");
+    let error =
+        check_draw_total(&f.name, drawable(&f), draws).expect_err("the draw rule did not fire");
     assert!(error.contains("planned no draw"), "{error}");
 }
