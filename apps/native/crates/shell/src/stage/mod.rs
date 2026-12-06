@@ -299,7 +299,11 @@ impl Stage {
     /// The window's content for the real window: its ground and the step
     /// (or a step change), filling `window`. Returns whether it has drawn
     /// (the window is shown from then on).
-    pub fn window_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, bool) {
+    pub fn window_content(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, bool) {
         let t = self.now();
         if self.step_springs(t, cx) {
             window.request_animation_frame();
@@ -402,7 +406,14 @@ impl Stage {
             .overflow_hidden()
             .child(self.room(t, area, scale))
             .child(intro::credit(t, &self.sheet, area, scale))
-            .child(intro::words(t, &self.sheet, area, &self.tokens, scale, motion))
+            .child(intro::words(
+                t,
+                &self.sheet,
+                area,
+                &self.tokens,
+                scale,
+                motion,
+            ))
             .into_any_element()
     }
     /// The Welcome window's rectangle on the stage: centred.
@@ -464,13 +475,7 @@ impl Stage {
         ground
     }
     /// The window standing on the dim at `t`.
-    fn window_scene(
-        &mut self,
-        t: f64,
-        area: Size<Pixels>,
-        scale: f32,
-        out: f64,
-    ) -> AnyElement {
+    fn window_scene(&mut self, t: f64, area: Size<Pixels>, scale: f32, out: f64) -> AnyElement {
         let room = div()
             .relative()
             .size_full()
@@ -486,15 +491,15 @@ impl Stage {
             .top(px(8. * out as f32))
             .opacity(1. - out as f32);
         room.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(w),
-            )
-            .into_any_element()
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(w),
+        )
+        .into_any_element()
     }
     /// Transition from the Powermove wordmark into the Welcome window using
     /// the app's exact built-in panel generation effect (`Filter::DotAurora` +
@@ -538,14 +543,15 @@ impl Stage {
         //      and fades out cleanly as `resolve` reaches `1.0`.
         //    - `DotMatrix` refines the Welcome window across 4 fixed-size dot
         //      generations (`detail: 0 -> 4`), then resolves seamlessly to crisp (`resolve: 0 -> 1`).
-        let (frame_alpha, shadow, aurora_opening, aurora_fade, dot_detail, dot_resolve) = if motion {
+        let (frame_alpha, shadow, aurora_opening, aurora_fade, dot_detail, dot_resolve) = if motion
+        {
             let enter = smooth((u / 0.16).clamp(0., 1.)) as f32;
             let sh = smooth(((u - 0.10) / 0.45).clamp(0., 1.)) as f32;
             let opening = ((u / 0.34).clamp(0., 1.)) as f32;
-            let detail_age = ((u - 0.06).max(0.) / 0.58).clamp(0., 1.) as f32
-                * pm_design::dots::REFINE_SECONDS;
-            let resolve_age = ((u - 0.54).max(0.) / 0.42).clamp(0., 1.) as f32
-                * pm_design::dots::RESOLVE_SECONDS;
+            let detail_age =
+                ((u - 0.06).max(0.) / 0.58).clamp(0., 1.) as f32 * pm_design::dots::REFINE_SECONDS;
+            let resolve_age =
+                ((u - 0.54).max(0.) / 0.42).clamp(0., 1.) as f32 * pm_design::dots::RESOLVE_SECONDS;
             let detail = pm_design::dots::detail(detail_age);
             let resolve = pm_design::dots::resolve(resolve_age);
             let a_fade = (enter * (1. - resolve)).clamp(0., 1.);
@@ -555,20 +561,13 @@ impl Stage {
             (a, a, 1., 0., 4., 1.)
         };
 
-        let mut stage = div()
-            .relative()
-            .size_full()
-            .overflow_hidden();
+        let mut stage = div().relative().size_full().overflow_hidden();
 
         // Crisp Powermove wordmark fading cleanly out before the dot-matrix window resolves.
         if word_alpha > 0.005 {
-            stage = stage.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .opacity(word_alpha)
-                    .child(intro::words(hold, &self.sheet, area, &self.tokens, scale, motion)),
-            );
+            stage = stage.child(div().absolute().inset_0().opacity(word_alpha).child(
+                intro::words(hold, &self.sheet, area, &self.tokens, scale, motion),
+            ));
         }
 
         // Raised window shadow rising smoothly underneath the Welcome window.
@@ -617,18 +616,14 @@ impl Stage {
 
             // 1) App's exact `DotAurora` drifting 3pt dot curtain on the obsidian panel ground.
             if aurora_fade > 0.005 {
-                win = win.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .overflow_hidden()
-                        .filter(vec![Filter::DotAurora {
-                            age: elapsed,
-                            opening: aurora_opening,
-                            fade: aurora_fade,
-                            palette: pm_design::dots::aurora_palette(c.accent, c.text, c.muted),
-                        }]),
-                );
+                win = win.child(div().absolute().inset_0().overflow_hidden().filter(vec![
+                    Filter::DotAurora {
+                        age: elapsed,
+                        opening: aurora_opening,
+                        fade: aurora_fade,
+                        palette: pm_design::dots::aurora_palette(c.accent, c.text, c.muted),
+                    },
+                ]));
             }
 
             // 2) Welcome window foreground contents through the app's exact `DotMatrix` filter.
@@ -638,12 +633,7 @@ impl Stage {
                 1.
             };
             if content_alpha > 0.005 {
-                let foreground = self.contents(
-                    div()
-                        .id("stage-window-gen")
-                        .relative()
-                        .size_full(),
-                );
+                let foreground = self.contents(div().id("stage-window-gen").relative().size_full());
                 let mut content = div()
                     .absolute()
                     .inset_0()
@@ -769,8 +759,7 @@ impl Render for Stage {
         };
         // What the stage shows comes up over its first moments (a launch
         // straight to the window too): the first frame is always clear.
-        let mut stage_alpha =
-            smooth(opened / if self.motion() { 0.35 } else { 0.6 }) as f32;
+        let mut stage_alpha = smooth(opened / if self.motion() { 0.35 } else { 0.6 }) as f32;
         // The lights go down once the Welcome has its own window, and with
         // the hand-off: the veil and the mark's light together.
         let lights = self.curtain.left(&self.sheet, self.motion(), t) as f32;

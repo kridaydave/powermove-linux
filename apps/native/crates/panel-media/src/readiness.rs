@@ -61,7 +61,9 @@ impl ObservedRuntime {
 }
 impl MediaRuntime for ObservedRuntime {
     fn folder_state(&self, stamp: &Stamp, id: &str) -> Option<crate::FolderSync> {
-        (self.stamp.as_ref() == Some(stamp)).then(|| self.folders.get(id).cloned()).flatten()
+        (self.stamp.as_ref() == Some(stamp))
+            .then(|| self.folders.get(id).cloned())
+            .flatten()
     }
     fn state(&self, stamp: &Stamp, asset: &str) -> RuntimeState {
         if self.stamp.as_ref() != Some(stamp) {

@@ -1363,9 +1363,14 @@ mod tests {
             Standing::Unreachable("Powermove's network client is unavailable.".into())
         );
         assert_eq!(
-            live_in(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
-                .err()
-                .as_deref(),
+            live_in(
+                &without_net,
+                "pm/openai/gpt-6.2-sol",
+                "medium",
+                Some("thread-12345678")
+            )
+            .err()
+            .as_deref(),
             Some("Powermove's network client is unavailable.")
         );
 
@@ -1390,12 +1395,23 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                ("GET".into(), "https://cloud.trypowermove.com/v2/billing".into()),
-                ("GET".into(), "https://cloud.trypowermove.com/v2/aero/models".into()),
+                (
+                    "GET".into(),
+                    "https://cloud.trypowermove.com/v2/billing".into()
+                ),
+                (
+                    "GET".into(),
+                    "https://cloud.trypowermove.com/v2/aero/models".into()
+                ),
             ]
         );
-        let live =
-            live_in(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678")).unwrap();
+        let live = live_in(
+            &with_net,
+            "pm/openai/gpt-6.2-sol",
+            "medium",
+            Some("thread-12345678"),
+        )
+        .unwrap();
         assert_eq!(live.provider, "aero");
         assert_eq!(live.model, "openai/gpt-6.2-sol");
         let (origin, headers) = (live.credentials)(None).unwrap();

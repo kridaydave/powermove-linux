@@ -164,8 +164,9 @@ pub(crate) mod test_hooks {
     #[cfg(target_os = "linux")]
     static BACKUP_MOVE_SYNC_ERRORS: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
     #[cfg(target_os = "linux")]
-    static BACKUP_MOVE_REPLACEMENTS: Mutex<Option<HashMap<std::path::PathBuf, std::path::PathBuf>>> =
-        Mutex::new(None);
+    static BACKUP_MOVE_REPLACEMENTS: Mutex<
+        Option<HashMap<std::path::PathBuf, std::path::PathBuf>>,
+    > = Mutex::new(None);
     pub(crate) fn treat_as_coarse(stat: &super::FileStat) {
         COARSE
             .lock()
@@ -237,7 +238,10 @@ pub(crate) mod test_hooks {
             .is_some_and(|paths| paths.contains(path))
     }
     #[cfg(target_os = "linux")]
-    pub(crate) fn replace_before_backup_move(path: &std::path::Path, replacement: &std::path::Path) {
+    pub(crate) fn replace_before_backup_move(
+        path: &std::path::Path,
+        replacement: &std::path::Path,
+    ) {
         BACKUP_MOVE_REPLACEMENTS
             .lock()
             .unwrap()
@@ -888,10 +892,7 @@ fn folder_sync_as(dir: &Path, probed: Folder, hooks: &PublishHooks) -> Result<()
 
 /// ENOTSUP, or EINVAL from a descriptor that cannot be synced.
 fn folder_sync_unsupported(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::ENOTSUP) | Some(libc::EINVAL)
-    )
+    matches!(e.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL))
 }
 
 #[cfg(test)]
@@ -980,10 +981,7 @@ mod sys {
     pub fn unsupported(e: &std::io::Error) -> bool {
         matches!(
             e.raw_os_error(),
-            Some(libc::EINVAL)
-                | Some(libc::ENOSYS)
-                | Some(libc::EOPNOTSUPP)
-                | Some(libc::EXDEV)
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) | Some(libc::EXDEV)
         )
     }
 }
@@ -2306,10 +2304,7 @@ fn retained_hash(path: &Path) -> RetainedHash {
     if n != 64 {
         return RetainedHash::Unknown;
     }
-    if buf
-        .iter()
-        .all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if buf.iter().all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f')) {
         RetainedHash::Hash(String::from_utf8_lossy(&buf).into_owned())
     } else {
         RetainedHash::Unknown
@@ -2732,8 +2727,7 @@ fn confirm_backup_move(
         }
         match fs::hard_link(current, visible) {
             Ok(()) => {}
-            Err(e)
-                if e.kind() == io::ErrorKind::AlreadyExists && file_is_at(file, visible) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && file_is_at(file, visible) => {}
             Err(_) => return false,
         }
         if !file_is_at(file, visible) {
@@ -2819,13 +2813,7 @@ fn finish_staged_backup_move(
 }
 
 #[cfg(target_os = "linux")]
-fn finish_backup_move(
-    file: &File,
-    copy: &Path,
-    folder: &Path,
-    hidden: &Path,
-    to: &Path,
-) -> bool {
+fn finish_backup_move(file: &File, copy: &Path, folder: &Path, hidden: &Path, to: &Path) -> bool {
     // The copy of record goes only after publication is durable.
     finish_staged_backup_move(file, hidden, to, folder, true, copy.file_name())
 }
@@ -4504,8 +4492,7 @@ mod tests {
         std::fs::write(&copy, b"replaced").unwrap();
         test_hooks::fail_backup_move_sync(&backups);
         let hash = hash_file(&displaced).unwrap();
-        let backup =
-            into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
+        let backup = into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
         assert_eq!(backup, copy);
         assert!(hidden.is_file());
         let mut writer = OpenOptions::new().write(true).open(&hidden).unwrap();
@@ -4548,9 +4535,11 @@ mod tests {
         let backup = into_backups(&displaced, &copy, &hash, &verified_version(&displaced));
         assert!(backup.is_none());
         assert!(!moved.exists());
-        assert!(!backups
-            .join(format!(".pm-unconfirmed-{stamp}.pmv-1"))
-            .exists());
+        assert!(
+            !backups
+                .join(format!(".pm-unconfirmed-{stamp}.pmv-1"))
+                .exists()
+        );
         assert_eq!(
             fs::read(&displaced).unwrap(),
             b"a sync client's replacement"
@@ -4610,8 +4599,7 @@ mod tests {
         std::fs::write(&copy, b"replaced").unwrap();
         test_hooks::fail_backup_move_sync(&backups);
         let hash = hash_file(&displaced).unwrap();
-        let backup =
-            into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
+        let backup = into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
         assert_eq!(backup, copy);
         std::fs::write(&newer, b"newer").unwrap();
         let policy = BackupPolicy {
@@ -4621,9 +4609,15 @@ mod tests {
             min_versions: 1,
         };
         retain(&policy, Some(&newer), &PublishHooks::default()).unwrap();
-        assert!(copy.is_file(), "save retention cannot evict the pinned copy");
+        assert!(
+            copy.is_file(),
+            "save retention cannot evict the pinned copy"
+        );
         tidy_backups(dir.path(), std::time::SystemTime::now(), 1, || true).unwrap();
-        assert!(copy.is_file(), "profile cleanup cannot evict the pinned copy");
+        assert!(
+            copy.is_file(),
+            "profile cleanup cannot evict the pinned copy"
+        );
         test_hooks::clear_backup_move_sync_errors();
     }
 
@@ -4642,13 +4636,14 @@ mod tests {
         std::fs::write(&displaced, b"replaced").unwrap();
         std::fs::write(&copy, b"replaced").unwrap();
         let hash = hash_file(&displaced).unwrap();
-        let backup =
-            into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
+        let backup = into_backups(&displaced, &copy, &hash, &verified_version(&displaced)).unwrap();
         assert_eq!(backup, moved);
         assert!(!copy.exists());
-        assert!(!backups
-            .join(format!(".pm-unconfirmed-{stamp}.pmv-1"))
-            .exists());
+        assert!(
+            !backups
+                .join(format!(".pm-unconfirmed-{stamp}.pmv-1"))
+                .exists()
+        );
         let policy = BackupPolicy::new(backups);
         assert_eq!(list_backups(&policy).unwrap(), vec![backup]);
     }

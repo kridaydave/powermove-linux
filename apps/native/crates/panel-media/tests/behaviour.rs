@@ -760,7 +760,8 @@ fn context_menu_selection_emits_preview_cleanup() {
 #[test]
 fn folder_keys_rename_commit_cancel_and_blur_intent() {
     let (c, mut p, r) = setup();
-    p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("f1".into()))).unwrap();
+    p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("f1".into())))
+        .unwrap();
     let o = p
         .dispatch(
             &c,
@@ -778,7 +779,8 @@ fn folder_keys_rename_commit_cancel_and_blur_intent() {
             name: "New bin".into()
         })
     );
-    p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("f1".into()))).unwrap();
+    p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("f1".into())))
+        .unwrap();
     p.dispatch(&c, &r, Input::CancelRename).unwrap();
     assert!(
         p.dispatch(
@@ -982,7 +984,8 @@ fn stale_confirmation_does_not_delete_changed_project() {
 fn project_document_switch_resets_all_transient_ownership() {
     let (c, mut p, r) = setup();
     double(&mut p, &c, &r, "a");
-    p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("f1".into()))).unwrap();
+    p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("f1".into())))
+        .unwrap();
     let other = catalog();
     assert_ne!(c.stamp.document, other.stamp.document);
     assert!(p.refresh(&other, &r).contains(&Effect::ClearPreview));
@@ -1577,12 +1580,20 @@ fn interpret_footage_is_offered_on_video_and_images() {
     assert!(offered(&mut p, "a") && offered(&mut p, "c"));
     assert!(!offered(&mut p, "b") && !offered(&mut p, "d"));
     let o = p
-        .dispatch(&c, &r, Input::Invoke(MenuCommand::InterpretFootage("a".into())))
+        .dispatch(
+            &c,
+            &r,
+            Input::Invoke(MenuCommand::InterpretFootage("a".into())),
+        )
         .unwrap();
     assert!(o.effects.contains(&Effect::InterpretFootage("a".into())));
     assert_eq!(
-        p.dispatch(&c, &r, Input::Invoke(MenuCommand::InterpretFootage("b".into())))
-            .unwrap_err(),
+        p.dispatch(
+            &c,
+            &r,
+            Input::Invoke(MenuCommand::InterpretFootage("b".into()))
+        )
+        .unwrap_err(),
         Error::InvalidTarget
     );
 }
@@ -2163,20 +2174,37 @@ fn open_bin_survives_undo_and_reopens_with_breadcrumbs() {
     let (_actor, h, c) = actor();
     let r = Runtime::ready();
     let mut panel = MediaPanel::default();
-    applied(&h, &c.prepare(Edit::CreateFolder {
-        id: "new-bin".into(), name: "New bin".into(), parent: Some("f2".into()),
-    }).unwrap());
+    applied(
+        &h,
+        &c.prepare(Edit::CreateFolder {
+            id: "new-bin".into(),
+            name: "New bin".into(),
+            parent: Some("f2".into()),
+        })
+        .unwrap(),
+    );
     let created = current(&h);
     panel.refresh(&created, &r);
-    panel.dispatch(&created, &r, Input::OpenFolder(Some("new-bin".into()))).unwrap();
-    assert_eq!(created.path(Some("new-bin")).iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["f1", "f2", "new-bin"]);
+    panel
+        .dispatch(&created, &r, Input::OpenFolder(Some("new-bin".into())))
+        .unwrap();
+    assert_eq!(
+        created
+            .path(Some("new-bin"))
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect::<Vec<_>>(),
+        ["f1", "f2", "new-bin"]
+    );
     history(&h, HistoryCall::Undo);
     panel.refresh(&current(&h), &r);
     assert!(panel.folder.is_none());
     history(&h, HistoryCall::Redo);
     let restored = current(&h);
     panel.refresh(&restored, &r);
-    panel.dispatch(&restored, &r, Input::OpenFolder(Some("new-bin".into()))).unwrap();
+    panel
+        .dispatch(&restored, &r, Input::OpenFolder(Some("new-bin".into())))
+        .unwrap();
     assert_eq!(panel.folder.as_deref(), Some("new-bin"));
 }
 
@@ -2184,15 +2212,45 @@ fn open_bin_survives_undo_and_reopens_with_breadcrumbs() {
 fn linked_folder_rename_is_display_only_and_removal_unlinks_descendants() {
     let mut value = parse(PROJECT).unwrap();
     for id in ["f1", "f2"] {
-        value.as_object_mut().unwrap().get_mut("assetFolders").unwrap().as_object_mut().unwrap().get_mut(id).unwrap().as_object_mut().unwrap().insert("link", parse(r#"{"path":"/synthetic/Finder","ino":123}"#).unwrap());
+        value
+            .as_object_mut()
+            .unwrap()
+            .get_mut("assetFolders")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "link",
+                parse(r#"{"path":"/synthetic/Finder","ino":123}"#).unwrap(),
+            );
     }
     let actor = KernelActor::spawn(KernelConfig::default());
     let h = actor.handle();
-    h.open("P", OpenSource::Untitled(value)).wait().unwrap().unwrap();
+    h.open("P", OpenSource::Untitled(value))
+        .wait()
+        .unwrap()
+        .unwrap();
     let link = current(&h).folders["f1"].link.clone();
-    applied(&h, &current(&h).prepare(Edit::RenameFolder { id:"f1".into(), name:"Display only".into() }).unwrap());
+    applied(
+        &h,
+        &current(&h)
+            .prepare(Edit::RenameFolder {
+                id: "f1".into(),
+                name: "Display only".into(),
+            })
+            .unwrap(),
+    );
     assert_eq!(current(&h).folders["f1"].link, link);
-    applied(&h, &current(&h).prepare(Edit::DeleteFolder { id:"f1".into() }).unwrap());
+    applied(
+        &h,
+        &current(&h)
+            .prepare(Edit::DeleteFolder { id: "f1".into() })
+            .unwrap(),
+    );
     assert!(current(&h).folders["f2"].link.is_none());
     assert!(current(&h).assets.contains_key("e"));
     history(&h, HistoryCall::Undo);
@@ -2203,9 +2261,24 @@ fn linked_folder_rename_is_display_only_and_removal_unlinks_descendants() {
 #[test]
 fn delete_toast_metadata_and_guarded_undo_restore_whole_files() {
     for (edit, message) in [
-        (Edit::DeleteAssets { ids: vec!["a".into()], confirmed: true }, "Deleted Alpha.mov"),
-        (Edit::DeleteAssets { ids: vec!["a".into(), "b".into()], confirmed: true }, "Deleted 2 items"),
-        (Edit::DeleteComposition { id: "C2".into() }, "Deleted Second"),
+        (
+            Edit::DeleteAssets {
+                ids: vec!["a".into()],
+                confirmed: true,
+            },
+            "Deleted Alpha.mov",
+        ),
+        (
+            Edit::DeleteAssets {
+                ids: vec!["a".into(), "b".into()],
+                confirmed: true,
+            },
+            "Deleted 2 items",
+        ),
+        (
+            Edit::DeleteComposition { id: "C2".into() },
+            "Deleted Second",
+        ),
     ] {
         let (_actor, h, c) = actor();
         let before = project(&h);
@@ -2214,7 +2287,8 @@ fn delete_toast_metadata_and_guarded_undo_restore_whole_files() {
         let ack = plan.submit(&h, Caller::native()).wait().unwrap().unwrap();
         assert!(matches!(ack.reply, Reply::Applied { .. }));
         let undo = Request::new(Caller::native(), HistoryCall::Undo)
-            .with_document(c.stamp.document).outside_revision(ack.revision);
+            .with_document(c.stamp.document)
+            .outside_revision(ack.revision);
         let ack = h.call("P", undo).wait().unwrap().unwrap();
         assert!(!matches!(ack.reply, Reply::Throw(_)));
         assert_eq!(project(&h), before);
@@ -2225,21 +2299,62 @@ fn delete_toast_metadata_and_guarded_undo_restore_whole_files() {
 fn rename_each_kind_is_one_undoable_edit_and_ignores_noops() {
     let (_actor, h, _) = actor();
     let r = Runtime::ready();
-    for id in [asset("a"), ItemId::Composition("C2".into()), ItemId::Folder("f1".into())] {
+    for id in [
+        asset("a"),
+        ItemId::Composition("C2".into()),
+        ItemId::Folder("f1".into()),
+    ] {
         let c = current(&h);
         let old = c.item_name(&id).unwrap().to_owned();
         let mut panel = MediaPanel::default();
         panel.refresh(&c, &r);
         for unchanged in ["   ", old.as_str()] {
-            panel.dispatch(&c, &r, Input::BeginRename(id.clone())).unwrap();
-            let out = panel.dispatch(&c, &r, Input::CommitRename { id: id.clone(), value: unchanged.into() }).unwrap();
+            panel
+                .dispatch(&c, &r, Input::BeginRename(id.clone()))
+                .unwrap();
+            let out = panel
+                .dispatch(
+                    &c,
+                    &r,
+                    Input::CommitRename {
+                        id: id.clone(),
+                        value: unchanged.into(),
+                    },
+                )
+                .unwrap();
             assert!(out.edit.is_none());
         }
-        panel.dispatch(&c, &r, Input::BeginRename(id.clone())).unwrap();
+        panel
+            .dispatch(&c, &r, Input::BeginRename(id.clone()))
+            .unwrap();
         panel.dispatch(&c, &r, Input::CancelRename).unwrap();
-        assert!(panel.dispatch(&c, &r, Input::CommitRename { id: id.clone(), value: "ignored".into() }).unwrap().edit.is_none());
-        panel.dispatch(&c, &r, Input::BeginRename(id.clone())).unwrap();
-        let out = panel.dispatch(&c, &r, Input::CommitRename { id: id.clone(), value: " Renamed ".into() }).unwrap();
+        assert!(
+            panel
+                .dispatch(
+                    &c,
+                    &r,
+                    Input::CommitRename {
+                        id: id.clone(),
+                        value: "ignored".into()
+                    }
+                )
+                .unwrap()
+                .edit
+                .is_none()
+        );
+        panel
+            .dispatch(&c, &r, Input::BeginRename(id.clone()))
+            .unwrap();
+        let out = panel
+            .dispatch(
+                &c,
+                &r,
+                Input::CommitRename {
+                    id: id.clone(),
+                    value: " Renamed ".into(),
+                },
+            )
+            .unwrap();
         let plan = c.prepare(out.edit.unwrap()).unwrap();
         assert_eq!(plan.label, format!("Rename {old} to Renamed"));
         applied(&h, &plan);
@@ -2255,18 +2370,35 @@ fn rename_each_kind_is_one_undoable_edit_and_ignores_noops() {
 #[test]
 fn non_file_edits_have_no_delete_toast() {
     let c = catalog();
-    for edit in [Edit::RenameFolder { id: "f1".into(), name: "Renamed".into() }, Edit::DeleteFolder { id: "f1".into() }, Edit::DuplicateComposition { id: "C2".into(), new_id: "C3".into() }] {
+    for edit in [
+        Edit::RenameFolder {
+            id: "f1".into(),
+            name: "Renamed".into(),
+        },
+        Edit::DeleteFolder { id: "f1".into() },
+        Edit::DuplicateComposition {
+            id: "C2".into(),
+            new_id: "C3".into(),
+        },
+    ] {
         assert_eq!(c.prepare(edit).unwrap().delete_message, None);
     }
 }
 
 #[test]
 fn rename_contract_keeps_kind_when_ids_collide() {
-    for id in [asset("shared"), ItemId::Composition("shared".into()), ItemId::Folder("shared".into())] {
+    for id in [
+        asset("shared"),
+        ItemId::Composition("shared".into()),
+        ItemId::Folder("shared".into()),
+    ] {
         let begin = Input::BeginRename(id.clone());
         let encoded = serde_json::to_value(&begin).unwrap();
         assert_eq!(serde_json::from_value::<Input>(encoded).unwrap(), begin);
-        let commit = Input::CommitRename { id, value: "New name".into() };
+        let commit = Input::CommitRename {
+            id,
+            value: "New name".into(),
+        };
         let encoded = serde_json::to_value(&commit).unwrap();
         assert_eq!(serde_json::from_value::<Input>(encoded).unwrap(), commit);
     }
@@ -2275,11 +2407,26 @@ fn rename_contract_keeps_kind_when_ids_collide() {
 #[test]
 fn delete_toast_undo_cannot_undo_a_later_transaction() {
     let (_actor, h, c) = actor();
-    let plan = c.prepare(Edit::DeleteAssets { ids: vec!["a".into()], confirmed: true }).unwrap();
+    let plan = c
+        .prepare(Edit::DeleteAssets {
+            ids: vec!["a".into()],
+            confirmed: true,
+        })
+        .unwrap();
     let ack = plan.submit(&h, Caller::native()).wait().unwrap().unwrap();
-    applied(&h, &current(&h).prepare(Edit::RenameFolder { id: "f1".into(), name: "Later".into() }).unwrap());
+    applied(
+        &h,
+        &current(&h)
+            .prepare(Edit::RenameFolder {
+                id: "f1".into(),
+                name: "Later".into(),
+            })
+            .unwrap(),
+    );
     let before = project(&h);
-    let undo = Request::new(Caller::native(), HistoryCall::Undo).with_document(c.stamp.document).outside_revision(ack.revision);
+    let undo = Request::new(Caller::native(), HistoryCall::Undo)
+        .with_document(c.stamp.document)
+        .outside_revision(ack.revision);
     let ack = h.call("P", undo).wait().unwrap().unwrap();
     assert!(matches!(ack.reply, Reply::Throw(_)));
     assert_eq!(project(&h), before);
@@ -2289,13 +2436,38 @@ fn delete_toast_undo_cannot_undo_a_later_transaction() {
 fn rename_requires_the_exact_active_row_and_keeps_v2_duplicate_policy() {
     let (c, mut p, r) = setup();
     p.dispatch(&c, &r, Input::BeginRename(asset("a"))).unwrap();
-    assert!(p.dispatch(&c, &r, Input::CommitRename { id: asset("b"), value: "Wrong row".into() }).unwrap().edit.is_none());
+    assert!(
+        p.dispatch(
+            &c,
+            &r,
+            Input::CommitRename {
+                id: asset("b"),
+                value: "Wrong row".into()
+            }
+        )
+        .unwrap()
+        .edit
+        .is_none()
+    );
     assert_eq!(p.renaming, Some(asset("a")));
-    assert!(p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("a".into()))).is_err());
+    assert!(
+        p.dispatch(&c, &r, Input::BeginRename(ItemId::Folder("a".into())))
+            .is_err()
+    );
     let (_actor, h, _) = actor();
-    for (id, duplicate) in [(asset("a"), "Beta.wav"), (ItemId::Folder("f1".into()), "Bin 10")] {
+    for (id, duplicate) in [
+        (asset("a"), "Beta.wav"),
+        (ItemId::Folder("f1".into()), "Bin 10"),
+    ] {
         let c = current(&h);
-        applied(&h, &c.prepare(Edit::RenameItem { id: id.clone(), name: duplicate.into() }).unwrap());
+        applied(
+            &h,
+            &c.prepare(Edit::RenameItem {
+                id: id.clone(),
+                name: duplicate.into(),
+            })
+            .unwrap(),
+        );
         assert_eq!(current(&h).item_name(&id), Some(duplicate));
     }
 }
@@ -2306,7 +2478,12 @@ fn composition_rename_keeps_v2_unique_names_and_labels_the_actual_result() {
     let existing = c.compositions["C1"].name.clone();
     let id = ItemId::Composition("C2".into());
     let old = c.item_name(&id).unwrap().to_owned();
-    let plan = c.prepare(Edit::RenameItem { id: id.clone(), name: existing.clone() }).unwrap();
+    let plan = c
+        .prepare(Edit::RenameItem {
+            id: id.clone(),
+            name: existing.clone(),
+        })
+        .unwrap();
     applied(&h, &plan);
     let c = current(&h);
     let actual = c.item_name(&id).unwrap();

@@ -169,7 +169,6 @@ impl Secrets for FakeKeychain {
     }
 }
 
-
 /// The freedesktop Secret Service: Linux's credential store for Powermove's
 /// own secrets. There is deliberately no file fallback. When no session bus
 /// or Secret Service provider is available every operation fails with a
@@ -191,13 +190,11 @@ impl SecretService {
     /// credential API's payloads are secrets.
     fn explain(error: keyring::Error) -> String {
         match error {
-            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
-                concat!(
-                    "The desktop Secret Service is unavailable or locked. Start or unlock ",
-                    "a Secret Service provider (for example GNOME Keyring or KWallet) and try again."
-                )
-                .into()
-            }
+            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => concat!(
+                "The desktop Secret Service is unavailable or locked. Start or unlock ",
+                "a Secret Service provider (for example GNOME Keyring or KWallet) and try again."
+            )
+            .into(),
             _ => "The desktop Secret Service could not complete the operation.".into(),
         }
     }
@@ -250,9 +247,11 @@ impl Net for ReqwestNet {
             .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
-        let method = reqwest::Method::from_bytes(request.method.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut call = client.request(method, request.url).body(request.body.to_vec());
+        let method =
+            reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|e| e.to_string())?;
+        let mut call = client
+            .request(method, request.url)
+            .body(request.body.to_vec());
         for (name, value) in request.headers {
             let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?;
             let value = HeaderValue::from_str(value).map_err(|e| e.to_string())?;
@@ -292,7 +291,9 @@ mod linux_secret_service_tests {
             .write(service, &account, b"dummy-secret-not-a-real-token")
             .expect("write through the Linux Secret Service");
         assert_eq!(
-            store.read(service, &account).expect("read through the Linux Secret Service"),
+            store
+                .read(service, &account)
+                .expect("read through the Linux Secret Service"),
             Some(b"dummy-secret-not-a-real-token".to_vec())
         );
         store

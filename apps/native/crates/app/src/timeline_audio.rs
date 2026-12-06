@@ -295,7 +295,8 @@ impl TimelineSurface {
                     continue;
                 }
                 if layer.kind == "video"
-                    && !base.ops
+                    && !base
+                        .ops
                         .iter()
                         .any(|o| o.id == format!("clip-content:{id}") && o.shape == "waveform")
                 {
@@ -444,8 +445,7 @@ impl TimelineSurface {
                         }
                     };
                     while xi < x_end {
-                        let local = ((xi as f64 - view.layer_column) / view.pps
-                            + view.scroll_time
+                        let local = ((xi as f64 - view.layer_column) / view.pps + view.scroll_time
                             - layer.from)
                             .clamp(0., layer.duration);
                         // Jump across guaranteed-flat spans (outside fades and
@@ -521,8 +521,7 @@ impl TimelineSurface {
                 if interactive && let Some(channel) = gain_channel {
                     for key in &channel.keys {
                         let t = layer.from + key.time;
-                        let x = view.layer_column
-                            + (t - view.scroll_time) * view.pps;
+                        let x = view.layer_column + (t - view.scroll_time) * view.pps;
                         if x < x0 || x > x1 {
                             continue;
                         }
@@ -553,15 +552,13 @@ impl TimelineSurface {
                         (
                             "c.fadeIn",
                             view.layer_column
-                                + (layer.from - view.scroll_time + fade_in)
-                                    * view.pps
+                                + (layer.from - view.scroll_time + fade_in) * view.pps
                                 + 4.,
                         ),
                         (
                             "c.fadeOut",
                             view.layer_column
-                                + (layer.from - view.scroll_time + layer.duration
-                                    - fade_out)
+                                + (layer.from - view.scroll_time + layer.duration - fade_out)
                                     * view.pps
                                 - 4.,
                         ),
@@ -699,7 +696,11 @@ impl TimelineSurface {
         // appears, even though Play and Time now sit farther to the left.
         let m = &self.tokens.metrics;
         let size = self.tokens.typography.timecode;
-        if self.audio.clock_width.is_none_or(|(previous, _)| previous != size) {
+        if self
+            .audio
+            .clock_width
+            .is_none_or(|(previous, _)| previous != size)
+        {
             #[cfg(target_os = "macos")]
             let width = crate::playback::timecode_slot(&self.tokens).w - m.border;
             #[cfg(target_os = "linux")]
@@ -711,10 +712,9 @@ impl TimelineSurface {
         // Account for conditional trailing buttons beside `timeline:graph`:
         // `timeline:graph-options` (•••) when the Graph Editor is open, and
         // `timeline:hide-shy` when shy layers exist or Hide Shy is active.
-        let graph_open =
-            self.model.graph_display != pm_panel_timeline::GraphDisplay::DopeSheet;
-        let shy_shown = self.model.hide_shy
-            || self.model.index.layers.iter().any(|layer| layer.shy);
+        let graph_open = self.model.graph_display != pm_panel_timeline::GraphDisplay::DopeSheet;
+        let shy_shown =
+            self.model.hide_shy || self.model.index.layers.iter().any(|layer| layer.shy);
         let trailing_count = 1 + usize::from(graph_open) + usize::from(shy_shown);
         let x = if trailing_count > 1 {
             let buttons_left = frame.viewport.layer_column
@@ -1579,7 +1579,10 @@ mod gesture_tests {
                     .filter(|o| o.id == "audio-meter-bg")
                     .collect();
                 if column <= 320. {
-                    assert!(rails.is_empty(), "the meter would cover the clock at {column}");
+                    assert!(
+                        rails.is_empty(),
+                        "the meter would cover the clock at {column}"
+                    );
                     continue;
                 }
                 assert_eq!(rails.len(), 2);

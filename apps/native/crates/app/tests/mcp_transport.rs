@@ -88,7 +88,10 @@ impl Drop for Client {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn app_headless_imports_and_updates_svg_layers() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("mark.svg");
@@ -152,7 +155,10 @@ fn app_headless_imports_and_updates_svg_layers() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -160,7 +166,8 @@ fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
     std::fs::write(profile.join("store/library.lock"), b"{\"pid\":").unwrap();
     let mut first = Client::new(&profile, None);
     first.rpc("initialize", json!({}));
-    let id = first.tool("create_project", json!({"name":"Synthetic clean reopen"}))["projectId"].clone();
+    let id =
+        first.tool("create_project", json!({"name":"Synthetic clean reopen"}))["projectId"].clone();
     first.tool("start_session", json!({"prompt":"Synthetic reopen test"}));
     first.tool("apply_commands", json!({"commands":[{"type":"add_layer","id":"synthetic","layerType":"solid","name":"Synthetic"}]}));
     first.tool("save_project", json!({}));
@@ -170,7 +177,12 @@ fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
     // A descriptor from a killed/older app must not force the next launch to proxy.
     let descriptor = profile.join("mcp/connection.json");
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&descriptor).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&descriptor)
+        .unwrap();
     write!(file, "{}", json!({"version":1,"instanceId":"synthetic-stale","pid":i32::MAX,"port":1,"token":"0".repeat(64)})).unwrap();
     drop(file);
     let mut second = Client::new(&profile, None);
@@ -178,7 +190,10 @@ fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
     let opened = second.tool("open_project", json!({"projectId":id}));
     assert_ne!(opened["recoveryRequired"], true, "{opened}");
     second.tool("start_session", json!({"prompt":"Inspect reopened work"}));
-    assert_eq!(second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"], 1);
+    assert_eq!(
+        second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"],
+        1
+    );
     second.tool("finish_session", json!({"commit":true}));
     drop(second.input.take());
     assert!(second.child.wait().unwrap().success());
@@ -186,26 +201,67 @@ fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn app_headless_geometry_and_highlights_work_without_an_editor_view() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("triangle.glb");
-    std::fs::write(&path, pm_scene3d::import::triangle_glb(&[[0.,0.,0.],[0.2,0.,0.],[0.,0.4,0.]], &[0,1,2])).unwrap();
+    std::fs::write(
+        &path,
+        pm_scene3d::import::triangle_glb(&[[0., 0., 0.], [0.2, 0., 0.], [0., 0.4, 0.]], &[0, 1, 2]),
+    )
+    .unwrap();
     let mut client = Client::new(&root.path().join("profile"), None);
     client.rpc("initialize", json!({}));
-    client.tool("create_project", json!({"name":"Synthetic headless geometry"}));
-    client.tool("start_session", json!({"prompt":"Synthetic model placement"}));
+    client.tool(
+        "create_project",
+        json!({"name":"Synthetic headless geometry"}),
+    );
+    client.tool(
+        "start_session",
+        json!({"prompt":"Synthetic model placement"}),
+    );
     let asset = client.tool("import_media_to_timeline", json!({"path":path}))["assetId"].clone();
     client.tool("edit_3d", json!({"operation":"add_object","id":"source-scale","object":{"source":{"assetId":asset}},"keepRealWorldScale":true}));
     let source = client.tool("get_3d_scene", json!({"target":"source-scale"}));
-    assert!((source["scene"]["objects"][0]["p"]["sy"]["v"].as_f64().unwrap() - 0.05_f64.sqrt() / 0.1).abs() < 1e-5);
-    client.tool("edit_3d", json!({"operation":"add_object","id":"model","object":{"source":{"assetId":asset}}}));
-    client.tool("edit_3d", json!({"operation":"auto_studio","target":"model"}));
-    client.tool("edit_3d", json!({"operation":"drop_to_floor","target":"model"}));
-    client.tool("edit_3d", json!({"operation":"set_camera","patch":{"p":{"x":0,"y":4,"z":6}}}));
-    let light = client.tool("edit_3d", json!({"operation":"light_highlight","at":[0,1,0],"normal":[0,0,1]}))["result"]["id"].clone();
+    assert!(
+        (source["scene"]["objects"][0]["p"]["sy"]["v"]
+            .as_f64()
+            .unwrap()
+            - 0.05_f64.sqrt() / 0.1)
+            .abs()
+            < 1e-5
+    );
+    client.tool(
+        "edit_3d",
+        json!({"operation":"add_object","id":"model","object":{"source":{"assetId":asset}}}),
+    );
+    client.tool(
+        "edit_3d",
+        json!({"operation":"auto_studio","target":"model"}),
+    );
+    client.tool(
+        "edit_3d",
+        json!({"operation":"drop_to_floor","target":"model"}),
+    );
+    client.tool(
+        "edit_3d",
+        json!({"operation":"set_camera","patch":{"p":{"x":0,"y":4,"z":6}}}),
+    );
+    let light = client.tool(
+        "edit_3d",
+        json!({"operation":"light_highlight","at":[0,1,0],"normal":[0,0,1]}),
+    )["result"]["id"]
+        .clone();
     let scene = client.tool("get_3d_scene", json!({}));
-    let highlight = scene["scene"]["lights"].as_array().unwrap().iter().find(|l| l["id"] == light).unwrap();
+    let highlight = scene["scene"]["lights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == light)
+        .unwrap();
     assert!(highlight["p"]["y"]["v"].as_f64().unwrap() > 0.);
     client.tool("finish_session", json!({"commit":true}));
     drop(client.input.take());
@@ -213,14 +269,21 @@ fn app_headless_geometry_and_highlights_work_without_an_editor_view() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn app_mcp_interrupted_work_can_be_recovered_or_declined() {
     for decision in ["recover", "discard"] {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile");
         let mut first = Client::new(&profile, None);
         first.rpc("initialize", json!({}));
-        let id = first.tool("create_project", json!({"name":"Synthetic interrupted work"}))["projectId"].clone();
+        let id = first.tool(
+            "create_project",
+            json!({"name":"Synthetic interrupted work"}),
+        )["projectId"]
+            .clone();
         first.tool("start_session", json!({"prompt":"Synthetic interruption"}));
         first.tool("apply_commands", json!({"commands":[{"type":"add_layer","id":"synthetic","layerType":"solid","name":"Synthetic"}]}));
         first.tool("finish_session", json!({"commit":true}));
@@ -230,9 +293,18 @@ fn app_mcp_interrupted_work_can_be_recovered_or_declined() {
         second.rpc("initialize", json!({}));
         let required = second.tool("open_project", json!({"projectId":id}));
         assert_eq!(required["recoveryRequired"], true);
-        second.tool("open_project", json!({"projectId":id,"recovery":{"ticket":required["ticket"],"decision":decision}}));
-        second.tool("start_session", json!({"prompt":"Inspect recovery decision"}));
-        assert_eq!(second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"], u64::from(decision == "recover"));
+        second.tool(
+            "open_project",
+            json!({"projectId":id,"recovery":{"ticket":required["ticket"],"decision":decision}}),
+        );
+        second.tool(
+            "start_session",
+            json!({"prompt":"Inspect recovery decision"}),
+        );
+        assert_eq!(
+            second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"],
+            u64::from(decision == "recover")
+        );
         second.tool("finish_session", json!({"commit":true}));
         drop(second.input.take());
         assert!(second.child.wait().unwrap().success());
@@ -240,7 +312,10 @@ fn app_mcp_interrupted_work_can_be_recovered_or_declined() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn app_launch_file_recovery_is_listed_and_accepts_a_command_choice() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -249,7 +324,10 @@ fn app_launch_file_recovery_is_listed_and_accepts_a_command_choice() {
     std::fs::write(&path, &original).unwrap();
     let mut first = Client::new(&profile, Some(&path));
     first.rpc("initialize", json!({}));
-    first.tool("start_session", json!({"prompt":"Synthetic unsaved working file"}));
+    first.tool(
+        "start_session",
+        json!({"prompt":"Synthetic unsaved working file"}),
+    );
     first.tool("apply_commands", json!({"commands":[{"type":"add_layer","id":"synthetic","layerType":"solid","name":"Synthetic"}]}));
     first.tool("finish_session", json!({"commit":true}));
     first.child.kill().unwrap();
@@ -259,24 +337,44 @@ fn app_launch_file_recovery_is_listed_and_accepts_a_command_choice() {
     let pending = second.tool("list_projects", json!({}))["pendingRecoveries"][0].clone();
     assert_eq!(pending["recoveryRequired"], true);
     second.tool("open_project", json!({"projectId":pending["projectId"],"recovery":{"ticket":pending["ticket"],"decision":"recover"}}));
-    second.tool("start_session", json!({"prompt":"Inspect recovered working file"}));
-    assert_eq!(second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"], 1);
+    second.tool(
+        "start_session",
+        json!({"prompt":"Inspect recovered working file"}),
+    );
+    assert_eq!(
+        second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"],
+        1
+    );
     second.tool("finish_session", json!({"commit":true}));
     drop(second.input.take());
     assert!(second.child.wait().unwrap().success());
-    assert_eq!(std::fs::read(path).unwrap(), original, "EOF must not overwrite unsaved working files");
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        original,
+        "EOF must not overwrite unsaved working files"
+    );
 }
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn app_recovery_from_another_file_requires_a_choice_and_keeps_declined_work() {
     fn tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-        fn read(root: &std::path::Path, at: &std::path::Path, files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) {
+        fn read(
+            root: &std::path::Path,
+            at: &std::path::Path,
+            files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
             for entry in std::fs::read_dir(at).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     read(root, &path, files);
                 } else {
-                    files.insert(path.strip_prefix(root).unwrap().into(), std::fs::read(path).unwrap());
+                    files.insert(
+                        path.strip_prefix(root).unwrap().into(),
+                        std::fs::read(path).unwrap(),
+                    );
                 }
             }
         }
@@ -296,8 +394,13 @@ fn app_recovery_from_another_file_requires_a_choice_and_keeps_declined_work() {
         let mut first = Client::new(&profile, Some(&original));
         first.rpc("initialize", json!({}));
         let source_id = first.tool("list_projects", json!({}))["currentProjectId"]
-            .as_str().unwrap().to_owned();
-        first.tool("start_session", json!({"prompt":"Synthetic work from another file"}));
+            .as_str()
+            .unwrap()
+            .to_owned();
+        first.tool(
+            "start_session",
+            json!({"prompt":"Synthetic work from another file"}),
+        );
         first.tool("apply_commands", json!({"commands":[{"type":"add_layer","id":"synthetic","layerType":"solid","name":"Synthetic"}]}));
         first.tool("finish_session", json!({"commit":true}));
         first.child.kill().unwrap();
@@ -316,24 +419,47 @@ fn app_recovery_from_another_file_requires_a_choice_and_keeps_declined_work() {
         let invalid = second.rpc("tools/call", json!({"name":"open_project","arguments":{
             "projectId":offer["projectId"],"recovery":{"ticket":offer["ticket"],"decision":"open_as_copy"}
         }}));
-        assert_eq!(invalid["isError"], true, "another file's work cannot be copied unasked");
-        second.tool("open_project", json!({"projectId":offer["projectId"],"recovery":{
-            "ticket":offer["ticket"],"decision":decision
-        }}));
-        second.tool("start_session", json!({"prompt":"Inspect explicit recovery choice"}));
-        assert_eq!(second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"], u64::from(decision == "recover"));
+        assert_eq!(
+            invalid["isError"], true,
+            "another file's work cannot be copied unasked"
+        );
+        second.tool(
+            "open_project",
+            json!({"projectId":offer["projectId"],"recovery":{
+                "ticket":offer["ticket"],"decision":decision
+            }}),
+        );
+        second.tool(
+            "start_session",
+            json!({"prompt":"Inspect explicit recovery choice"}),
+        );
+        assert_eq!(
+            second.tool("get_project_state", json!({"indexOnly":true}))["layerCount"],
+            u64::from(decision == "recover")
+        );
         second.tool("finish_session", json!({"commit":true}));
         if decision == "discard" {
-            assert_eq!(tree(&journal), kept, "declining keeps the other file's journal byte for byte");
+            assert_eq!(
+                tree(&journal),
+                kept,
+                "declining keeps the other file's journal byte for byte"
+            );
         }
         drop(second.input.take());
         assert!(second.child.wait().unwrap().success());
-        assert_eq!(std::fs::read(restored).unwrap(), saved, "EOF never overwrites the named file");
+        assert_eq!(
+            std::fs::read(restored).unwrap(),
+            saved,
+            "EOF never overwrites the named file"
+        );
     }
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn app_stdio_conformance_on_a_corpus_copy_commit_and_rollback() {
     let root = tempfile::tempdir().unwrap();
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
@@ -451,7 +577,10 @@ fn build_glsl_compiler() -> std::path::PathBuf {
 }
 /// The real executable over real pipes, with a real engine child for each job.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn export_video_and_render_frames_reach_the_production_engine_job() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -533,7 +662,10 @@ fn centre_of_png(bytes: &[u8]) -> [u8; 3] {
 /// no window, as it does when a window owns the project: the agent's host
 /// answers the engine's override asks, a delivery from a realm of its own.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -599,7 +731,10 @@ fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() 
 /// A project opened at launch starts its extensions, but the tool server
 /// answers at once: it neither waits for them nor quits when they are slow.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn a_project_opened_at_launch_is_served_while_its_extensions_still_load() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -646,7 +781,10 @@ fn a_project_opened_at_launch_is_served_while_its_extensions_still_load() {
 /// A raster wrapper is more than an effect definition: it can measure hidden
 /// DOM and rasterize detached text through the app's actual font registry.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn headless_raster_wrappers_have_base_text_and_real_dom_layout() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -755,7 +893,10 @@ fn tone_wav() -> Vec<u8> {
 }
 /// Real files over real pipes into the kernel's durable media.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn import_media_retains_bytes_places_layers_and_replaces_in_place() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -839,7 +980,10 @@ fn numbered_png(path: &std::path::Path, w: u32, h: u32, v: u8) {
 /// at their rate, a missing number named), placed like any clip; another
 /// size in the run is refused as the sheet refuses it.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn import_media_takes_an_image_sequence_with_its_frame_rate() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -914,7 +1058,10 @@ fn import_media_takes_an_image_sequence_with_its_frame_rate() {
 /// film scan, a TGA with alpha and a 16-bit Photoshop document, each drawn
 /// in the agent's own still.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn import_media_takes_dpx_tga_and_photoshop_documents() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -1009,7 +1156,10 @@ fn import_media_takes_dpx_tga_and_photoshop_documents() {
     }
 }
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn media_tools_measure_a_linked_original() {
     let root = tempfile::tempdir().unwrap();
     let audio = root.path().join("tone.wav");
@@ -1049,7 +1199,10 @@ fn media_tools_measure_a_linked_original() {
 /// Each tool either reaches a body or refuses with the documented reason. The
 /// table in docs/native/mcp.md is the list of refusals, in both directions.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn every_catalog_tool_has_a_body_or_a_documented_refusal() {
     let docs = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../docs/native/mcp.md"),
@@ -1126,7 +1279,10 @@ impl pm_mcp::transport::ToolConnection for MockGuiTool {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn idle_mcp_does_not_lock_library_and_proxies_when_app_starts() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -1189,7 +1345,10 @@ fn idle_mcp_does_not_lock_library_and_proxies_when_app_starts() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "requires the macOS app stdio MCP entry point")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "requires the macOS app stdio MCP entry point"
+)]
 fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");

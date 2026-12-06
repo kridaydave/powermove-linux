@@ -58,7 +58,12 @@ fn corpus_pmv4() {
 /// additions, pinned here (id, chord, command, arguments as JSON) so none
 /// goes unchecked.
 const NATIVE_BINDINGS: &[(&str, &str, &str, &str)] = &[
-    ("G2AddDefaultTransition", "cmd+alt+d", "addDefaultTransition", "[]"),
+    (
+        "G2AddDefaultTransition",
+        "cmd+alt+d",
+        "addDefaultTransition",
+        "[]",
+    ),
     ("native.timelineSplitTool", "c", "timeline.tool:split", "[]"),
     ("native.agentPause", "cmd+shift+.", "agent.pause", "[]"),
     ("native.agentStop", "cmd+alt+.", "agent.stop", "[]"),
@@ -94,7 +99,12 @@ const NATIVE_BINDINGS: &[(&str, &str, &str, &str)] = &[
         "native.addCompositionToTimeline",
         "[]",
     ),
-    ("native.addLayerFromAsset", "", "native.addLayerFromAsset", "[]"),
+    (
+        "native.addLayerFromAsset",
+        "",
+        "native.addLayerFromAsset",
+        "[]",
+    ),
     // Transport: the shuttle is tried before the keys' shipped meanings.
     ("native.shuttleBackward", "j", "shuttleBackward", "[]"),
     ("native.shuttleStop", "k", "shuttleStop", "[]"),
@@ -202,7 +212,12 @@ const NATIVE_BINDINGS: &[(&str, &str, &str, &str)] = &[
     ("native.showGreen", "alt+2", "viewer.showGreen", "[]"),
     ("native.showBlue", "alt+3", "viewer.showBlue", "[]"),
     ("native.showAlpha", "alt+4", "viewer.showAlpha", "[]"),
-    ("native.showAlphaOverlay", "alt+5", "viewer.showAlphaOverlay", "[]"),
+    (
+        "native.showAlphaOverlay",
+        "alt+5",
+        "viewer.showAlphaOverlay",
+        "[]",
+    ),
     ("native.zoom200", "cmd+2", "viewer.zoom200", "[]"),
     ("native.rulers", "cmd+r", "viewer.rulers", "[]"),
     ("native.grid", "cmd+'", "viewer.grid", "[]"),
@@ -471,11 +486,21 @@ const NATIVE_BINDINGS: &[(&str, &str, &str, &str)] = &[
     ("vector.morphMenu", "m", "vector.morphMenu", "[]"),
     ("vector.addAnimator", "shift+a", "vector.addAnimator", "[]"),
     ("vector.panelKeyPath", "k", "vector.panelKeyPath", "[]"),
-    ("vector.canvasMorphMenu", "m", "vector.canvasMorphMenu", "[]"),
+    (
+        "vector.canvasMorphMenu",
+        "m",
+        "vector.canvasMorphMenu",
+        "[]",
+    ),
     ("vector.escape", "escape", "vector.escape", "[]"),
     ("vector.enter", "enter", "vector.enter", "[]"),
     ("vector.nextPoint", "tab", "vector.stepPoint", "[1]"),
-    ("vector.previousPoint", "shift+tab", "vector.stepPoint", "[-1]"),
+    (
+        "vector.previousPoint",
+        "shift+tab",
+        "vector.stepPoint",
+        "[-1]",
+    ),
     ("vector.keyPath", "k", "vector.keyPath", "[]"),
     ("vector.previousKey", "alt+left", "vector.jumpKey", "[-1]"),
     ("vector.nextKey", "alt+right", "vector.jumpKey", "[1]"),

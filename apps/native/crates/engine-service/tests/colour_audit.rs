@@ -1619,7 +1619,12 @@ fn mid_grey_lands_on_the_bt709_code(dir: &Path, audit: &mut Audit) {
         let got = patch_means(&png16(&doc, &m, dir, &format!("grey-{trc}")), W, H)[i];
         // Neutral, below the shoulder's knee: the OETF of the file's grey.
         let want = bt709_oetf(curve(codes[i][1]));
-        audit.patches(&format!("{name} 18 % grey, Interpret default = BT.709 OETF"), &[[want; 3]], &[got], 0.0008);
+        audit.patches(
+            &format!("{name} 18 % grey, Interpret default = BT.709 OETF"),
+            &[[want; 3]],
+            &[got],
+            0.0008,
+        );
         let code = (got[1] * 255.).round();
         audit.row(
             &format!("{name} 18 % grey, 8-bit code"),

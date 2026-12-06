@@ -203,7 +203,11 @@ mod tests {
 /// Worker progress, independent of capsule copy or presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum RefineStage { Sampling, Denoising, Complete }
+pub enum RefineStage {
+    Sampling,
+    Denoising,
+    Complete,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefineProgress {

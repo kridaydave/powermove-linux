@@ -69,7 +69,11 @@ impl ModelPresenter for Presenter {
 
 fn measure(name: &str, budget_ms: f64, mut sample: impl FnMut(usize) -> f64) {
     // The budgets describe the release profile; debug builds are far slower.
-    let budget_ms = if cfg!(debug_assertions) { budget_ms * 20. } else { budget_ms };
+    let budget_ms = if cfg!(debug_assertions) {
+        budget_ms * 20.
+    } else {
+        budget_ms
+    };
     let mut samples: Vec<_> = (0..35).map(&mut sample).skip(5).collect();
     samples.sort_by(f64::total_cmp);
     let median = samples[samples.len() / 2];

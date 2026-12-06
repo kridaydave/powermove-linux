@@ -12,16 +12,21 @@ struct GeometryIdentity {
 }
 impl GeometryIdentity {
     fn shape(e: &Extracted) -> [usize; 3] {
-        [e.tlas_capacity, e.prepared.sdata.len(), e.prepared.materials.len()]
+        [
+            e.tlas_capacity,
+            e.prepared.sdata.len(),
+            e.prepared.materials.len(),
+        ]
     }
     fn matches(&self, input: &SceneInput, e: &Extracted) -> bool {
         use std::sync::Arc;
-        self.shape == Self::shape(e) && self.instances.len() == input.instances.len()
-            && self.instances.iter().zip(&input.instances).all(|(a,b)| {
-                Arc::ptr_eq(&a.mesh,&b.mesh)
-                    && match (&a.attributes,&b.attributes) {
-                        (Some(a),Some(b)) => Arc::ptr_eq(a,b),
-                        (None,None) => true,
+        self.shape == Self::shape(e)
+            && self.instances.len() == input.instances.len()
+            && self.instances.iter().zip(&input.instances).all(|(a, b)| {
+                Arc::ptr_eq(&a.mesh, &b.mesh)
+                    && match (&a.attributes, &b.attributes) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
                         _ => false,
                     }
                     && a.material == b.material
@@ -31,7 +36,9 @@ impl GeometryIdentity {
 }
 fn geometry_content(e: &Extracted) -> Vec<u8> {
     let mut key = Vec::new();
-    for size in GeometryIdentity::shape(e) { key.extend_from_slice(&(size as u64).to_le_bytes()); }
+    for size in GeometryIdentity::shape(e) {
+        key.extend_from_slice(&(size as u64).to_le_bytes());
+    }
     for data in [
         bytemuck::cast_slice(&e.prepared.positions),
         bytemuck::cast_slice(&e.prepared.tris),
@@ -46,8 +53,8 @@ pub mod calibration;
 #[cfg(feature = "oidn")]
 thread_local! { static DENOISER: std::cell::RefCell<Option<crate::oidn::Denoiser>> = const { std::cell::RefCell::new(None) }; }
 
-pub use pm_render::scene3d::provider::{Denoise, Tier};
 pub use pm_render::scene3d::provider::SurfaceHit;
+pub use pm_render::scene3d::provider::{Denoise, Tier};
 
 pub struct LayerTexture {
     pub layer: String,
@@ -103,12 +110,23 @@ pub trait FastRenderer: Send {
         request: &SceneRequest,
     ) -> Result<RenderedScene, String>;
     fn render_outputs(
-        &mut self, input: &SceneInput, request: &SceneRequest, flip_y: bool,
+        &mut self,
+        input: &SceneInput,
+        request: &SceneRequest,
+        flip_y: bool,
         _auxiliary: &[crate::extract::AuxiliaryLayer],
     ) -> Result<RenderedScene, String> {
-        if flip_y { self.render_bottom_up(input, request) } else { self.render(input, request) }
+        if flip_y {
+            self.render_bottom_up(input, request)
+        } else {
+            self.render(input, request)
+        }
     }
-    fn render_bottom_up(&mut self, input: &SceneInput, request: &SceneRequest) -> Result<RenderedScene, String> {
+    fn render_bottom_up(
+        &mut self,
+        input: &SceneInput,
+        request: &SceneRequest,
+    ) -> Result<RenderedScene, String> {
         self.render(input, request)
     }
 }
@@ -145,23 +163,51 @@ impl StudioService {
     }
     /// Top-left normalized composition coordinates, pinhole camera, world-space
     /// point/normal. Synchronizes the immutable scene without tracing a frame.
-    pub fn pick_surface(&mut self, source: &dyn SceneSource, request: SceneRequest, tier: Tier, x:f32, y:f32) -> Result<Option<SurfaceHit>, String> {
-        if !x.is_finite() || !y.is_finite() || !(0. ..=1.).contains(&x) || !(0. ..=1.).contains(&y) {
+    pub fn pick_surface(
+        &mut self,
+        source: &dyn SceneSource,
+        request: SceneRequest,
+        tier: Tier,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<SurfaceHit>, String> {
+        if !x.is_finite() || !y.is_finite() || !(0. ..=1.).contains(&x) || !(0. ..=1.).contains(&y)
+        {
             return Err("Surface coordinates must be finite and in 0..=1".into());
         }
         // Picking still queries the same scene in Fast; this prepares geometry
         // for a single surface query and never renders/refines the preview.
-        let tier = if tier == Tier::Fast { Tier::QualityLive } else { tier };
+        let tier = if tier == Tier::Fast {
+            Tier::QualityLive
+        } else {
+            tier
+        };
         let prepared = self.prepare_scene(source, request.clone(), tier)?;
-        if self.previous.as_ref().is_none_or(|(r,k)| *r != request || *k != prepared.key) || self.previous_tier != Some(tier) {
+        if self
+            .previous
+            .as_ref()
+            .is_none_or(|(r, k)| *r != request || *k != prepared.key)
+            || self.previous_tier != Some(tier)
+        {
             // Querying another view must not let its GPU state masquerade as
             // the previous view's progressive accumulation on the next render.
             self.previous = None;
             self.previous_tier = None;
         }
-        let Some(hit) = self.renderer.as_mut().unwrap().pick_surface(x,y) else { return Ok(None) };
-        let layer = prepared.layers.get(hit.layer as usize).ok_or("Surface pick returned an unknown layer")?.clone();
-        Ok(Some(SurfaceHit { layer, instance: hit.instance, point:hit.point, normal:hit.normal }))
+        let Some(hit) = self.renderer.as_mut().unwrap().pick_surface(x, y) else {
+            return Ok(None);
+        };
+        let layer = prepared
+            .layers
+            .get(hit.layer as usize)
+            .ok_or("Surface pick returned an unknown layer")?
+            .clone();
+        Ok(Some(SurfaceHit {
+            layer,
+            instance: hit.instance,
+            point: hit.point,
+            normal: hit.normal,
+        }))
     }
     pub fn with_device(
         device: wgpu::Device,
@@ -242,7 +288,12 @@ impl StudioService {
         self.render_oriented(source, request, tier, true)
     }
 
-    fn prepare_scene(&mut self, source: &dyn SceneSource, request: SceneRequest, tier: Tier) -> Result<PreparedScene, String> {
+    fn prepare_scene(
+        &mut self,
+        source: &dyn SceneSource,
+        request: SceneRequest,
+        tier: Tier,
+    ) -> Result<PreparedScene, String> {
         if request.width == 0 || request.height == 0 {
             return Err("Studio output is empty".into());
         }
@@ -257,7 +308,11 @@ impl StudioService {
         let denoise = match tier {
             Tier::Final { denoise, .. } => quality.map_or(denoise, |q| {
                 if q.denoise {
-                    if q.fast_denoise {Denoise::Guided}else{Denoise::Oidn}
+                    if q.fast_denoise {
+                        Denoise::Guided
+                    } else {
+                        Denoise::Oidn
+                    }
                 } else {
                     Denoise::None
                 }
@@ -280,13 +335,13 @@ impl StudioService {
         }
         let prepare_start = std::time::Instant::now();
         let input = source.scene(&request)?;
-        let geometry_ms = prepare_start.elapsed().as_secs_f64()*1000.;
+        let geometry_ms = prepare_start.elapsed().as_secs_f64() * 1000.;
         let compile_start = std::time::Instant::now();
         let failures = source.layer_failures(&request)?;
         let auxiliary = source.auxiliary_layers(&request)?;
         let extracted = self.extractor.extract(&input)?;
         validate(&input, &extracted)?;
-        let compile_ms = compile_start.elapsed().as_secs_f64()*1000.;
+        let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.;
         let upload_start = std::time::Instant::now();
         // The MetalFX denoised scaler biases low-albedo, procedurally colored
         // ground dark at Live's half resolution, even with matching guides.
@@ -294,18 +349,25 @@ impl StudioService {
         // stratified samples: half-size single rays leave metallic bevels speckled.
         // Our linear temporal/edge-aware filter preserves its exposure. Use
         // that existing GPU path for these scenes; product sets keep MetalFX.
-        let live_guided = input.view.orthographic_span.is_some() || extracted.prepared.materials.iter().any(|m| {
-            m.policy[3] == 1. && (m.policy[1] as u32 & 16) != 0
-        });
+        let live_guided = input.view.orthographic_span.is_some()
+            || extracted
+                .prepared
+                .materials
+                .iter()
+                .any(|m| m.policy[3] == 1. && (m.policy[1] as u32 & 16) != 0);
         // Camera/instance motion retains immutable geometry. On a new identity,
         // compare all geometry bytes once, preserving reuse even for a caller
         // that replaces an Arc with byte-identical data. Dynamic resources are
         // still compared exactly every frame, independently of revision IDs.
-        let identical_geometry = self.geometry_identity.as_ref()
-            .is_some_and(|identity| identity.matches(&input,&extracted));
-        let geometry_key = (!identical_geometry).then(||geometry_content(&extracted));
+        let identical_geometry = self
+            .geometry_identity
+            .as_ref()
+            .is_some_and(|identity| identity.matches(&input, &extracted));
+        let geometry_key = (!identical_geometry).then(|| geometry_content(&extracted));
         let geometry_changed = self.geometry_uploads == 0
-            || geometry_key.as_ref().is_some_and(|key| *key != self.geometry_key);
+            || geometry_key
+                .as_ref()
+                .is_some_and(|key| *key != self.geometry_key);
         let epoch = self.geometry_uploads + u64::from(geometry_changed);
         let textures_changed = self.texture_uploads == 0 || self.uploaded_maps != input.maps;
         let texture_epoch = self.texture_uploads + u64::from(textures_changed);
@@ -324,10 +386,15 @@ impl StudioService {
             }
             // An empty procedural layer still owes the compositor a transparent
             // answer. When it has geometry, its ordinary mask already owns it.
-            if let Some(output)=outputs.iter_mut().find(|(id,_,_)|*id==layer.id){output.2|=layer.include_void;continue;}
+            if let Some(output) = outputs.iter_mut().find(|(id, _, _)| *id == layer.id) {
+                output.2 |= layer.include_void;
+                continue;
+            }
             outputs.push((layer.id, extracted.layers.len() as u32, layer.include_void));
         }
-        if outputs.iter().filter(|(_,_,void)|*void).count()>1{return Err("Studio backdrop has multiple output owners".into());}
+        if outputs.iter().filter(|(_, _, void)| *void).count() > 1 {
+            return Err("Studio backdrop has multiple output owners".into());
+        }
         let reset = self
             .previous
             .as_ref()
@@ -335,7 +402,9 @@ impl StudioService {
             || !matches!(self.previous_tier, Some(Tier::QualityRefine { .. }))
             || !matches!(tier, Tier::QualityRefine { .. });
         let (width, height) = match tier {
-            Tier::QualityLive if input.view.orthographic_span.is_none() => (request.width.div_ceil(2), request.height.div_ceil(2)),
+            Tier::QualityLive if input.view.orthographic_span.is_none() => {
+                (request.width.div_ceil(2), request.height.div_ceil(2))
+            }
             _ => (request.width, request.height),
         };
         if self.renderer.is_some() {
@@ -372,17 +441,22 @@ impl StudioService {
             );
             self.geometry_uploads += u64::from(geometry_changed);
             self.scene_updates += 1;
-            if let Some(key) = geometry_key { self.geometry_key = key; }
+            if let Some(key) = geometry_key {
+                self.geometry_key = key;
+            }
         }
         if !identical_geometry {
             self.geometry_identity = Some(GeometryIdentity {
-                shape: GeometryIdentity::shape(&extracted), instances: input.instances.clone(),
+                shape: GeometryIdentity::shape(&extracted),
+                instances: input.instances.clone(),
             });
         }
         let texture_start = std::time::Instant::now();
         if textures_changed {
             if let Some(maps) = &input.maps {
-                if let Some(old) = self.uploaded_maps.as_ref()
+                if let Some(old) = self
+                    .uploaded_maps
+                    .as_ref()
                     .filter(|old| self.texture_uploads != 0 && old.same_layout(maps))
                 {
                     for (index, layer) in maps.layers.iter().enumerate() {
@@ -404,15 +478,25 @@ impl StudioService {
             self.uploaded_maps = input.maps.clone();
         }
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
-            eprintln!("STUDIO_PREPARE_TIMING ticks={} geometry_ms={geometry_ms:.3} scene_compile_ms={compile_ms:.3} resource_upload_ms={:.3} texture_upload_ms={:.3} positions={} triangles={} geometry_changed={geometry_changed} textures_changed={textures_changed}", request.ticks, upload_start.elapsed().as_secs_f64()*1000., texture_start.elapsed().as_secs_f64()*1000., extracted.prepared.positions.len(), extracted.prepared.tris.len());
+            eprintln!(
+                "STUDIO_PREPARE_TIMING ticks={} geometry_ms={geometry_ms:.3} scene_compile_ms={compile_ms:.3} resource_upload_ms={:.3} texture_upload_ms={:.3} positions={} triangles={} geometry_changed={geometry_changed} textures_changed={textures_changed}",
+                request.ticks,
+                upload_start.elapsed().as_secs_f64() * 1000.,
+                texture_start.elapsed().as_secs_f64() * 1000.,
+                extracted.prepared.positions.len(),
+                extracted.prepared.tris.len()
+            );
         }
         if reset {
             r.set_camera(&input.scene);
             // Ordinary native layers leave uncovered/alpha-tested samples for
             // the compositor. Product sets retain their authored opaque void.
             r.set_void(
-                input.view.backdrop_opaque.unwrap_or(input.scene.shadow_catcher)
-                    .then(||input.scene.backdrop.to_array()),
+                input
+                    .view
+                    .backdrop_opaque
+                    .unwrap_or(input.scene.shadow_catcher)
+                    .then(|| input.scene.backdrop.to_array()),
             );
             let c = input.scene.camera;
             let (f, right, up) = input
@@ -452,9 +536,18 @@ impl StudioService {
             }
         }
         Ok(PreparedScene {
-            quality, denoise, live_guided, reset, width, height, outputs, key, resource_start,
+            quality,
+            denoise,
+            live_guided,
+            reset,
+            width,
+            height,
+            outputs,
+            key,
+            resource_start,
             orthographic: input.view.orthographic_span.is_some(),
-            adaptive: input.scene.world.adaptive, layers: extracted.layers,
+            adaptive: input.scene.world.adaptive,
+            layers: extracted.layers,
             failures,
         })
     }
@@ -468,7 +561,9 @@ impl StudioService {
     ) -> Result<RenderedScene, String> {
         let frame_start = std::time::Instant::now();
         let mut timings = FrameTimings::default();
-        if request.width == 0 || request.height == 0 {return Err("Studio output is empty".into())}
+        if request.width == 0 || request.height == 0 {
+            return Err("Studio output is empty".into());
+        }
         if tier == Tier::Fast {
             let input = source.scene(&request)?;
             // Lazily attach on every construction path, keeping Full-only
@@ -484,17 +579,35 @@ impl StudioService {
                 self.fast_renderer(Box::new(crate::fast::Raster::new(device, queue)));
             }
             let fast = self.fast.as_mut().unwrap();
-            let mut rendered = fast.render_outputs(&input, &request, flip_y, &source.auxiliary_layers(&request)?)?;
+            let mut rendered = fast.render_outputs(
+                &input,
+                &request,
+                flip_y,
+                &source.auxiliary_layers(&request)?,
+            )?;
             rendered.failures = source.layer_failures(&request)?;
             return Ok(rendered);
         }
-        let PreparedScene { quality, denoise, live_guided, orthographic, reset, width, height, outputs, key, resource_start, adaptive, failures, .. } =
-            self.prepare_scene(source, request.clone(), tier)?;
+        let PreparedScene {
+            quality,
+            denoise,
+            live_guided,
+            orthographic,
+            reset,
+            width,
+            height,
+            outputs,
+            key,
+            resource_start,
+            adaptive,
+            failures,
+            ..
+        } = self.prepare_scene(source, request.clone(), tier)?;
         let r = self.renderer.as_mut().unwrap();
         r.live = tier == Tier::QualityLive;
-        r.sampling_policy=quality.map_or(Default::default(),|q|q.sampling);
+        r.sampling_policy = quality.map_or(Default::default(), |q| q.sampling);
         let (mut samples, mut bounces, salt) = match tier {
-            Tier::QualityLive => (if orthographic {4} else {1}, 3, 0),
+            Tier::QualityLive => (if orthographic { 4 } else { 1 }, 3, 0),
             Tier::QualityRefine { samples } => (samples, 6, 0),
             Tier::Final { samples, salt, .. } => (samples, 8, salt),
             Tier::Fast => unreachable!(),
@@ -532,19 +645,41 @@ impl StudioService {
         let completed = std::cell::Cell::new(0);
         let progress = |done, target| {
             completed.set(done);
-            let keep = source.refine_progress(&request, RefineProgress {
-                samples_done: done, samples_target: target, stage: RefineStage::Sampling,
-            });
-            if !keep { cancelled.set(true); }
+            let keep = source.refine_progress(
+                &request,
+                RefineProgress {
+                    samples_done: done,
+                    samples_target: target,
+                    stage: RefineStage::Sampling,
+                },
+            );
+            if !keep {
+                cancelled.set(true);
+            }
             keep
         };
-        if refining { r.trace_with_progress(samples, bounces, reset, 64, &progress); }
-        else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
-        else { r.trace(samples, bounces, reset, if r.live { 6 } else { 64 }); }
-        if cancelled.get() { return Err("Studio refinement superseded".into()); }
-        if refining && !source.refine_progress(&request, RefineProgress {
-            samples_done: completed.get(), samples_target: samples, stage: RefineStage::Denoising,
-        }) { return Err("Studio refinement superseded".into()); }
+        if refining {
+            r.trace_with_progress(samples, bounces, reset, 64, &progress);
+        } else if r.live && metalfx {
+            r.queue_live_trace(bounces, 6)?;
+        } else {
+            r.trace(samples, bounces, reset, if r.live { 6 } else { 64 });
+        }
+        if cancelled.get() {
+            return Err("Studio refinement superseded".into());
+        }
+        if refining
+            && !source.refine_progress(
+                &request,
+                RefineProgress {
+                    samples_done: completed.get(),
+                    samples_target: samples,
+                    stage: RefineStage::Denoising,
+                },
+            )
+        {
+            return Err("Studio refinement superseded".into());
+        }
         r.set_output_mask(None, false);
         let passes = if r.live || denoise == Denoise::Guided {
             4
@@ -635,9 +770,18 @@ impl StudioService {
                 texture,
             });
         }
-        if refining && !source.refine_progress(&request, RefineProgress {
-            samples_done: completed.get(), samples_target: samples, stage: RefineStage::Complete,
-        }) { return Err("Studio refinement superseded".into()); }
+        if refining
+            && !source.refine_progress(
+                &request,
+                RefineProgress {
+                    samples_done: completed.get(),
+                    samples_target: samples,
+                    stage: RefineStage::Complete,
+                },
+            )
+        {
+            return Err("Studio refinement superseded".into());
+        }
         timings.pipeline = r.timings;
         timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
         self.resource_start = resource_start;
@@ -680,7 +824,12 @@ impl StudioService {
     }
 }
 
-fn content(input: &SceneInput, e: &Extracted, geometry_epoch: u64, texture_epoch: u64) -> (Vec<u8>, usize) {
+fn content(
+    input: &SceneInput,
+    e: &Extracted,
+    geometry_epoch: u64,
+    texture_epoch: u64,
+) -> (Vec<u8>, usize) {
     let p = &e.prepared;
     let mut key = format!(
         "{:?}{:?}{:?}{:?}{:?}{}{}:{}",
@@ -911,11 +1060,14 @@ fn prepare_oidn(
         } else {
             crate::oidn::Quality::High
         });
-        let catcher=renderer.has_shadow_catcher();
+        let catcher = renderer.has_shadow_catcher();
         renderer.prepare_frame(
             0,
             Some(&|color, shade, albedo, normal| {
-                let mut layers=vec![color];if catcher{layers.push(shade);}
+                let mut layers = vec![color];
+                if catcher {
+                    layers.push(shade);
+                }
                 denoiser.run_layers_interruptible(
                     &mut layers,
                     albedo,

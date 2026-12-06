@@ -252,9 +252,10 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                 let speed: Value =
                     serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
                         .unwrap();
-                let extensions: Value =
-                    serde_json::from_str(include_str!("../fixtures/extension-session-native-catalog.json"))
-                        .unwrap();
+                let extensions: Value = serde_json::from_str(include_str!(
+                    "../fixtures/extension-session-native-catalog.json"
+                ))
+                .unwrap();
                 for replacement in studio["tools"]
                     .as_array()
                     .unwrap()
@@ -281,10 +282,16 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                     }
                     let overlay = &speed["overlays"][tool["name"].as_str().unwrap()];
                     if let Some(note) = overlay["note"].as_str() {
-                        tool["description"] = json!(format!("{note}\n\n{}", tool["description"].as_str().unwrap()));
+                        tool["description"] = json!(format!(
+                            "{note}\n\n{}",
+                            tool["description"].as_str().unwrap()
+                        ));
                     }
                     if let Some(properties) = overlay["properties"].as_object() {
-                        tool["inputSchema"]["properties"].as_object_mut().unwrap().extend(properties.clone());
+                        tool["inputSchema"]["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .extend(properties.clone());
                     }
                     if catalog::COMPOSITION_TOOLS.contains(&tool["name"].as_str().unwrap()) {
                         tool["inputSchema"]["properties"]["compositionId"] = json!({"type":"string","minLength":1,"description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."});
@@ -319,8 +326,12 @@ fn vector_point_keys_round_trip_through_apply_commands() {
         ]}),
     ));
     let project = f.host.lock().unwrap().read_document(&id).unwrap();
-    let layer = project["layers"].as_array().unwrap().iter()
-        .find(|layer| layer["id"] == "vector").unwrap();
+    let layer = project["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layer| layer["id"] == "vector")
+        .unwrap();
     let path = &layer["d"]["paths"][0];
     assert_eq!(path["p"]["path"]["kf"].as_array().unwrap().len(), 1);
     let key = &path["p"]["path"]["kf"][0];
@@ -1106,7 +1117,10 @@ fn legacy_command_result_bodies_match_tag_source() {
         result["index"] = json!(index);
         result["ok"] = json!(true);
     }
-    let actual = value(s.call("apply_commands", json!({"commands":commands,"verbose":true})));
+    let actual = value(s.call(
+        "apply_commands",
+        json!({"commands":commands,"verbose":true}),
+    ));
     assert_eq!(actual["results"], expected);
 }
 #[test]

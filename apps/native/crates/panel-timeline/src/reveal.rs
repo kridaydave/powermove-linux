@@ -400,7 +400,6 @@ fn same_paths(a: &[String], b: &[String]) -> bool {
     a == b
 }
 
-
 #[cfg(test)]
 mod layer_reveal_tests {
     use super::*;
@@ -408,7 +407,8 @@ mod layer_reveal_tests {
 
     #[test]
     fn layer_reveal_opens_only_its_ancestor_groups() {
-        let root = pm_model::Node::parse_bytes(br#"{
+        let root = pm_model::Node::parse_bytes(
+            br#"{
             "id":"project", "dur":10, "layers":[
                 {"id":"outer","type":"group"},
                 {"id":"inner","type":"group","group":"outer"},
@@ -416,7 +416,10 @@ mod layer_reveal_tests {
                 {"id":"other","type":"group"},
                 {"id":"hidden","type":"shape","group":"other"}
             ]
-        }"#, 0).unwrap();
+        }"#,
+            0,
+        )
+        .unwrap();
         let snapshot = pm_kernel::Snapshot {
             doc_id: 1,
             revision: 0,
@@ -429,12 +432,20 @@ mod layer_reveal_tests {
         let hidden = crate::RowId::Layer("hidden".into());
         assert!(!model.rows().iter().any(|row| row.id == target));
         model.reveal_layer("target".into());
-        assert!(model.rows().iter().any(|row| row.id == target && row.depth == 2));
+        assert!(
+            model
+                .rows()
+                .iter()
+                .any(|row| row.id == target && row.depth == 2)
+        );
         assert!(!model.rows().iter().any(|row| row.id == hidden));
         assert!(!model.reveal.layers["outer"].group_collapsed);
         assert!(!model.reveal.layers["inner"].group_collapsed);
         assert_eq!(model.reveal_serial, 1);
-        assert_eq!(model.reveal_target, Some(RevealTarget::Layer("target".into())));
+        assert_eq!(
+            model.reveal_target,
+            Some(RevealTarget::Layer("target".into()))
+        );
     }
 
     /// A layer picked in the viewer is revealed in the timeline without
@@ -473,7 +484,8 @@ mod layer_reveal_tests {
             .wait()
             .unwrap()
             .unwrap();
-        let before = pm_model::Node::parse_bytes(br#"{
+        let before = pm_model::Node::parse_bytes(
+            br#"{
             "id":"project", "dur":10, "layers":[
                 {
                     "id":"fx1",
@@ -489,8 +501,12 @@ mod layer_reveal_tests {
                     }
                 }
             ]
-        }"#, 0).unwrap();
-        let after = pm_model::Node::parse_bytes(br#"{
+        }"#,
+            0,
+        )
+        .unwrap();
+        let after = pm_model::Node::parse_bytes(
+            br#"{
             "id":"project", "dur":10, "layers":[
                 {
                     "id":"fx1",
@@ -506,7 +522,10 @@ mod layer_reveal_tests {
                     }
                 }
             ]
-        }"#, 1).unwrap();
+        }"#,
+            1,
+        )
+        .unwrap();
         let mut pub0 = (*kernel.published("test").unwrap()).clone();
         pub0.snapshot = pm_kernel::Snapshot {
             doc_id: pub0.snapshot.doc_id,

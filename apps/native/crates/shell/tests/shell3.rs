@@ -25,7 +25,14 @@ fn drop_previews_cover_only_the_drop_zone() {
     // never a whole dock.
     let full = l;
     let mut l = full.clone();
-    for id in ["assets", "layer-effects", "inspector", "fxbrowser", "timeline", "easing"] {
+    for id in [
+        "assets",
+        "layer-effects",
+        "inspector",
+        "fxbrowser",
+        "timeline",
+        "easing",
+    ] {
         l.close_panel(id).unwrap();
     }
     let g = l.geometry(BOUNDS, &t);
@@ -67,7 +74,13 @@ fn drop_previews_cover_only_the_drop_zone() {
         .rect;
     let tab = l
         // On its header, below the window's top-edge zone.
-        .drop_target(&g, BOUNDS, viewer.x + 40., viewer.y + t.metrics.dock_gap + 4., &t)
+        .drop_target(
+            &g,
+            BOUNDS,
+            viewer.x + 40.,
+            viewer.y + t.metrics.dock_gap + 4.,
+            &t,
+        )
         .unwrap();
     assert!(matches!(tab.target, DropTarget::Split { .. }));
     assert!(tab.rect.h < viewer.h / 2.);
@@ -400,7 +413,11 @@ fn a_parked_panel_comes_back_where_it_was() {
             assert!(v.run_shell_command("panel:dock:inspector:left", cx));
             let place = v.layout.find("inspector").unwrap();
             assert!(v.run_shell_command("panel:park:inspector", cx));
-            assert_eq!(v.layout.find("inspector"), Some(place), "the placeholder keeps its group");
+            assert_eq!(
+                v.layout.find("inspector"),
+                Some(place),
+                "the placeholder keeps its group"
+            );
             assert!(v.run_shell_command("panel:show:inspector", cx));
             assert_eq!(v.layout.find("inspector"), Some(place));
             // A tab among others returns to its index in that stack.

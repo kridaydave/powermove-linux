@@ -312,7 +312,8 @@ pub fn validate_effect() -> Check {
     }
     static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let expected = json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
+    let expected =
+        json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
     assert_eq!(
         f.call("validate_effect", json!({"definition":definition}))?,
         expected
@@ -326,7 +327,10 @@ pub fn validate_effect() -> Check {
     )?;
     assert_eq!(error["code"], "invalid_arguments");
     let diagnostic = error["message"].as_str().unwrap();
-    assert!(diagnostic.contains("GLSL compilation failed"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("GLSL compilation failed"),
+        "{diagnostic}"
+    );
     assert!(diagnostic.contains("line 1: 'outColor'"), "{diagnostic}");
 
     // A legal comment exercises the exact legacy UTF-16 limit and still compiles.

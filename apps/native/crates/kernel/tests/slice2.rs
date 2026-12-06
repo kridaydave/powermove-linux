@@ -6179,9 +6179,8 @@ fn the_same_inode_with_another_birth_time_is_not_handed_the_journal_unasked() {
             return None;
         }
         let stx = unsafe { stx.assume_init() };
-        (stx.stx_mask & libc::STATX_BTIME != 0).then(|| {
-            stx.stx_btime.tv_sec as i128 * 1_000_000_000 + stx.stx_btime.tv_nsec as i128
-        })
+        (stx.stx_mask & libc::STATX_BTIME != 0)
+            .then(|| stx.stx_btime.tv_sec as i128 * 1_000_000_000 + stx.stx_btime.tv_nsec as i128)
     }
     let dir = common::TempDir::new("journal-inode-reuse");
     let native = dir.path("native");
@@ -6430,9 +6429,15 @@ fn torn_record_lock_recovers_without_stealing_a_live_flock() {
         fs::write(&path, bytes).unwrap();
         fs::write(owner_record_path(&path), bytes).unwrap();
         let lock = FileLock::acquire(&path).unwrap();
-        assert!(FileLock::acquire(&path).is_err(), "live flock must win over torn metadata");
+        assert!(
+            FileLock::acquire(&path).is_err(),
+            "live flock must win over torn metadata"
+        );
         let owner = parse(&fs::read_to_string(owner_record_path(&path)).unwrap()).unwrap();
-        assert_eq!(owner.get("pid"), Some(&Value::Number(std::process::id() as f64)));
+        assert_eq!(
+            owner.get("pid"),
+            Some(&Value::Number(std::process::id() as f64))
+        );
         drop(lock);
         drop(FileLock::acquire(&path).unwrap());
     }
@@ -6442,9 +6447,23 @@ fn fresh_legacy_owner_is_protected_when_heartbeats_share_a_millisecond() {
     let dir = common::TempDir::new("legacy-owner-tie");
     let path = dir.path("library.lock");
     let heartbeat = now_ms();
-    fs::write(&path, format!("{{\"pid\":{},\"heartbeat\":{heartbeat}}}", std::process::id())).unwrap();
-    fs::write(owner_record_path(&path), format!("{{\"pid\":0,\"heartbeat\":{heartbeat}}}")).unwrap();
-    assert_eq!(FileLock::acquire(&path).err().map(|e| e.kind()), Some(std::io::ErrorKind::WouldBlock));
+    fs::write(
+        &path,
+        format!(
+            "{{\"pid\":{},\"heartbeat\":{heartbeat}}}",
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        owner_record_path(&path),
+        format!("{{\"pid\":0,\"heartbeat\":{heartbeat}}}"),
+    )
+    .unwrap();
+    assert_eq!(
+        FileLock::acquire(&path).err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
 }
 #[test]
 fn a_fresh_atomic_owner_is_protected_from_a_same_millisecond_legacy_release() {
@@ -6452,8 +6471,18 @@ fn a_fresh_atomic_owner_is_protected_from_a_same_millisecond_legacy_release() {
     let path = dir.path("library.lock");
     let heartbeat = now_ms();
     fs::write(&path, format!("{{\"pid\":0,\"heartbeat\":{heartbeat}}}")).unwrap();
-    fs::write(owner_record_path(&path), format!("{{\"pid\":{},\"heartbeat\":{heartbeat}}}", std::process::id())).unwrap();
-    assert_eq!(FileLock::acquire(&path).err().map(|e| e.kind()), Some(std::io::ErrorKind::WouldBlock));
+    fs::write(
+        owner_record_path(&path),
+        format!(
+            "{{\"pid\":{},\"heartbeat\":{heartbeat}}}",
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        FileLock::acquire(&path).err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
 }
 #[test]
 fn lock_child_process() {
@@ -7204,12 +7233,19 @@ fn an_unavailable_backing_file_stays_named_and_its_media_connect_again() {
     assert!(count > 0, "the fixture has embedded media");
     k.shell(ShellCall::Close(h)).unwrap();
     drop(k);
-    let slot = LibraryStore::open(&profile).projects().unwrap()[0].id.clone();
+    let slot = LibraryStore::open(&profile).projects().unwrap()[0]
+        .id
+        .clone();
     let backing_of = || {
         LibraryStore::open(&profile)
             .read(&format!("projectMeta.{slot}"))
             .unwrap()
-            .and_then(|m| m.get("file")?.get("path")?.as_str().map(std::path::PathBuf::from))
+            .and_then(|m| {
+                m.get("file")?
+                    .get("path")?
+                    .as_str()
+                    .map(std::path::PathBuf::from)
+            })
     };
     let backing = backing_of().expect("the copy names its backing file");
     assert!(backing.is_file());
@@ -7251,15 +7287,26 @@ fn an_unavailable_backing_file_stays_named_and_its_media_connect_again() {
     let before = LibraryStore::open(&profile).projects().unwrap().len();
     k.shell(ShellCall::Close(h)).unwrap();
     k.durability_barrier().unwrap();
-    assert_eq!(backing_of().as_ref(), Some(&backing), "a close keeps the file named");
+    assert_eq!(
+        backing_of().as_ref(),
+        Some(&backing),
+        "a close keeps the file named"
+    );
     // Edited and saved while it is away: still named, no entry made.
     let h = open(&mut k, &slot, library(&slot));
     rename(&mut k, &slot, "Edited while away");
     k.shell(ShellCall::Save(h.clone())).unwrap();
     k.shell(ShellCall::Close(h)).unwrap();
     k.durability_barrier().unwrap();
-    assert_eq!(backing_of().as_ref(), Some(&backing), "a save keeps the file named");
-    assert_eq!(LibraryStore::open(&profile).projects().unwrap().len(), before);
+    assert_eq!(
+        backing_of().as_ref(),
+        Some(&backing),
+        "a save keeps the file named"
+    );
+    assert_eq!(
+        LibraryStore::open(&profile).projects().unwrap().len(),
+        before
+    );
     drop(k);
     // Opened under another session id while its file is away (as a copy's
     // reopen does): still its own slot, still named.
@@ -7267,20 +7314,32 @@ fn an_unavailable_backing_file_stays_named_and_its_media_connect_again() {
     let h = open(&mut k, "elsewhere", library(&slot));
     k.shell(ShellCall::Close(h)).unwrap();
     k.durability_barrier().unwrap();
-    assert_eq!(backing_of().as_ref(), Some(&backing), "another session id keeps it named");
+    assert_eq!(
+        backing_of().as_ref(),
+        Some(&backing),
+        "another session id keeps it named"
+    );
     // Opened while away, and the file comes back before the close: the
     // session never took its media up, so the close keeps it named.
     let h = open(&mut k, &slot, library(&slot));
     fs::rename(&away, &backing).unwrap();
     k.shell(ShellCall::Close(h)).unwrap();
     k.durability_barrier().unwrap();
-    assert_eq!(backing_of().as_ref(), Some(&backing), "a file back mid-session stays named");
+    assert_eq!(
+        backing_of().as_ref(),
+        Some(&backing),
+        "a file back mid-session stays named"
+    );
     drop(k);
     // The file is back: its media connect again, with the edit.
     let mut k = kernel(&profile);
     open(&mut k, &slot, library(&slot));
     let store = k.project(&slot).unwrap().store();
-    assert_eq!(store.media().len(), count, "its embedded media connect again");
+    assert_eq!(
+        store.media().len(),
+        count,
+        "its embedded media connect again"
+    );
     let name = store.root().unwrap().get("name").unwrap().to_value();
     assert_eq!(name.as_str(), Some("Edited while away"));
 }
@@ -8169,10 +8228,7 @@ fn conditional_clean_close_closes_when_revision_and_dirty_state_match() {
     let reply = k
         .shell(ShellCall::CloseIf {
             session,
-            expectation: CloseExpectation::Clean {
-                document,
-                revision,
-            },
+            expectation: CloseExpectation::Clean { document, revision },
         })
         .unwrap();
 
@@ -8268,10 +8324,7 @@ fn conditional_close_mismatch_neither_closes_nor_saves() {
     let still_dirty = k
         .shell(ShellCall::CloseIf {
             session: session.clone(),
-            expectation: CloseExpectation::Clean {
-                document,
-                revision,
-            },
+            expectation: CloseExpectation::Clean { document, revision },
         })
         .unwrap();
     assert!(matches!(still_dirty, ShellReply::CloseMismatch));
@@ -8280,10 +8333,7 @@ fn conditional_close_mismatch_neither_closes_nor_saves() {
     let discarded = k
         .shell(ShellCall::CloseIf {
             session,
-            expectation: CloseExpectation::Discard {
-                document,
-                revision,
-            },
+            expectation: CloseExpectation::Discard { document, revision },
         })
         .unwrap();
     assert!(matches!(discarded, ShellReply::Closed { .. }));
@@ -8298,5 +8348,8 @@ fn conditional_close_mismatch_neither_closes_nor_saves() {
         },
     );
     assert_eq!(reopened.project, "P");
-    assert_eq!(common::opacity_of(k.project("P").unwrap().store(), "layer0"), Some(100.));
+    assert_eq!(
+        common::opacity_of(k.project("P").unwrap().store(), "layer0"),
+        Some(100.)
+    );
 }

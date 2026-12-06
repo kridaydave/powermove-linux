@@ -38,21 +38,34 @@ fn main() {
     let (tx, _rx) = async_channel::unbounded();
     let chrome = SettingsChrome::install(gpui.clone(), tx).expect("framed as Settings");
 
-    assert!(!window.isOpaque(), "an opaque window shows nothing behind the sidebar");
+    assert!(
+        !window.isOpaque(),
+        "an opaque window shows nothing behind the sidebar"
+    );
     let alpha = |c: &objc2_app_kit::NSColor| {
-        c.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()).map_or(1., |c| c.alphaComponent())
+        c.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+            .map_or(1., |c| c.alphaComponent())
     };
-    assert!(alpha(&window.backgroundColor()) < 0.01, "the window's own background is clear");
+    assert!(
+        alpha(&window.backgroundColor()) < 0.01,
+        "the window's own background is clear"
+    );
     let split = window
         .contentViewController()
         .and_then(|c| c.downcast::<NSSplitViewController>().ok())
         .expect("a split view controller");
     let items = split.splitViewItems();
     assert_eq!(items.len(), 2);
-    assert_eq!(items.objectAtIndex(0).behavior(), NSSplitViewItemBehavior::Sidebar);
+    assert_eq!(
+        items.objectAtIndex(0).behavior(),
+        NSSplitViewItemBehavior::Sidebar
+    );
     // The system's own floating sidebar: its glass holds our sidebar view,
     // the detail runs under it, and the page starts beside it.
-    window.setFrame_display(NSRect::new(NSPoint::new(-20000., -20000.), NSSize::new(820., 640.)), false);
+    window.setFrame_display(
+        NSRect::new(NSPoint::new(-20000., -20000.), NSSize::new(820., 640.)),
+        false,
+    );
     if let Some(frame) = window.contentView().and_then(|c| unsafe { c.superview() }) {
         frame.layoutSubtreeIfNeeded();
     }
@@ -88,7 +101,10 @@ fn main() {
             glass |= v.isKindOfClass(class);
             up = unsafe { v.superview() };
         }
-        assert!(items.objectAtIndex(1).automaticallyAdjustsSafeAreaInsets(), "the detail runs under the sidebar");
+        assert!(
+            items.objectAtIndex(1).automaticallyAdjustsSafeAreaInsets(),
+            "the detail runs under the sidebar"
+        );
         assert!(glass, "the sidebar is the system's glass");
         let page = chrome
             .page()
@@ -106,9 +122,15 @@ fn main() {
     // ground was on the detail, which runs under the sidebar.)
     chrome.update_sidebar_appearance();
     assert!(gpui.isHidden(), "settings does not render a GPUI page");
-    assert!(alpha(&window.backgroundColor()) < 0.01, "a scheme leaves the window clear");
+    assert!(
+        alpha(&window.backgroundColor()) < 0.01,
+        "a scheme leaves the window clear"
+    );
     let detail = items.objectAtIndex(1).viewController(mtm).view();
-    assert!(std::ptr::eq(&*detail, &*host), "GPUI's host view is the detail");
+    assert!(
+        std::ptr::eq(&*detail, &*host),
+        "GPUI's host view is the detail"
+    );
     if let Some(frame) = window.contentView().and_then(|c| unsafe { c.superview() }) {
         frame.layoutSubtreeIfNeeded();
     }
@@ -136,7 +158,10 @@ fn main() {
         "the ground starts beside the sidebar, at {}",
         at.origin.x
     );
-    assert!(at.origin.y + at.size.height >= top - 1., "the ground runs up under the toolbar");
+    assert!(
+        at.origin.y + at.size.height >= top - 1.,
+        "the ground runs up under the toolbar"
+    );
     let group = form_background(true);
     let page = ground.fillColor();
     for name in unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] } {
@@ -157,9 +182,15 @@ fn main() {
     // The report a release bundle writes (PM_NATIVE_SETTINGS_PROBE) says the same.
     let report = chrome.report();
     assert_eq!(report["opaque"], false, "{report}");
-    assert!(report["backgroundAlpha"].as_f64().unwrap() < 0.01, "{report}");
+    assert!(
+        report["backgroundAlpha"].as_f64().unwrap() < 0.01,
+        "{report}"
+    );
     assert_eq!(report["detailPainted"], false, "{report}");
-    assert!(report["groundX"].as_f64().unwrap() >= pm_shell::settings_window::sidebar_width() - 1., "{report}");
+    assert!(
+        report["groundX"].as_f64().unwrap() >= pm_shell::settings_window::sidebar_width() - 1.,
+        "{report}"
+    );
     if report["glassAvailable"] == true {
         assert_eq!(report["sidebarInGlass"], true, "{report}");
     }
@@ -174,7 +205,11 @@ fn main() {
         dim: false,
     };
     chrome.show(
-        &[section("account", "Account"), section("general", "General"), section("agents", "Agents")],
+        &[
+            section("account", "Account"),
+            section("general", "General"),
+            section("agents", "Agents"),
+        ],
         "general",
     );
     if let Some(frame) = window.contentView().and_then(|c| unsafe { c.superview() }) {
@@ -184,7 +219,9 @@ fn main() {
     let insets: Vec<f64> = serde_json::from_value(report["selectionInsets"].clone())
         .unwrap_or_else(|_| panic!("the selection has insets: {report}"));
     assert!(
-        insets.iter().all(|i| (i - insets[0]).abs() < 0.5 && *i > 0.),
+        insets
+            .iter()
+            .all(|i| (i - insets[0]).abs() < 0.5 && *i > 0.),
         "equal insets around the selected tile (left, top, bottom): {insets:?}"
     );
     assert_eq!(report["header"], "General", "{report}");

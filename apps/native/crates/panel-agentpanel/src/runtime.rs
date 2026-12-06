@@ -173,9 +173,9 @@ impl ProviderRuns {
             sequence: 0,
             pending: None,
             actions: VecDeque::new(),
-            start_submission: effect.composer_submission().map(|submission| {
-                (effect.message_id().map(str::to_owned), submission.clone())
-            }),
+            start_submission: effect
+                .composer_submission()
+                .map(|submission| (effect.message_id().map(str::to_owned), submission.clone())),
             finished: false,
             orchestrated: self.completion_gate,
             held: None,
@@ -779,13 +779,16 @@ impl ProviderRuns {
                     event,
                     Event::Stopped(_)
                         | Event::Completed {
-                            result: RunResult::Failure { cancelled: false, .. },
+                            result: RunResult::Failure {
+                                cancelled: false,
+                                ..
+                            },
                             ..
                         }
                 ) && !running.finished
-                    && panel.session(&running.target.thread).is_ok_and(|session| {
-                        session.run.as_ref().is_some_and(|run| !run.stopping)
-                    });
+                    && panel
+                        .session(&running.target.thread)
+                        .is_ok_and(|session| session.run.as_ref().is_some_and(|run| !run.stopping));
                 if let Some((message, draft)) = running
                     .start_submission
                     .as_ref()
@@ -793,7 +796,9 @@ impl ProviderRuns {
                 {
                     let mut next = panel.clone();
                     next.restore_failed_send(
-                        &running.target.thread, message.as_deref(), Some(draft),
+                        &running.target.thread,
+                        message.as_deref(),
+                        Some(draft),
                     )?;
                     next.provider_event(store, &running.target.thread, &receipt, now)?;
                     *panel = next;

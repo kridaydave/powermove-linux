@@ -253,7 +253,11 @@ impl TextCommand {
                             "Text animator not found: {animator_id}"
                         )));
                     };
-                    let Some(p) = animator.as_object_mut().and_then(|o| o.get_mut("p")).and_then(Value::as_object_mut) else {
+                    let Some(p) = animator
+                        .as_object_mut()
+                        .and_then(|o| o.get_mut("p"))
+                        .and_then(Value::as_object_mut)
+                    else {
                         return Ok(());
                     };
                     p.remove(key.as_str());

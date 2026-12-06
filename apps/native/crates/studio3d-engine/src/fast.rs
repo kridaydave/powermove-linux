@@ -58,7 +58,12 @@ impl Raster {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Studio Fast forward"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{}\n{}", pm_studio::gpu::DISPLAY_TONE_WGSL, include_str!("fast.wgsl")).into(),
+                format!(
+                    "{}\n{}",
+                    pm_studio::gpu::DISPLAY_TONE_WGSL,
+                    include_str!("fast.wgsl")
+                )
+                .into(),
             ),
         });
         let entries = [
@@ -247,7 +252,11 @@ impl Raster {
         if single_material && i.material >= materials {
             return Err("Fast material index".into());
         }
-        let material_base = if single_material { i.material as u32 } else { 0 };
+        let material_base = if single_material {
+            i.material as u32
+        } else {
+            0
+        };
         if let Some(index) = self.meshes.iter().position(|m| {
             Arc::ptr_eq(&m.identity.mesh, &i.mesh)
                 && (single_material
@@ -539,18 +548,24 @@ impl Raster {
         let fits = |texture: &wgpu::Texture| {
             texture.width() == request.width && texture.height() == request.height
         };
-        let depth_texture = self.depth_target.take().filter(fits)
+        let depth_texture = self
+            .depth_target
+            .take()
+            .filter(fits)
             .unwrap_or_else(|| self.target(request, wgpu::TextureFormat::Depth32Float));
         let scratch = flip_y.then(|| {
-            self.flip_target.take().filter(fits)
+            self.flip_target
+                .take()
+                .filter(fits)
                 .unwrap_or_else(|| self.target(request, wgpu::TextureFormat::Rgba8Unorm))
         });
         let depth = depth_texture.create_view(&Default::default());
-        let (depth_pipeline, color_depth_pipeline, depth_clear) = if input.view.orthographic_span.is_some() {
-            (&self.orthographic_depth, &self.orthographic_color_depth, 1.)
-        } else {
-            (&self.perspective_depth, &self.perspective_color_depth, 0.)
-        };
+        let (depth_pipeline, color_depth_pipeline, depth_clear) =
+            if input.view.orthographic_span.is_some() {
+                (&self.orthographic_depth, &self.orthographic_color_depth, 1.)
+            } else {
+                (&self.perspective_depth, &self.perspective_color_depth, 0.)
+            };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Only separate compositing layers need a shared visibility pass.
         // A single output can resolve its own color and depth together.
@@ -615,7 +630,11 @@ impl Raster {
                     pass.set_bind_group(0, &group, &[]);
                     pass.draw(0..3, 0..1);
                 }
-                pass.set_pipeline(if shared_depth { &self.color } else { color_depth_pipeline });
+                pass.set_pipeline(if shared_depth {
+                    &self.color
+                } else {
+                    color_depth_pipeline
+                });
                 pass.set_bind_group(0, &group, &[]);
                 for (id, mesh, instance) in &draws {
                     if id == &layer {
@@ -665,7 +684,8 @@ impl Raster {
         }
         // Keep recent frames' vertex buffers across short cuts/scrubs so
         // identical imported meshes don't rebuild tens of megabytes per hop.
-        self.meshes.retain(|mesh| self.mesh_frame.wrapping_sub(mesh.last_used) <= 4);
+        self.meshes
+            .retain(|mesh| self.mesh_frame.wrapping_sub(mesh.last_used) <= 4);
         Ok(RenderedScene {
             request: request.clone(),
             layers: outputs,
@@ -918,8 +938,7 @@ mod tests {
         let mut input = source.scene(&request).unwrap();
         input.instances[1].world.0[14] = -0.00002;
         let center_alpha = |layer: &LayerTexture| {
-            let rgba =
-                pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &layer.texture).unwrap();
+            let rgba = pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &layer.texture).unwrap();
             rgba[(24 * 64 + 32) * 4 + 3]
         };
         for orthographic in [true, false] {
@@ -932,7 +951,10 @@ mod tests {
             assert_eq!(frame.layers[0].layer, "front");
             assert_eq!(frame.layers[1].layer, "rear");
             assert_eq!(
-                [center_alpha(&frame.layers[0]), center_alpha(&frame.layers[1])],
+                [
+                    center_alpha(&frame.layers[0]),
+                    center_alpha(&frame.layers[1])
+                ],
                 [255, 0],
                 "two close surfaces must have a single front layer, orthographic={orthographic}"
             );

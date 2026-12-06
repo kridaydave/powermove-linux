@@ -71,7 +71,11 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
     );
     assert_eq!(
         r.counts(),
-        if helper { (1701, 0, 2644) } else { (1700, 1, 2644) },
+        if helper {
+            (1701, 0, 2644)
+        } else {
+            (1700, 1, 2644)
+        },
         "A532 is one pass with the helper and one named failure without it"
     );
     if !helper {
@@ -83,7 +87,9 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         assert_eq!(only.len(), 1, "only A532 fails here");
         assert_eq!(only[0].id, "MAIN.MCP.validate_effect.behavior");
         assert!(
-            only[0].reason.contains("blocked: pm-glsl-compiler is not built"),
+            only[0]
+                .reason
+                .contains("blocked: pm-glsl-compiler is not built"),
             "{}",
             only[0].reason
         );
@@ -431,9 +437,8 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
         "generate_captions",
         "import_media_to_timeline",
     ];
-    let speed: serde_json::Value = serde_json::from_str(include_str!(
-        "../../mcp/fixtures/mcp-speed-catalog.json"
-    )).unwrap();
+    let speed: serde_json::Value =
+        serde_json::from_str(include_str!("../../mcp/fixtures/mcp-speed-catalog.json")).unwrap();
     for tool in bare["tools"].as_array().unwrap() {
         let mut actual = expected["tools"]
             .as_array()
@@ -454,24 +459,38 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            assert!(!required.contains(&serde_json::json!("compositionId")), "{name}");
+            assert!(
+                !required.contains(&serde_json::json!("compositionId")),
+                "{name}"
+            );
         }
         let overlay = &speed["overlays"][name];
         if let Some(note) = overlay["note"].as_str() {
-            let base = actual["description"].as_str().unwrap()
-                .strip_prefix(&format!("{note}\n\n")).unwrap();
+            let base = actual["description"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("{note}\n\n"))
+                .unwrap();
             actual["description"] = serde_json::json!(base);
         }
         if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
-            let base = actual["description"].as_str().unwrap()
-                .strip_suffix(suffix).unwrap();
+            let base = actual["description"]
+                .as_str()
+                .unwrap()
+                .strip_suffix(suffix)
+                .unwrap();
             actual["description"] = serde_json::json!(base);
         }
         if let Some(properties) = overlay["properties"].as_object() {
             for (key, schema) in properties {
                 assert_eq!(
-                    actual["inputSchema"]["properties"].as_object_mut().unwrap().remove(key).as_ref(),
-                    Some(schema), "{name}.{key}"
+                    actual["inputSchema"]["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .as_ref(),
+                    Some(schema),
+                    "{name}.{key}"
                 );
             }
         }
@@ -623,13 +642,20 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 "7d2bca96086ef06bc0807fb55e0fddfe79d295e66cd2f6f9772686d4519b1b06"
             );
             let overlay: serde_json::Value = serde_json::from_slice(source).unwrap();
-            let pinned = overlay["tools"].as_array().unwrap().iter()
-                .find(|candidate| candidate["name"] == tool["name"]).unwrap();
+            let pinned = overlay["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|candidate| candidate["name"] == tool["name"])
+                .unwrap();
             assert_eq!(actual, pinned);
             let mut schema = actual["inputSchema"].clone();
             if tool["name"] == "start_session" {
-                let staging = schema["properties"].as_object_mut().unwrap()
-                    .remove("includeExtensionStaging").unwrap();
+                let staging = schema["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("includeExtensionStaging")
+                    .unwrap();
                 assert_eq!(staging["type"], "boolean");
             }
             assert_eq!(schema, tool["inputSchema"]);

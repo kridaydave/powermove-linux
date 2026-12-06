@@ -184,7 +184,11 @@ fn provider_ids_layers_progress_and_resource_invalidation() {
         assert_eq!(fast.layers.len(), 2);
         assert!(pixels(&service, &fast).iter().flatten().any(|p| *p > 0));
     }
-    assert_eq!(service.blas_builds(), builds, "Fast must not build a tracing BVH");
+    assert_eq!(
+        service.blas_builds(),
+        builds,
+        "Fast must not build a tracing BVH"
+    );
 }
 trait ErrorText {
     fn unwrap_err_text(self) -> String;
@@ -226,17 +230,31 @@ fn without_the_denoiser_its_frames_use_the_guided_filter() {
     assert!(!pm_studio3d_engine::OIDN);
     let mut service = StudioService::default();
     let source = Source::new();
-    let tier = |denoise| Tier::Final { samples: 4, salt: 1, denoise };
-    let frame = service.render(&source, request(), tier(Denoise::Guided)).unwrap();
+    let tier = |denoise| Tier::Final {
+        samples: 4,
+        salt: 1,
+        denoise,
+    };
+    let frame = service
+        .render(&source, request(), tier(Denoise::Guided))
+        .unwrap();
     let guided = pixels(&service, &frame);
-    let frame = service.render(&source, request(), tier(Denoise::Oidn)).unwrap();
+    let frame = service
+        .render(&source, request(), tier(Denoise::Oidn))
+        .unwrap();
     assert_eq!(guided, pixels(&service, &frame));
-    let frame = service.render(&source, request(), tier(Denoise::None)).unwrap();
+    let frame = service
+        .render(&source, request(), tier(Denoise::None))
+        .unwrap();
     assert_ne!(guided, pixels(&service, &frame), "the guided filter ran");
     let frame = service
         .render(&source, request(), Tier::QualityRefine { samples: 2 })
         .unwrap();
-    assert!(pixels(&service, &frame).iter().all(|image| image.chunks_exact(4).any(|p| p[3] > 0)));
+    assert!(
+        pixels(&service, &frame)
+            .iter()
+            .all(|image| image.chunks_exact(4).any(|p| p[3] > 0))
+    );
 }
 
 struct Screens {
@@ -258,7 +276,10 @@ impl SceneSource for Screens {
         materials[1].maps[1] = 1.;
         input.materials = Some(materials);
         input.instances[1].material = 1;
-        let mut layers = vec![Arc::new(vec![255, 0, 0, 255]), Arc::new(vec![0, 0, 255, 255])];
+        let mut layers = vec![
+            Arc::new(vec![255, 0, 0, 255]),
+            Arc::new(vec![0, 0, 255, 255]),
+        ];
         if self.swapped.load(Ordering::SeqCst) {
             layers.swap(0, 1);
         }
@@ -371,40 +392,43 @@ impl SceneSource for GreyScreen {
 #[test]
 fn srgb_screens_are_decoded_exactly_once() {
     let mut service = StudioService::default();
-    for tier in [Tier::Final {
-        samples: 4,
-        salt: 29,
-        denoise: Denoise::None,
-    }, Tier::Fast] {
-    let encoded = GreyScreen {
-        source: Source::new(),
-        textured: true,
-    };
-    let linear = GreyScreen {
-        source: Source::new(),
-        textured: false,
-    };
-    let frame = service.render(&encoded, request(), tier).unwrap();
-    let textured = pixels(&service, &frame);
-    let frame = service.render(&linear, request(), tier).unwrap();
-    let explicit = pixels(&service, &frame);
-    assert!(
-        explicit
-            .iter()
-            .all(|p| p.chunks_exact(4).any(|p| p[0] > 20 && p[3] > 0))
-    );
-    for (layer, (actual, expected)) in textured.iter().zip(&explicit).enumerate() {
-        for (pixel, (actual, expected)) in actual
-            .chunks_exact(4)
-            .zip(expected.chunks_exact(4))
-            .enumerate()
-        {
-            assert_eq!(
-                actual, expected,
-                "mapped sRGB must match explicitly decoded emission: layer {layer}, pixel {pixel}"
-            );
+    for tier in [
+        Tier::Final {
+            samples: 4,
+            salt: 29,
+            denoise: Denoise::None,
+        },
+        Tier::Fast,
+    ] {
+        let encoded = GreyScreen {
+            source: Source::new(),
+            textured: true,
+        };
+        let linear = GreyScreen {
+            source: Source::new(),
+            textured: false,
+        };
+        let frame = service.render(&encoded, request(), tier).unwrap();
+        let textured = pixels(&service, &frame);
+        let frame = service.render(&linear, request(), tier).unwrap();
+        let explicit = pixels(&service, &frame);
+        assert!(
+            explicit
+                .iter()
+                .all(|p| p.chunks_exact(4).any(|p| p[0] > 20 && p[3] > 0))
+        );
+        for (layer, (actual, expected)) in textured.iter().zip(&explicit).enumerate() {
+            for (pixel, (actual, expected)) in actual
+                .chunks_exact(4)
+                .zip(expected.chunks_exact(4))
+                .enumerate()
+            {
+                assert_eq!(
+                    actual, expected,
+                    "mapped sRGB must match explicitly decoded emission: layer {layer}, pixel {pixel}"
+                );
+            }
         }
-    }
     }
 }
 
@@ -500,14 +524,19 @@ struct MappedMotion {
 impl SceneSource for MappedMotion {
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
         let mut input = self.source.scene(request)?;
-        input.scene.materials = vec![Material::dielectric(Vec3::splat(0.8),0.7)];
+        input.scene.materials = vec![Material::dielectric(Vec3::splat(0.8), 0.7)];
         let mut materials = input.scene.gpu_materials();
         let image = self.image.load(Ordering::SeqCst);
         if image < 2 {
             materials[0].maps[0] = 0.;
             input.maps = Some(pm_studio3d_engine::extract::TextureMaps {
-                width: 1, height: 1,
-                layers: vec![Arc::new(if image == 0 {vec![255,0,0,255]} else {vec![0,0,255,255]})],
+                width: 1,
+                height: 1,
+                layers: vec![Arc::new(if image == 0 {
+                    vec![255, 0, 0, 255]
+                } else {
+                    vec![0, 0, 255, 255]
+                })],
             });
         }
         input.materials = Some(materials);
@@ -519,9 +548,16 @@ impl SceneSource for MappedMotion {
 }
 #[test]
 fn moving_instances_retain_images_and_same_revision_image_edits_still_land() {
-    let source = MappedMotion { source: Source::new(), image: AtomicU32::new(0) };
+    let source = MappedMotion {
+        source: Source::new(),
+        image: AtomicU32::new(0),
+    };
     let mut service = StudioService::default();
-    let tier = Tier::Final { samples: 8, salt: 0, denoise: Denoise::None };
+    let tier = Tier::Final {
+        samples: 8,
+        salt: 0,
+        denoise: Denoise::None,
+    };
     let mut request = request();
     let first = service.render(&source, request.clone(), tier).unwrap();
     let before = pixels(&service, &first);
@@ -530,10 +566,18 @@ fn moving_instances_retain_images_and_same_revision_image_edits_still_land() {
     let red = pixels(&service, &moved);
     assert_ne!(before, red, "motion must still update the scene");
     assert_eq!(service.geometry_uploads(), 1);
-    assert_eq!(service.texture_uploads(), 1, "moving an instance must retain its image allocation");
+    assert_eq!(
+        service.texture_uploads(),
+        1,
+        "moving an instance must retain its image allocation"
+    );
     source.image.store(1, Ordering::SeqCst);
     let edited = service.render(&source, request.clone(), tier).unwrap();
-    assert_ne!(red, pixels(&service, &edited), "same-size pixel changes must replace the image");
+    assert_ne!(
+        red,
+        pixels(&service, &edited),
+        "same-size pixel changes must replace the image"
+    );
     assert_eq!(service.texture_uploads(), 2);
     source.image.store(2, Ordering::SeqCst);
     let removed = service.render(&source, request.clone(), tier).unwrap();
@@ -543,10 +587,19 @@ fn moving_instances_retain_images_and_same_revision_image_edits_still_land() {
     let restored = service.render(&source, request.clone(), tier).unwrap();
     assert_eq!(red, pixels(&service, &restored));
     assert_eq!(service.texture_uploads(), 4);
-    request.width *= 2;request.height *= 2;
+    request.width *= 2;
+    request.height *= 2;
     let resized = service.render(&source, request, tier).unwrap();
-    assert!(pixels(&service, &resized)[0].chunks_exact(4).any(|p|p[3]>0));
-    assert_eq!(service.texture_uploads(), 4, "resolution changes retain source images");
+    assert!(
+        pixels(&service, &resized)[0]
+            .chunks_exact(4)
+            .any(|p| p[3] > 0)
+    );
+    assert_eq!(
+        service.texture_uploads(),
+        4,
+        "resolution changes retain source images"
+    );
 }
 #[test]
 fn aperture_units_reset_refine_accumulation_at_the_same_revision() {
@@ -564,26 +617,52 @@ fn aperture_units_reset_refine_accumulation_at_the_same_revision() {
 }
 #[test]
 fn surface_queries_share_rendered_layers_world_geometry_and_refine_accumulation() {
-    let source=Source::new();
-    let mut service=StudioService::default();
-    let req=request();
-    let tier=Tier::QualityRefine {samples:4};
+    let source = Source::new();
+    let mut service = StudioService::default();
+    let req = request();
+    let tier = Tier::QualityRefine { samples: 4 };
     // A query is useful before the first frame and does not trace samples.
-    let left=service.pick_surface(&source,req.clone(),tier,0.29,0.5).unwrap().unwrap();
-    assert_eq!(left.layer,"left");
-    assert!((left.point[0]+0.8).abs()<0.2 && left.point[2]>0.5);
-    assert!((left.normal.iter().map(|n|n*n).sum::<f32>()-1.).abs()<0.001);
-    assert!(left.normal[2]>0.8);
-    assert!(service.pick_surface(&source,req.clone(),tier,0.5,0.02).unwrap().is_none());
-    assert!(service.pick_surface(&source,req.clone(),tier,f32::NAN,0.5).is_err());
-    assert!(service.pick_surface(&source,req.clone(),tier,1.1,0.5).is_err());
-    assert_eq!(service.render(&source,req.clone(),tier).unwrap().samples,4);
-    let right=service.pick_surface(&source,req.clone(),tier,0.71,0.5).unwrap().unwrap();
-    assert_eq!(right.layer,"right");
-    assert!(right.point[0]>0.6);
-    assert_eq!(service.render(&source,req,tier).unwrap().samples,8,"hover must retain refinement");
-    assert_eq!(service.geometry_uploads(),1);
-    assert_eq!(service.texture_uploads(),1);
+    let left = service
+        .pick_surface(&source, req.clone(), tier, 0.29, 0.5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(left.layer, "left");
+    assert!((left.point[0] + 0.8).abs() < 0.2 && left.point[2] > 0.5);
+    assert!((left.normal.iter().map(|n| n * n).sum::<f32>() - 1.).abs() < 0.001);
+    assert!(left.normal[2] > 0.8);
+    assert!(
+        service
+            .pick_surface(&source, req.clone(), tier, 0.5, 0.02)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .pick_surface(&source, req.clone(), tier, f32::NAN, 0.5)
+            .is_err()
+    );
+    assert!(
+        service
+            .pick_surface(&source, req.clone(), tier, 1.1, 0.5)
+            .is_err()
+    );
+    assert_eq!(
+        service.render(&source, req.clone(), tier).unwrap().samples,
+        4
+    );
+    let right = service
+        .pick_surface(&source, req.clone(), tier, 0.71, 0.5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(right.layer, "right");
+    assert!(right.point[0] > 0.6);
+    assert_eq!(
+        service.render(&source, req, tier).unwrap().samples,
+        8,
+        "hover must retain refinement"
+    );
+    assert_eq!(service.geometry_uploads(), 1);
+    assert_eq!(service.texture_uploads(), 1);
 }
 
 struct BackdropSource {
@@ -652,26 +731,49 @@ fn one_surface_output_can_own_the_backdrop_and_duplicate_owners_are_rejected() {
 }
 #[test]
 fn immutable_geometry_reuses_identical_replacement_but_never_hides_copy_on_write_edits() {
-    let mut source=Source::new();
-    let mut service=StudioService::default();
-    let tier=Tier::Final{samples:8,salt:0,denoise:Denoise::None};
-    let first=service.render(&source,request(),tier).unwrap();let before=pixels(&service,&first);
-    assert_eq!(service.geometry_uploads(),1);
-    source.mesh=Arc::new((*source.mesh).clone());
-    let same=service.render(&source,request(),tier).unwrap();
-    assert_eq!(service.geometry_uploads(),1,"byte-identical replacement rebuilt geometry");
-    assert_eq!(pixels(&service,&same),before);
+    let mut source = Source::new();
+    let mut service = StudioService::default();
+    let tier = Tier::Final {
+        samples: 8,
+        salt: 0,
+        denoise: Denoise::None,
+    };
+    let first = service.render(&source, request(), tier).unwrap();
+    let before = pixels(&service, &first);
+    assert_eq!(service.geometry_uploads(), 1);
+    source.mesh = Arc::new((*source.mesh).clone());
+    let same = service.render(&source, request(), tier).unwrap();
+    assert_eq!(
+        service.geometry_uploads(),
+        1,
+        "byte-identical replacement rebuilt geometry"
+    );
+    assert_eq!(pixels(&service, &same), before);
     // The service retains a strong identity; make_mut must separate the edited
     // allocation even when the client still holds the same Arc variable.
-    for position in &mut Arc::make_mut(&mut source.mesh).positions{*position = *position * 0.5;}
-    let edited=service.render(&source,request(),tier).unwrap();
-    assert_eq!(service.geometry_uploads(),2,"copy-on-write edit reused stale geometry");
-    assert_ne!(pixels(&service,&edited),before);
-    let edited_pixels=pixels(&service,&edited);
-    source.changed.store(1,Ordering::SeqCst);
-    let material=service.render(&source,request(),tier).unwrap();
-    assert_eq!(service.geometry_uploads(),2,"material-only edit rebuilt geometry");
-    assert_ne!(pixels(&service,&material),edited_pixels,"material edit reused stale output");
+    for position in &mut Arc::make_mut(&mut source.mesh).positions {
+        *position = *position * 0.5;
+    }
+    let edited = service.render(&source, request(), tier).unwrap();
+    assert_eq!(
+        service.geometry_uploads(),
+        2,
+        "copy-on-write edit reused stale geometry"
+    );
+    assert_ne!(pixels(&service, &edited), before);
+    let edited_pixels = pixels(&service, &edited);
+    source.changed.store(1, Ordering::SeqCst);
+    let material = service.render(&source, request(), tier).unwrap();
+    assert_eq!(
+        service.geometry_uploads(),
+        2,
+        "material-only edit rebuilt geometry"
+    );
+    assert_ne!(
+        pixels(&service, &material),
+        edited_pixels,
+        "material edit reused stale output"
+    );
 }
 
 /// The preview uses exactly the frozen scene consumed by final rendering.

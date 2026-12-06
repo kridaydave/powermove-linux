@@ -64,12 +64,14 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
         serde_json::from_str(include_str!("../fixtures/project-native-catalog.json")).unwrap();
     let speed: Value =
         serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json")).unwrap();
-    let extensions: Value =
-        serde_json::from_str(include_str!("../fixtures/extension-session-native-catalog.json"))
-            .unwrap();
-    let viewer: Value =
-        serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))
-            .unwrap();
+    let extensions: Value = serde_json::from_str(include_str!(
+        "../fixtures/extension-session-native-catalog.json"
+    ))
+    .unwrap();
+    let viewer: Value = serde_json::from_str(include_str!(
+        "../fixtures/viewer-handles-native-catalog.json"
+    ))
+    .unwrap();
     assert_eq!(catalog::tools().len(), 68);
     for tool in catalog::tools() {
         let name = tool["name"].as_str().unwrap();
@@ -89,26 +91,43 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
             assert!(!required.contains(&Value::from("compositionId")), "{name}");
         }
         if name == "render_frames" {
-            assert_eq!(tool["inputSchema"]["properties"]["width"]["maximum"], json!(8192));
+            assert_eq!(
+                tool["inputSchema"]["properties"]["width"]["maximum"],
+                json!(8192)
+            );
             tool["inputSchema"]["properties"]["width"]["maximum"] = json!(1280);
         }
         let overlay = &speed["overlays"][name];
         if let Some(note) = overlay["note"].as_str() {
-            let base = tool["description"].as_str().unwrap()
-                .strip_prefix(&format!("{note}\n\n")).unwrap();
+            let base = tool["description"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("{note}\n\n"))
+                .unwrap();
             tool["description"] = json!(base);
         }
         if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
-            let base = tool["description"].as_str().unwrap()
-                .strip_suffix(suffix).unwrap();
+            let base = tool["description"]
+                .as_str()
+                .unwrap()
+                .strip_suffix(suffix)
+                .unwrap();
             tool["description"] = json!(base);
         }
         if let Some(properties) = overlay["properties"].as_object() {
-            let required = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
+            let required = tool["inputSchema"]["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             for (key, schema) in properties {
                 assert_eq!(
-                    tool["inputSchema"]["properties"].as_object_mut().unwrap().remove(key).as_ref(),
-                    Some(schema), "{name}.{key}"
+                    tool["inputSchema"]["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .as_ref(),
+                    Some(schema),
+                    "{name}.{key}"
                 );
                 assert!(!required.contains(&json!(key)), "{name}.{key}");
             }
@@ -137,7 +156,8 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
         } else if ["import_media", "import_media_to_timeline", "replace_media"].contains(&name) {
             // The media importer takes an image sequence (additive).
             let media: Value =
-                serde_json::from_str(include_str!("../fixtures/media-native-catalog.json")).unwrap();
+                serde_json::from_str(include_str!("../fixtures/media-native-catalog.json"))
+                    .unwrap();
             assert_eq!(
                 tool,
                 media["tools"]
@@ -287,34 +307,75 @@ fn unloaded_imported_geometry_is_a_visible_failure() {
     assert_eq!(f.read(), before);
 }
 
-struct GeometryEngine { path: PathBuf }
+struct GeometryEngine {
+    path: PathBuf,
+}
 impl pm_mcp::EngineHook for GeometryEngine {
     fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
-        Err(pm_mcp::Error::unavailable("no renderer needed for geometry commands"))
+        Err(pm_mcp::Error::unavailable(
+            "no renderer needed for geometry commands",
+        ))
     }
-    fn scene3d_assets(&self, _: &pm_mcp::services::FrozenProject) -> pm_mcp::Result<Arc<dyn pm_scene3d::geometry::AssetGeometry>> {
-        Ok(Arc::new(pm_scene3d::geometry::FileAssets::new([("asset".into(), self.path.clone())].into())))
+    fn scene3d_assets(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+    ) -> pm_mcp::Result<Arc<dyn pm_scene3d::geometry::AssetGeometry>> {
+        Ok(Arc::new(pm_scene3d::geometry::FileAssets::new(
+            [("asset".into(), self.path.clone())].into(),
+        )))
     }
 }
 #[test]
 fn headless_auto_studio_and_floor_tools_load_imported_geometry() {
     let f = Fixture::new();
     let path = f.root.join("original.bin");
-    std::fs::write(&path, pm_scene3d::import::triangle_glb(&[[0.,0.,0.],[2.,0.,0.],[0.,4.,0.]], &[0,1,2])).unwrap();
+    std::fs::write(
+        &path,
+        pm_scene3d::import::triangle_glb(&[[0., 0., 0.], [2., 0., 0.], [0., 4., 0.]], &[0, 1, 2]),
+    )
+    .unwrap();
     {
         let mut host = f.host.lock().unwrap();
         let revision = host.revision(&f.id).unwrap();
-        host.apply_commands(&f.id, vec![pm_kernel::MediaCommand::AddAsset {
-            asset_id:"asset".into(), asset:pm_scene3d::to_model(&json!({"id":"asset","kind":"model","name":"triangle.glb","format":"glb"})),
-        }.into()], "Synthetic model", pm_kernel::Origin::Mcp, revision, 1).unwrap();
+        host.apply_commands(
+            &f.id,
+            vec![
+                pm_kernel::MediaCommand::AddAsset {
+                    asset_id: "asset".into(),
+                    asset: pm_scene3d::to_model(
+                        &json!({"id":"asset","kind":"model","name":"triangle.glb","format":"glb"}),
+                    ),
+                }
+                .into(),
+            ],
+            "Synthetic model",
+            pm_kernel::Origin::Mcp,
+            revision,
+            1,
+        )
+        .unwrap();
         host.engine = Some(Arc::new(GeometryEngine { path }));
     }
     let mut session = f.session();
-    ok(session.call("edit_3d", json!({"operation":"add_object","id":"model","object":{"source":{"assetId":"asset"}}})));
-    ok(session.call("edit_3d", json!({"operation":"auto_studio","target":"model"})));
-    ok(session.call("edit_3d", json!({"operation":"drop_to_floor","target":"model"})));
+    ok(session.call(
+        "edit_3d",
+        json!({"operation":"add_object","id":"model","object":{"source":{"assetId":"asset"}}}),
+    ));
+    ok(session.call(
+        "edit_3d",
+        json!({"operation":"auto_studio","target":"model"}),
+    ));
+    ok(session.call(
+        "edit_3d",
+        json!({"operation":"drop_to_floor","target":"model"}),
+    ));
     let scene = ok(session.call("get_3d_scene", json!({})));
-    assert!(scene["scene"]["objects"][0]["p"]["y"]["v"].as_f64().unwrap() > 0.);
+    assert!(
+        scene["scene"]["objects"][0]["p"]["y"]["v"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
     assert_eq!(scene["scene"]["lights"].as_array().unwrap().len(), 3);
 }
 
@@ -324,24 +385,41 @@ fn real_world_import_preserves_relative_glb_size_and_shared_source_origin() {
     let mut paths = std::collections::HashMap::new();
     let mut commands = vec![];
     for (id, points) in [
-        ("large", [[0.,0.,0.],[0.2,0.,0.],[0.,0.4,0.]]),
-        ("small", [[0.3,0.,0.],[0.4,0.,0.],[0.3,0.2,0.]]),
+        ("large", [[0., 0., 0.], [0.2, 0., 0.], [0., 0.4, 0.]]),
+        ("small", [[0.3, 0., 0.], [0.4, 0., 0.], [0.3, 0.2, 0.]]),
     ] {
         let path = f.root.join(format!("{id}.bin"));
-        std::fs::write(&path, pm_scene3d::import::triangle_glb(&points, &[0,1,2])).unwrap();
+        std::fs::write(&path, pm_scene3d::import::triangle_glb(&points, &[0, 1, 2])).unwrap();
         paths.insert(id.into(), path);
-        commands.push(pm_kernel::MediaCommand::AddAsset {
-            asset_id:id.into(), asset:pm_scene3d::to_model(&json!({"id":id,"kind":"model","name":format!("{id}.glb"),"format":"glb"})),
-        }.into());
+        commands.push(
+            pm_kernel::MediaCommand::AddAsset {
+                asset_id: id.into(),
+                asset: pm_scene3d::to_model(
+                    &json!({"id":id,"kind":"model","name":format!("{id}.glb"),"format":"glb"}),
+                ),
+            }
+            .into(),
+        );
     }
     {
         let mut host = f.host.lock().unwrap();
         let revision = host.revision(&f.id).unwrap();
-        host.apply_commands(&f.id, commands, "Synthetic product parts", pm_kernel::Origin::Mcp, revision, 1).unwrap();
+        host.apply_commands(
+            &f.id,
+            commands,
+            "Synthetic product parts",
+            pm_kernel::Origin::Mcp,
+            revision,
+            1,
+        )
+        .unwrap();
         host.scene3d_assets = Some(Arc::new(pm_scene3d::geometry::FileAssets::new(paths)));
     }
     let mut session = f.session();
-    ok(session.call("edit_3d", json!({"operation":"set_world","world":{"mode":"none","p":{"metersPerUnit":0.01}}})));
+    ok(session.call(
+        "edit_3d",
+        json!({"operation":"set_world","world":{"mode":"none","p":{"metersPerUnit":0.01}}}),
+    ));
     for source in ["large", "small"] {
         for keep in [false, true] {
             ok(session.call("edit_3d", json!({"operation":"add_object","id":format!("{source}-{keep}"),"object":{"source":{"assetId":source}},"keepRealWorldScale":keep})));
@@ -349,12 +427,21 @@ fn real_world_import_preserves_relative_glb_size_and_shared_source_origin() {
     }
     let read = ok(session.call("get_3d_scene", json!({})));
     let objects = read["scene"]["objects"].as_array().unwrap();
-    let property = |id: &str, key: &str| objects.iter().find(|o| o["id"] == id).unwrap()["p"][key]["v"].as_f64().unwrap();
+    let property = |id: &str, key: &str| {
+        objects.iter().find(|o| o["id"] == id).unwrap()["p"][key]["v"]
+            .as_f64()
+            .unwrap()
+    };
     assert_eq!(property("large-false", "sx"), 1.);
     assert_eq!(property("small-false", "sx"), 1.);
     assert!((property("large-true", "sx") / property("small-true", "sx") - 2.).abs() < 1e-6);
-    for (id, key, value) in [("large-true","x",10.),("large-true","y",20.),("small-true","x",35.),("small-true","y",10.)] {
-        assert!((property(id,key)-value).abs() < 1e-5, "{id} {key}");
+    for (id, key, value) in [
+        ("large-true", "x", 10.),
+        ("large-true", "y", 20.),
+        ("small-true", "x", 35.),
+        ("small-true", "y", 10.),
+    ] {
+        assert!((property(id, key) - value).abs() < 1e-5, "{id} {key}");
     }
     // Ambiguous transforms and unsupported combinations fail atomically.
     let before = f.read();
@@ -362,7 +449,9 @@ fn real_world_import_preserves_relative_glb_size_and_shared_source_origin() {
         json!({"operation":"add_object","object":{"source":{"assetId":"large"},"p":{"sx":2}},"keepRealWorldScale":true}),
         json!({"operation":"add_object","object":{"source":{"primitive":"box"}},"keepRealWorldScale":true}),
         json!({"operation":"auto_studio","keepRealWorldScale":true}),
-    ] { assert!(session.dispatch("edit_3d", &args).is_err()); }
+    ] {
+        assert!(session.dispatch("edit_3d", &args).is_err());
+    }
     assert_eq!(f.read(), before);
 }
 
@@ -371,14 +460,27 @@ fn object_scale_factors_and_percent_keyframes_evaluate_identically() {
     let f = Fixture::new();
     let mut session = f.session();
     ok(session.call("edit_3d", json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"box"},"p":{"sx":1.188}}})));
-    let factor = ok(session.call("get_3d_scene", json!({"target":"model"})))["scene"]["objects"][0]["p"]["sx"]["v"].as_f64().unwrap();
+    let factor = ok(session.call("get_3d_scene", json!({"target":"model"})))["scene"]["objects"][0]
+        ["p"]["sx"]["v"]
+        .as_f64()
+        .unwrap();
     ok(session.call("apply_commands", json!({"commands":[{"type":"replace_keyframes","target":"model","path":"scale.x","keyframes":[{"time":0,"value":118.8},{"time":1,"value":118.8}]}]})));
-    let keyed = ok(session.call("get_3d_scene", json!({"target":"model"})))["scene"]["objects"][0]["p"]["sx"]["v"].as_f64().unwrap();
+    let keyed = ok(session.call("get_3d_scene", json!({"target":"model"})))["scene"]["objects"][0]
+        ["p"]["sx"]["v"]
+        .as_f64()
+        .unwrap();
     assert!((factor - 1.188).abs() < 1e-12);
     assert!((keyed - factor).abs() < 1e-12);
     let before = f.read();
     for p in [json!({"sx":"118.8%"}), json!({"scale.x":118.8})] {
-        assert!(session.dispatch("edit_3d", &json!({"operation":"update_object","target":"model","patch":{"p":p}})).is_err());
+        assert!(
+            session
+                .dispatch(
+                    "edit_3d",
+                    &json!({"operation":"update_object","target":"model","patch":{"p":p}})
+                )
+                .is_err()
+        );
     }
     assert_eq!(f.read(), before);
 }
@@ -388,12 +490,31 @@ fn highlight_command_clears_the_floor_and_rejects_impossible_placements_atomical
     let f = Fixture::new();
     let mut session = f.session();
     ok(session.call("edit_3d", json!({"operation":"add_camera","camera":{"camera":{"p":{"x":0,"y":4,"z":6}},"environment":{"shadowCatcher":true}}})));
-    let id = ok(session.call("edit_3d", json!({"operation":"light_highlight","at":[0,1,0],"normal":[0,0,1]})))["result"]["id"].clone();
+    let id = ok(session.call(
+        "edit_3d",
+        json!({"operation":"light_highlight","at":[0,1,0],"normal":[0,0,1]}),
+    ))["result"]["id"]
+        .clone();
     let scene = ok(session.call("get_3d_scene", json!({})));
-    let light = scene["scene"]["lights"].as_array().unwrap().iter().find(|l| l["id"] == id).unwrap();
-    assert!(light["p"]["y"]["v"].as_f64().unwrap() - light["p"]["height"]["v"].as_f64().unwrap()/2. > 0.);
+    let light = scene["scene"]["lights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == id)
+        .unwrap();
+    assert!(
+        light["p"]["y"]["v"].as_f64().unwrap() - light["p"]["height"]["v"].as_f64().unwrap() / 2.
+            > 0.
+    );
     let before = f.read();
-    assert!(session.dispatch("edit_3d", &json!({"operation":"light_highlight","at":[0,0,0],"normal":[0,0,1]})).is_err());
+    assert!(
+        session
+            .dispatch(
+                "edit_3d",
+                &json!({"operation":"light_highlight","at":[0,0,0],"normal":[0,0,1]})
+            )
+            .is_err()
+    );
     assert_eq!(f.read(), before);
 }
 
@@ -475,30 +596,56 @@ fn sparse_material_commands_and_channels_are_agent_reachable() {
 }
 
 #[test]
-fn extrusion_commands_and_surface_channels_are_exposed_to_agents(){
-    let f=Fixture::new();let mut s=f.session();
+fn extrusion_commands_and_surface_channels_are_exposed_to_agents() {
+    let f = Fixture::new();
+    let mut s = f.session();
     ok(s.call("apply_commands",json!({"commands":[{"type":"add_layer","id":"title","layerType":"text","content":{"text":"Studio","size":60}}]})));
     ok(s.call("edit_3d",json!({"operation":"set_extrusion","target":"title","patch":{"enabled":true,"depth":25,"bevelStyle":"convex"}})));
     ok(s.call("edit_3d",json!({"operation":"set_surface_material_properties","target":"title","surface":"bevel","patch":{"metallic":0.8,"color":"#FFFFFF"}})));
     ok(s.call("edit_3d",json!({"operation":"set_surface_material_map","target":"title","materialIndex":2,"slot":"color","map":"paint"})));
     ok(s.call("apply_commands",json!({"commands":[{"type":"set_property","target":"title","path":"ms.bevel.metallic","value":0.6}]})));
-    let read=ok(s.call("get_3d_scene",json!({"target":"title"})));
-    assert_eq!(read["layers"][0]["role"],"extrusion");
-    assert_eq!(read["scene"]["extrusions"][0]["extrusion"]["p"]["depth"]["v"],25);
-    assert_eq!(read["scene"]["extrusions"][0]["extrusion"]["surfaces"]["side"]["maps"]["color"],"paint");
-    assert!(read["channels"].as_array().unwrap().iter().any(|c|c["path"]=="ms.bevel.metallic" && c["value"]==0.6));
+    let read = ok(s.call("get_3d_scene", json!({"target":"title"})));
+    assert_eq!(read["layers"][0]["role"], "extrusion");
+    assert_eq!(
+        read["scene"]["extrusions"][0]["extrusion"]["p"]["depth"]["v"],
+        25
+    );
+    assert_eq!(
+        read["scene"]["extrusions"][0]["extrusion"]["surfaces"]["side"]["maps"]["color"],
+        "paint"
+    );
+    assert!(
+        read["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"] == "ms.bevel.metallic" && c["value"] == 0.6)
+    );
 }
 
 #[test]
 fn video_render_scale_is_explicit_validated_and_defaults_to_full_size() {
-    use pm_mcp::{catalog,services::VideoOptions};
-    let args=serde_json::json!({"studioRenderScale":0.75});
-    catalog::validate("export_video",&args).unwrap();
-    assert_eq!(VideoOptions::parse(&args).unwrap().studio_render_scale,Some(0.75));
-    assert_eq!(VideoOptions::parse(&serde_json::json!({})).unwrap().studio_render_scale,None);
-    for value in [serde_json::json!(0),serde_json::json!(-1),serde_json::json!(1.1),serde_json::json!(true)] {
-        let args=serde_json::json!({"studioRenderScale":value});
-        assert!(catalog::validate("export_video",&args).is_err());
+    use pm_mcp::{catalog, services::VideoOptions};
+    let args = serde_json::json!({"studioRenderScale":0.75});
+    catalog::validate("export_video", &args).unwrap();
+    assert_eq!(
+        VideoOptions::parse(&args).unwrap().studio_render_scale,
+        Some(0.75)
+    );
+    assert_eq!(
+        VideoOptions::parse(&serde_json::json!({}))
+            .unwrap()
+            .studio_render_scale,
+        None
+    );
+    for value in [
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(1.1),
+        serde_json::json!(true),
+    ] {
+        let args = serde_json::json!({"studioRenderScale":value});
+        assert!(catalog::validate("export_video", &args).is_err());
         assert!(VideoOptions::parse(&args).is_err());
     }
 }
@@ -507,37 +654,79 @@ fn video_render_scale_is_explicit_validated_and_defaults_to_full_size() {
 fn light_presets_aim_and_part_materials_are_headless_commands() {
     let f = Fixture::new();
     let mut s = f.session();
-    ok(s.call("edit_3d", json!({"operation":"add_camera","id":"camera","camera":{"p":{"x":0,"y":0,"z":5}}})));
+    ok(s.call(
+        "edit_3d",
+        json!({"operation":"add_camera","id":"camera","camera":{"p":{"x":0,"y":0,"z":5}}}),
+    ));
     ok(s.call(
         "edit_3d",
         json!({"operation":"add_object","id":"model","object":{"source":{"assetId":"offline"}}}),
     ));
     // A rim strip lands behind and left of the model as the camera sees it.
-    ok(s.call("edit_3d", json!({"operation":"light_preset","preset":"rim_left","temperature":3200})));
+    ok(s.call(
+        "edit_3d",
+        json!({"operation":"light_preset","preset":"rim_left","temperature":3200}),
+    ));
     let read = ok(s.call("get_3d_scene", json!({})));
-    let light = read["scene"]["lights"].as_array().unwrap().last().unwrap().clone();
+    let light = read["scene"]["lights"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
     let p = &light["p"];
     // Behind (away from the camera on +z) and to the left, sized to the model.
-    assert!(p["x"]["v"].as_f64().unwrap() < -0.5 && p["z"]["v"].as_f64().unwrap() < -0.5, "{light}");
+    assert!(
+        p["x"]["v"].as_f64().unwrap() < -0.5 && p["z"]["v"].as_f64().unwrap() < -0.5,
+        "{light}"
+    );
     assert!(p["height"]["v"].as_f64().unwrap() > 10. * p["width"]["v"].as_f64().unwrap());
     assert_eq!(p["color"]["v"], pm_scene3d::light_tool::kelvin_hex(3200.));
-    assert!(error(&mut s, json!({"operation":"light_preset","preset":"disco"}))["message"]
-        .as_str()
-        .unwrap()
-        .contains("preset"));
+    assert!(
+        error(&mut s, json!({"operation":"light_preset","preset":"disco"}))["message"]
+            .as_str()
+            .unwrap()
+            .contains("preset")
+    );
     // Aim it at a point.
-    let id = read["layers"].as_array().unwrap().iter().find(|l| l["role"] == "light").unwrap()["id"].clone();
-    ok(s.call("edit_3d", json!({"operation":"aim_light","target":id,"at":[0,1,0]})));
+    let id = read["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["role"] == "light")
+        .unwrap()["id"]
+        .clone();
+    ok(s.call(
+        "edit_3d",
+        json!({"operation":"aim_light","target":id,"at":[0,1,0]}),
+    ));
     let read = ok(s.call("get_3d_scene", json!({})));
-    assert_eq!(read["scene"]["lights"].as_array().unwrap().last().unwrap()["p"]["targetY"]["v"], 1);
+    assert_eq!(
+        read["scene"]["lights"].as_array().unwrap().last().unwrap()["p"]["targetY"]["v"],
+        1
+    );
     // Part 3's material: sparse overrides on the model's own materials.
-    ok(s.call("edit_3d", json!({"operation":"set_material_properties","target":"model","materialIndex":3,
-        "patch":{"roughness":0.06,"clearcoat":0.4,"iridescence":400}})));
+    ok(s.call(
+        "edit_3d",
+        json!({"operation":"set_material_properties","target":"model","materialIndex":3,
+        "patch":{"roughness":0.06,"clearcoat":0.4,"iridescence":400}}),
+    ));
     let read = ok(s.call("get_3d_scene", json!({"target":"model"})));
-    assert_eq!(read["scene"]["objects"][0]["useSourceMaterials"], true, "{read}");
-    for (path, value) in [("mi.3.roughness", json!(0.06)), ("mi.3.clearcoat", json!(0.4)), ("mi.3.iridescence", json!(400))] {
+    assert_eq!(
+        read["scene"]["objects"][0]["useSourceMaterials"], true,
+        "{read}"
+    );
+    for (path, value) in [
+        ("mi.3.roughness", json!(0.06)),
+        ("mi.3.clearcoat", json!(0.4)),
+        ("mi.3.iridescence", json!(400)),
+    ] {
         assert!(
-            read["channels"].as_array().unwrap().iter().any(|c| c["path"] == path && c["value"] == value),
+            read["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["path"] == path && c["value"] == value),
             "{path}: {read}"
         );
     }
@@ -545,10 +734,20 @@ fn light_presets_aim_and_part_materials_are_headless_commands() {
     ok(s.call("apply_commands",json!({"commands":[{"type":"add_layer","id":"label","layerType":"text","content":{"text":"A","size":60}}]})));
     ok(s.call("edit_3d", json!({"operation":"set_material_map","target":"model","materialIndex":3,"slot":"color","map":{"layerId":"label"}})));
     let read = ok(s.call("get_3d_scene", json!({"target":"model"})));
-    assert_eq!(read["scene"]["objects"][0]["sourceMaterials"]["3"]["color"], json!({"layerId":"label"}));
+    assert_eq!(
+        read["scene"]["objects"][0]["sourceMaterials"]["3"]["color"],
+        json!({"layerId":"label"})
+    );
     ok(s.call("edit_3d", json!({"operation":"set_material_properties","target":"model","materialIndex":3,"patch":{"roughness":null}})));
     let read = ok(s.call("get_3d_scene", json!({"target":"model"})));
-    assert!(!read["channels"].as_array().unwrap().iter().any(|c| c["path"] == "mi.3.roughness"), "{read}");
+    assert!(
+        !read["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"] == "mi.3.roughness"),
+        "{read}"
+    );
 }
 
 /// A viewer double-click's part pick, headless: get_3d_scene {pick:[x, y]}

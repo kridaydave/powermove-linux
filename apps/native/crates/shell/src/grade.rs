@@ -209,8 +209,8 @@ fn disc_pixels(side: u32, dark: bool) -> Vec<u8> {
                 let (x, y) = ((col as f64 + 0.5 - r) / r, (r - row as f64 - 0.5) / r);
                 let radius = x.hypot(y);
                 let edge = ((1. - radius) * r + 0.5).clamp(0., 1.);
-                let rgb = disc_colour(x, y, radius, dark)
-                    .map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+                let rgb =
+                    disc_colour(x, y, radius, dark).map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
                 bgra.extend([rgb[2], rgb[1], rgb[0], (edge * 255.).round() as u8]);
             }
         }
@@ -1122,7 +1122,13 @@ pub fn pad_point(unit: (f64, f64), min: [f64; 2], max: [f64; 2]) -> [f64; 2] {
 }
 /// v1's point pad: a field with its centre lines, and the point as a dot
 /// (ringed while it is held).
-pub fn paint_pad(bounds: Bounds<Pixels>, at: (f64, f64), look: Look, t: &Tokens, window: &mut Window) {
+pub fn paint_pad(
+    bounds: Bounds<Pixels>,
+    at: (f64, f64),
+    look: Look,
+    t: &Tokens,
+    window: &mut Window,
+) {
     let c = &t.colors;
     let alpha = if look.disabled { 0.5 } else { 1. };
     let radius = px(t.metrics.control_radius);
@@ -1136,8 +1142,14 @@ pub fn paint_pad(bounds: Bounds<Pixels>, at: (f64, f64), look: Look, t: &Tokens,
     let line = px(t.metrics.border);
     let mid = bounds.center();
     for b in [
-        Bounds::new(point(bounds.left(), mid.y - line / 2.), size(bounds.size.width, line)),
-        Bounds::new(point(mid.x - line / 2., bounds.top()), size(line, bounds.size.height)),
+        Bounds::new(
+            point(bounds.left(), mid.y - line / 2.),
+            size(bounds.size.width, line),
+        ),
+        Bounds::new(
+            point(mid.x - line / 2., bounds.top()),
+            size(line, bounds.size.height),
+        ),
     ] {
         window.paint_quad(PaintQuad::new(b).background(crate::kit::ink(c.separator, alpha)));
     }
@@ -1149,7 +1161,11 @@ pub fn paint_pad(bounds: Bounds<Pixels>, at: (f64, f64), look: Look, t: &Tokens,
     let ring = if look.active { dot * 2. } else { dot };
     window.paint_quad(round(
         Bounds::new(centre - point(ring / 2., ring / 2.), size(ring, ring)),
-        if look.active { crate::kit::ink(c.accent, 0.25 * alpha) } else { crate::kit::ink(c.text, alpha) },
+        if look.active {
+            crate::kit::ink(c.accent, 0.25 * alpha)
+        } else {
+            crate::kit::ink(c.text, alpha)
+        },
         if look.active { 1.5 } else { 0. },
         crate::kit::ink(c.accent, alpha),
     ));
@@ -1197,11 +1213,13 @@ pub fn paint_ramp(
     };
     for (b, from, to, l) in [(left, start, middle, true), (right, middle, end, false)] {
         window.paint_quad(
-            PaintQuad::new(b).corner_radii(corners(l)).background(linear_gradient(
-                90.,
-                linear_color_stop(crate::kit::ink(from, alpha), 0.),
-                linear_color_stop(crate::kit::ink(to, alpha), 1.),
-            )),
+            PaintQuad::new(b)
+                .corner_radii(corners(l))
+                .background(linear_gradient(
+                    90.,
+                    linear_color_stop(crate::kit::ink(from, alpha), 0.),
+                    linear_color_stop(crate::kit::ink(to, alpha), 1.),
+                )),
         );
     }
     window.paint_quad(
@@ -1213,7 +1231,10 @@ pub fn paint_ramp(
     );
     if midpoint.is_some() {
         let side = px(if look.active { 9. } else { 7. });
-        let at = point(bounds.left() + split, bounds.top() + bounds.size.height / 2.);
+        let at = point(
+            bounds.left() + split,
+            bounds.top() + bounds.size.height / 2.,
+        );
         let mut diamond = PathBuilder::fill();
         diamond.move_to(at - point(px(0.), side));
         diamond.line_to(at + point(side, px(0.)));
@@ -1221,7 +1242,10 @@ pub fn paint_ramp(
         diamond.line_to(at - point(side, px(0.)));
         diamond.close();
         if let Ok(path) = diamond.build() {
-            window.paint_path(path, crate::kit::ink(if look.active { c.accent } else { c.text }, alpha));
+            window.paint_path(
+                path,
+                crate::kit::ink(if look.active { c.accent } else { c.text }, alpha),
+            );
         }
     }
 }
@@ -1250,7 +1274,11 @@ mod pad_tests {
         assert_eq!(pad_unit([-100., 50.], min, max), (0., 1.));
         assert_eq!(pad_unit([500., -500.], min, max), (1., 0.));
         assert_eq!(pad_point((0.25, 0.75), min, max), [-50., 25.]);
-        assert_eq!(pad_unit([3., 4.], [0., 0.], [0., 0.]), (0.5, 0.5), "no span: the middle");
+        assert_eq!(
+            pad_unit([3., 4.], [0., 0.], [0., 0.]),
+            (0.5, 0.5),
+            "no span: the middle"
+        );
     }
 }
 #[cfg(test)]
@@ -1291,7 +1319,10 @@ mod tests {
                     continue;
                 }
                 let rgb = disc_colour(x, y, x.hypot(y), false);
-                assert!(rgb.iter().all(|c| *c > 0. && *c < 1.), "({x}, {y}): {rgb:?}");
+                assert!(
+                    rgb.iter().all(|c| *c > 0. && *c < 1.),
+                    "({x}, {y}): {rgb:?}"
+                );
             }
         }
         // Round the rim the colour keeps turning, in steps too small to
@@ -1306,7 +1337,10 @@ mod tests {
             assert!(turn > 0.02 && turn < 0.12, "{}°: {turn}", step * 5);
         }
         // The hue is the push's own: only the brightness moved.
-        let (pushed, plain) = (disc_colour(0.6, 0.3, 0.6f64.hypot(0.3), false), offset(0.6, 0.3));
+        let (pushed, plain) = (
+            disc_colour(0.6, 0.3, 0.6f64.hypot(0.3), false),
+            offset(0.6, 0.3),
+        );
         let chroma = |c: [f64; 3]| ((c[2] - luma(c)) / 1.8556, (c[0] - luma(c)) / 1.5748);
         let ((u, v), (pu, pv)) = (chroma(pushed), chroma(plain));
         assert!((u * pv - v * pu).abs() < 1e-9 && u * pu > 0.);

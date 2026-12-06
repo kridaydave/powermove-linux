@@ -1884,7 +1884,11 @@ mod tile_tests {
             let la = section_look(a, false);
             for b in &ids[i + 1..] {
                 let lb = section_look(b, false);
-                assert_ne!((la.body_top, la.body_bottom), (lb.body_top, lb.body_bottom), "{a} {b}");
+                assert_ne!(
+                    (la.body_top, la.body_bottom),
+                    (lb.body_top, lb.body_bottom),
+                    "{a} {b}"
+                );
             }
         }
     }

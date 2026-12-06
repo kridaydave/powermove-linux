@@ -211,9 +211,15 @@ mod tests {
     #[test]
     fn the_agent_button_is_scoped_to_where_it_adds_a_way_in() {
         assert!(!show_agent_button(false, false), "Home or an empty window");
-        assert!(!show_agent_button(false, true), "Home with an Agent popover");
+        assert!(
+            !show_agent_button(false, true),
+            "Home with an Agent popover"
+        );
         assert!(show_agent_button(true, false), "closed or hidden Agent tab");
-        assert!(!show_agent_button(true, true), "visible Agent tab or popover");
+        assert!(
+            !show_agent_button(true, true),
+            "visible Agent tab or popover"
+        );
     }
 
     #[test]

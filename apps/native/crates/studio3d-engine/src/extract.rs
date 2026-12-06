@@ -16,10 +16,21 @@ pub use pm_render::scene3d::provider::SceneRequest;
 /// Interface with the scene/core lane. No kernel mutations, JS or DOM calls.
 pub trait SceneSource: Send + Sync {
     /// False cancels a superseded viewer refinement between GPU submissions.
-    fn refine_progress(&self, _request: &SceneRequest, _progress: crate::status::RefineProgress) -> bool { true }
+    fn refine_progress(
+        &self,
+        _request: &SceneRequest,
+        _progress: crate::status::RefineProgress,
+    ) -> bool {
+        true
+    }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
     /// Failed contributions omitted from this immutable scene, by timeline ID.
-    fn layer_failures(&self, _request: &SceneRequest) -> Result<Vec<pm_render::LayerFailure>, String> { Ok(vec![]) }
+    fn layer_failures(
+        &self,
+        _request: &SceneRequest,
+    ) -> Result<Vec<pm_render::LayerFailure>, String> {
+        Ok(vec![])
+    }
     /// Optional saved/export policy. Legacy sources retain their authored sample
     /// count; native policy is resolved on the worker from the frozen document.
     fn final_quality(&self, _request: &SceneRequest) -> Result<Option<FinalQuality>, String> {
@@ -81,7 +92,9 @@ impl Default for Transform {
 }
 
 impl Transform {
-    pub fn validate(self) -> Result<(),String> { self.rows().map(|_|()) }
+    pub fn validate(self) -> Result<(), String> {
+        self.rows().map(|_| ())
+    }
     fn rows(self) -> Result<[[f32; 4]; 9], String> {
         let w = self.0;
         if !w.iter().all(|x| x.is_finite()) || [w[3], w[7], w[11], w[15]] != [0., 0., 0., 1.] {
@@ -299,15 +312,20 @@ pub fn validate_mesh(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<()
     {
         return Err("Invalid Studio vertex colors or face materials".into());
     }
-    if mesh.indices.iter().flatten().any(|&i|i as usize>=mesh.positions.len()) {
+    if mesh
+        .indices
+        .iter()
+        .flatten()
+        .any(|&i| i as usize >= mesh.positions.len())
+    {
         return Err("Studio triangle index out of bounds".into());
     }
     Ok(())
 }
 
 fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>) -> Result<Blas, String> {
-    let extra=attributes.as_deref();
-    validate_mesh(&mesh,extra)?;
+    let extra = attributes.as_deref();
+    validate_mesh(&mesh, extra)?;
     let mut corners = Vec::new();
     let mut raw = Vec::new();
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));

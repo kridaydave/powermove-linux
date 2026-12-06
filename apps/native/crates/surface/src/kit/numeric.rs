@@ -305,9 +305,14 @@ impl NumericMotion {
             return None;
         }
         self.travel += delta;
-        let multiplier = if shift { 10. } else if alt { 0.1 } else { 1. };
-        self.current = (self.current + delta * step * speed * multiplier)
-            .clamp(bounds.0, bounds.1);
+        let multiplier = if shift {
+            10.
+        } else if alt {
+            0.1
+        } else {
+            1.
+        };
+        self.current = (self.current + delta * step * speed * multiplier).clamp(bounds.0, bounds.1);
         self.active |= self.travel.abs() >= threshold;
         let scaled = self.current * 1000.;
         self.active.then(|| {
@@ -333,9 +338,18 @@ mod numeric_motion_tests {
         for direction in [-1., 1.] {
             let mut motion = NumericMotion::new(20., 0.);
             assert_eq!(sample(&mut motion, 20., false, false), None);
-            assert_eq!(sample(&mut motion, 20. + direction * 2., false, false), None);
-            assert_eq!(sample(&mut motion, 20. + direction * 3., false, false), Some(direction * 1.5));
-            assert_eq!(sample(&mut motion, 20. + direction * 5., false, false), Some(direction * 2.5));
+            assert_eq!(
+                sample(&mut motion, 20. + direction * 2., false, false),
+                None
+            );
+            assert_eq!(
+                sample(&mut motion, 20. + direction * 3., false, false),
+                Some(direction * 1.5)
+            );
+            assert_eq!(
+                sample(&mut motion, 20. + direction * 5., false, false),
+                Some(direction * 2.5)
+            );
             assert_eq!(sample(&mut motion, 20., false, false), Some(0.));
         }
     }

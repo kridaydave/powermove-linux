@@ -344,7 +344,11 @@ fn chatgpt_sign_in_is_codexs_own_file_login_and_signed_out_from_it() {
     );
     let config = std::fs::read_to_string(codex_auth::codex_home(env).join("config.toml")).unwrap();
     assert!(
-        config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }),
+        config.contains(if cfg!(target_os = "linux") {
+            "cli_auth_credentials_store = \"keyring\""
+        } else {
+            "cli_auth_credentials_store = \"file\""
+        }),
         "{config}"
     );
 
@@ -652,7 +656,11 @@ fn a_login_an_earlier_build_parked_comes_back_and_the_store_is_codexs_file() {
     }
     let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
     assert!(
-        config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }),
+        config.contains(if cfg!(target_os = "linux") {
+            "cli_auth_credentials_store = \"keyring\""
+        } else {
+            "cli_auth_credentials_store = \"file\""
+        }),
         "{config}"
     );
     // A newer login is never replaced by a parked one on macOS; on Linux
@@ -832,7 +840,11 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
         // attaching a Secret Service door at all. The counting store still
         // catches accidental reads on platforms whose test environment keeps
         // one attached.
-        secrets: if cfg!(target_os = "linux") { None } else { Some(counting.clone()) },
+        secrets: if cfg!(target_os = "linux") {
+            None
+        } else {
+            Some(counting.clone())
+        },
         ..f.env.clone()
     };
     let accounts = Accounts::new(env.clone(), browser(), Arc::new(|| {}));
@@ -848,7 +860,11 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
     assert!(!vars.contains_key("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
     let config = std::fs::read_to_string(codex_auth::codex_home(&env).join("config.toml")).unwrap();
     assert!(
-        config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }),
+        config.contains(if cfg!(target_os = "linux") {
+            "cli_auth_credentials_store = \"keyring\""
+        } else {
+            "cli_auth_credentials_store = \"file\""
+        }),
         "{config}"
     );
     let fetched = stats(&f.base)["requests"]

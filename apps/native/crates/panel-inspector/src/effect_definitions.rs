@@ -72,7 +72,10 @@ impl Inspector {
             })
             .or_else(|| {
                 let id = effect.get("type")?.as_str()?;
-                self.definitions.get(id).map(|d| d.label.clone()).filter(|s| !s.is_empty())
+                self.definitions
+                    .get(id)
+                    .map(|d| d.label.clone())
+                    .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| {
                 effect

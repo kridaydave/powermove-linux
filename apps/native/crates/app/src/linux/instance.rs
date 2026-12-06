@@ -133,11 +133,7 @@ fn claim_or_forward_at(
     }
 }
 
-pub fn send_open(
-    socket: &Path,
-    path: Option<&Path>,
-    activation_token: Option<&str>,
-) -> Result<()> {
+pub fn send_open(socket: &Path, path: Option<&Path>, activation_token: Option<&str>) -> Result<()> {
     send_open_within(socket, path, activation_token, IO_TIMEOUT)
 }
 
@@ -162,7 +158,10 @@ fn send_open_within(
     if ack[0] == 1 {
         return Ok(());
     }
-    anyhow::ensure!(ack[0] == 0, "The running Powermove instance sent an invalid acknowledgement");
+    anyhow::ensure!(
+        ack[0] == 0,
+        "The running Powermove instance sent an invalid acknowledgement"
+    );
     let mut length = [0u8; 4];
     stream
         .read_exact(&mut length)
@@ -382,7 +381,10 @@ fn prepare_socket_parent(socket: &Path) -> Result<()> {
     std::fs::create_dir_all(parent)?;
     if parent == temporary_socket_dir() {
         let metadata = std::fs::symlink_metadata(parent)?;
-        anyhow::ensure!(metadata.is_dir(), "instance socket directory is not a directory");
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "instance socket directory is not a directory"
+        );
         anyhow::ensure!(
             metadata.uid() == unsafe { libc::geteuid() },
             "instance socket directory belongs to another user"
@@ -465,9 +467,7 @@ mod tests {
         let client = {
             let socket = socket.clone();
             let payload = payload.clone();
-            std::thread::spawn(move || {
-                send_open(&socket, Some(&payload), Some(token)).unwrap()
-            })
+            std::thread::spawn(move || send_open(&socket, Some(&payload), Some(token)).unwrap())
         };
         let (mut stream, _) = listener.accept().unwrap();
         let request = receive(&mut stream).unwrap();
@@ -507,8 +507,8 @@ mod tests {
             let profile = profile.clone();
             let results = results.clone();
             joins.push(std::thread::spawn(move || {
-                let result = claim_or_forward(&profile, None, None)
-                    .map_err(|error| format!("{error:#}"));
+                let result =
+                    claim_or_forward(&profile, None, None).map_err(|error| format!("{error:#}"));
                 let _ = results.send(result);
             }));
         }
@@ -569,12 +569,7 @@ mod tests {
         let client_socket = socket.clone();
         let client = std::thread::spawn(move || {
             let started = Instant::now();
-            let result = send_open_within(
-                &client_socket,
-                None,
-                None,
-                Duration::from_millis(150),
-            );
+            let result = send_open_within(&client_socket, None, None, Duration::from_millis(150));
             (started.elapsed(), result)
         });
         let (_stream, _) = listener.accept().unwrap();

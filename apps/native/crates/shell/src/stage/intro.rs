@@ -11,7 +11,9 @@
 //!    white fringe around the playhead).
 use super::cue::{CueSheet, smooth};
 use super::light::Light;
-use crate::brand::{PLAYHEAD_HEAD_CX, PLAYHEAD_HEAD_CY, PLAYHEAD_HEAD_H, WORDMARK_VB_H, WORDMARK_VB_W};
+use crate::brand::{
+    PLAYHEAD_HEAD_CX, PLAYHEAD_HEAD_CY, PLAYHEAD_HEAD_H, WORDMARK_VB_H, WORDMARK_VB_W,
+};
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
 use pm_wave::bezier_ease;
@@ -167,14 +169,8 @@ fn rail_vb_x(t: f64) -> f64 {
 /// Cubic Bezier evaluation for 2D cursor trajectories.
 fn cubic2(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
     let n = 1. - t;
-    let x = n * n * n * p0.0
-        + 3. * n * n * t * p1.0
-        + 3. * n * t * t * p2.0
-        + t * t * t * p3.0;
-    let y = n * n * n * p0.1
-        + 3. * n * n * t * p1.1
-        + 3. * n * t * t * p2.1
-        + t * t * t * p3.1;
+    let x = n * n * n * p0.0 + 3. * n * n * t * p1.0 + 3. * n * t * t * p2.0 + t * t * t * p3.0;
+    let y = n * n * n * p0.1 + 3. * n * n * t * p1.1 + 3. * n * t * t * p2.1 + t * t * t * p3.1;
     (x, y)
 }
 
@@ -247,7 +243,8 @@ pub fn mark_at_aspect(t: f64, _s: &CueSheet, motion: bool, aspect: f64) -> MarkA
     } else if t < T_UNROTATE_START {
         CURSOR_SCALE * tap_dip(t, T_TAP1) * tap_dip(t, T_TAP2)
     } else if t < T_UNROTATE_END {
-        let u = smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
+        let u =
+            smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
         CURSOR_SCALE + (1.0 - CURSOR_SCALE) * u
     } else {
         1.0
@@ -268,7 +265,8 @@ pub fn mark_at_aspect(t: f64, _s: &CueSheet, motion: bool, aspect: f64) -> MarkA
         let bank = (vx * 0.14).clamp(-0.12, 0.12);
         CURSOR_ANGLE + bank
     } else if t < T_UNROTATE_END {
-        let u = smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
+        let u =
+            smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
         CURSOR_ANGLE * (1. - u)
     } else {
         0.0
@@ -558,8 +556,8 @@ pub fn words(
     // Horizontal translation of the playhead relative to its resting wordmark lockup
     // (`0.0` once docked at `PLAYHEAD_HEAD_CX`; strictly horizontal, zero Y offset!).
     let dx_px = ((playhead_x_vb - PLAYHEAD_HEAD_CX as f64) / WORDMARK_VB_H as f64) as f32 * wm_h;
-    let stem_x_px = (((playhead_x_vb + STEM_OFFSET_VB) / WORDMARK_VB_H as f64) as f32 * wm_h)
-        .clamp(0., wm_w);
+    let stem_x_px =
+        (((playhead_x_vb + STEM_OFFSET_VB) / WORDMARK_VB_H as f64) as f32 * wm_h).clamp(0., wm_w);
     let stem_top = (40.5 / WORDMARK_VB_H) * wm_h;
     let stem_full = ((93.0 - 40.5) / WORDMARK_VB_H) * wm_h;
     let stem_clip_h = stem_top + stem_full * stem_p as f32;

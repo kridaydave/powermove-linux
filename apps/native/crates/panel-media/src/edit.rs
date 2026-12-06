@@ -9,7 +9,10 @@ use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edit {
-    RenameItem { id: ItemId, name: String },
+    RenameItem {
+        id: ItemId,
+        name: String,
+    },
     CreateFolder {
         id: String,
         name: String,
@@ -150,25 +153,41 @@ impl Catalog {
             Edit::RenameItem { id, name } => {
                 let old = self.item_name(&id).ok_or(Error::MissingItem)?;
                 let name = pm_model::json::js_trim(&name);
-                if name.is_empty() || name == old { return Err(Error::InvalidTarget); }
+                if name.is_empty() || name == old {
+                    return Err(Error::InvalidTarget);
+                }
                 rename_label = Some(format!("Rename {old} to {name}"));
                 if let ItemId::Composition(comp_id) = &id {
                     next = self.command_next(Command::Comp(CompCommand::Settings {
                         comp_id: comp_id.clone(),
-                        settings: pm_kernel::commands::comps::NewComp { name: Some(name.into()), ..Default::default() },
+                        settings: pm_kernel::commands::comps::NewComp {
+                            name: Some(name.into()),
+                            ..Default::default()
+                        },
                     }))?;
-                    if let Some(actual) = next.get("comps").and_then(|v| v.get(comp_id)).and_then(|v| text(v, "name")) {
+                    if let Some(actual) = next
+                        .get("comps")
+                        .and_then(|v| v.get(comp_id))
+                        .and_then(|v| text(v, "name"))
+                    {
                         rename_label = Some(format!("Rename {old} to {actual}"));
                     }
                 } else if let ItemId::Asset(asset_id) = &id {
-                    next = self.command_next(Command::Media(pm_kernel::MediaCommand::RenameAsset { asset_id: asset_id.clone(), name: name.into() }))?;
+                    next =
+                        self.command_next(Command::Media(pm_kernel::MediaCommand::RenameAsset {
+                            asset_id: asset_id.clone(),
+                            name: name.into(),
+                        }))?;
                 } else {
                     let value = match &id {
                         ItemId::Asset(_) => unreachable!(),
                         ItemId::Folder(id) => field_mut(&mut next, "assetFolders", id)?,
                         ItemId::Composition(_) => unreachable!(),
                     };
-                    value.as_object_mut().ok_or(Error::InvalidMedia)?.insert("name", Value::from(name));
+                    value
+                        .as_object_mut()
+                        .ok_or(Error::InvalidMedia)?
+                        .insert("name", Value::from(name));
                 }
                 "Rename"
             }
@@ -213,7 +232,10 @@ impl Catalog {
                         .collect();
                     for child in descendants {
                         if let Some(value) = ensure_map(&mut next, "assetFolders").get_mut(&child)
-                            && let Some(map) = value.as_object_mut() { map.remove("link"); }
+                            && let Some(map) = value.as_object_mut()
+                        {
+                            map.remove("link");
+                        }
                     }
                 }
                 for (_, a) in ensure_map(&mut next, "assets").iter_mut() {

@@ -322,8 +322,13 @@ fn size(v: Option<&Value>) -> Option<f32> {
 
 /// Explicitly dismissed extension panels belong to the saved workspace.
 pub(crate) fn dismissed_panels(record: &Value) -> BTreeSet<String> {
-    record["dismissedPanels"].as_array().into_iter().flatten()
-        .filter_map(Value::as_str).map(str::to_owned).collect()
+    record["dismissedPanels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn write_dismissed_panels(record: &mut Value, dismissed: &BTreeSet<String>) {
@@ -373,7 +378,6 @@ pub fn layout(record: &Value) -> Layout {
                 }
             }
             let new_group = || Group {
-
                 tabs: vec![id.to_owned()],
                 active: 0,
                 size: if flag("flex") {
@@ -438,7 +442,6 @@ pub fn layout(record: &Value) -> Layout {
     }
     if !seen.contains(VIEWER) {
         let viewer = Group {
-
             tabs: vec![VIEWER.into()],
             active: 0,
             size: None,
@@ -824,19 +827,40 @@ mod name_tests {
         ];
         let all: Vec<&serde_json::Value> = records.iter().collect();
         let ids = |kept: Vec<&serde_json::Value>| -> Vec<String> {
-            kept.iter().map(|r| super::record_id(r).unwrap().to_owned()).collect()
+            kept.iter()
+                .map(|r| super::record_id(r).unwrap().to_owned())
+                .collect()
         };
-        assert_eq!(ids(super::one_per_name(all.clone(), &[])), ["design", "a", "mine"]);
-        assert_eq!(ids(super::one_per_name(all.clone(), &["c", "b"])), ["design", "c", "mine"]);
-        assert_eq!(ids(super::one_per_name(all.clone(), &["design", "b"])), ["design", "b", "mine"]);
+        assert_eq!(
+            ids(super::one_per_name(all.clone(), &[])),
+            ["design", "a", "mine"]
+        );
+        assert_eq!(
+            ids(super::one_per_name(all.clone(), &["c", "b"])),
+            ["design", "c", "mine"]
+        );
+        assert_eq!(
+            ids(super::one_per_name(all.clone(), &["design", "b"])),
+            ["design", "b", "mine"]
+        );
     }
     /// Acceptance run 20: the menu listed "Design (edited)" three times.
     #[test]
     fn alike_workspace_names_are_told_apart_and_never_saved_twice() {
-        let there = names(&["Default", "Edit", "Design (edited)", "Design (edited)", "Design (edited)"]);
+        let there = names(&[
+            "Default",
+            "Edit",
+            "Design (edited)",
+            "Design (edited)",
+            "Design (edited)",
+        ]);
         assert_eq!(
             told_apart(&there)[2..],
-            names(&["Design (edited)", "Design (edited) (2)", "Design (edited) (3)"])
+            names(&[
+                "Design (edited)",
+                "Design (edited) (2)",
+                "Design (edited) (3)"
+            ])
         );
         assert_eq!(told_apart(&there)[..2], there[..2]);
         // Save offers v1's name, free among those there are.
@@ -1038,16 +1062,24 @@ mod workspace_restore_tests {
     // Private profile copies are supplied by the validation runner, never fixtures.
     #[test]
     fn copied_workspace_group_tree_round_trips() {
-        let Some(dir) = std::env::var_os("PM_WORKSPACE_REPRO") else { return; };
+        let Some(dir) = std::env::var_os("PM_WORKSPACE_REPRO") else {
+            return;
+        };
         let dir = std::path::Path::new(&dir);
-        let kernel: Value = serde_json::from_slice(&std::fs::read(dir.join("kernel-state.json")).unwrap()).unwrap();
-        let mut records = kernel["settings"]["workspaces"].as_array().cloned().unwrap_or_default();
+        let kernel: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("kernel-state.json")).unwrap()).unwrap();
+        let mut records = kernel["settings"]["workspaces"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         for entry in std::fs::read_dir(dir.join("store")).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy();
             if name.starts_with("projectWorkspace.") {
                 let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                if usable(&record) { records.push(record); }
+                if usable(&record) {
+                    records.push(record);
+                }
             }
         }
         assert!(!records.is_empty());
@@ -1060,27 +1092,49 @@ mod workspace_restore_tests {
                 let mut expected: Vec<Vec<String>> = Vec::new();
                 let mut boundary = true;
                 for spec in dock["panels"].as_array().unwrap() {
-                    if spec["tabbed"] != true { boundary = true; }
+                    if spec["tabbed"] != true {
+                        boundary = true;
+                    }
                     let id = spec.as_str().or_else(|| spec["id"].as_str()).unwrap_or("");
-                    if id.is_empty() || RETIRED.contains(&id) { continue; }
+                    if id.is_empty() || RETIRED.contains(&id) {
+                        continue;
+                    }
                     if spec["tabbed"] == true && !boundary && !expected.is_empty() {
                         expected.last_mut().unwrap().push(id.into());
-                    } else { expected.push(vec![id.into()]); }
+                    } else {
+                        expected.push(vec![id.into()]);
+                    }
                     boundary = false;
                 }
-                if let Some(actual) = restored.docks.iter().find(|d| d.id == dock["id"].as_str().unwrap()) {
+                if let Some(actual) = restored
+                    .docks
+                    .iter()
+                    .find(|d| d.id == dock["id"].as_str().unwrap())
+                {
                     let tree: Vec<_> = actual.groups.iter().map(|g| g.tabs.clone()).collect();
                     assert_eq!(tree, expected, "{} / {}", record["id"], dock["id"]);
                 }
             }
-            eprintln!("restored {}: {:?}", record["id"], restored.docks.iter().map(|d| (&d.id, &d.groups)).collect::<Vec<_>>());
+            eprintln!(
+                "restored {}: {:?}",
+                record["id"],
+                restored
+                    .docks
+                    .iter()
+                    .map(|d| (&d.id, &d.groups))
+                    .collect::<Vec<_>>()
+            );
             // The native writer stores geometry to tenths of a point. Imported
             // Electron geometry can have finer precision; grouping is exact.
             let mut quantized = restored.clone();
             let tenths = |n: &mut Option<f32>| {
-                if let Some(v) = n { *v = rounded(*v).as_f64().unwrap() as f32; }
+                if let Some(v) = n {
+                    *v = rounded(*v).as_f64().unwrap() as f32;
+                }
             };
-            for basis in quantized.flex_bases.values_mut() { *basis = rounded(*basis).as_f64().unwrap() as f32; }
+            for basis in quantized.flex_bases.values_mut() {
+                *basis = rounded(*basis).as_f64().unwrap() as f32;
+            }
             for dock in &mut quantized.docks {
                 tenths(&mut dock.size);
                 for group in &mut dock.groups {
@@ -1119,12 +1173,22 @@ mod workspace_restore_tests {
 
     #[test]
     fn old_project_falls_back_and_project_snapshots_stay_independent() {
-        let mut first = Store { records: seeded(&[]), current: Some("review".into()), project: Some(Value::Null), project_id: Some("one".into()), ..Default::default() };
+        let mut first = Store {
+            records: seeded(&[]),
+            current: Some("review".into()),
+            project: Some(Value::Null),
+            project_id: Some("one".into()),
+            ..Default::default()
+        };
         let inherited = first.active(None);
         assert_eq!(record_id(&inherited), Some("design"));
         assert_eq!(record_id(&first.active(Some("review"))), Some("review"));
         first.project = Some(inherited.clone());
-        let second = Store { project: Some(preset("edit").unwrap()), project_id: Some("two".into()), ..first.clone() };
+        let second = Store {
+            project: Some(preset("edit").unwrap()),
+            project_id: Some("two".into()),
+            ..first.clone()
+        };
         first.current = Some("design".into());
         assert_eq!(first.active(None), inherited);
         assert_eq!(record_id(&second.active(None)), Some("edit"));

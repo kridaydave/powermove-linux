@@ -108,11 +108,10 @@ pub mod shader;
 pub mod text;
 pub mod timing;
 pub mod transform;
-pub mod vector;
 pub mod transition_edges;
+pub mod vector;
 
 pub use captions::CaptionCommand;
-pub use vector::VectorCommand;
 pub use comps::CompCommand;
 pub use content::ContentCommand;
 pub use cx::{Cx, new_id};
@@ -133,6 +132,7 @@ pub use spine::check_lock;
 pub use text::TextCommand;
 pub use timing::TimingCommand;
 pub use transform::TransformCommand;
+pub use vector::VectorCommand;
 
 /// Who is asking (`ORIGIN_TRUST` in `editing.ts`). Human origins may unlock a
 /// `effect_added` and `layer_added` for the effects and layers a person's

@@ -123,7 +123,9 @@ pub struct HostRequest {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
-    Deleted { message: String },
+    Deleted {
+        message: String,
+    },
     ClearPreview,
     ShowPreview(String),
     TogglePreview(String),
@@ -494,11 +496,7 @@ impl MediaPanel {
         {
             self.clear_preview(&mut effects);
         }
-        if self
-            .renaming
-            .as_ref()
-            .is_some_and(|id| !c.contains(id))
-        {
+        if self.renaming.as_ref().is_some_and(|id| !c.contains(id)) {
             self.renaming = None;
         }
         effects
@@ -531,7 +529,11 @@ impl MediaPanel {
                         self.active.as_ref().or(self.asset_order.first()) == Some(id),
                     ),
                     ItemId::Folder(id) => (
-                        RowData::Folder({ let mut f = c.folders[id].clone(); f.sync = runtime.folder_state(&c.stamp, id); f }),
+                        RowData::Folder({
+                            let mut f = c.folders[id].clone();
+                            f.sync = runtime.folder_state(&c.stamp, id);
+                            f
+                        }),
                         self.exclusive.as_ref() == Some(&ItemId::Folder(id.clone())),
                         false,
                     ),
@@ -761,7 +763,9 @@ impl MediaPanel {
                 if self.folder.is_some() {
                     commands.push((MoveOut(ItemId::Folder(id.clone())), true));
                 }
-                if c.folders[&id].link.is_some() { commands.push((Reveal(id.clone()), true)); }
+                if c.folders[&id].link.is_some() {
+                    commands.push((Reveal(id.clone()), true));
+                }
                 commands.push((DeleteFolder(id), true));
             }
             Some(ItemId::Composition(id)) => {

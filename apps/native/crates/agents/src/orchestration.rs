@@ -463,7 +463,9 @@ impl Scope {
         let (text, status) = match result {
             _ if self.stopped.contains(run) => ("", "cancelled"),
             RunResult::Success { text, .. } => (text.as_str(), "completed"),
-            RunResult::Failure { cancelled: true, .. } => ("", "cancelled"),
+            RunResult::Failure {
+                cancelled: true, ..
+            } => ("", "cancelled"),
             RunResult::Failure { error, .. } => (crate::runtime_exit_error(error), "failed"),
         };
         let summary = (!text.trim().is_empty()).then(|| trace::truncate(text, 200_000));

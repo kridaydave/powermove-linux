@@ -481,14 +481,12 @@ impl Render for ScopesView {
                     .text_color(rgb(c.danger))
                     .child(error.clone()),
             ),
-            (Some(image), _) => {
-                plot.child(
-                    img(image.clone())
-                        .size_full()
-                        .rounded(px(m.inner_radius))
-                        .object_fit(ObjectFit::Fill),
-                )
-            }
+            (Some(image), _) => plot.child(
+                img(image.clone())
+                    .size_full()
+                    .rounded(px(m.inner_radius))
+                    .object_fit(ObjectFit::Fill),
+            ),
             _ => plot.child(crate::view::empty_state(
                 t,
                 crate::layout::empty_state("scopes").0,

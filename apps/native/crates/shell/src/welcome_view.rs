@@ -1,12 +1,15 @@
 //! The Welcome window: a standard titled window, title hidden, close button only.
 //! Closing it quits the app; quitting at any point is safe and the next launch resumes.
 use crate::welcome::{self, Frame, Progress, Severity, SignInStage};
-#[cfg(target_os = "macos")]
-use crate::{native_control::{ControlSpec, Kind, NativeControl}, welcome::SignIn};
 use crate::{
     kit::{Button, Kit, Recipes, ink as tint},
     motion::Motion,
     symbol::Weight,
+};
+#[cfg(target_os = "macos")]
+use crate::{
+    native_control::{ControlSpec, Kind, NativeControl},
+    welcome::SignIn,
 };
 use gpui::{prelude::*, *};
 use pm_design::{

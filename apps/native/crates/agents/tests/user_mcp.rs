@@ -109,7 +109,10 @@ for line in sys.stdin:
         let server_args = powermove["args"].as_array().unwrap();
         assert_eq!(server_args[0], "--powermove-mcp");
         assert_eq!(server_args[1], "--profile");
-        assert_eq!(server_args[2].as_str().unwrap(), env.profile.to_string_lossy());
+        assert_eq!(
+            server_args[2].as_str().unwrap(),
+            env.profile.to_string_lossy()
+        );
         assert_eq!(server_args[3], "--agent-run");
         let grant = server_args[4].as_str().unwrap();
         assert_eq!(grant.len(), 64);
@@ -141,10 +144,7 @@ for line in sys.stdin:
         } else {
             let servers = &value["config"]["mcp_servers"];
             assert_eq!(servers["fixture"]["required"], false);
-            assert_eq!(
-                servers["fixture"]["command"],
-                "fixture-only-never-execute"
-            );
+            assert_eq!(servers["fixture"]["command"], "fixture-only-never-execute");
             assert_eq!(servers["powermove"]["required"], true);
             assert_eq!(servers["powermove"]["command"], "/fixture/powermove");
         }

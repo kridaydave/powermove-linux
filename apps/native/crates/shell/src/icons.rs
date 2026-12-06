@@ -278,7 +278,8 @@ pub fn tinted_bgra(glyph: Glyph, side: u32, color: u32, degrees: f32) -> Option<
             } else if a == 255 {
                 out.extend_from_slice(&[p[2], p[1], p[0], 255]);
             } else {
-                let un = |v: u8| ((u16::from(v) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8;
+                let un =
+                    |v: u8| ((u16::from(v) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8;
                 out.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), a]);
             }
         }
@@ -316,7 +317,11 @@ pub fn pen_cursor_png(mark: u8, accent: u32) -> Option<Vec<u8>> {
     );
     let tree = usvg::Tree::from_str(&artwork, &usvg::Options::default()).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(69, 69)?;
-    resvg::render(&tree, tiny_skia::Transform::from_scale(3., 3.), &mut pixmap.as_mut());
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(3., 3.),
+        &mut pixmap.as_mut(),
+    );
     pixmap.encode_png().ok()
 }
 

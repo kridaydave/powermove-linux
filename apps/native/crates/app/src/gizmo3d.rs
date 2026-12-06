@@ -293,11 +293,7 @@ fn world_basis(item: &Item) -> [Vec3; 3] {
         return object_basis(item.rotation);
     }
     let m = &item.world;
-    let cols = [
-        [m[0], m[1], m[2]],
-        [m[4], m[5], m[6]],
-        [m[8], m[9], m[10]],
-    ];
+    let cols = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
     if cols.iter().all(|c| length(*c) > 1e-6) {
         cols.map(normalize)
     } else {
@@ -631,7 +627,12 @@ impl GizmoSurface {
     /// Tests: adjust speed by `notches` and move forward for `seconds` without
     /// the frame clock.
     #[cfg(test)]
-    pub(crate) fn studio_fly_advance(&mut self, notches: f64, seconds: f64, cx: &mut Context<Self>) {
+    pub(crate) fn studio_fly_advance(
+        &mut self,
+        notches: f64,
+        seconds: f64,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(run) = self.studio.fly.as_mut() {
             if notches >= 0. {
                 run.fly.adjust_speed(notches);
@@ -865,7 +866,8 @@ impl GizmoSurface {
                     self.studio.free = Some(end);
                     self.studio.camera_commit_return = Some((run.was_free, run.prev_free));
                     hold_commit = true;
-                    self.queue.push_back(Job::Transact("Fly Camera", commands, None));
+                    self.queue
+                        .push_back(Job::Transact("Fly Camera", commands, None));
                     self.pump(cx);
                 }
                 Err(e) => self.host.report(e, cx),
@@ -1001,7 +1003,8 @@ impl GizmoSurface {
                     self.studio.free = Some(end);
                     self.studio.camera_commit_return = Some((false, run.prev_free));
                     hold_commit = true;
-                    self.queue.push_back(Job::Transact("Move Camera", commands, None));
+                    self.queue
+                        .push_back(Job::Transact("Move Camera", commands, None));
                     self.pump(cx);
                 }
                 // No camera to carry it: the move stays, in the editor view.
@@ -1330,7 +1333,8 @@ impl GizmoSurface {
                     for s in [-1., 1.] {
                         let start = add(item.pivot, mul(side, s * spread));
                         let end = add(start, mul(dir, ray_len));
-                        if let (Some((a, _)), Some((b, _))) = (eye.project(start), eye.project(end)) {
+                        if let (Some((a, _)), Some((b, _))) = (eye.project(start), eye.project(end))
+                        {
                             let mut c = accent;
                             c[3] = 0.65;
                             selected.push(line(a, b, c));
@@ -1614,7 +1618,11 @@ impl GizmoSurface {
         let tint = |h: Handle, c: [f32; 4]| if hover == Some(h) { ink } else { c };
         // Each axis carries its letter beyond the tip, so colour isn't the
         // only cue (§5), drawn as strokes at the minimum type size.
-        let letter = |i: usize, tip: [f64; 2], from: [f64; 2], color, push: &mut dyn FnMut([f64; 2], [f64; 2], [f32; 4])| {
+        let letter = |i: usize,
+                      tip: [f64; 2],
+                      from: [f64; 2],
+                      color,
+                      push: &mut dyn FnMut([f64; 2], [f64; 2], [f32; 4])| {
             let (dx, dy) = (tip[0] - from[0], tip[1] - from[1]);
             let l = dx.hypot(dy).max(1e-6);
             let g = t.typography.minimum as f64 / frame.scale;
@@ -2646,13 +2654,14 @@ impl GizmoSurface {
             ) {
                 Ok(mut commands) => {
                     if drag.part_initialized {
-                        commands.retain(|command| !matches!(command,
-                            Command::Scene3d(Scene3dCommand::SetData { .. })
-                        ));
+                        commands.retain(|command| {
+                            !matches!(command, Command::Scene3d(Scene3dCommand::SetData { .. }))
+                        });
                     }
                     // The first step may install channels. Keep that step even
                     // when later pointer samples are coalesced.
-                    self.queue.push_back(Job::Step(commands, drag.part_initialized));
+                    self.queue
+                        .push_back(Job::Step(commands, drag.part_initialized));
                     drag.part_initialized = true;
                 }
                 Err(error) => self.host.report(error.to_string(), cx),
@@ -2941,7 +2950,11 @@ impl GizmoSurface {
                 if self.studio.free_look != nav.was_free {
                     self.studio.free_look = nav.was_free;
                     self.studio.look_pending = Some(nav.was_free);
-                    self.studio_ui("studioLook", if nav.was_free { "free" } else { "camera" }, cx);
+                    self.studio_ui(
+                        "studioLook",
+                        if nav.was_free { "free" } else { "camera" },
+                        cx,
+                    );
                 }
                 self.studio_push_view(cx);
             }
@@ -3283,14 +3296,14 @@ mod light_marker_tests {
         // local X -> (0, 0, -1), local Y -> (0, 1, 0), local Z -> (1, 0, 0)
         // translated by (10, 2, -5) and scaled by 2.
         let parent_world = [
-            0., 0., -2., 0.,
-            0., 2., 0., 0.,
-            2., 0., 0., 0.,
-            10., 2., -5., 1.,
+            0., 0., -2., 0., 0., 2., 0., 0., 2., 0., 0., 0., 10., 2., -5., 1.,
         ];
         // A world +X move of +4 maps to +2 along parent's local +Z axis.
         let local = super::parent_vector(parent_world, [4., 0., 0.]);
-        assert!(local[0].abs() < 1e-9 && local[1].abs() < 1e-9 && (local[2] - 2.).abs() < 1e-9, "{local:?}");
+        assert!(
+            local[0].abs() < 1e-9 && local[1].abs() < 1e-9 && (local[2] - 2.).abs() < 1e-9,
+            "{local:?}"
+        );
         // World basis extracts unit world axes from `item.world`.
         let item = super::Item {
             id: "child".into(),
@@ -3299,7 +3312,10 @@ mod light_marker_tests {
             is_plane: false,
             name: "Child".into(),
             locked: false,
-            bounds: pm_scene3d::navigation::Bounds { min: [-1.; 3], max: [1.; 3] },
+            bounds: pm_scene3d::navigation::Bounds {
+                min: [-1.; 3],
+                max: [1.; 3],
+            },
             box_corners: None,
             pivot: [10., 2., -5.],
             target: None,

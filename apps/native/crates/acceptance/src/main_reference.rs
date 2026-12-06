@@ -82,7 +82,10 @@ pub fn expected_catalog() -> Value {
         "7d2bca96086ef06bc0807fb55e0fddfe79d295e66cd2f6f9772686d4519b1b06"
     );
     let extensions: Value = serde_json::from_slice(extensions).unwrap();
-    for overlay in viewer["tools"].as_array().unwrap().iter()
+    for overlay in viewer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
         .chain(extensions["tools"].as_array().unwrap())
     {
         let base = catalog["tools"]
@@ -116,22 +119,29 @@ pub fn expected_catalog() -> Value {
         .as_array_mut()
         .expect("existing transition command fields")
         .extend([json!("pairedWith"), json!("offset")]);
-    let speed: Value = serde_json::from_str(include_str!(
-        "../../mcp/fixtures/mcp-speed-catalog.json"
-    ))
-    .expect("pinned native MCP speed contract");
+    let speed: Value =
+        serde_json::from_str(include_str!("../../mcp/fixtures/mcp-speed-catalog.json"))
+            .expect("pinned native MCP speed contract");
     // Native vector editing adds its own command fields.
     if let Some(fields) = speed["commandFields"]["edit_vector"].as_array() {
         catalog["commandFields"]["edit_vector"] = json!(fields);
     }
     for (name, overlay) in speed["overlays"].as_object().unwrap() {
-        let base = catalog["tools"].as_array_mut().unwrap().iter_mut()
-            .find(|tool| tool["name"] == name.as_str()).expect("existing main tool");
+        let base = catalog["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == name.as_str())
+            .expect("existing main tool");
         if let Some(note) = overlay["note"].as_str() {
-            base["description"] = json!(format!("{note}\n\n{}", base["description"].as_str().unwrap()));
+            base["description"] = json!(format!(
+                "{note}\n\n{}",
+                base["description"].as_str().unwrap()
+            ));
         }
         if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
-            base["description"] = json!(format!("{}{suffix}", base["description"].as_str().unwrap()));
+            base["description"] =
+                json!(format!("{}{suffix}", base["description"].as_str().unwrap()));
         }
         if let Some(properties) = overlay["properties"].as_object() {
             let schema = base["inputSchema"]["properties"].as_object_mut().unwrap();
@@ -150,10 +160,11 @@ pub fn expected_catalog() -> Value {
         render["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
     }
     // Native panel authoring and portable project export extend the app allowlist.
-    catalog["app"]
-        .as_array_mut()
-        .unwrap()
-        .extend([json!("panel_begin"), json!("panel_build"), json!("export_project")]);
+    catalog["app"].as_array_mut().unwrap().extend([
+        json!("panel_begin"),
+        json!("panel_build"),
+        json!("export_project"),
+    ]);
     catalog
 }
 pub fn declarations() -> &'static Value {
@@ -533,7 +544,9 @@ pub fn run_with_desktop(
             let case = format!("{id}.{context}");
             if let Some(result) = native_cases.get(&case) {
                 cases.push(execute(
-                    &case, "W010", "main-key-integration",
+                    &case,
+                    "W010",
+                    "main-key-integration",
                     "Linux GPUI keyboard dispatch and resulting desktop controller state",
                     || result.as_ref().map_or(Ok(()), |error| Err(error.clone())),
                 ));

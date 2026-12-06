@@ -317,8 +317,7 @@ fn translation(m: &[f64; 16]) -> Vec3 {
 /// Whether the open composition supports 3D navigation at any playhead time.
 pub fn supports_navigation(p: &Published) -> bool {
     p.snapshot.root().is_some_and(|root| {
-        pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref())
-            .is_some_and(has_roles)
+        pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref()).is_some_and(has_roles)
     })
 }
 
@@ -745,11 +744,10 @@ fn scene_items(
                     min: [x0, y0, 0.],
                     max: [x1, y1, 0.],
                 };
-                let transformed =
-                    pm_scene3d::geometry::transform(local, world).unwrap_or(Bounds {
-                        min: [pivot[0] - pad, pivot[1] - pad, pivot[2] - pad],
-                        max: [pivot[0] + pad, pivot[1] + pad, pivot[2] + pad],
-                    });
+                let transformed = pm_scene3d::geometry::transform(local, world).unwrap_or(Bounds {
+                    min: [pivot[0] - pad, pivot[1] - pad, pivot[2] - pad],
+                    max: [pivot[0] + pad, pivot[1] + pad, pivot[2] + pad],
+                });
                 let bounds = Bounds {
                     min: std::array::from_fn(|i| transformed.min[i].min(pivot[i] - pad)),
                     max: std::array::from_fn(|i| transformed.max[i].max(pivot[i] + pad)),
@@ -1387,7 +1385,13 @@ mod tests {
             ]);
             assert!(has(layers.clone()), "{definition}");
             // The same answer `schema::role` gives on the converted value.
-            assert!(layers.as_array().unwrap().iter().any(|l| schema::role(l).is_some()));
+            assert!(
+                layers
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|l| schema::role(l).is_some())
+            );
         }
     }
     #[test]
@@ -1533,8 +1537,12 @@ mod tests {
             position: [0., 0., z],
             rotation: [0.; 3],
             scale: [100.; 3],
-            world: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.],
-            parent_world: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.],
+            world: [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ],
+            parent_world: [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ],
             pixels: None,
         };
         let scene = Scene {
@@ -1699,7 +1707,10 @@ mod tests {
         assert!((all.max[0] - 0.5).abs() < 1e-9, "{all:?}");
         // Explicitly framing the selected null frames its locator bounds.
         let sel = scene.bounds(Some(&["rig".to_string()])).unwrap();
-        assert!((sel.min[0] - 19.5).abs() < 1e-9 && (sel.max[0] - 20.5).abs() < 1e-9, "{sel:?}");
+        assert!(
+            (sel.min[0] - 19.5).abs() < 1e-9 && (sel.max[0] - 20.5).abs() < 1e-9,
+            "{sel:?}"
+        );
         // When a scene has only 3D nulls, whole-scene framing falls back to them.
         let null_only = Scene {
             items: vec![mk("rig", true, 5.)],

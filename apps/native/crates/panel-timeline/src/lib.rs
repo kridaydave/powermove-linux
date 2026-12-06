@@ -8,19 +8,19 @@ mod client;
 pub mod footer;
 pub mod graph_render;
 mod interaction;
+pub mod level;
 mod marquee;
 pub mod render;
 mod reveal;
 mod session;
 pub mod snap;
-pub mod level;
-pub mod waveform;
 mod snapshot;
 pub mod stagger;
 pub mod tracks;
 pub mod v4;
-pub mod vector;
 mod v4_actions;
+pub mod vector;
+pub mod waveform;
 
 pub use behaviour::*;
 pub use client::{ClientError, KeyMovePreview, LayerPreviewFrame, TimelineClient};
@@ -140,7 +140,9 @@ impl TimelineChrome {
         let field = |name| chrome.and_then(|c| c.get(name));
         let toolbar_density = match field("toolbarDensity") {
             Some(pm_model::Value::String(value)) if value == "compact" => ToolbarDensity::Compact,
-            Some(pm_model::Value::String(value)) if value == "comfortable" => ToolbarDensity::Comfortable,
+            Some(pm_model::Value::String(value)) if value == "comfortable" => {
+                ToolbarDensity::Comfortable
+            }
             _ => ToolbarDensity::Normal,
         };
         Self {
@@ -412,11 +414,15 @@ impl TimelineModel {
                 // Adding a ready-animated effect or enabling a saved 3D
                 // channel must not turn that into a visible strip.
                 if !old_layer.has_keyframed_channels() && layer.has_keyframed_channels() {
-                    let d = self.reveal.layers.entry(layer.id.clone()).or_insert_with(|| Disclosure {
-                        collapsed: layer.collapsed,
-                        group_collapsed: layer.group_collapsed,
-                        paths: None,
-                    });
+                    let d = self
+                        .reveal
+                        .layers
+                        .entry(layer.id.clone())
+                        .or_insert_with(|| Disclosure {
+                            collapsed: layer.collapsed,
+                            group_collapsed: layer.group_collapsed,
+                            paths: None,
+                        });
                     if d.paths.is_none() && !d.collapsed {
                         d.collapsed = true;
                         closed_empty_strip = true;
@@ -459,7 +465,11 @@ impl TimelineModel {
                         continue;
                     }
                     let old_keys: HashSet<_> = old.keys.iter().map(|key| key.id.as_str()).collect();
-                    if channel.keys.iter().any(|key| !old_keys.contains(key.id.as_str())) {
+                    if channel
+                        .keys
+                        .iter()
+                        .any(|key| !old_keys.contains(key.id.as_str()))
+                    {
                         added.push((layer.id.clone(), channel.path.clone()));
                     }
                 }
@@ -491,13 +501,20 @@ impl TimelineModel {
                 }
             }
             for (layer, path) in added {
-                self.reveal.retained_empty.remove(&(layer.clone(), path.clone()));
+                self.reveal
+                    .retained_empty
+                    .remove(&(layer.clone(), path.clone()));
                 // An agent can animate layers without taking over the user's
                 // outline or changing which descendants are visible.
                 if agent_edit && self.has_closed_group(&layer) {
                     continue;
                 }
-                if entry.is_some() && !self.reveal.revealed_in_entry.insert((layer.clone(), path.clone())) {
+                if entry.is_some()
+                    && !self
+                        .reveal
+                        .revealed_in_entry
+                        .insert((layer.clone(), path.clone()))
+                {
                     continue;
                 }
                 if self
@@ -629,10 +646,19 @@ impl TimelineModel {
 
     pub fn rebuild_rows(&mut self) {
         self.reveal.retained_empty.retain(|(layer, path)| {
-            let collapsed = self.reveal.layers.get(layer).map(|d| d.collapsed)
+            let collapsed = self
+                .reveal
+                .layers
+                .get(layer)
+                .map(|d| d.collapsed)
                 .unwrap_or_else(|| self.index.layer(layer).is_none_or(|l| l.collapsed));
             if collapsed {
-                if let Some(paths) = self.reveal.layers.get_mut(layer).and_then(|d| d.paths.as_mut()) {
+                if let Some(paths) = self
+                    .reveal
+                    .layers
+                    .get_mut(layer)
+                    .and_then(|d| d.paths.as_mut())
+                {
                     paths.retain(|p| p != path);
                 }
             }
@@ -727,9 +753,7 @@ impl TimelineModel {
                     self.property_labels
                         .get(&(layer.id.clone(), (*path).clone()))
                         .map(String::as_str)
-                        .or_else(|| {
-                            self.index.channel(&layer.id, path)?.vertex_label.as_deref()
-                        })
+                        .or_else(|| self.index.channel(&layer.id, path)?.vertex_label.as_deref())
                         .unwrap_or(path)
                         .to_lowercase()
                         .contains(&query)
@@ -1195,7 +1219,11 @@ impl TimelineModel {
         if channel.vector_path() && channel.keys.is_empty() {
             return false;
         }
-        (self.reveal.layers.get(layer).is_none_or(|reveal| reveal.paths.is_none())
+        (self
+            .reveal
+            .layers
+            .get(layer)
+            .is_none_or(|reveal| reveal.paths.is_none())
             && channel.vector_live())
             || self.reveal.visible(layer, channel)
             || self
@@ -1224,7 +1252,10 @@ impl TimelineModel {
                             || (explicitly_open
                                 && !channel.vector_live()
                                 && self.property_visible(id, channel)
-                                && !self.reveal.retained_empty.contains(&(id.into(), channel.path.clone()))))
+                                && !self
+                                    .reveal
+                                    .retained_empty
+                                    .contains(&(id.into(), channel.path.clone()))))
                 })
             })
     }

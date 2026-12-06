@@ -208,7 +208,8 @@ fn restore_session(cx: &mut App) {
         })
         .map(|s| {
             let plan = s.launch_plan(crate::tabs_mode(), keeps_windows());
-            front = s.key
+            front = s
+                .key
                 .filter(|k| plan.iter().any(|w| w.id == *k))
                 .or_else(|| plan.first().map(|w| w.id));
             plan
@@ -734,5 +735,8 @@ fn startup_restore_does_not_reselect_a_window_after_a_timer() {
         .split_once("fn keeps_windows(")
         .unwrap()
         .0;
-    assert!(!restore.contains(".timer("), "startup must not steal a later selection");
+    assert!(
+        !restore.contains(".timer("),
+        "startup must not steal a later selection"
+    );
 }

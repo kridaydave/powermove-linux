@@ -347,8 +347,12 @@ impl TextField {
         self.slot.accessibility_item()
     }
     /// Dialog-owned navigation; normal text slots retain their existing policy.
-    pub fn set_label(&self, label: &str) {self.slot.set_label(label);}
-    pub fn set_host_navigation(&self, enabled: bool) {self.slot.set_host_navigation(enabled);}
+    pub fn set_label(&self, label: &str) {
+        self.slot.set_label(label);
+    }
+    pub fn set_host_navigation(&self, enabled: bool) {
+        self.slot.set_host_navigation(enabled);
+    }
     pub fn value(&self) -> &str {
         &self.value
     }
@@ -426,9 +430,7 @@ impl TextField {
             // A source field keeps its face at the new size.
             Some(family) if resized => self.set_code(&family),
             Some(_) => {}
-            None => self
-                .slot
-                .set_font_size(self.tokens.typography.body as f64),
+            None => self.slot.set_font_size(self.tokens.typography.body as f64),
         }
     }
     /// The panel marks a value its host set (`metadata.hostValue`, rising
@@ -456,8 +458,7 @@ impl TextField {
             .max(1.)
             .min(max_lines);
         // Each line as the editor spaces it (v1's 1.5), and its inset above and below.
-        let line = self.tokens.typography.body
-            * gpui_macos::native_text::COMPOSER_LEADING as f32;
+        let line = self.tokens.typography.body * gpui_macos::native_text::COMPOSER_LEADING as f32;
         (lines * line + 2. * COMPOSER_TEXT_ORIGIN.1).max(self.tokens.metrics.hit)
     }
     /// Desired height for a `TextKind::Composer` field up to `tokens.metrics.composer_max_lines`.

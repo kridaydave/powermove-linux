@@ -2079,7 +2079,8 @@ impl Project {
                 if let Some(id) = only_entry {
                     self.record_writers.remove(&id);
                 } else {
-                    self.record_writers.retain(|_, owner| !targets.contains(owner));
+                    self.record_writers
+                        .retain(|_, owner| !targets.contains(owner));
                 }
                 Reply::Applied {
                     revision: self.revision(),

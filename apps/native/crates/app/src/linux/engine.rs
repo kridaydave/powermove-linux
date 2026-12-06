@@ -214,7 +214,6 @@ pub fn export_file(input: &Path, output: PathBuf) -> Result<PathBuf> {
     export(snapshot, &media.paths, output, 0., fonts.render())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,11 +246,16 @@ mod tests {
                     quality: QualityTier::High,
                     size: Size::new(1024, 1024),
                     frame_rate: FrameRate::new(30, 1),
-                    range: TickRange { start: Ticks::ZERO, end: ticks(10.) },
+                    range: TickRange {
+                        start: Ticks::ZERO,
+                        end: ticks(10.),
+                    },
                     audio: false,
                     audio_index_playhead: None,
                     motion_blur: false,
-                    color: OutputColor::Rec709QuickTime { candidate: QuickTimeTag::Cicp1_13_1 },
+                    color: OutputColor::Rec709QuickTime {
+                        candidate: QuickTimeTag::Cicp1_13_1,
+                    },
                     precision: Precision::Float32,
                     dither: false,
                     draft_from_proxies: false,
@@ -267,8 +271,14 @@ mod tests {
         cancel.store(true, std::sync::atomic::Ordering::Release);
         let result = worker.join().unwrap();
         assert!(result.is_err(), "cancelled render unexpectedly finished");
-        assert!(!destination.exists(), "cancelled render committed its destination");
+        assert!(
+            !destination.exists(),
+            "cancelled render committed its destination"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert!(leftovers.is_empty(), "partial output remains: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "partial output remains: {leftovers:?}"
+        );
     }
 }

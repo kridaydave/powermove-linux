@@ -527,11 +527,7 @@ fn wait_open(
 }
 
 /// Waits for a `stage_images` request to complete.
-fn wait_request_done(
-    runtime: &mut Runtime,
-    request: u64,
-    deadline: Instant,
-) -> Result<(), String> {
+fn wait_request_done(runtime: &mut Runtime, request: u64, deadline: Instant) -> Result<(), String> {
     while Instant::now() < deadline {
         for event in runtime.events.drain().map_err(|e| e.to_string())? {
             match event {
@@ -716,7 +712,9 @@ fn drive(
     };
     let registry = tools(request.access);
     let (tx, callbacks) = mpsc::channel();
-    let model_name = options.model.name(request.model.as_deref().unwrap_or("fake/model"));
+    let model_name = options
+        .model
+        .name(request.model.as_deref().unwrap_or("fake/model"));
     let effort = request.effort.as_deref().unwrap_or("");
     let mut runtime = Runtime::create(
         &Config {
@@ -1096,12 +1094,22 @@ fn drive(
         }
         if let Some(fetch) = runtime.fetches.take().map_err(err)? {
             if fetch.purpose == pm_aero_core::Purpose::Catalog {
-                model::catalog(&options.model, remote, fetch.fetch, fetch.url, model_name, effort);
+                model::catalog(
+                    &options.model,
+                    remote,
+                    fetch.fetch,
+                    fetch.url,
+                    model_name,
+                    effort,
+                );
             } else {
                 let model = options.model.clone();
                 let id = fetch.fetch;
                 let url = fetch.url.to_owned();
-                let headers: Vec<_> = fetch.headers().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+                let headers: Vec<_> = fetch
+                    .headers()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
                 let body = fetch.body.to_vec();
                 fetch_workers.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
                 fetch_workers.push(thread::spawn(move || {
@@ -1267,7 +1275,8 @@ fn drive(
                     if reason == "cancelled" {
                         "Stopped.".into()
                     } else {
-                        "Aero reached its time limit for one turn. Send a message to continue.".into()
+                        "Aero reached its time limit for one turn. Send a message to continue."
+                            .into()
                     },
                 ));
                 break;
@@ -1400,10 +1409,8 @@ mod limits_tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "pm-aero-visual-journal-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-aero-visual-journal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scope = dir.join("session");
         let workspace = dir.join("work");
@@ -1502,10 +1509,8 @@ mod limits_tests {
         if !pm_aero_core::available() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "pm-aero-legacy-reopen-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-aero-legacy-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scope = dir.join("session");
         let workspace = dir.join("work");
@@ -1609,7 +1614,10 @@ mod limits_tests {
         }
 
         let before = SessionFolder::load(&scope).unwrap();
-        assert!(before.checkpoint.is_empty(), "legacy session has no checkpoint");
+        assert!(
+            before.checkpoint.is_empty(),
+            "legacy session has no checkpoint"
+        );
         assert!(
             before.journal_json.len() >= CHECKPOINT_ON_OPEN_BYTES,
             "legacy tail is large ({} bytes)",
@@ -1666,7 +1674,10 @@ mod limits_tests {
             RunResult::Failure { error, .. } => panic!("retry failed: {error}"),
         }
         let after = SessionFolder::load(&scope).unwrap();
-        assert!(!after.checkpoint.is_empty(), "legacy session is now checkpointed");
+        assert!(
+            !after.checkpoint.is_empty(),
+            "legacy session is now checkpointed"
+        );
         assert!(after.journal_json.is_empty(), "tail reset to 0 after retry");
         let _ = std::fs::remove_dir_all(&dir);
     }

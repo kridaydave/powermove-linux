@@ -262,7 +262,10 @@ fn the_cube_is_readable_centred_and_turned_three_quarters() {
     // Seen from the straight-on default camera at (0, 0, 6), the cube starts
     // unrotated (0°), facing the viewer cleanly.
     let turn = (v(cube, "rotation.y") + v(cube, "orientation.y")).rem_euclid(90.);
-    assert!(turn.abs() < 1e-6, "expected straight-on cube, got {turn:.1}°");
+    assert!(
+        turn.abs() < 1e-6,
+        "expected straight-on cube, got {turn:.1}°"
+    );
 }
 
 #[test]
@@ -329,7 +332,11 @@ fn every_menu_shape_added_first_is_readable_and_centred() {
             .wait()
             .unwrap()
             .unwrap();
-        assert!(!matches!(ack.reply, Reply::Throw(_)), "{kind}: {:?}", ack.reply);
+        assert!(
+            !matches!(ack.reply, Reply::Throw(_)),
+            "{kind}: {:?}",
+            ack.reply
+        );
         let after = layers(&a);
         let shape = after.iter().find(|l| l["id"] == "L1").unwrap();
         let (extent, centre) = projected_extent(shape);
@@ -343,6 +350,10 @@ fn every_menu_shape_added_first_is_readable_and_centred() {
             "{kind}: centred: {centre:?}"
         );
         assert!(!after.iter().any(is_world), "{kind}: no world");
-        assert_eq!(after.len(), before.len() + 2, "{kind}: the shape and its key");
+        assert_eq!(
+            after.len(),
+            before.len() + 2,
+            "{kind}: the shape and its key"
+        );
     }
 }

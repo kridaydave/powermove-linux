@@ -331,19 +331,24 @@ impl Render for CardPanel {
             .scroll_layer()
             .children(rows(1))
             .child(
-                div().flex_none().w_full().h(px(40.)).overflow_hidden().child(
-                    div()
-                        .id("inner")
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .h(px(120.))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.inner)
-                        .children(rows(1))
-                        .child(marked_row(self.staged.clone()))
-                        .children(rows(4)),
-                ),
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(40.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("inner")
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .h(px(120.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .children(rows(1))
+                            .child(marked_row(self.staged.clone()))
+                            .children(rows(4)),
+                    ),
             )
             .children(rows(20))
     }
@@ -388,7 +393,11 @@ fn a_nested_region_keeps_the_clip_of_a_view_between_it_and_its_parent(cx: &mut T
         })
     };
     // The row sits at 40..60 of the inner content; the card shows 0..40 of it.
-    assert_eq!(shows(&mut vcx), (false, px(40.)), "below the card: not shown");
+    assert_eq!(
+        shows(&mut vcx),
+        (false, px(40.)),
+        "below the card: not shown"
+    );
     // A step of the outer scroller (replayed) changes nothing of that.
     vcx.simulate_event(ScrollWheelEvent {
         position: point(px(50.), px(10.)),
@@ -444,9 +453,20 @@ fn a_region_the_frame_no_longer_draws_is_not_published(cx: &mut TestAppContext) 
     });
     let mut vcx: VisualTestContext = vcx.clone();
     vcx.run_until_parked();
-    let region = staged.borrow().at.and_then(|(r, _)| r).expect("in a region").id;
+    let region = staged
+        .borrow()
+        .at
+        .and_then(|(r, _)| r)
+        .expect("in a region")
+        .id;
     let published = |vcx: &mut VisualTestContext| {
-        vcx.update(|window, _| window.slot_region_geometry().iter().filter(|r| r.id == region).count())
+        vcx.update(|window, _| {
+            window
+                .slot_region_geometry()
+                .iter()
+                .filter(|r| r.id == region)
+                .count()
+        })
     };
     assert_eq!(published(&mut vcx), 1);
     // Taken out; the handle and the staging stay alive.
@@ -455,7 +475,11 @@ fn a_region_the_frame_no_longer_draws_is_not_published(cx: &mut TestAppContext) 
         cx.notify();
     });
     vcx.run_until_parked();
-    assert_eq!(published(&mut vcx), 0, "a region no frame draws is not published");
+    assert_eq!(
+        published(&mut vcx),
+        0,
+        "a region no frame draws is not published"
+    );
     // Put back.
     shelf.update(&mut vcx, |s, cx| {
         s.shown = true;

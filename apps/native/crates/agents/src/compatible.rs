@@ -630,7 +630,10 @@ impl Stream {
         // Telemetry counts: providers that report usage put it on a record.
         let usage = &event["usage"];
         if usage.is_object() {
-            self.usage = Some((usage["prompt_tokens"].as_u64(), usage["completion_tokens"].as_u64()));
+            self.usage = Some((
+                usage["prompt_tokens"].as_u64(),
+                usage["completion_tokens"].as_u64(),
+            ));
         }
         let choice = &event["choices"][0];
         if choice["finish_reason"] == "length" {

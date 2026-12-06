@@ -59,7 +59,11 @@ fn capture(view: Clipped) -> (image::RgbaImage, u32) {
                 .with_automatic_optical_sizing(),
         ),
         Arc::new(()),
-        || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+        || {
+            Some(Box::new(
+                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+            ))
+        },
     );
     let window = cx
         .open_window(size(px(200.), px(200.)), |_, cx| cx.new(|_| view))
@@ -80,13 +84,23 @@ fn rounded_overflow_clips_children_to_the_corner() {
         let t = Tokens::new(Scheme::Dark, Accessibility::default());
         let radius = t.metrics.panel_radius;
         let smooth = t.radius.smoothing;
-        for (smoothing, border, inset) in
-            [(smooth, false, false), (0., false, false), (smooth, true, false), (smooth, false, true)]
-        {
+        for (smoothing, border, inset) in [
+            (smooth, false, false),
+            (0., false, false),
+            (smooth, true, false),
+            (smooth, false, true),
+        ] {
             let what = format!("smoothing {smoothing}, border {border}, inset {inset}");
-            let (image, scale) = capture(Clipped { radius, smoothing, border, inset });
+            let (image, scale) = capture(Clipped {
+                radius,
+                smoothing,
+                border,
+                inset,
+            });
             let at = |x: f32, y: f32| {
-                let p = image.get_pixel((x * scale as f32) as u32, (y * scale as f32) as u32).0;
+                let p = image
+                    .get_pixel((x * scale as f32) as u32, (y * scale as f32) as u32)
+                    .0;
                 [p[0], p[1], p[2]]
             };
             // Each corner's outermost pixel is the ground, not the child.
@@ -144,9 +158,15 @@ fn editor(native: bool) -> (image::RgbaImage, f32, pm_shell::layout::Rect) {
     let tokens = Tokens::new(Scheme::Light, Accessibility::default());
     let m = tokens.metrics;
     let mut cx = HeadlessAppContext::with_platform(
-        Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
+        Arc::new(gpui_parley::ParleyTextSystem::new(
+            gpui_parley::SystemFonts::Load,
+        )),
         Arc::new(()),
-        || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+        || {
+            Some(Box::new(
+                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+            ))
+        },
     );
     let window = cx
         .open_window(size(px(m.window_width), px(m.window_height)), |_, cx| {
@@ -194,7 +214,10 @@ fn a_panel_with_a_native_body_is_one_surface_around_it() {
         ] {
             // (A path's fill rounds a channel apart from a quad's.)
             let (a, b) = (at(&native, x, y), at(&drawn, x, y));
-            assert!((0..4).all(|i| a[i].abs_diff(b[i]) <= 2), "{what} at {x},{y}: {a:?} vs {b:?}");
+            assert!(
+                (0..4).all(|i| a[i].abs_diff(b[i]) <= 2),
+                "{what} at {x},{y}: {a:?} vs {b:?}"
+            );
         }
         // The body itself is left open for the page.
         let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);

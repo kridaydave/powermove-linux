@@ -4,10 +4,10 @@
 //! No sample waits on V8, and the main thread never waits on the kernel.
 #[path = "timeline_audio.rs"]
 mod audio;
-#[cfg(target_os = "macos")]
-use crate::v4_view::{Outline, PanelDrag, TimelineOutline};
 #[cfg(target_os = "linux")]
 use crate::linux::panel_view::PanelDrag;
+#[cfg(target_os = "macos")]
+use crate::v4_view::{Outline, PanelDrag, TimelineOutline};
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
 use pm_engine_service::audio::GainPreview;
@@ -20,8 +20,8 @@ use pm_panel_timeline::{
     frame,
     graph_render::{self, Graph},
     render::{
-        BarState, Edge, Frame, Interpolation, Label, Media, ModelPresenter, Op, Rect, Scene, SceneSelection,
-        Viewport, WaveformCache,
+        BarState, Edge, Frame, Interpolation, Label, Media, ModelPresenter, Op, Rect, Scene,
+        SceneSelection, Viewport, WaveformCache,
     },
 };
 use std::{
@@ -95,7 +95,9 @@ pub trait Delegate: 'static {
     fn audio_gain_preview(&self, _message: GainPreview, _cx: &mut App) {}
     /// Latest output-mix peaks, media tick and playback flag. The timeline
     /// expires paused scrub taps from their media tick.
-    fn audio_peaks(&self, _cx: &App) -> Option<([f64; 2], i64, bool)> { None }
+    fn audio_peaks(&self, _cx: &App) -> Option<([f64; 2], i64, bool)> {
+        None
+    }
     /// The immutable model behind the displayed lanes, for native edits
     /// made outside the timeline (notably speed in Properties).
     fn tracks_view(&self, _view: Arc<TimelineModel>, _cx: &mut App) {}
@@ -225,7 +227,6 @@ enum Spec {
         band: pm_panel_timeline::stagger::Band,
         end: bool,
     },
-
 }
 /// A transform box drag (v1's `dragGraphTransform`): the selected keys'
 /// span when the grip was pressed, which grip, and whether ⌘ scales about
@@ -687,8 +688,7 @@ impl TimelineSurface {
         project: String,
         tokens: Tokens,
         delegate: Rc<dyn Delegate>,
-        #[cfg(target_os = "macos")]
-    outline: Rc<Outline>,
+        #[cfg(target_os = "macos")] outline: Rc<Outline>,
         offline: BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1118,7 +1118,12 @@ impl TimelineSurface {
     }
 
     /// A row chosen from one of the timeline's own context menus.
-    pub(crate) fn choose_menu(&mut self, context: MenuContext, action: &str, cx: &mut Context<Self>) {
+    pub(crate) fn choose_menu(
+        &mut self,
+        context: MenuContext,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) {
         let time = self.delegate.time(cx);
         self.queue.push_back(Job::Menu {
             context,
@@ -1294,10 +1299,7 @@ impl TimelineSurface {
                 let update = timeline.update(cx, |timeline, cx| {
                     #[cfg(target_os = "macos")]
                     if !cfg!(test)
-                        && !matches!(
-                            timeline.gesture,
-                            Gesture::Idle | Gesture::Pan { .. }
-                        )
+                        && !matches!(timeline.gesture, Gesture::Idle | Gesture::Pan { .. })
                         && !pm_shell::left_button_held()
                     {
                         timeline.on_up(cx);
@@ -1381,9 +1383,9 @@ impl TimelineSurface {
     /// Start the visible ruler at or after composition zero. Layers can still
     /// start before zero and continue into the visible range.
     fn clamp_time(&mut self) {
-        let most = self.time_width().map_or(f64::INFINITY, |w| {
-            self.time_end() - w / self.view.pps
-        });
+        let most = self
+            .time_width()
+            .map_or(f64::INFINITY, |w| self.time_end() - w / self.view.pps);
         self.view.scroll_time = self.view.scroll_time.min(most).max(0.);
     }
     /// The ruler and the rows: the body less the bottom bar, which a body
@@ -1644,7 +1646,12 @@ impl TimelineSurface {
                         if (new_len - drawn_len).abs() <= 0.25 =>
                     {
                         let dx = (new_from - drawn_from) as f32;
-                        step(&self.time_thumb_handle, point(px(base_x + dx), px(0.)), window, cx)
+                        step(
+                            &self.time_thumb_handle,
+                            point(px(base_x + dx), px(0.)),
+                            window,
+                            cx,
+                        )
                     }
                     _ => false,
                 };
@@ -1652,16 +1659,20 @@ impl TimelineSurface {
         }
         if stepped && moved_y {
             #[cfg(target_os = "linux")]
-            { stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx); }
+            {
+                stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx);
+            }
             #[cfg(target_os = "macos")]
-            { stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx)
-                && self.outline.step(
-                    y,
-                    self.visible_rows(),
-                    (f32::from(self.bounds.size.height) - self.tokens.metrics.ruler) as f64,
-                    window,
-                    cx,
-                ); }
+            {
+                stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx)
+                    && self.outline.step(
+                        y,
+                        self.visible_rows(),
+                        (f32::from(self.bounds.size.height) - self.tokens.metrics.ruler) as f64,
+                        window,
+                        cx,
+                    );
+            }
             if stepped {
                 let next_thumb = bar.rows_thumb();
                 stepped = match (self.rows_thumb_drawn, next_thumb) {
@@ -1670,7 +1681,12 @@ impl TimelineSurface {
                         if (new_len - drawn_len).abs() <= 0.25 =>
                     {
                         let dy = (new_from - drawn_from) as f32;
-                        step(&self.rows_thumb_handle, point(px(0.), px(base_y + dy)), window, cx)
+                        step(
+                            &self.rows_thumb_handle,
+                            point(px(0.), px(base_y + dy)),
+                            window,
+                            cx,
+                        )
                     }
                     _ => false,
                 };
@@ -1689,9 +1705,7 @@ impl TimelineSurface {
     /// its scroll layers do (`draw`).
     fn persist_when_idle(&mut self, draw: bool, cx: &mut Context<Self>) {
         self.idle_persist = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(NAVIGATION_IDLE)
-                .await;
+            cx.background_executor().timer(NAVIGATION_IDLE).await;
             let _ = this.update(cx, |s, cx| {
                 s.idle_persist = None;
                 if std::mem::take(&mut s.zooming)
@@ -1821,15 +1835,20 @@ impl TimelineSurface {
             .as_ref()
             .map(|scene| (scene.clone(), self.model.clone()));
         let previous_mode = self.model.mode;
-        let can_reuse_scene = self.pending_scene.is_none() && !self.viewer_previewing
-            && self.key_preview.is_none() && !matches!(self.gesture, Gesture::Transition(_));
+        let can_reuse_scene = self.pending_scene.is_none()
+            && !self.viewer_previewing
+            && self.key_preview.is_none()
+            && !matches!(self.gesture, Gesture::Transition(_));
         let sync = matches!(&job, Job::Sync);
         let persist = matches!(&job, Job::Persist(_));
         let disclosure = matches!(&job, Job::Disclosure(_));
         let selection_job = match &job {
             Job::Sync | Job::SelectLayer(..) | Job::SelectKey { .. } | Job::SelectAll(..) => true,
             Job::FinishMarquee { .. } => true,
-            Job::Apply(plan) => plan.calls.iter().all(|call| matches!(call, Call::Selection(_))),
+            Job::Apply(plan) => plan
+                .calls
+                .iter()
+                .all(|call| matches!(call, Call::Selection(_))),
             _ => false,
         };
         let previous_graph = self.graph_fitted.clone();
@@ -1864,7 +1883,8 @@ impl TimelineSurface {
                                 && model.mode == client.model.mode
                                 && model.rebuilds == client.model.rebuilds
                                 && model.selection == client.model.selection
-                        }) {
+                        })
+                    {
                         None
                     } else if let Some(frame) = preview
                         .as_ref()
@@ -1896,12 +1916,16 @@ impl TimelineSurface {
                             selection_only: false,
                             wanted: vec![],
                         })
-                    } else if selection_job && can_reuse_scene && preview.is_none()
+                    } else if selection_job
+                        && can_reuse_scene
+                        && preview.is_none()
                         && let Some((scene, old)) = previous_scene.as_ref()
                         && same_timeline_layout(old, &client.model)
                     {
                         let changed = old.selection != client.model.selection;
-                        if sync && !changed && old.key_selection_active == client.model.key_selection_active
+                        if sync
+                            && !changed
+                            && old.key_selection_active == client.model.key_selection_active
                             && old.transition == client.model.transition
                         {
                             None
@@ -1910,13 +1934,18 @@ impl TimelineSurface {
                             if changed {
                                 let model = &client.model;
                                 let selection = SceneSelection::new(
-                                    model.selection.layers(), &model.selected_key_pairs(),
+                                    model.selection.layers(),
+                                    &model.selected_key_pairs(),
                                 );
                                 scene.preview_selection(Arc::new(selection));
                             }
                             let graph = if changed {
-                                client.kernel.published(&client.project)
-                                    .and_then(|published| build_graph(&client.model, &published, &tokens))
+                                client
+                                    .kernel
+                                    .published(&client.project)
+                                    .and_then(|published| {
+                                        build_graph(&client.model, &published, &tokens)
+                                    })
                             } else {
                                 previous_graph
                             };
@@ -1930,14 +1959,21 @@ impl TimelineSurface {
                             })
                         }
                     } else {
-                        let outline = outline.as_deref().map(|runtime| (runtime, previous_mode, disclosure));
-                        let previous = previous_scene.as_ref()
-                            .filter(|(_, old)| disclosure && can_reuse_scene
-                                && old.mode == TimelineMode::Layers
-                                && client.model.mode == TimelineMode::Layers
-                                && Arc::ptr_eq(&old.index, &client.model.index))
+                        let outline = outline
+                            .as_deref()
+                            .map(|runtime| (runtime, previous_mode, disclosure));
+                        let previous = previous_scene
+                            .as_ref()
+                            .filter(|(_, old)| {
+                                disclosure
+                                    && can_reuse_scene
+                                    && old.mode == TimelineMode::Layers
+                                    && client.model.mode == TimelineMode::Layers
+                                    && Arc::ptr_eq(&old.index, &client.model.index)
+                            })
                             .map(|(scene, _)| scene.as_ref());
-                        let mut built = build_with(&client, &tokens, offline, sources, None, outline, previous);
+                        let mut built =
+                            build_with(&client, &tokens, offline, sources, None, outline, previous);
                         if let (Some(built), Some(preview)) = (&mut built, &preview) {
                             Arc::make_mut(&mut built.scene)
                                 .preview_times(&client.model, &preview.starts);
@@ -1949,7 +1985,9 @@ impl TimelineSurface {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                let shown_index = built.as_ref().map_or(&client.model.index, |b| &b.model.index);
+                let shown_index = built
+                    .as_ref()
+                    .map_or(&client.model.index, |b| &b.model.index);
                 s.snap_guide = client
                     .active_drag()
                     .and_then(|d| d.snap_target_in(shown_index));
@@ -2001,7 +2039,9 @@ impl TimelineSurface {
                     None => (),
                 }
                 if let Some(selection) = marquee_commit
-                    && s.marquee_selection.as_ref().is_some_and(|current| Arc::ptr_eq(current, &selection))
+                    && s.marquee_selection
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &selection))
                 {
                     s.marquee_selection = None;
                     s.frame = None;
@@ -2050,8 +2090,7 @@ impl TimelineSurface {
         let model = built.model.clone();
         if built.selection_only {
             self.model = model.clone();
-            self.expanded_properties
-                .set(self.has_expanded_properties());
+            self.expanded_properties.set(self.has_expanded_properties());
             self.scene = Some(self.with_focus(built.scene));
             #[cfg(target_os = "macos")]
             self.outline.set_scene(self.scene.clone());
@@ -2294,8 +2333,7 @@ impl TimelineSurface {
             self.seen_reveal_serial = built.model.reveal_serial;
         }
         self.model = built.model;
-        self.expanded_properties
-            .set(self.has_expanded_properties());
+        self.expanded_properties.set(self.has_expanded_properties());
         let delegate = self.delegate.clone();
         let view = self.model.clone();
         cx.defer(move |cx| delegate.tracks_view(view, cx));
@@ -2366,7 +2404,11 @@ impl TimelineSurface {
                 None => None,
             };
             if let Some(target) = target {
-                return scene.reveal_scroll(&pm_panel_timeline::v4::row_id(&target), scroll, height);
+                return scene.reveal_scroll(
+                    &pm_panel_timeline::v4::row_id(&target),
+                    scroll,
+                    height,
+                );
             }
         }
         scene.clamp_scroll(scroll, height)
@@ -2484,7 +2526,12 @@ impl TimelineSurface {
     fn rows_frame(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<(Arc<Frame>, f64, Vec<pm_panel_timeline::agent_ink::DotGroup>, f64)> {
+    ) -> Option<(
+        Arc<Frame>,
+        f64,
+        Vec<pm_panel_timeline::agent_ink::DotGroup>,
+        f64,
+    )> {
         let base = self.frame.clone()?;
         let v = base.viewport;
         let record = self.record_scroll_layers();
@@ -2546,9 +2593,20 @@ impl TimelineSurface {
         ))
     }
     fn row_dot_groups(&self, frame: &Frame) -> Vec<pm_panel_timeline::agent_ink::DotGroup> {
-        if self.agent_ink.empty() || !matches!(self.gesture, Gesture::Idle) { return Vec::new(); }
-        self.scene.as_ref().map(|scene| self.agent_ink.groups(frame, scene, &self.tokens,
-            self.agent_ink_clock.elapsed().as_millis() as u64)).unwrap_or_default()
+        if self.agent_ink.empty() || !matches!(self.gesture, Gesture::Idle) {
+            return Vec::new();
+        }
+        self.scene
+            .as_ref()
+            .map(|scene| {
+                self.agent_ink.groups(
+                    frame,
+                    scene,
+                    &self.tokens,
+                    self.agent_ink_clock.elapsed().as_millis() as u64,
+                )
+            })
+            .unwrap_or_default()
     }
     fn service_facts(&self) -> serde_json::Value {
         use pm_panel_timeline::{RowId, v4::parse_row};
@@ -2867,13 +2925,16 @@ impl TimelineSurface {
             .clip_at(x, y)
             .map(|(id, _)| id)
             .or_else(|| self.layer_under(position).map(|(id, _)| id));
-        let edge = layer.as_deref().and_then(|id| self.model.index.layer(id)).map(|l| {
-            if self.time_at(x) < l.from + l.duration / 2. {
-                Side::In
-            } else {
-                Side::Out
-            }
-        });
+        let edge = layer
+            .as_deref()
+            .and_then(|id| self.model.index.layer(id))
+            .map(|l| {
+                if self.time_at(x) < l.from + l.duration / 2. {
+                    Side::In
+                } else {
+                    Side::Out
+                }
+            });
         let across = match (&layer, edge) {
             (Some(layer), Some(edge)) if self.model.mode == TimelineMode::Tracks => {
                 crate::transitions::neighbour(&self.model.index, &self.model.reveal, layer, edge)
@@ -3099,7 +3160,9 @@ impl TimelineSurface {
         }
         self.start_pointer_gesture(cx);
         self.ensure_frame(cx);
-        if self.audio_down(event, cx) { return; }
+        if self.audio_down(event, cx) {
+            return;
+        }
         self.pointer = Some(event.position);
         self.sideways = false;
         let (x, y) = self.local(event.position);
@@ -3167,8 +3230,7 @@ impl TimelineSurface {
                         0.
                     };
                 let bounds = self.frame.as_ref()?.transition_at(x, y)?.bounds;
-                if self.frame.as_ref()?.transition_at(x, y)?.detail["disabled"] == true
-                {
+                if self.frame.as_ref()?.transition_at(x, y)?.detail["disabled"] == true {
                     return None;
                 }
                 let part = if x - bounds.x <= 5. {
@@ -3245,7 +3307,10 @@ impl TimelineSurface {
         // direction handle or a transform grip under the pointer takes the
         // press as it stands: the playhead stays where it is.
         let row = self.tokens.metrics.row as f64;
-        let grabs = self.frame.as_ref().is_some_and(|f| f.hit_key_across(x, y, KEY_REACH, row).is_some())
+        let grabs = self
+            .frame
+            .as_ref()
+            .is_some_and(|f| f.hit_key_across(x, y, KEY_REACH, row).is_some())
             || self.graph_point_at(x, y)
             || self.marker_at(x, y, cx).is_some();
         // A press on the ruler scrubs from the time under it, so the
@@ -3293,24 +3358,37 @@ impl TimelineSurface {
             return;
         }
         if self.model.edit_tool == pm_panel_timeline::EditTool::Split
-            && y >= self.tokens.metrics.ruler as f64 {
+            && y >= self.tokens.metrics.ruler as f64
+        {
             self.split_preview_hidden = true;
             cx.notify();
             if let Some(id) = self.split_clip_at(x, y) {
-                let at = self.model.split_time(self.time_at(x), self.delegate.time(cx), self.snap_radius());
+                let at = self.model.split_time(
+                    self.time_at(x),
+                    self.delegate.time(cx),
+                    self.snap_radius(),
+                );
                 let all = event.modifiers.shift;
                 let locked_id = self
                     .model
                     .index
                     .layers
                     .iter()
-                    .find(|l| (all || l.id == id) && l.effectively_locked && at > l.from && at < l.from + l.duration)
+                    .find(|l| {
+                        (all || l.id == id)
+                            && l.effectively_locked
+                            && at > l.from
+                            && at < l.from + l.duration
+                    })
                     .map(|l| l.id.clone());
                 if let Some(locked_id) = locked_id {
                     self.notify_locked(&locked_id, "split", false, cx);
                 }
                 match self.model.split_at(&id, at, all) {
-                    Ok(plan) if !plan.calls.is_empty() => { self.queue.push_back(Job::Apply(plan)); self.pump(cx); }
+                    Ok(plan) if !plan.calls.is_empty() => {
+                        self.queue.push_back(Job::Apply(plan));
+                        self.pump(cx);
+                    }
                     Err(e) => self.delegate.report(e.to_string(), cx),
                     _ => (),
                 }
@@ -3348,7 +3426,11 @@ impl TimelineSurface {
                 let before = self.delegate.time(cx);
                 self.delegate.scrubbing(true, cx);
                 self.delegate.seek(time, cx);
-                self.gesture = Gesture::Scrub { scrub, sought: time, before };
+                self.gesture = Gesture::Scrub {
+                    scrub,
+                    sought: time,
+                    before,
+                };
             }
             return;
         }
@@ -3615,7 +3697,10 @@ impl TimelineSurface {
             if y >= ruler && row_at >= 0. {
                 let mut cursor = 0.;
                 for row in self.model.rows() {
-                    let h = if matches!(row.id, RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. }) {
+                    let h = if matches!(
+                        row.id,
+                        RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. }
+                    ) {
                         self.tokens.metrics.property_row as f64
                     } else {
                         self.tokens.metrics.track_row as f64
@@ -3721,21 +3806,30 @@ impl TimelineSurface {
     ) -> Option<(pm_panel_timeline::vector::PathKeyTarget, Point<Pixels>)> {
         let [source] = moving else { return None };
         let (x, y) = self.local(position);
-        if x < self.view.layer_column || self.covered(x, y) { return None; }
+        if x < self.view.layer_column || self.covered(x, y) {
+            return None;
+        }
         let prepared;
         let frame = if let Some(frame) = self.frame.as_deref() {
             frame
         } else {
-            prepared = self.scene.as_ref()?.prepare(self.viewport()?, &self.tokens).ok()?;
+            prepared = self
+                .scene
+                .as_ref()?
+                .prepare(self.viewport()?, &self.tokens)
+                .ok()?;
             &prepared
         };
         let mark = frame.hit_op("key:", x, y, f64::from(self.tokens.metrics.gap))?;
         let (row, key) = frame.hit_key(x, y, f64::from(self.tokens.metrics.gap))?;
         let row = pm_panel_timeline::v4::parse_row(&row).ok()?;
         let target = self.model.path_key_target(&row, &key)?;
-        self.model.can_drop_morph(source, &target).then_some((target,
-            point(px((mark.bounds.x + mark.bounds.width / 2.) as f32),
-                px((mark.bounds.y + mark.bounds.height / 2.) as f32)),
+        self.model.can_drop_morph(source, &target).then_some((
+            target,
+            point(
+                px((mark.bounds.x + mark.bounds.width / 2.) as f32),
+                px((mark.bounds.y + mark.bounds.height / 2.) as f32),
+            ),
         ))
     }
     #[cfg(test)]
@@ -3896,17 +3990,46 @@ impl TimelineSurface {
             self.notify_locked(&pressed, "change switches", false, cx);
             return;
         }
-        let last_row = self
-            .model
-            .rows()
-            .iter()
-            .position(|row| matches!(&row.id, RowId::Layer(id) if id.as_str() == layer.as_str()));
+        let last_row =
+            self.model.rows().iter().position(
+                |row| matches!(&row.id, RowId::Layer(id) if id.as_str() == layer.as_str()),
+            );
         let label = match switch {
-            LayerSwitch::ThreeD => if target { "Enable 3D" } else { "Disable 3D" },
-            LayerSwitch::Visible => if target { "Show Layers" } else { "Hide Layers" },
-            LayerSwitch::Locked => if target { "Lock Layers" } else { "Unlock Layers" },
-            LayerSwitch::Solo => if target { "Solo Layers" } else { "Unsolo Layers" },
-            LayerSwitch::Shy => if target { "Shy Layers" } else { "Unshy Layers" },
+            LayerSwitch::ThreeD => {
+                if target {
+                    "Enable 3D"
+                } else {
+                    "Disable 3D"
+                }
+            }
+            LayerSwitch::Visible => {
+                if target {
+                    "Show Layers"
+                } else {
+                    "Hide Layers"
+                }
+            }
+            LayerSwitch::Locked => {
+                if target {
+                    "Lock Layers"
+                } else {
+                    "Unlock Layers"
+                }
+            }
+            LayerSwitch::Solo => {
+                if target {
+                    "Solo Layers"
+                } else {
+                    "Unsolo Layers"
+                }
+            }
+            LayerSwitch::Shy => {
+                if target {
+                    "Shy Layers"
+                } else {
+                    "Unshy Layers"
+                }
+            }
         }
         .to_owned();
         self.gesture = Gesture::SwitchPaint {
@@ -4075,7 +4198,11 @@ impl TimelineSurface {
         if y < region.y + graph_render::LEGEND {
             match graph.hit_test(viewport, region, x, y) {
                 Some(graph_render::GraphHit::LegendMode) => {
-                    let cmd = if graph.speed { "graph.value" } else { "graph.speed" };
+                    let cmd = if graph.speed {
+                        "graph.value"
+                    } else {
+                        "graph.speed"
+                    };
                     self.command(cmd, self.delegate.time(cx), None, false, cx);
                 }
                 Some(graph_render::GraphHit::LegendFit) => {
@@ -4119,7 +4246,10 @@ impl TimelineSurface {
                 });
                 cx.notify();
             }
-            Some(graph_render::GraphHit::Key { layer: hit_layer, key }) => {
+            Some(graph_render::GraphHit::Key {
+                layer: hit_layer,
+                key,
+            }) => {
                 let Some((layer, channel, _)) = self
                     .model
                     .index
@@ -4270,7 +4400,9 @@ impl TimelineSurface {
         } else {
             self.last_pointer_activity = std::time::Instant::now();
         }
-        if self.audio_move(event, cx) { return true; }
+        if self.audio_move(event, cx) {
+            return true;
+        }
         let stale_transition = matches!(&self.gesture, Gesture::Transition(drag) if drag.document != self.model.index.doc_id || drag.revision != self.model.index.revision);
         if stale_transition {
             self.gesture = Gesture::Idle;
@@ -4380,14 +4512,14 @@ impl TimelineSurface {
                 .as_ref()
                 .zip(self.viewport())
                 .and_then(|(scene, vp)| scene.layer_row_at(vp, &self.tokens, y))
-                .and_then(|row| match pm_panel_timeline::v4::parse_row(&row.id).ok()? {
-                    RowId::Layer(id) => Some(id),
-                    _ => None,
-                });
+                .and_then(
+                    |row| match pm_panel_timeline::v4::parse_row(&row.id).ok()? {
+                        RowId::Layer(id) => Some(id),
+                        _ => None,
+                    },
+                );
             if let Some(hit_id) = hit
-                && let Some(cur_idx) = self
-                    .model
-                    .row_position(&RowId::Layer(hit_id))
+                && let Some(cur_idx) = self.model.row_position(&RowId::Layer(hit_id))
             {
                 let start = last_row.unwrap_or(cur_idx);
                 let (lo, hi) = if start <= cur_idx {
@@ -4548,8 +4680,18 @@ impl TimelineSurface {
                 let threshold = self.tokens.metrics.drag_threshold;
                 match &mut press.spec {
                     Some(Spec::Property { motion, .. }) => {
-                        if motion.sample(f64::from(event.position.x), f64::from(threshold), 1., 0.5,
-                            event.modifiers.shift, event.modifiers.alt, (-f64::MAX, f64::MAX)).is_none() {
+                        if motion
+                            .sample(
+                                f64::from(event.position.x),
+                                f64::from(threshold),
+                                1.,
+                                0.5,
+                                event.modifiers.shift,
+                                event.modifiers.alt,
+                                (-f64::MAX, f64::MAX),
+                            )
+                            .is_none()
+                        {
                             return true;
                         }
                     }
@@ -4666,7 +4808,10 @@ impl TimelineSurface {
                     self.agent_drag_touch = Some(id);
                 }
                 self.queue.push_back(Job::Begin(spec, time));
-                self.drag_scene = self.scene.clone().map(|scene| (scene, self.model.index.clone()));
+                self.drag_scene = self
+                    .scene
+                    .clone()
+                    .map(|scene| (scene, self.model.index.clone()));
                 self.gesture = Gesture::Dragging {
                     origin,
                     proedit,
@@ -4708,9 +4853,7 @@ impl TimelineSurface {
                 }
                 let property_delta = property_motion.as_mut().and_then(|motion| {
                     let threshold = f64::from(self.tokens.metrics.drag_threshold);
-                    if !just_began_property
-                        && let Some(dx) = property_infinite.take_delta_x()
-                    {
+                    if !just_began_property && let Some(dx) = property_infinite.take_delta_x() {
                         motion.sample_delta(
                             dx,
                             threshold,
@@ -4768,30 +4911,26 @@ impl TimelineSurface {
                     }
                     sample.handle_value = raw_v;
                     // Live handle readout pill (influence % + speed/value + modifier cue).
-                    let inf_text = self
-                        .model
-                        .index
-                        .key(handle_key)
-                        .and_then(|(_, ch, k)| {
-                            let idx = ch.keys.iter().position(|x| x.id == k.id)?;
-                            let n = match handle_side {
+                    let inf_text = self.model.index.key(handle_key).and_then(|(_, ch, k)| {
+                        let idx = ch.keys.iter().position(|x| x.id == k.id)?;
+                        let n = match handle_side {
+                            pm_kernel::commands::keyframes::EaseSide::In => {
+                                idx.checked_sub(1).map(|i| &ch.keys[i])
+                            }
+                            _ => ch.keys.get(idx + 1),
+                        }?;
+                        let dt = (n.time - k.time).abs();
+                        (dt > 1e-6).then(|| {
+                            let reach = match handle_side {
                                 pm_kernel::commands::keyframes::EaseSide::In => {
-                                    idx.checked_sub(1).map(|i| &ch.keys[i])
+                                    k.time - sample.handle_time
                                 }
-                                _ => ch.keys.get(idx + 1),
-                            }?;
-                            let dt = (n.time - k.time).abs();
-                            (dt > 1e-6).then(|| {
-                                let reach = match handle_side {
-                                    pm_kernel::commands::keyframes::EaseSide::In => {
-                                        k.time - sample.handle_time
-                                    }
-                                    _ => sample.handle_time - k.time,
-                                };
-                                let inf = (reach.max(0.) / dt * 100.).clamp(0.1, 100.);
-                                format!("{}%", graph_render::value_text(inf, 1))
-                            })
-                        });
+                                _ => sample.handle_time - k.time,
+                            };
+                            let inf = (reach.max(0.) / dt * 100.).clamp(0.1, 100.);
+                            format!("{}%", graph_render::value_text(inf, 1))
+                        })
+                    });
                     let mut parts = Vec::new();
                     if let Some(inf) = inf_text {
                         parts.push(inf);
@@ -4799,7 +4938,9 @@ impl TimelineSurface {
                     if graph.speed {
                         let shown_spd = if event.modifiers.shift {
                             0.
-                        } else if raw_v < 0. && graph.curves().iter().any(|c| c.id.ends_with(":position")) {
+                        } else if raw_v < 0.
+                            && graph.curves().iter().any(|c| c.id.ends_with(":position"))
+                        {
                             0.
                         } else {
                             raw_v
@@ -4938,12 +5079,16 @@ impl TimelineSurface {
         if over == 0. {
             return;
         }
-        self.view.scroll_time = (self.view.scroll_time + over as f64 * 0.1 / self.view.pps)
-            .max(0.);
+        self.view.scroll_time = (self.view.scroll_time + over as f64 * 0.1 / self.view.pps).max(0.);
         self.changed(false, cx);
     }
     fn marquee(&mut self) {
-        let Gesture::Marquee { session, origin, at } = &mut self.gesture else {
+        let Gesture::Marquee {
+            session,
+            origin,
+            at,
+        } = &mut self.gesture
+        else {
             return;
         };
         let (a, b) = (*origin - self.bounds.origin, *at - self.bounds.origin);
@@ -4966,9 +5111,13 @@ impl TimelineSurface {
             return;
         };
         let (keys, layers) = if in_graph {
-            let keys = self.graph.as_ref().zip(self.graph_region()).map_or_else(Vec::new, |(graph, region)| {
-                graph.marquee_keys(viewport, region, area)
-            });
+            let keys = self
+                .graph
+                .as_ref()
+                .zip(self.graph_region())
+                .map_or_else(Vec::new, |(graph, region)| {
+                    graph.marquee_keys(viewport, region, area)
+                });
             (keys, Vec::new())
         } else {
             let Some(scene) = &self.scene else { return };
@@ -4989,7 +5138,9 @@ impl TimelineSurface {
         self.row_scroll = None;
         self.gesture_view = None;
         self.drag_scene = None;
-        if self.audio_up(cx) { return true; }
+        if self.audio_up(cx) {
+            return true;
+        }
         self.transform = None;
         self.graph_active_handle = None;
         self.readout = None;
@@ -5339,7 +5490,9 @@ impl TimelineSurface {
                     series: self.graph.as_ref().map_or(0, |_| 1),
                 },
             }
-        } else if let Some((_, key)) = frame.hit_key_across(x, y, KEY_REACH, self.tokens.metrics.row as f64) {
+        } else if let Some((_, key)) =
+            frame.hit_key_across(x, y, KEY_REACH, self.tokens.metrics.row as f64)
+        {
             MenuContext::Keys { ids: vec![key] }
         } else if let Some((layer, edge)) = frame.hit_clip(x, y) {
             let layer = layer.to_owned();
@@ -5408,14 +5561,20 @@ impl TimelineSurface {
         };
         let preset_index = matches!(context, MenuContext::Track { .. }).then_some(ids.len());
         if preset_index.is_some() {
-            host_row(&mut rows, serde_json::json!({"id":"saveAnimationPreset","label":"Save Animation Preset…"}));
+            host_row(
+                &mut rows,
+                serde_json::json!({"id":"saveAnimationPreset","label":"Save Animation Preset…"}),
+            );
         }
         if matches!(context, MenuContext::Empty) {
             host_row(&mut rows, empty_new_menu());
-            host_row(&mut rows, serde_json::json!({
-                "command":"pasteLayers", "label":"Paste",
-                "disabled": !self.delegate.can_paste_layers(),
-            }));
+            host_row(
+                &mut rows,
+                serde_json::json!({
+                    "command":"pasteLayers", "label":"Paste",
+                    "disabled": !self.delegate.can_paste_layers(),
+                }),
+            );
         }
         // What v1's extensions added under the ruler and between rows: New
         // Composition…, Import Captions…, Add 3D Layer.
@@ -5432,7 +5591,10 @@ impl TimelineSurface {
             window,
             cx,
             Box::new(move |index, cx| {
-                if index.is_some() && index == preset_index && matches!(context, MenuContext::Track { .. }) {
+                if index.is_some()
+                    && index == preset_index
+                    && matches!(context, MenuContext::Track { .. })
+                {
                     let _ = weak.update(cx, |s, cx| {
                         s.delegate.run(
                             "saveAnimationPreset",
@@ -5536,14 +5698,12 @@ impl TimelineSurface {
             window,
             cx,
             Box::new(move |index, cx| {
-                if let Some((command, args)) =
-                    index.and_then(|i| {
-                        #[cfg(target_os = "macos")]
-                        return crate::layer_commands::layer_menu_choice(&rows, i);
-                        #[cfg(target_os = "linux")]
-                        return crate::linux::timeline::layer_menu_choice(&rows, i);
-                    })
-                {
+                if let Some((command, args)) = index.and_then(|i| {
+                    #[cfg(target_os = "macos")]
+                    return crate::layer_commands::layer_menu_choice(&rows, i);
+                    #[cfg(target_os = "linux")]
+                    return crate::linux::timeline::layer_menu_choice(&rows, i);
+                }) {
                     delegate.run(&command, args, cx);
                 }
             }),
@@ -5576,7 +5736,10 @@ impl TimelineSurface {
         // its extensions added after it.
         if !rows.is_empty() {
             if let Some(layer) = self.model.index.layer(&id) {
-                rows.insert(0, serde_json::json!({"header": true, "label": layer.name.to_string()}));
+                rows.insert(
+                    0,
+                    serde_json::json!({"header": true, "label": layer.name.to_string()}),
+                );
             }
             rows.push(serde_json::json!({"separator": true}));
             fn as_ids(row: serde_json::Value) -> serde_json::Value {
@@ -5599,14 +5762,12 @@ impl TimelineSurface {
             window,
             cx,
             Box::new(move |index, cx| {
-                if let Some((command, args)) =
-                    index.and_then(|i| {
-                        #[cfg(target_os = "macos")]
-                        return crate::layer_commands::layer_menu_choice(&rows, i);
-                        #[cfg(target_os = "linux")]
-                        return crate::linux::timeline::layer_menu_choice(&rows, i);
-                    })
-                {
+                if let Some((command, args)) = index.and_then(|i| {
+                    #[cfg(target_os = "macos")]
+                    return crate::layer_commands::layer_menu_choice(&rows, i);
+                    #[cfg(target_os = "linux")]
+                    return crate::linux::timeline::layer_menu_choice(&rows, i);
+                }) {
                     delegate.run(&command, args, cx);
                 }
             }),
@@ -5760,9 +5921,10 @@ impl TimelineSurface {
         {
             return false;
         }
-        self.frame
-            .as_ref()
-            .is_some_and(|f| f.hit_layer_key_across(x, y, KEY_REACH, m.row as f64).is_some())
+        self.frame.as_ref().is_some_and(|f| {
+            f.hit_layer_key_across(x, y, KEY_REACH, m.row as f64)
+                .is_some()
+        })
     }
     /// The divider keeps its line and name side while a visible strip edge
     /// owns its trim grip to the right, and a keyframe at `t = 0` owns its
@@ -5775,8 +5937,7 @@ impl TimelineSurface {
         let offset = x - self.view.layer_column;
         offset.abs() <= m.hit as f64 / 4.
             && y >= m.ruler as f64
-            && (offset <= 0.
-                || self.clip_at(x, y).is_none_or(|(_, edge)| edge.is_none()))
+            && (offset <= 0. || self.clip_at(x, y).is_none_or(|(_, edge)| edge.is_none()))
     }
 
     /// The layer bar at `(x, y)` and the edge under it, where a bar shows.
@@ -5793,12 +5954,17 @@ impl TimelineSurface {
     /// into the neighbouring empty space.
     fn split_clip_at(&self, x: f64, y: f64) -> Option<String> {
         let (id, _) = self.clip_at(x, y)?;
-        self.frame.as_ref()?.ops.iter()
+        self.frame
+            .as_ref()?
+            .ops
+            .iter()
             .find(|op| {
                 let b = op.bounds;
                 op.id.strip_prefix("clip:") == Some(id.as_str())
-                    && x >= b.x && x < b.x + b.width
-                    && y >= b.y && y < b.y + b.height
+                    && x >= b.x
+                    && x < b.x + b.width
+                    && y >= b.y
+                    && y < b.y + b.height
             })
             .map(|_| id)
     }
@@ -5814,7 +5980,9 @@ impl TimelineSurface {
     /// covered them closes over a resting pointer), only notes where it is.
     fn hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let moved = self.pointer.is_some_and(|seen| seen != position);
-        if self.pointer != Some(position) { self.split_preview_hidden = false; }
+        if self.pointer != Some(position) {
+            self.split_preview_hidden = false;
+        }
         self.pointer = Some(position);
         let (x, y) = self.local(position);
         if self.model.edit_tool == pm_panel_timeline::EditTool::Split {
@@ -5842,8 +6010,8 @@ impl TimelineSurface {
                 (id.clone(), mid.is_some_and(|mid| *x < mid))
             })
         };
-        let hover_clip_changed = hovered.as_ref().map(|(id, _)| id)
-            != self.hover_clip.as_ref().map(|(id, _)| id);
+        let hover_clip_changed =
+            hovered.as_ref().map(|(id, _)| id) != self.hover_clip.as_ref().map(|(id, _)| id);
         if side(&hovered) != side(&self.hover_clip) {
             cx.notify();
         }
@@ -5862,8 +6030,10 @@ impl TimelineSurface {
             cx.notify();
         }
         let m = self.tokens.metrics;
-        let cursor = if self.model.edit_tool == pm_panel_timeline::EditTool::Split && self.split_clip_at(x, y).is_some()
-            && (x - self.view.layer_column).abs() > m.hit as f64 / 4. {
+        let cursor = if self.model.edit_tool == pm_panel_timeline::EditTool::Split
+            && self.split_clip_at(x, y).is_some()
+            && (x - self.view.layer_column).abs() > m.hit as f64 / 4.
+        {
             CursorStyle::Split
         } else if let Some(cursor) = self.graph_cursor(x, y) {
             cursor
@@ -5873,7 +6043,10 @@ impl TimelineSurface {
             CursorStyle::ResizeLeftRight
         } else if x >= self.view.layer_column
             && y <= WORK_BAR_STRIP
-            && self.frame.as_ref().is_some_and(|f| f.hit_op("work-area", x, y, 0.).is_some())
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.hit_op("work-area", x, y, 0.).is_some())
         {
             // v1: the work area's bar moves it; a hand to grab it by.
             CursorStyle::OpenHand
@@ -5881,16 +6054,19 @@ impl TimelineSurface {
             CursorStyle::OpenHand
         } else if x >= self.view.layer_column && (0. ..m.ruler as f64).contains(&y) {
             CursorStyle::ResizeLeftRight
-        } else if self.audio_hit(x, y).is_some_and(|op| op.id.starts_with("audio-level:")) {
+        } else if self
+            .audio_hit(x, y)
+            .is_some_and(|op| op.id.starts_with("audio-level:"))
+        {
             // The level line moves up and down.
             CursorStyle::ResizeUpDown
-        } else if self.frame.as_ref().is_some_and(|f| f.hit_layer_key_across(x, y, KEY_REACH, m.row as f64).is_some()) {
+        } else if self.frame.as_ref().is_some_and(|f| {
+            f.hit_layer_key_across(x, y, KEY_REACH, m.row as f64)
+                .is_some()
+        }) {
             // The owner's rule: no pointing hand; a key keeps the arrow.
             CursorStyle::Arrow
-        } else if let Some(capsule) = self
-            .frame
-            .as_ref()
-            .and_then(|f| f.transition_at(x, y))
+        } else if let Some(capsule) = self.frame.as_ref().and_then(|f| f.transition_at(x, y))
             && capsule.detail["layer"].as_str().is_some_and(|id| {
                 self.model
                     .index
@@ -6022,9 +6198,18 @@ impl TimelineSurface {
         }
         let op = self.frame.as_ref()?.hit_op("marker:", x, y, 2.)?;
         let id = &op.id["marker:".len()..];
-        let marker = self.model.index.markers.iter().find(|m| m.id.as_deref() == Some(id))?;
+        let marker = self
+            .model
+            .index
+            .markers
+            .iter()
+            .find(|m| m.id.as_deref() == Some(id))?;
         let name = marker.name.to_string();
-        let name = if name.trim().is_empty() { "Marker".to_owned() } else { name };
+        let name = if name.trim().is_empty() {
+            "Marker".to_owned()
+        } else {
+            name
+        };
         Some(format!(
             "{name} · {} · Right-click to remove",
             crate::timecode::timecode(marker.time, self.model.index.fps)
@@ -6158,8 +6343,10 @@ impl TimelineSurface {
         trim: bool,
         cx: &mut Context<Self>,
     ) {
-        self.delegate
-            .effect(locked_strip_effect(&self.model.index, layer_id, action, trim), cx);
+        self.delegate.effect(
+            locked_strip_effect(&self.model.index, layer_id, action, trim),
+            cx,
+        );
     }
     pub fn model(&self) -> Arc<TimelineModel> {
         self.model.clone()
@@ -6240,7 +6427,10 @@ fn locked_strip_effect_for(
             layer.name.to_string_lossy(),
             group.name.to_string_lossy()
         ),
-        (Some(layer), _) => format!("“{}” is locked — can't {action}", layer.name.to_string_lossy()),
+        (Some(layer), _) => format!(
+            "“{}” is locked — can't {action}",
+            layer.name.to_string_lossy()
+        ),
         _ => format!("That layer is locked — can't {action}"),
     };
     HostEffect::LockedStrip {
@@ -6311,7 +6501,11 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             client.publish_view_if_changed().await.map_err(text)?;
             Ok(vec![])
         }
-        Job::PaletteSelectLayer { layer, document, composition } => {
+        Job::PaletteSelectLayer {
+            layer,
+            document,
+            composition,
+        } => {
             client.sync().map_err(text)?;
             client.adopt_view().map_err(text)?;
             if client.model.index.doc_id != document || client.model.index.comp_id != composition {
@@ -6320,12 +6514,18 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             if client.model.index.layer(&layer).is_none() {
                 return Err("Unknown layer".into());
             }
-            let selection = SelectionCall::Layers { ids: vec![layer.clone()], add: false };
-            let effects = client.dispatch(Plan {
-                calls: vec![SelectionCall::User(Box::new(selection)).into()],
-                expected_document: Some(document),
-                ..Default::default()
-            }).await.map_err(text)?;
+            let selection = SelectionCall::Layers {
+                ids: vec![layer.clone()],
+                add: false,
+            };
+            let effects = client
+                .dispatch(Plan {
+                    calls: vec![SelectionCall::User(Box::new(selection)).into()],
+                    expected_document: Some(document),
+                    ..Default::default()
+                })
+                .await
+                .map_err(text)?;
             if client.model.index.comp_id == composition {
                 client.model.reveal_layer(layer);
                 client.publish_view_if_changed().await.map_err(text)?;
@@ -6451,7 +6651,9 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             client.finish_switch_paint(commit).await.map_err(text)?;
             Ok(vec![])
         }
-        Job::FinishMarquee { plan, composition, .. } => {
+        Job::FinishMarquee {
+            plan, composition, ..
+        } => {
             client.sync().map_err(text)?;
             if client.model.index.comp_id != composition {
                 return Ok(vec![]);
@@ -6862,7 +7064,9 @@ impl ModelPresenter for Presenter<'_> {
             .root()
             .and_then(|root| root.get("assets")?.get(asset));
         let node = self.layers.get(&layer.id)?;
-        let trim = node.get("d").and_then(|d| d.get("trim"))
+        let trim = node
+            .get("d")
+            .and_then(|d| d.get("trim"))
             .and_then(|trim| trim.get("v").unwrap_or(trim).to_value().as_f64())
             .filter(|trim| trim.is_finite())
             .map_or(layer.trim, |trim| trim.max(0.));
@@ -6871,7 +7075,13 @@ impl ModelPresenter for Presenter<'_> {
             Some(levels) => Some(pm_panel_timeline::render::Waveform {
                 levels,
                 trim,
-                map: time_map(self.published, node, self.composition, layer.from, layer.duration),
+                map: time_map(
+                    self.published,
+                    node,
+                    self.composition,
+                    layer.from,
+                    layer.duration,
+                ),
             }),
             None => {
                 self.wanted.borrow_mut().push(key);
@@ -7071,7 +7281,9 @@ fn build_with(
         (disclosure || model.mode != previous_mode)
             && runtime.update_timeline_outline(model.clone(), true)
     });
-    let layers = published.snapshot.root()
+    let layers = published
+        .snapshot
+        .root()
         .and_then(|root| pm_kernel::model::comp_node(root, model.index.comp_id.as_deref()))
         .into_iter()
         .flat_map(pm_kernel::model::layers_of)
@@ -7127,7 +7339,11 @@ fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
         && old.reveal_serial == next.reveal_serial
 }
 
-fn build_graph(model: &TimelineModel, published: &Published, tokens: &Tokens) -> Option<Arc<Graph>> {
+fn build_graph(
+    model: &TimelineModel,
+    published: &Published,
+    tokens: &Tokens,
+) -> Option<Arc<Graph>> {
     (model.graph_display != GraphDisplay::DopeSheet)
         .then(|| {
             let mut mirror = QueryMirror::new(published);
@@ -7160,7 +7376,9 @@ impl Render for TimelineSurface {
         }
         if self.split_modifiers.is_none() {
             self.split_modifiers = Some(cx.observe_window_modifiers(window, |s, _, cx| {
-                if s.model.edit_tool == EditTool::Split && s.pointer.is_some() { cx.notify(); }
+                if s.model.edit_tool == EditTool::Split && s.pointer.is_some() {
+                    cx.notify();
+                }
             }));
         }
         let this = cx.entity().downgrade();
@@ -7190,19 +7408,36 @@ impl Render for TimelineSurface {
         let region = self.graph_region();
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
-        let hover_clip = (self.model.edit_tool != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
+        let hover_clip = (self.model.edit_tool != EditTool::Split)
+            .then(|| self.hover_clip.clone())
+            .flatten();
         let skimmer = self.skimmer_at();
         // The readout can stand in the ruler. As for the skimmer, omit a
         // tick label it would partially cover instead of cutting its text.
-        let split_ruler_chip = (self.model.edit_tool == EditTool::Split && !self.split_preview_hidden)
-            .then_some(self.pointer).flatten().and_then(|pointer| {
+        let split_ruler_chip = (self.model.edit_tool == EditTool::Split
+            && !self.split_preview_hidden)
+            .then_some(self.pointer)
+            .flatten()
+            .and_then(|pointer| {
                 let (x, y) = self.local(pointer);
                 let id = self.split_clip_at(x, y)?;
-                let clip = self.frame.as_ref()?.ops.iter().find(|op| op.id.strip_prefix("clip:") == Some(id.as_str()))?;
-                if (clip.bounds.y as f32 - 24.).max(2.) >= self.tokens.metrics.ruler { return None; }
-                let at = self.model.split_time(self.time_at(x), self.delegate.time(cx), self.snap_radius());
+                let clip = self
+                    .frame
+                    .as_ref()?
+                    .ops
+                    .iter()
+                    .find(|op| op.id.strip_prefix("clip:") == Some(id.as_str()))?;
+                if (clip.bounds.y as f32 - 24.).max(2.) >= self.tokens.metrics.ruler {
+                    return None;
+                }
+                let at = self.model.split_time(
+                    self.time_at(x),
+                    self.delegate.time(cx),
+                    self.snap_radius(),
+                );
                 let cut_x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
-                let left = (cut_x as f32 + 12.).min(f32::from(self.bounds.size.width) - 100.) as f64;
+                let left =
+                    (cut_x as f32 + 12.).min(f32::from(self.bounds.size.width) - 100.) as f64;
                 Some((left - 4., left + 90.))
             });
         let marquee = match &self.gesture {
@@ -7217,10 +7452,16 @@ impl Render for TimelineSurface {
             let (x, y) = self.local(pointer);
             if self.model.edit_tool == EditTool::Split
                 && (x - self.view.layer_column).abs() > self.tokens.metrics.hit as f64 / 4.
-                && (self.split_clip_at(x, y).is_some() || self.frame.is_none() && self.hover_clip.is_some()) {
+                && (self.split_clip_at(x, y).is_some()
+                    || self.frame.is_none() && self.hover_clip.is_some())
+            {
                 self.cursor = CursorStyle::Split;
-            } else if self.cursor == CursorStyle::Split { self.cursor = CursorStyle::Arrow; }
-        } else if self.cursor == CursorStyle::Split { self.cursor = CursorStyle::Arrow; }
+            } else if self.cursor == CursorStyle::Split {
+                self.cursor = CursorStyle::Arrow;
+            }
+        } else if self.cursor == CursorStyle::Split {
+            self.cursor = CursorStyle::Arrow;
+        }
         let t = &self.tokens;
         // Media dragged over the timeline: where it would land, an
         // insertion line between layers and the frame under the pointer.
@@ -8244,94 +8485,89 @@ impl TimelineSurface {
         let _ = cx;
         Some(
             gpui::deferred(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, cx| {
-                                let paint_bounds = if f32::from(surface_bounds.size.width) > 0. {
-                                    surface_bounds
-                                } else {
-                                    bounds
-                                };
-                                window.paint_layer(paint_bounds, |window| {
-                                    if let Some((top, height)) = highlight_row {
-                                        window.paint_quad(
-                                            PaintQuad::new(Bounds::new(
-                                                paint_bounds.origin + point(px(0.), px(top)),
-                                                size(paint_bounds.size.width, px(height)),
-                                            ))
-                                            .background(rgba((tokens.colors.accent << 8) | 0x29)),
-                                        );
-                                    }
-                                    let mut line = PathBuilder::stroke(px(2.));
-                                    line.move_to(origin);
-                                    line.cubic_bezier_to(
-                                        at,
-                                        origin + point(px(60.), px(0.)),
-                                        at - point(px(60.), px(0.)),
-                                    );
-                                    if let Ok(line) = line.build() {
-                                        window.paint_path(line, rgb(tokens.colors.accent));
-                                    }
-                                    for pt in [origin, at] {
-                                        window.paint_quad(
-                                            PaintQuad::new(Bounds::new(
-                                                pt - point(px(3.5), px(3.5)),
-                                                size(px(7.), px(7.)),
-                                            ))
-                                            .background(rgb(tokens.colors.accent))
-                                            .corner_radii(px(3.5)),
-                                        );
-                                    }
-                                    let runs = [TextRun {
-                                        len: label.len(),
-                                        font: window.text_style().font(),
-                                        color: rgb_to_hsla(rgb(tokens.colors.text)),
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                        letter_spacing: None,
-                                    }];
-                                    let text = window.text_system().shape_line(
-                                        label.clone().into(),
-                                        px(12.),
-                                        &runs,
-                                    );
-                                    let pad_x = px(8.);
-                                    let pill_w = text.width + pad_x * 2.;
-                                    let pill_h = px(22.);
-                                    let min_x = paint_bounds.origin.x + px(6.);
-                                    let max_x = (paint_bounds.right() - pill_w - px(6.)).max(min_x);
-                                    let min_y = paint_bounds.origin.y + px(4.);
-                                    let max_y = (paint_bounds.bottom() - pill_h - px(4.)).max(min_y);
-                                    let pill_x = (at.x + px(12.)).clamp(min_x, max_x);
-                                    let pill_y = (at.y - pill_h - px(6.)).clamp(min_y, max_y);
-                                    let pill = Bounds::new(point(pill_x, pill_y), size(pill_w, pill_h));
+                div().absolute().top_0().left_0().size_full().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            let paint_bounds = if f32::from(surface_bounds.size.width) > 0. {
+                                surface_bounds
+                            } else {
+                                bounds
+                            };
+                            window.paint_layer(paint_bounds, |window| {
+                                if let Some((top, height)) = highlight_row {
                                     window.paint_quad(
-                                        PaintQuad::new(pill)
-                                            .background(rgb(tokens.colors.floating))
-                                            .border_widths(px(tokens.metrics.border))
-                                            .border_color(rgb(tokens.colors.separator))
-                                            .corner_radii(px(tokens.metrics.control_radius)),
+                                        PaintQuad::new(Bounds::new(
+                                            paint_bounds.origin + point(px(0.), px(top)),
+                                            size(paint_bounds.size.width, px(height)),
+                                        ))
+                                        .background(rgba((tokens.colors.accent << 8) | 0x29)),
                                     );
-                                    let _ = text.paint(
-                                        point(pill_x + pad_x, pill_y + px(3.)),
-                                        px(16.),
-                                        TextAlign::Left,
-                                        None,
-                                        window,
-                                        cx,
+                                }
+                                let mut line = PathBuilder::stroke(px(2.));
+                                line.move_to(origin);
+                                line.cubic_bezier_to(
+                                    at,
+                                    origin + point(px(60.), px(0.)),
+                                    at - point(px(60.), px(0.)),
+                                );
+                                if let Ok(line) = line.build() {
+                                    window.paint_path(line, rgb(tokens.colors.accent));
+                                }
+                                for pt in [origin, at] {
+                                    window.paint_quad(
+                                        PaintQuad::new(Bounds::new(
+                                            pt - point(px(3.5), px(3.5)),
+                                            size(px(7.), px(7.)),
+                                        ))
+                                        .background(rgb(tokens.colors.accent))
+                                        .corner_radii(px(3.5)),
                                     );
-                                });
-                            },
-                        )
-                        .size_full(),
-                    ),
+                                }
+                                let runs = [TextRun {
+                                    len: label.len(),
+                                    font: window.text_style().font(),
+                                    color: rgb_to_hsla(rgb(tokens.colors.text)),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                    letter_spacing: None,
+                                }];
+                                let text = window.text_system().shape_line(
+                                    label.clone().into(),
+                                    px(12.),
+                                    &runs,
+                                );
+                                let pad_x = px(8.);
+                                let pill_w = text.width + pad_x * 2.;
+                                let pill_h = px(22.);
+                                let min_x = paint_bounds.origin.x + px(6.);
+                                let max_x = (paint_bounds.right() - pill_w - px(6.)).max(min_x);
+                                let min_y = paint_bounds.origin.y + px(4.);
+                                let max_y = (paint_bounds.bottom() - pill_h - px(4.)).max(min_y);
+                                let pill_x = (at.x + px(12.)).clamp(min_x, max_x);
+                                let pill_y = (at.y - pill_h - px(6.)).clamp(min_y, max_y);
+                                let pill = Bounds::new(point(pill_x, pill_y), size(pill_w, pill_h));
+                                window.paint_quad(
+                                    PaintQuad::new(pill)
+                                        .background(rgb(tokens.colors.floating))
+                                        .border_widths(px(tokens.metrics.border))
+                                        .border_color(rgb(tokens.colors.separator))
+                                        .corner_radii(px(tokens.metrics.control_radius)),
+                                );
+                                let _ = text.paint(
+                                    point(pill_x + pad_x, pill_y + px(3.)),
+                                    px(16.),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .size_full(),
+                ),
             )
             .priority(10)
             .into_any_element(),
@@ -8475,7 +8711,18 @@ fn paint_ops(
     window: &mut Window,
     cx: &mut App,
 ) {
-    paint_ops_where(ops, |_| true, origin, column, above, cull, chip, tokens, window, cx);
+    paint_ops_where(
+        ops,
+        |_| true,
+        origin,
+        column,
+        above,
+        cull,
+        chip,
+        tokens,
+        window,
+        cx,
+    );
 }
 #[allow(clippy::too_many_arguments)]
 fn paint_ops_where(
@@ -8490,7 +8737,10 @@ fn paint_ops_where(
     window: &mut Window,
     cx: &mut App,
 ) {
-    for op in ops.iter().filter(|op| !op.id.starts_with("toggle:") && include(op)) {
+    for op in ops
+        .iter()
+        .filter(|op| !op.id.starts_with("toggle:") && include(op))
+    {
         if cull.skip(op) {
             continue;
         }
@@ -8525,8 +8775,7 @@ fn paint_ops_where(
         }
         // The time grid and the markers' lines run
         // on through the graph: it reads the same time.
-        let through = op.id.starts_with("grid:")
-            || op.id.starts_with("marker-guide:");
+        let through = op.id.starts_with("grid:") || op.id.starts_with("marker-guide:");
         // A track op (a strip may start before the
         // view) is placed by its clip, which starts
         // at the layer column.
@@ -8534,17 +8783,14 @@ fn paint_ops_where(
         match above.filter(|_| !through) {
             // Wholly under the graph: not painted.
             Some(mask)
-                if left >= column - 1.
-                    && origin.y + px(op.bounds.y as f32)
-                        >= mask.bottom() => {}
-            Some(mask) if left >= column - 1. => window
-                .with_content_mask(
-                    Some(ContentMask {
-                        bounds: mask,
-                        ..Default::default()
-                    }),
-                    |w| paint(op, origin, tokens, w, cx),
-                ),
+                if left >= column - 1. && origin.y + px(op.bounds.y as f32) >= mask.bottom() => {}
+            Some(mask) if left >= column - 1. => window.with_content_mask(
+                Some(ContentMask {
+                    bounds: mask,
+                    ..Default::default()
+                }),
+                |w| paint(op, origin, tokens, w, cx),
+            ),
             _ => paint(op, origin, tokens, window, cx),
         }
     }
@@ -8553,46 +8799,109 @@ fn paint_ops_where(
 /// Unowned tracks keep their existing retained paint and clipping.
 #[allow(clippy::too_many_arguments)]
 fn paint_agent_tracks(
-    frame: &Frame, groups: &[pm_panel_timeline::agent_ink::DotGroup],
-    origin: Point<Pixels>, column: f64, above: Option<Bounds<Pixels>>, cull: &Cull,
-    tokens: &Tokens, window: &mut Window, cx: &mut App,
+    frame: &Frame,
+    groups: &[pm_panel_timeline::agent_ink::DotGroup],
+    origin: Point<Pixels>,
+    column: f64,
+    above: Option<Bounds<Pixels>>,
+    cull: &Cull,
+    tokens: &Tokens,
+    window: &mut Window,
+    cx: &mut App,
 ) {
     if groups.is_empty() {
-        paint_ops(&frame.ops[frame.fixed..], origin, column, above, cull, None, tokens, window, cx);
+        paint_ops(
+            &frame.ops[frame.fixed..],
+            origin,
+            column,
+            above,
+            cull,
+            None,
+            tokens,
+            window,
+            cx,
+        );
         return;
     }
-    let indices: BTreeSet<usize> = groups.iter().flat_map(|g| g.indices.iter().copied()).collect();
-    let ordinary: Vec<Op> = frame.ops.iter().enumerate().skip(frame.fixed)
-        .filter(|(index, _)| !indices.contains(index)).map(|(_, op)| op.clone()).collect();
-    paint_ops(&ordinary, origin, column, above, cull, None, tokens, window, cx);
+    let indices: BTreeSet<usize> = groups
+        .iter()
+        .flat_map(|g| g.indices.iter().copied())
+        .collect();
+    let ordinary: Vec<Op> = frame
+        .ops
+        .iter()
+        .enumerate()
+        .skip(frame.fixed)
+        .filter(|(index, _)| !indices.contains(index))
+        .map(|(_, op)| op.clone())
+        .collect();
+    paint_ops(
+        &ordinary, origin, column, above, cull, None, tokens, window, cx,
+    );
     for group in groups {
         let b = group.bounds;
-        let area = Bounds::new(origin + point(px(b.x as f32), px(b.y as f32)), size(px(b.width as f32), px(b.height as f32)));
-        if above.is_some_and(|mask| area.origin.y >= mask.bottom()) { continue; }
-        let mask = above.map_or(area, |m| Bounds::from_corners(area.origin, point(area.right(), area.bottom().min(m.bottom()))));
-        window.with_content_mask(Some(ContentMask { bounds: mask, ..Default::default() }), |window| {
-            if group.pending {
-                window.paint_quad(PaintQuad::new(area).background(rgb(tokens.colors.accent)).corner_radii(px(1.35)));
-                return;
-            }
-            let draw = |window: &mut Window, cx: &mut App| {
-                for &index in &group.indices {
-                    let op = &frame.ops[index];
-                    if group.reduced {
-                        let mut op = op.clone(); op.opacity *= group.resolve as f64;
-                        for key in ["ringAlpha", "lightAlpha", "shadowAlpha", "gridAlpha"] {
-                            if let Some(alpha) = op.detail[key].as_f64() { op.detail[key] = serde_json::json!(alpha * group.resolve as f64); }
-                        }
-                        paint(&op, origin, tokens, window, cx);
-                    } else { paint(op, origin, tokens, window, cx); }
-                }
-            };
-            if group.reduced { draw(window, cx); } else {
-                window.with_filter_layer(area, Corners::all(px(0.)), 0., &[gpui::Filter::DotMatrix {
-                    detail: group.detail, resolve: group.resolve, accent: tokens.colors.accent,
-                }], |window| draw(window, cx));
-            }
+        let area = Bounds::new(
+            origin + point(px(b.x as f32), px(b.y as f32)),
+            size(px(b.width as f32), px(b.height as f32)),
+        );
+        if above.is_some_and(|mask| area.origin.y >= mask.bottom()) {
+            continue;
+        }
+        let mask = above.map_or(area, |m| {
+            Bounds::from_corners(
+                area.origin,
+                point(area.right(), area.bottom().min(m.bottom())),
+            )
         });
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: mask,
+                ..Default::default()
+            }),
+            |window| {
+                if group.pending {
+                    window.paint_quad(
+                        PaintQuad::new(area)
+                            .background(rgb(tokens.colors.accent))
+                            .corner_radii(px(1.35)),
+                    );
+                    return;
+                }
+                let draw = |window: &mut Window, cx: &mut App| {
+                    for &index in &group.indices {
+                        let op = &frame.ops[index];
+                        if group.reduced {
+                            let mut op = op.clone();
+                            op.opacity *= group.resolve as f64;
+                            for key in ["ringAlpha", "lightAlpha", "shadowAlpha", "gridAlpha"] {
+                                if let Some(alpha) = op.detail[key].as_f64() {
+                                    op.detail[key] =
+                                        serde_json::json!(alpha * group.resolve as f64);
+                                }
+                            }
+                            paint(&op, origin, tokens, window, cx);
+                        } else {
+                            paint(op, origin, tokens, window, cx);
+                        }
+                    }
+                };
+                if group.reduced {
+                    draw(window, cx);
+                } else {
+                    window.with_filter_layer(
+                        area,
+                        Corners::all(px(0.)),
+                        0.,
+                        &[gpui::Filter::DotMatrix {
+                            detail: group.detail,
+                            resolve: group.resolve,
+                            accent: tokens.colors.accent,
+                        }],
+                        |window| draw(window, cx),
+                    );
+                }
+            },
+        );
     }
 }
 /// What the timeline's paint can leave out without changing a pixel: ops
@@ -8760,7 +9069,8 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
             let parts = (b.width / (period / 8.)).ceil().max(1.) as usize;
             for part in 0..=parts {
                 let x = b.width * part as f64 / parts as f64;
-                let y = b.y + b.height / 2. * (1. + ((x + phase) / period * std::f64::consts::TAU).sin());
+                let y = b.y
+                    + b.height / 2. * (1. + ((x + phase) / period * std::f64::consts::TAU).sin());
                 if part == 0 {
                     path.move_to(at(b.x + x, y));
                 } else {
@@ -9194,7 +9504,11 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
             let (w, h) = (f32::from(area.size.width), f32::from(area.size.height));
             let rim = d["rim"].as_f64().unwrap_or(1.) as f32;
             let radius = (d["radius"].as_f64().unwrap_or(0.) as f32 - rim).max(0.);
-            let ends = |i: usize| d["ends"][i].as_f64().map(|e| f32::from(origin.x) + e as f32);
+            let ends = |i: usize| {
+                d["ends"][i]
+                    .as_f64()
+                    .map(|e| f32::from(origin.x) + e as f32)
+            };
             let (start, end) = (ends(0).unwrap_or(x0), ends(1).unwrap_or(x0 + w));
             if let Some(peaks) = &op.waveform {
                 let (inner_top, floor) = (top + rim, top + h - rim);
@@ -9694,18 +10008,23 @@ fn time_map(
     const SAMPLES: usize = 256;
     let root = published.snapshot.root()?;
     let d = layer.get("d")?;
-    let remapped = d
-        .get("timeRemap")
-        .map(|n| n.to_value())
-        .is_some_and(|v| v.as_bool() == Some(true) || v.get("v").and_then(pm_model::Value::as_bool) == Some(true));
+    let remapped = d.get("timeRemap").map(|n| n.to_value()).is_some_and(|v| {
+        v.as_bool() == Some(true) || v.get("v").and_then(pm_model::Value::as_bool) == Some(true)
+    });
     let speed = d.get("speed").map(|n| n.to_value());
     let unit = match &speed {
         None => true,
         Some(v) => match v.as_f64() {
             Some(s) => s == 1.,
-            None => v.get("v").and_then(pm_model::Value::as_f64) == Some(1.)
-                && v.get("kf").and_then(pm_model::Value::as_array).is_none_or(|k| k.is_empty())
-                && v.get("expr").and_then(pm_model::Value::as_str).is_none_or(str::is_empty),
+            None => {
+                v.get("v").and_then(pm_model::Value::as_f64) == Some(1.)
+                    && v.get("kf")
+                        .and_then(pm_model::Value::as_array)
+                        .is_none_or(|k| k.is_empty())
+                    && v.get("expr")
+                        .and_then(pm_model::Value::as_str)
+                        .is_none_or(str::is_empty)
+            }
         },
     };
     if !remapped && unit || duration <= 0. {

@@ -6,7 +6,9 @@ fn main() {
 }
 #[cfg(not(all(target_os = "macos", debug_assertions)))]
 fn main() {
-    println!("child_windows_gpui: skipped; development-lane sheet controls require debug assertions");
+    println!(
+        "child_windows_gpui: skipped; development-lane sheet controls require debug assertions"
+    );
 }
 
 /// GPUI's real open path, as the app opens the Agent popover: a PopUp asked to

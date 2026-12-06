@@ -245,8 +245,7 @@ impl Inspector {
                         Value::Bool(false)
                     } else {
                         Value::Null
-                    },
-                );
+                    });
                 if value.get("kf").is_some() {
                     self.evaluate(
                         &PropertyId::new(layer, format!("l.{}", storage_field(field))),

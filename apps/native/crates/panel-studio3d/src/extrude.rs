@@ -9,9 +9,7 @@ use crate::{
 use pm_kernel::{Command, Published, Scene3dCommand};
 use pm_scene3d::{
     extrusion::{self, SURFACES},
-    from_model,
-    schema,
-    to_model,
+    from_model, schema, to_model,
 };
 use serde_json::{Value, json};
 
@@ -286,7 +284,14 @@ pub(crate) fn commands(
                 }
                 let map = source_record(&arg);
                 return Ok((
-                    format!("{name} {}", if slot == "color" { "Color Map" } else { "Emissive Map" }),
+                    format!(
+                        "{name} {}",
+                        if slot == "color" {
+                            "Color Map"
+                        } else {
+                            "Emissive Map"
+                        }
+                    ),
                     vec![apply(
                         p,
                         time,
@@ -382,7 +387,10 @@ mod tests {
     #[test]
     fn sources_round_trip() {
         assert_eq!(source_record(&json!("layer:a")), json!({"layerId":"a"}));
-        assert_eq!(source_record(&json!("comp:c")), json!({"compositionId":"c"}));
+        assert_eq!(
+            source_record(&json!("comp:c")),
+            json!({"compositionId":"c"})
+        );
         assert_eq!(source_record(&json!("asset1")), json!("asset1"));
         assert_eq!(source_value(&json!({"layerId":"a"})), json!("layer:a"));
     }

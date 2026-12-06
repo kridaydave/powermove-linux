@@ -455,7 +455,10 @@ impl SceneSelection {
     pub fn new(layers: &[String], keys: &[(String, String)]) -> Self {
         let mut by_layer: HashMap<String, HashSet<String>> = HashMap::new();
         for (layer, key) in keys {
-            by_layer.entry(layer.clone()).or_default().insert(key.clone());
+            by_layer
+                .entry(layer.clone())
+                .or_default()
+                .insert(key.clone());
         }
         Self {
             layers: layers.iter().cloned().collect(),
@@ -514,24 +517,37 @@ struct MorphSpan {
 fn vector_row(layer: &crate::Layer, channel: &crate::Channel) -> Option<VectorRow> {
     if channel.vector_path() {
         use pm_model::schema::{Codec, PathGeometry};
-        let mut keys: Vec<_> = channel.keys.iter()
+        let mut keys: Vec<_> = channel
+            .keys
+            .iter()
             .map(|key| (key, PathGeometry::decode(key.value.clone()).ok()))
             .collect();
         keys.sort_by(|(a, _), (b, _)| a.time.total_cmp(&b.time));
-        let pairs = keys.windows(2).filter_map(|pair| {
-            let [(from, Some(a)), (to, Some(b))] = pair else { return None };
-            let morph = from.stored.get("morph").is_some_and(|settings|
-                matches!(settings.kind(), pm_model::NodeKind::Object(_)));
-            (from.time < to.time && (morph || a.differs_as_morph_target(b))).then(|| MorphSpan {
-                from: from.id.clone(),
-                to: to.id.clone(),
-                start: layer.from + from.time,
-                end: layer.from + to.time,
+        let pairs = keys
+            .windows(2)
+            .filter_map(|pair| {
+                let [(from, Some(a)), (to, Some(b))] = pair else {
+                    return None;
+                };
+                let morph = from.stored.get("morph").is_some_and(|settings| {
+                    matches!(settings.kind(), pm_model::NodeKind::Object(_))
+                });
+                (from.time < to.time && (morph || a.differs_as_morph_target(b))).then(|| {
+                    MorphSpan {
+                        from: from.id.clone(),
+                        to: to.id.clone(),
+                        start: layer.from + from.time,
+                        end: layer.from + to.time,
+                    }
+                })
             })
-        }).collect();
+            .collect();
         Some(VectorRow::MorphPairs(pairs))
     } else if channel.vector_live() {
-        Some(VectorRow::Live { from: layer.from, to: layer.from + layer.duration })
+        Some(VectorRow::Live {
+            from: layer.from,
+            to: layer.from + layer.duration,
+        })
     } else {
         None
     }
@@ -586,7 +602,10 @@ impl Scene {
         let offsets: HashMap<_, _> = starts
             .iter()
             .filter_map(|(id, from)| {
-                model.index.layer(id).map(|layer| (id.clone(), (*from, from - layer.from)))
+                model
+                    .index
+                    .layer(id)
+                    .map(|layer| (id.clone(), (*from, from - layer.from)))
             })
             .collect();
         let rows = std::sync::Arc::make_mut(&mut self.rows);
@@ -619,9 +638,7 @@ impl Scene {
                             band.end += delta;
                         }
                     }
-                    if !is_non_empty_group
-                        && let Some(clip) = clip
-                    {
+                    if !is_non_empty_group && let Some(clip) = clip {
                         clip.from = from;
                     }
                     for key in std::sync::Arc::make_mut(summary) {
@@ -822,7 +839,10 @@ impl Scene {
                         let summary = layer.summary(|layer| {
                             keys(layer, layer.channels.iter().collect())
                                 .into_iter()
-                                .map(|key| Key { selected: false, ..key })
+                                .map(|key| Key {
+                                    selected: false,
+                                    ..key
+                                })
                                 .collect()
                         });
                         let (from, duration) = model.index.strip_span(layer);
@@ -868,7 +888,9 @@ impl Scene {
                     ),
                     RowId::Property { layer_id, channel } => {
                         let layer = model.index.layer(layer_id).ok_or(Error::DuplicateId)?;
-                        if let Some(decoration) = layer.channel(channel).and_then(|c| vector_row(layer, c)) {
+                        if let Some(decoration) =
+                            layer.channel(channel).and_then(|c| vector_row(layer, c))
+                        {
                             vector_rows.insert(id.to_string(), decoration);
                         }
                         let keys = keys(layer, model.track_channels(layer_id, channel));
@@ -944,8 +966,9 @@ impl Scene {
             }
             let mut properties: HashMap<(Area, usize), Vec<_>> = HashMap::new();
             for row in rows {
-                if let Ok(crate::RowId::Property { layer_id, .. } | crate::RowId::Path { layer_id, .. }) =
-                    crate::v4::parse_row(&row.id)
+                if let Ok(
+                    crate::RowId::Property { layer_id, .. } | crate::RowId::Path { layer_id, .. },
+                ) = crate::v4::parse_row(&row.id)
                     && let Some(lane) = lane_by_layer.get(layer_id.as_str())
                 {
                     properties.entry(*lane).or_default().push(row);
@@ -996,15 +1019,17 @@ impl Scene {
             )));
             return Ok(scene);
         }
-        scene.stagger = std::sync::Arc::new(model
-            .index
-            .layers
-            .iter()
-            .filter_map(|l| {
-                let bands = p.stagger_bands(l, time);
-                (!bands.is_empty()).then_some((l.id.clone(), bands))
-            })
-            .collect());
+        scene.stagger = std::sync::Arc::new(
+            model
+                .index
+                .layers
+                .iter()
+                .filter_map(|l| {
+                    let bands = p.stagger_bands(l, time);
+                    (!bands.is_empty()).then_some((l.id.clone(), bands))
+                })
+                .collect(),
+        );
         // Only the incoming half paints a paired capsule. The cut stays at
         // the original clip edge, even though rendering uses source handles.
         if let Some(snapshot) = &model.index.source
@@ -1350,13 +1375,16 @@ impl Scene {
     }
     /// Keep the current scroll whenever the complete row is already visible.
     pub fn reveal_scroll(&self, id: &str, scroll: f64, height: f64) -> f64 {
-        let scroll = self.positions.get(id).and_then(|&i| self.span(i)).map_or(scroll, |(_, top, bottom)| {
-            if top < scroll || bottom - top > height {
-                top
-            } else {
-                scroll.max(bottom - height)
-            }
-        });
+        let scroll = self.positions.get(id).and_then(|&i| self.span(i)).map_or(
+            scroll,
+            |(_, top, bottom)| {
+                if top < scroll || bottom - top > height {
+                    top
+                } else {
+                    scroll.max(bottom - height)
+                }
+            },
+        );
         self.clamp_scroll(scroll, height)
     }
 
@@ -1692,7 +1720,8 @@ impl Scene {
         ops.push(o);
         // Capsules are the top layer at a cut, after every clip's body,
         // edge, selected ring, keys and work-area veil.
-        let (capsules, mut below): (Vec<_>, Vec<_>) = ops.into_iter()
+        let (capsules, mut below): (Vec<_>, Vec<_>) = ops
+            .into_iter()
             .partition(|op| op.id.starts_with("transition"));
         below.extend(capsules);
         let ops = below;
@@ -1749,8 +1778,12 @@ impl Scene {
                     }
                 }
                 RowContent::Track { clips } => {
-                    let from = v.scroll_time.max(v.scroll_time + (area.x - v.layer_column - MIN_STRIP * 2.) / v.pps);
-                    let to = v.scroll_time + (v.width.min(area.x + area.width + MIN_STRIP * 2.) - v.layer_column) / v.pps;
+                    let from = v
+                        .scroll_time
+                        .max(v.scroll_time + (area.x - v.layer_column - MIN_STRIP * 2.) / v.pps);
+                    let to = v.scroll_time
+                        + (v.width.min(area.x + area.width + MIN_STRIP * 2.) - v.layer_column)
+                            / v.pps;
                     let first = self.track_ends[&row.id].partition_point(|end| *end < from);
                     let last = clips.partition_point(|clip| clip.from <= to);
                     for clip in &clips[first.min(last)..last] {
@@ -1764,7 +1797,8 @@ impl Scene {
                         continue;
                     }
                     let lo = v.scroll_time + (area.x - v.layer_column - size / 2.) / v.pps;
-                    let hi = v.scroll_time + (area.x + area.width - v.layer_column + size / 2.) / v.pps;
+                    let hi =
+                        v.scroll_time + (area.x + area.width - v.layer_column + size / 2.) / v.pps;
                     let from = lo.max(v.scroll_time - size / v.pps);
                     let to = hi.min(v.scroll_time + (v.width - v.layer_column + size) / v.pps);
                     if from > to {
@@ -1774,7 +1808,9 @@ impl Scene {
                     let end = keys.partition_point(|key| key.seconds <= to);
                     if let Some(layer_id) = &self.property_layers[i] {
                         covered.keys.extend(
-                            keys[start..end].iter().map(|key| (layer_id.clone(), key.id.clone())),
+                            keys[start..end]
+                                .iter()
+                                .map(|key| (layer_id.clone(), key.id.clone())),
                         );
                     }
                 }
@@ -1795,14 +1831,25 @@ impl Scene {
     }
 
     fn clip_selected(&self, clip: &Clip) -> bool {
-        let layers = self.selection.as_ref().map_or(self.clip_selection.as_ref(), |s| &s.layers);
-        let selected = self.selection.as_ref().map_or(clip.selected, |_| layers.contains(&clip.id));
-        selected && !self.transition_selection.as_ref().and_then(Option::as_ref)
-            .is_some_and(|(owner, _)| layers.len() == 1 && *owner == clip.id)
+        let layers = self
+            .selection
+            .as_ref()
+            .map_or(self.clip_selection.as_ref(), |s| &s.layers);
+        let selected = self
+            .selection
+            .as_ref()
+            .map_or(clip.selected, |_| layers.contains(&clip.id));
+        selected
+            && !self
+                .transition_selection
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|(owner, _)| layers.len() == 1 && *owner == clip.id)
     }
 
     pub fn select_transition(&mut self, target: Option<(&str, &str)>) {
-        self.transition_selection = Some(target.map(|(layer, edge)| (layer.to_owned(), edge.to_owned())));
+        self.transition_selection =
+            Some(target.map(|(layer, edge)| (layer.to_owned(), edge.to_owned())));
     }
 
     pub fn preview_transition(&mut self, layer: &str, edge: &str, start: f64, duration: f64) {
@@ -1848,9 +1895,14 @@ impl Scene {
         ops: &mut Vec<Op>,
     ) {
         for capsule in self.transitions.get(&clip.id).into_iter().flatten() {
-            let selected = self.transition_selection.as_ref().map_or(capsule.selected, |target| {
-                target.as_ref().is_some_and(|(layer, edge)| *layer == clip.id && edge == capsule.edge)
-            });
+            let selected = self
+                .transition_selection
+                .as_ref()
+                .map_or(capsule.selected, |target| {
+                    target
+                        .as_ref()
+                        .is_some_and(|(layer, edge)| *layer == clip.id && edge == capsule.edge)
+                });
             let width = if capsule.disabled {
                 18.
             } else {
@@ -1862,13 +1914,20 @@ impl Scene {
                 width,
                 (strip.height - 4.).min(18.).max(6.),
             );
-            let material = t.strip(clip.label.color(t), strip_state(clip, self.clip_selected(clip)));
+            let material = t.strip(
+                clip.label.color(t),
+                strip_state(clip, self.clip_selected(clip)),
+            );
             if !capsule.paired {
                 let gap = t.strip_gap() as f64 / 2.;
                 let x = v.x(capsule.from) + if capsule.edge == "in" { gap } else { -gap };
                 let bounds = Rect::new(x, strip.y, width, strip.height);
                 Self::keep_names_clear(ops, bounds);
-                let edge = if capsule.edge == "in" { Edge::In } else { Edge::Out };
+                let edge = if capsule.edge == "in" {
+                    Edge::In
+                } else {
+                    Edge::Out
+                };
                 let tooltip = format!("{} · {:.2} s", capsule.label, capsule.duration);
                 let detail = json!({"layer":clip.id,"edge":capsule.edge,
                     "selected":selected,"effectiveDuration":capsule.duration,
@@ -1880,13 +1939,19 @@ impl Scene {
                     op.detail = detail.clone();
                     op
                 };
-                ops.push(wedge(format!("transition-ground:{}:{}", clip.id, capsule.edge), material.under_label));
+                ops.push(wedge(
+                    format!("transition-ground:{}:{}", clip.id, capsule.edge),
+                    material.under_label,
+                ));
                 let mut tint = wedge(transition_op(&clip.id, edge), material.primary);
                 tint.opacity = 0.35;
                 ops.push(tint);
                 if selected {
                     let selected = t.strip(clip.label.color(t), pm_design::StripState::Selected);
-                    let mut ring = wedge(format!("transition-selection:{}:{}", clip.id, capsule.edge), selected.ring.0);
+                    let mut ring = wedge(
+                        format!("transition-selection:{}:{}", clip.id, capsule.edge),
+                        selected.ring.0,
+                    );
                     ring.stroke = 2.;
                     // The outline straddles the outer path by one point.
                     ring.clip = None;
@@ -1958,7 +2023,11 @@ impl Scene {
                 format!("stagger:{}:{}", clip.id, band.animator),
                 "stagger",
                 Rect::new(x(band.start), y0, x(band.end) - x(band.start), y1 - y0),
-                t.strip(clip.label.color(t), strip_state(clip, self.clip_selected(clip))).foreground,
+                t.strip(
+                    clip.label.color(t),
+                    strip_state(clip, self.clip_selected(clip)),
+                )
+                .foreground,
             );
             op.opacity = 0.8;
             op.clip = Some(strip);
@@ -2079,7 +2148,12 @@ impl Scene {
                     .get(i + 1)
                     .is_some_and(|next| matches!(next.content, RowContent::Property { .. }));
                 if let (false, Some(clip), Some(strip)) = (open, clip, strip) {
-                    let ink = t.strip(clip.label.color(t), strip_state(clip, self.clip_selected(clip))).foreground;
+                    let ink = t
+                        .strip(
+                            clip.label.color(t),
+                            strip_state(clip, self.clip_selected(clip)),
+                        )
+                        .foreground;
                     // In the strip's foot, under the name's descenders.
                     let size = (m.keyframe - SUMMARY_KEY_INSET) as f64;
                     let within = Within {
@@ -2131,7 +2205,15 @@ impl Scene {
                 if let Some(decoration) = self.vector_rows.get(&row.id) {
                     match decoration {
                         VectorRow::MorphPairs(pairs) => {
-                            paint_morph_bands(&row.id, preview.as_deref(), pairs, y + h / 2., v, t, ops);
+                            paint_morph_bands(
+                                &row.id,
+                                preview.as_deref(),
+                                pairs,
+                                y + h / 2.,
+                                v,
+                                t,
+                                ops,
+                            );
                         }
                         VectorRow::Live { from, to } => {
                             paint_live_wave(&row.id, *from, *to, y + h / 2., v, t, ops);
@@ -2184,7 +2266,9 @@ impl Scene {
                     ops.push(lane);
                 }
                 let selected_keys = self.selection.as_ref().map(|selection| {
-                    self.property_layers[i].as_ref().and_then(|layer| selection.keys.get(layer))
+                    self.property_layers[i]
+                        .as_ref()
+                        .and_then(|layer| selection.keys.get(layer))
                 });
                 paint_keys(&row.id, keys, None, selected_keys, y + h / 2., v, t, ops);
             }
@@ -2340,8 +2424,7 @@ impl Scene {
                 format!("{}:{:02}", seconds / 60, seconds % 60)
             });
             o.font_size = t.typography.minimum as f64;
-            o.detail =
-                json!({"tabular":true,"align":"center","minX":seen.left + m.gap as f64});
+            o.detail = json!({"tabular":true,"align":"center","minX":seen.left + m.gap as f64});
             ops.push(o);
             let Some(next) = i.checked_add(1) else {
                 break;
@@ -2463,12 +2546,9 @@ fn valid_clip(c: &Clip) -> bool {
         && c.duration.is_finite()
         && c.duration >= 0.
         && (c.from + c.duration).is_finite()
-        && c.audio
-            .iter()
-            .flatten()
-            .all(|w| {
-                w.levels.rate.is_finite() && w.levels.rate > 0. && w.trim.is_finite() && w.trim >= 0.
-            })
+        && c.audio.iter().flatten().all(|w| {
+            w.levels.rate.is_finite() && w.levels.rate > 0. && w.trim.is_finite() && w.trim >= 0.
+        })
 }
 /// The tracks a reader sees, in a frame's x: the whole view's, or for a
 /// frame prepared wider ([`Scene::prepare_wide`]) the part the view shows.
@@ -2561,7 +2641,13 @@ fn clip_geometry(c: &Clip, y: f64, h: f64, v: Viewport, t: &Tokens) -> Option<Cl
     let reach = radius + gap + 2. * t.metrics.border as f64;
     let (x0, x1) = (start.max(v.layer_column - reach), end.min(v.width + reach));
     let body = Rect::new(x0, visible.y, x1 - x0, visible.height);
-    Some(ClipGeometry { visible, body, start, end, radius })
+    Some(ClipGeometry {
+        visible,
+        body,
+        start,
+        end,
+        radius,
+    })
 }
 
 /// Paints clip `c` and gives back its strip's box on screen (none when the
@@ -2582,7 +2668,13 @@ fn paint_clip(
 ) -> Option<Rect> {
     let m = t.metrics;
     let colors = &t.colors;
-    let ClipGeometry { visible: r, body, start, end, radius } = clip_geometry(c, y, h, v, t)?;
+    let ClipGeometry {
+        visible: r,
+        body,
+        start,
+        end,
+        radius,
+    } = clip_geometry(c, y, h, v, t)?;
     let n = seen.inside(r);
     // Media Offline (docs/native/design/media-offline.md): the viewer's
     // ground with the danger hatch, as the engine's card.
@@ -2658,8 +2750,10 @@ fn paint_clip(
     let negative_start = layers && c.from < 0. && n.width > 20.;
     if negative_start {
         let mut marker = Op::new(
-            format!("clip-negative:{}", c.id), "text",
-            Rect::new(n.x + 6., n.y, 8., n.height), material.foreground,
+            format!("clip-negative:{}", c.id),
+            "text",
+            Rect::new(n.x + 6., n.y, 8., n.height),
+            material.foreground,
         );
         marker.text = Some("‹".into());
         marker.font_size = t.typography.minimum as f64;
@@ -2669,8 +2763,8 @@ fn paint_clip(
         marker.detail = json!({"tooltip":format!("Starts before 0:00 (−{seconds} s)")});
         ops.push(marker);
     }
-    let lead = (grip.inset + grip.width + t.space.xs) as f64
-        + if negative_start { 12. } else { 0. };
+    let lead =
+        (grip.inset + grip.width + t.space.xs) as f64 + if negative_start { 12. } else { 0. };
     let offline_w = if offline {
         let w = t.typography.minimum as f64 * OFFLINE_ADVANCE;
         let mut o = Op::new(
@@ -2825,7 +2919,16 @@ fn paint_clip(
         o.detail = detail;
         ops.push(o);
         if let Some(level) = c.level {
-            ops.push(level_line(c, selected, level, r, v, inset, material.level, strength));
+            ops.push(level_line(
+                c,
+                selected,
+                level,
+                r,
+                v,
+                inset,
+                material.level,
+                strength,
+            ));
         }
     } else {
         let mut o = Op::new(
@@ -2924,7 +3027,9 @@ fn paint_morph_bands(
         return;
     }
     let end_times = preview.map(|keys| {
-        keys.iter().map(|key| (key.id.as_str(), key.seconds)).collect::<HashMap<_, _>>()
+        keys.iter()
+            .map(|key| (key.id.as_str(), key.seconds))
+            .collect::<HashMap<_, _>>()
     });
     let first = if preview.is_some() {
         0
@@ -2949,7 +3054,10 @@ fn paint_morph_bands(
         }
         let bounds = Rect::new(x, y - height / 2., right - x, height);
         let mut band = Op::new(
-            format!("morph:{row}:{}", pair.from), "rounded-rect", bounds, t.colors.accent_wash,
+            format!("morph:{row}:{}", pair.from),
+            "rounded-rect",
+            bounds,
+            t.colors.accent_wash,
         );
         band.radius = height / 2.;
         band.decorative = true;
@@ -2957,7 +3065,10 @@ fn paint_morph_bands(
         let font_size = f64::from(t.typography.minimum);
         if bounds.width >= 5. * font_size {
             let mut label = Op::new(
-                format!("morph-label:{row}:{}", pair.from), "text", bounds, t.colors.accent_text,
+                format!("morph-label:{row}:{}", pair.from),
+                "text",
+                bounds,
+                t.colors.accent_text,
             );
             label.text = Some("morph".into());
             label.font_size = font_size;
@@ -2968,7 +3079,15 @@ fn paint_morph_bands(
     }
 }
 
-fn paint_live_wave(row: &str, from: f64, to: f64, y: f64, v: Viewport, t: &Tokens, ops: &mut Vec<Op>) {
+fn paint_live_wave(
+    row: &str,
+    from: f64,
+    to: f64,
+    y: f64,
+    v: Viewport,
+    t: &Tokens,
+    ops: &mut Vec<Op>,
+) {
     let x = v.x(from).max(v.layer_column);
     let right = v.x(to).min(v.width);
     if right <= x {
@@ -3049,7 +3168,9 @@ fn paint_keys(
             }
         };
         let selected = summary.is_none()
-            && selected_keys.map_or(key.selected, |keys| keys.is_some_and(|keys| keys.contains(&key.id)));
+            && selected_keys.map_or(key.selected, |keys| {
+                keys.is_some_and(|keys| keys.contains(&key.id))
+            });
         let color = match summary {
             Some(ink) => ink,
             None if selected => t.colors.accent,
@@ -3373,7 +3494,13 @@ impl Frame {
         key_identity(op)
     }
     /// [`Self::hit_key_across`] as `(layer, key)`.
-    pub fn hit_layer_key_across(&self, x: f64, y: f64, reach: f64, row: f64) -> Option<(String, String)> {
+    pub fn hit_layer_key_across(
+        &self,
+        x: f64,
+        y: f64,
+        reach: f64,
+        row: f64,
+    ) -> Option<(String, String)> {
         self.hit_key_across(x, y, reach, row).and_then(on_layer)
     }
     /// The key under a point as `(layer, key)`: key ids may repeat across
@@ -3438,7 +3565,11 @@ impl Frame {
             if o.shape != "wedge" {
                 return true;
             }
-            let inward = if o.detail["edge"] == "in" { x - b.x } else { b.x + b.width - x };
+            let inward = if o.detail["edge"] == "in" {
+                x - b.x
+            } else {
+                b.x + b.width - x
+            };
             let reach = (b.width * (1. - (y - b.y) / b.height)).max(TRANSITION_GRAB);
             let tip = o.detail["selected"] == true && (inward - b.width).abs() <= TRANSITION_GRAB;
             tip || inward > TRIM_INSIDE && inward <= reach
@@ -3448,7 +3579,11 @@ impl Frame {
     pub fn hit_transition(&self, x: f64, y: f64) -> Option<(String, Edge)> {
         let op = self.transition_at(x, y)?;
         let layer = op.detail["layer"].as_str()?.to_owned();
-        let edge = if op.detail["edge"] == "in" { Edge::In } else { Edge::Out };
+        let edge = if op.detail["edge"] == "in" {
+            Edge::In
+        } else {
+            Edge::Out
+        };
         Some((layer, edge))
     }
     pub fn hit_clip<'a>(&'a self, x: f64, y: f64) -> Option<(&'a str, Option<Edge>)> {
@@ -3802,10 +3937,12 @@ mod drop_tests {
                 clip: None,
                 summary: std::sync::Arc::from([]),
             },
-            RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. } => RowContent::Property {
-                state: KeyState::Static,
-                keys: vec![],
-            },
+            RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. } => {
+                RowContent::Property {
+                    state: KeyState::Static,
+                    keys: vec![],
+                }
+            }
         };
         PaintRow {
             id: crate::v4::row_id(&row),
@@ -3821,7 +3958,9 @@ mod drop_tests {
     #[test]
     fn reveal_scroll_keeps_a_complete_row_in_view() {
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let rows = (0..12).map(|i| row(RowId::Layer(format!("l{i}")), 0)).collect();
+        let rows = (0..12)
+            .map(|i| row(RowId::Layer(format!("l{i}")), 0))
+            .collect();
         let scene = Scene::new(rows, 10., 30., &tokens).unwrap();
         let target = crate::v4::row_id(&RowId::Layer("l8".into()));
         let (_, top, bottom) = scene.span(8).unwrap();
@@ -3829,7 +3968,10 @@ mod drop_tests {
         let scroll = scene.reveal_scroll(&target, 0., height);
         assert!(scroll > 0. && top >= scroll && bottom <= scroll + height);
         assert_eq!(scene.reveal_scroll(&target, scroll, height), scroll);
-        assert_eq!(scene.reveal_scroll(&target, scene.content_height(), height), top);
+        assert_eq!(
+            scene.reveal_scroll(&target, scene.content_height(), height),
+            top
+        );
     }
 
     /// v1.2.0's `mediaDropAt`: upper half of a layer row above it, lower
@@ -3912,22 +4054,31 @@ mod key_cover_tests {
                     focused: false,
                     content,
                 };
-                let property = |channel: &str| row(
-                    RowId::Property { layer_id: layer.clone(), channel: channel.into() },
-                    RowContent::Property {
-                        state: KeyState::Animated,
-                        keys: vec![
-                            key(&format!("{channel}-1"), 1., false),
-                            key(&format!("{channel}-2"), 2., false),
-                        ],
-                    },
-                    1,
-                );
+                let property = |channel: &str| {
+                    row(
+                        RowId::Property {
+                            layer_id: layer.clone(),
+                            channel: channel.into(),
+                        },
+                        RowContent::Property {
+                            state: KeyState::Animated,
+                            keys: vec![
+                                key(&format!("{channel}-1"), 1., false),
+                                key(&format!("{channel}-2"), 2., false),
+                            ],
+                        },
+                        1,
+                    )
+                };
                 [
-                    row(RowId::Layer(layer.clone()), RowContent::Layer {
-                        clip: None,
-                        summary: Default::default(),
-                    }, 0),
+                    row(
+                        RowId::Layer(layer.clone()),
+                        RowContent::Layer {
+                            clip: None,
+                            summary: Default::default(),
+                        },
+                        0,
+                    ),
                     property("position.x"),
                     property("position.y"),
                 ]
@@ -3961,7 +4112,11 @@ mod key_cover_tests {
         assert!(std::sync::Arc::ptr_eq(&scene.tops, &preview.tops));
 
         let selected = |scene: &Scene| {
-            scene.prepare(v, &t).unwrap().ops.into_iter()
+            scene
+                .prepare(v, &t)
+                .unwrap()
+                .ops
+                .into_iter()
                 .filter(|op| op.id.starts_with("key:") && !op.detail["keyline"].is_null())
                 .map(|op| op.id)
                 .collect::<Vec<_>>()
@@ -4066,7 +4221,16 @@ pub fn snap_guide(v: Viewport, ruler: f64, target: Option<f64>) -> Vec<Op> {
 /// only on a selected clip (`shown`) or under the pointer (the surface's
 /// hover paints it there, with its handle): at rest a clip shows its
 /// waveform alone.
-fn level_line(c: &Clip, selected: bool, level: Level, r: Rect, v: Viewport, inset: f64, light: (u32, f32), strength: f64) -> Op {
+fn level_line(
+    c: &Clip,
+    selected: bool,
+    level: Level,
+    r: Rect,
+    v: Viewport,
+    inset: f64,
+    light: (u32, f32),
+    strength: f64,
+) -> Op {
     let top = r.y + inset;
     let room = (r.height - 2. * inset).max(0.);
     let floor = top + room;
