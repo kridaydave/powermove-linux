@@ -33,7 +33,11 @@ fn snapshot(def: &Definition, source: &str, id: &str) -> DefinitionSnapshot {
             .params
             .iter()
             .map(|p| match p.kind.as_deref() {
-                Some("gradientStops") => ParamSpec::GradientStops { key:p.k.clone(), default:serde_json::from_value(p.def.clone()).expect("validated gradient stops") },
+                Some("gradientStops") => ParamSpec::GradientStops {
+                    key: p.k.clone(),
+                    default: serde_json::from_value(p.def.clone())
+                        .expect("validated gradient stops"),
+                },
                 Some("color") => ParamSpec::Color {
                     key: p.k.clone(),
                     default: p.def.as_str().unwrap_or("#000000").into(),
@@ -419,18 +423,22 @@ mod missing_effects_tests {
         }
         let doc = pm_model::Document::new(
             Some(
-                pm_model::json::parse(
-                    &json!({"compId": "main", "layers": layers}).to_string(),
-                )
-                .unwrap(),
+                pm_model::json::parse(&json!({"compId": "main", "layers": layers}).to_string())
+                    .unwrap(),
             ),
             1,
         );
-        let unavailable = |ty: &str, _: Option<&pm_model::Node>| Some(None).filter(|_| ty.starts_with("ext."));
+        let unavailable =
+            |ty: &str, _: Option<&pm_model::Node>| Some(None).filter(|_| ty.starts_with("ext."));
         let start = std::time::Instant::now();
         let found = missing_effects(&doc, "main", &unavailable);
-        assert!(start.elapsed() < std::time::Duration::from_secs(1), "took {:?}", start.elapsed());
-        let map: std::collections::BTreeMap<_, _> = found.into_iter().map(|m| (m.effect, m.layers)).collect();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "took {:?}",
+            start.elapsed()
+        );
+        let map: std::collections::BTreeMap<_, _> =
+            found.into_iter().map(|m| (m.effect, m.layers)).collect();
         assert!(!map.contains_key("ext.hidden"));
         assert_eq!(map.get("ext.matte"), Some(&1));
         assert_eq!(map.get("ext.visible"), Some(&1));

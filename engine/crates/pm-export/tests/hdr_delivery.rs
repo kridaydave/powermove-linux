@@ -30,7 +30,9 @@ const DUR: f64 = 0.4;
 fn source() -> Option<PathBuf> {
     let path = std::env::var_os("PM_MEDIA_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home"))
+        .unwrap_or_else(|| {
+            pm_paths::media_corpus_dir().expect("PM_MEDIA_CORPUS or an XDG cache home")
+        })
         .join("formats/hdr/hdr10.mov");
     path.exists().then_some(path)
 }
@@ -227,7 +229,10 @@ fn hdr_projects_deliver_their_source_light_and_metadata() {
             (u32::from(measured.peak), u32::from(measured.average)),
             "{name}"
         );
-        assert!(measured.peak <= 1000 && measured.average < measured.peak, "{name}: {measured:?}");
+        assert!(
+            measured.peak <= 1000 && measured.average < measured.peak,
+            "{name}: {measured:?}"
+        );
         // PQ to PQ through the working space keeps the signal within the
         // 1,000 cd/m² master, flat fields judged at the lossy codec's reach.
         // The fixture's bars are brighter than it states (3,536 cd/m²):
@@ -247,8 +252,14 @@ fn hdr_projects_deliver_their_source_light_and_metadata() {
             assert!(median < 3.0 / 876.0, "{name}: {median}");
             let brightest = facts.ycbcr.iter().map(|p| p[0]).fold(0.0, f64::max);
             println!("{name}: brightest Y′ {brightest:.4}, the master is {master:.4}");
-            assert!(brightest > master - 4.0 / 876.0, "{name}: highlights lost, {brightest}");
-            assert!(brightest < master + 8.0 / 876.0, "{name}: past the master, {brightest}");
+            assert!(
+                brightest > master - 4.0 / 876.0,
+                "{name}: highlights lost, {brightest}"
+            );
+            assert!(
+                brightest < master + 8.0 / 876.0,
+                "{name}: past the master, {brightest}"
+            );
         }
         assert_eq!(facts.width, W as usize);
     }
@@ -332,9 +343,18 @@ fn a_graded_picture_sets_the_files_light_and_its_master_holds_it() {
             .collect();
         lit.sort_by(f64::total_cmp);
         let (median, brightest) = (lit[lit.len() / 2], lit[lit.len() - 1]);
-        println!("{name}: lit Y′ median {median:.4}, brightest {brightest:.4}; 300 cd/m² is {:.4}", pq(300.0));
-        assert!((median - pq(300.0)).abs() <= 2.0 / 876.0, "{name}: {median} is not the master");
-        assert!(brightest <= pq(300.0) + 8.0 / 876.0, "{name}: {brightest} past the master");
+        println!(
+            "{name}: lit Y′ median {median:.4}, brightest {brightest:.4}; 300 cd/m² is {:.4}",
+            pq(300.0)
+        );
+        assert!(
+            (median - pq(300.0)).abs() <= 2.0 / 876.0,
+            "{name}: {median} is not the master"
+        );
+        assert!(
+            brightest <= pq(300.0) + 8.0 / 876.0,
+            "{name}: {brightest} past the master"
+        );
         let measured = delivered.report.content_light.expect("measured");
         println!("{name}: measured {measured:?}");
         assert!((295..=300).contains(&measured.peak), "{name}: {measured:?}");

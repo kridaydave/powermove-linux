@@ -96,9 +96,10 @@ pub fn ffmpeg_binary() -> PathBuf {
     }
     #[cfg(target_os = "linux")]
     {
-        let cached = cache_dir("powermove")
-            .map(|path| path.join("ffmpeg/out/bin/ffmpeg"));
-        return cached.filter(|path| path.is_file()).unwrap_or_else(|| system_binary("ffmpeg"));
+        let cached = cache_dir("powermove").map(|path| path.join("ffmpeg/out/bin/ffmpeg"));
+        return cached
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| system_binary("ffmpeg"));
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -118,9 +119,10 @@ pub fn ffprobe_binary() -> PathBuf {
     }
     #[cfg(target_os = "linux")]
     {
-        let cached = cache_dir("powermove")
-            .map(|path| path.join("ffmpeg/out/bin/ffprobe"));
-        return cached.filter(|path| path.is_file()).unwrap_or_else(|| system_binary("ffprobe"));
+        let cached = cache_dir("powermove").map(|path| path.join("ffmpeg/out/bin/ffprobe"));
+        return cached
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| system_binary("ffprobe"));
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -150,9 +152,8 @@ pub fn media_corpus_dir() -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home).join("Library/Caches/powermove-engine/media-corpus")
-        })
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Caches/powermove-engine/media-corpus"))
     }
 }
 
@@ -164,9 +165,8 @@ pub fn model_corpus_dir() -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home).join("Library/Caches/powermove-engine/model-corpus")
-        })
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Caches/powermove-engine/model-corpus"))
     }
 }
 
@@ -202,7 +202,10 @@ mod tests {
             resolve(Base::Data, Some(OsStr::new("")), home),
             Some(PathBuf::from("/home/person/.local/share"))
         );
-        assert_eq!(resolve(Base::Data, None, Some(OsStr::new("relative"))), None);
+        assert_eq!(
+            resolve(Base::Data, None, Some(OsStr::new("relative"))),
+            None
+        );
         assert_eq!(resolve(Base::Data, None, None), None);
     }
 
@@ -230,9 +233,18 @@ mod tests {
             std::env::set_var("XDG_CACHE_HOME", OsString::from("/xdg/cache"));
             std::env::set_var("XDG_DATA_HOME", OsString::from("relative"));
         }
-        assert_eq!(config_dir("powermove"), Some(PathBuf::from("/home/person/.config/powermove")));
-        assert_eq!(cache_dir("powermove"), Some(PathBuf::from("/xdg/cache/powermove")));
-        assert_eq!(data_dir("powermove"), Some(PathBuf::from("/home/person/.local/share/powermove")));
+        assert_eq!(
+            config_dir("powermove"),
+            Some(PathBuf::from("/home/person/.config/powermove"))
+        );
+        assert_eq!(
+            cache_dir("powermove"),
+            Some(PathBuf::from("/xdg/cache/powermove"))
+        );
+        assert_eq!(
+            data_dir("powermove"),
+            Some(PathBuf::from("/home/person/.local/share/powermove"))
+        );
         restore();
     }
 }

@@ -29,7 +29,11 @@ fn a_forced_end_leaves_only_what_the_next_launch_removes() {
     let export = AtomicOutput::new(&out.join("Film.mov"), Overwrite::Fail, None).unwrap();
     let partial = export.temp_path().to_path_buf();
     fs::write(&partial, vec![7u8; 4096]).unwrap();
-    assert_eq!(fs::read_dir(&ledger).unwrap().count(), 1, "recorded before it was written");
+    assert_eq!(
+        fs::read_dir(&ledger).unwrap().count(),
+        1,
+        "recorded before it was written"
+    );
     std::mem::forget(export);
     // Someone else's file that looks the same, never recorded.
     let lookalike = out.join(".Other.0123456789abcdef.partial.mov");
@@ -48,7 +52,11 @@ fn a_forced_end_leaves_only_what_the_next_launch_removes() {
     assert_eq!(removed, expected);
     assert!(!partial.exists() && !folder.exists());
     assert!(lookalike.exists(), "an unrecorded file is never touched");
-    assert_eq!(fs::read_dir(&ledger).unwrap().count(), 0, "entries go with them");
+    assert_eq!(
+        fs::read_dir(&ledger).unwrap().count(),
+        0,
+        "entries go with them"
+    );
 }
 
 /// Another instance's export still at work (its process alive) is left.
@@ -57,7 +65,11 @@ fn a_running_export_elsewhere_is_left_alone() {
     let partial = out.join(".Live.0123456789abcdef.partial.mov");
     fs::write(&partial, b"live").unwrap();
     let alive = std::os::unix::process::parent_id();
-    fs::write(ledger.join("x.temp"), format!("file\n{}\n{alive}\n", partial.display())).unwrap();
+    fs::write(
+        ledger.join("x.temp"),
+        format!("file\n{}\n{alive}\n", partial.display()),
+    )
+    .unwrap();
     assert!(clean_ledger(&ledger).is_empty());
     assert!(partial.exists());
 }

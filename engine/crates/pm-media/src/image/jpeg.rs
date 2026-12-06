@@ -59,7 +59,9 @@ impl Handle {
         let ptr = unsafe { tj::tj3GetErrorStr(self.0) };
         #[cfg(not(target_os = "macos"))]
         let ptr = unsafe { tj::tjGetErrorStr2(self.0) };
-        let msg = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        let msg = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
         MediaError::Image(format!("JPEG {what}: {msg}"))
     }
 
@@ -263,8 +265,12 @@ fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
 /// Whether libjpeg-turbo decodes this JPEG's colors here (CMYK and YCCK
 /// with a CMYK profile go to ImageIO, which converts them through it).
 pub fn handles(info: &JpegInfo) -> bool {
-    [tj::TJCS_RGB as u32, tj::TJCS_YCbCr as u32, tj::TJCS_GRAY as u32]
-        .contains(&info.colorspace)
+    [
+        tj::TJCS_RGB as u32,
+        tj::TJCS_YCbCr as u32,
+        tj::TJCS_GRAY as u32,
+    ]
+    .contains(&info.colorspace)
 }
 
 /// A CMYK or YCCK JPEG without a CMYK profile has no colorimetry. Its
@@ -346,7 +352,6 @@ fn profile(h: &Handle, _bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
 }
-
 
 /// Reassembles ICC_PROFILE APP2 segments (libjpeg-turbo 2.x has no ICC API).
 #[cfg(not(target_os = "macos"))]
@@ -513,16 +518,7 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     let (frame, bits) = match info.precision {
         p if p <= 8 => {
             let mut px = vec![0u8; w * ht * 4];
-            let r = unsafe {
-                h.decompress8(
-                    &bytes,
-                    px.as_mut_ptr(),
-                    w,
-                    pitch,
-                    ht,
-                    tj::TJPF_RGBA,
-                )
-            };
+            let r = unsafe { h.decompress8(&bytes, px.as_mut_ptr(), w, pitch, ht, tj::TJPF_RGBA) };
             if r != 0 && h.error_code() == tj::TJERR_FATAL as i32 {
                 return Err(h.error("decode"));
             }
@@ -536,35 +532,35 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
             ));
             #[cfg(target_os = "macos")]
             {
-            // 12-bit lossy, or lossless at any precision: samples 0 to 2^p − 1.
-            let mut px = vec![0u16; w * ht * 4];
-            let r = unsafe {
-                if p <= 12 {
-                    tj::tj3Decompress12(
-                        h.0,
-                        bytes.as_ptr(),
-                        bytes.len(),
-                        px.as_mut_ptr().cast(),
-                        pitch,
-                        tj::TJPF_RGBA,
-                    )
-                } else {
-                    tj::tj3Decompress16(
-                        h.0,
-                        bytes.as_ptr(),
-                        bytes.len(),
-                        px.as_mut_ptr(),
-                        pitch,
-                        tj::TJPF_RGBA,
-                    )
+                // 12-bit lossy, or lossless at any precision: samples 0 to 2^p − 1.
+                let mut px = vec![0u16; w * ht * 4];
+                let r = unsafe {
+                    if p <= 12 {
+                        tj::tj3Decompress12(
+                            h.0,
+                            bytes.as_ptr(),
+                            bytes.len(),
+                            px.as_mut_ptr().cast(),
+                            pitch,
+                            tj::TJPF_RGBA,
+                        )
+                    } else {
+                        tj::tj3Decompress16(
+                            h.0,
+                            bytes.as_ptr(),
+                            bytes.len(),
+                            px.as_mut_ptr(),
+                            pitch,
+                            tj::TJPF_RGBA,
+                        )
+                    }
+                };
+                if r != 0 && h.error_code() == tj::TJERR_FATAL as i32 {
+                    return Err(h.error("decode"));
                 }
-            };
-            if r != 0 && h.error_code() == tj::TJERR_FATAL as i32 {
-                return Err(h.error("decode"));
-            }
-            // TurboJPEG fills alpha with the maximum of the precision.
-            let (px, ow, oh) = orient(&px, w, ht, 4, orientation);
-            (pool_rgba(pool, ow, oh, Rgba::U16(&px), false, p, label)?, p)
+                // TurboJPEG fills alpha with the maximum of the precision.
+                let (px, ow, oh) = orient(&px, w, ht, 4, orientation);
+                (pool_rgba(pool, ow, oh, Rgba::U16(&px), false, p, label)?, p)
             }
         }
     };

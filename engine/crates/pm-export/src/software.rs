@@ -534,9 +534,7 @@ impl HardwareProbeGuard<'_> {
         let mut entries = self.cache.lock().unwrap();
         let owned = entries
             .get(&self.key)
-            .is_some_and(|entry| {
-                *entry == HardwareProbeCacheEntry::InProgress(self.generation)
-            });
+            .is_some_and(|entry| *entry == HardwareProbeCacheEntry::InProgress(self.generation));
         if owned {
             match outcome {
                 HardwareProbeOutcome::Compatible => {
@@ -562,9 +560,10 @@ impl Drop for HardwareProbeGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
             let mut entries = self.cache.lock().unwrap();
-            if entries.get(&self.key).is_some_and(|entry| {
-                *entry == HardwareProbeCacheEntry::InProgress(self.generation)
-            }) {
+            if entries
+                .get(&self.key)
+                .is_some_and(|entry| *entry == HardwareProbeCacheEntry::InProgress(self.generation))
+            {
                 entries.remove(&self.key);
             }
             drop(entries);
@@ -575,11 +574,7 @@ impl Drop for HardwareProbeGuard<'_> {
 
 #[cfg(target_os = "linux")]
 fn probe_cache_result(key: HardwareProbeKey, probe: impl FnOnce() -> HardwareProbeOutcome) -> bool {
-    probe_cache_result_until(
-        key,
-        Instant::now() + hardware_probe_timeout(),
-        probe,
-    )
+    probe_cache_result_until(key, Instant::now() + hardware_probe_timeout(), probe)
 }
 
 #[cfg(target_os = "linux")]
@@ -606,10 +601,7 @@ fn probe_cache_result_until(
                     return false;
                 }
                 let generation = next_hardware_probe_generation();
-                entries.insert(
-                    key.clone(),
-                    HardwareProbeCacheEntry::InProgress(generation),
-                );
+                entries.insert(key.clone(), HardwareProbeCacheEntry::InProgress(generation));
                 break generation;
             }
         }

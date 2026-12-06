@@ -16,7 +16,9 @@ use std::path::PathBuf;
 fn corpus() -> Option<PathBuf> {
     let dir = std::env::var_os("PM_MODEL_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| pm_paths::model_corpus_dir().expect("PM_MODEL_CORPUS or an XDG cache home"));
+        .unwrap_or_else(|| {
+            pm_paths::model_corpus_dir().expect("PM_MODEL_CORPUS or an XDG cache home")
+        });
     if dir.join("corpus-model.glb").is_file() {
         Some(dir)
     } else {

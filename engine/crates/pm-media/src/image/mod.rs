@@ -26,11 +26,11 @@ pub mod png_color;
 #[cfg(not(target_os = "macos"))]
 pub mod psd;
 pub mod raster;
-#[cfg(not(target_os = "macos"))]
-pub mod tga;
 pub mod sequence;
 pub mod svg;
 mod svg_broken;
+#[cfg(not(target_os = "macos"))]
+pub mod tga;
 
 use crate::error::{MediaError, Result};
 use crate::frame::{
@@ -353,9 +353,7 @@ fn read_native(
         ImageFormat::Psd => imageio::read_still(path, pool, format, hdr),
         #[cfg(target_os = "macos")]
         ImageFormat::Tga => imageio::read_still(path, pool, format, hdr),
-        ImageFormat::Heif | ImageFormat::Other => {
-            imageio::read_still(path, pool, format, hdr)
-        }
+        ImageFormat::Heif | ImageFormat::Other => imageio::read_still(path, pool, format, hdr),
         // The `image` crate reads RGB and gray TIFFs only: it fails on
         // palette, YCbCr, and Lab, and turns CMYK into RGB without its
         // profile. ImageIO converts those through their profile.

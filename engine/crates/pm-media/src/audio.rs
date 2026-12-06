@@ -977,7 +977,8 @@ impl AudioDecoder {
                 length = length.map(|n| n - ffmpeg_skip);
             }
             let length = length.map(|n| (n - extra).max(0) as u64);
-            if stated && (*par).codec_id == ff::AV_CODEC_ID_AAC
+            if stated
+                && (*par).codec_id == ff::AV_CODEC_ID_AAC
                 && out.info.container.split(',').any(|name| name == "mov")
             {
                 // MP4 edit lists declare the program length, even when the
@@ -1533,8 +1534,7 @@ impl AudioDecoder {
     /// lies at or after the target to `pending`.
     fn take_frame(&mut self) -> Result<()> {
         let f = self.frame;
-        let (mut n, pts) =
-            unsafe { ((*f).nb_samples.max(0) as usize, (*f).best_effort_timestamp) };
+        let (mut n, pts) = unsafe { ((*f).nb_samples.max(0) as usize, (*f).best_effort_timestamp) };
         if n == 0 {
             return Ok(());
         }
@@ -1766,9 +1766,7 @@ mod tests {
         let out = dir.path().join(name);
         let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
             .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
-            .unwrap_or_else(|| {
-                pm_paths::ffmpeg_binary()
-            });
+            .unwrap_or_else(|| pm_paths::ffmpeg_binary());
         let source = format!(
             "aevalsrc=exprs='0.3*sin(2*PI*440*t)+0.2*sin(2*PI*3001*t)':s=48000:d={seconds}"
         );

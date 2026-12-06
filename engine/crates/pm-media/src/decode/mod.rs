@@ -371,7 +371,15 @@ pub fn open(
         index: spec.index,
         extradata: spec.extradata,
     };
-    open_lazily(&stream, &|| Ok(input), purpose, pool, arbiter, threads, prefer)
+    open_lazily(
+        &stream,
+        &|| Ok(input),
+        purpose,
+        pool,
+        arbiter,
+        threads,
+        prefer,
+    )
 }
 
 /// A stream to open decoders for, without its demuxer.
@@ -431,8 +439,14 @@ pub(crate) fn open_lazily<'i>(
             }),
             #[cfg(target_os = "linux")]
             Backend::FfmpegHw => input().and_then(|input| {
-                FfDecoder::new_hardware_for_purpose(input, spec.stream, pool.clone(), threads, purpose)
-                    .map(Decoder::Ff)
+                FfDecoder::new_hardware_for_purpose(
+                    input,
+                    spec.stream,
+                    pool.clone(),
+                    threads,
+                    purpose,
+                )
+                .map(Decoder::Ff)
             }),
             Backend::Dav1d => Dav1dDecoder::new(pool.clone(), threads).map(Decoder::Dav1d),
             Backend::FfmpegAlphaPair => input().and_then(|input| {

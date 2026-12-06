@@ -6,21 +6,21 @@
 //! - **Final**: adaptive bounded quality rendering (export, agent frames).
 
 pub mod bvh;
-pub mod environment;
-pub mod terrain;
-pub mod displacement;
-pub mod scatter;
-pub mod geometry;
 pub mod corpus;
-pub mod gpu;
+pub mod displacement;
+pub mod environment;
 pub mod film;
+pub mod geometry;
+pub mod gpu;
 pub mod math;
 pub mod mesh;
 pub mod nature;
-pub mod scene;
-pub mod validation;
-pub mod sampling;
 #[cfg(feature = "oidn")]
 pub mod oidn;
+pub mod sampling;
+pub mod scatter;
+pub mod scene;
+pub mod terrain;
+pub mod validation;
 
 mod parallel;

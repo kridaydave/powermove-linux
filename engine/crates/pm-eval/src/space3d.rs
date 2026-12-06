@@ -1385,7 +1385,10 @@ mod tests {
         // At two seconds one plane still draws and needs the original order.
         let normal = scope.depth_ordered_layers(&pass, 2.).unwrap();
         assert!(same(normal[0], b));
-        assert!(same(scope.depth_ordered_draw_layers(&pass, 2.).unwrap()[0], b));
+        assert!(same(
+            scope.depth_ordered_draw_layers(&pass, 2.).unwrap()[0],
+            b
+        ));
         // At four seconds neither plane can draw. Keep their stored order.
         assert!(same(
             scope.depth_ordered_draw_layers(&pass, 4.).unwrap()[0],
@@ -1543,7 +1546,10 @@ mod tests {
                     "{channel}: {forward:?}"
                 );
                 assert!((up[i] - expected_up[i]).abs() < 1e-12, "{channel}: {up:?}");
-                assert!((pose.up[i] - expected_up[i]).abs() < 1e-12, "{channel}: {pose:?}");
+                assert!(
+                    (pose.up[i] - expected_up[i]).abs() < 1e-12,
+                    "{channel}: {pose:?}"
+                );
             }
             assert_eq!(camera.position, [6., 0., 6.]);
         }
@@ -1570,7 +1576,10 @@ mod tests {
                 camera.target,
                 std::array::from_fn(|i| camera.position[i] + forward[i] * distance)
             );
-            assert_eq!(camera.roll, camera.roll_from_up([world[4], world[5], world[6]]));
+            assert_eq!(
+                camera.roll,
+                camera.roll_from_up([world[4], world[5], world[6]])
+            );
             assert_eq!(scope.scene_camera(0.).unwrap().target, camera.target);
         }
     }

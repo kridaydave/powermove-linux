@@ -658,8 +658,11 @@ mod tests {
     use super::*;
     #[test]
     fn host_pointer_binding_explicitly_uses_a_cpu_device() {
-        let denoiser=Denoiser::new_with_device(DevicePreference::Cpu).unwrap();
-        assert_eq!(unsafe{oidnGetDeviceInt(denoiser.device.get(),name("type").as_ptr())},1);
+        let denoiser = Denoiser::new_with_device(DevicePreference::Cpu).unwrap();
+        assert_eq!(
+            unsafe { oidnGetDeviceInt(denoiser.device.get(), name("type").as_ptr()) },
+            1
+        );
     }
 
     #[test]

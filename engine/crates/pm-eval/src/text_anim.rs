@@ -967,18 +967,18 @@ impl<'d> Scope<'_, 'd> {
                         if !axis_key.as_bytes().starts_with(b"fontAxis.") {
                             continue;
                         }
-                        let base = style
-                            .get(axis_key)
-                            .map(|v| num(v, 0.0))
-                            .unwrap_or_else(|| {
-                                if axis_key.as_bytes() == b"fontAxis.wght" {
-                                    num(get(&style, "weight"), 400.0)
-                                } else {
-                                    0.0
-                                }
-                            });
+                        let base = style.get(axis_key).map(|v| num(v, 0.0)).unwrap_or_else(|| {
+                            if axis_key.as_bytes() == b"fontAxis.wght" {
+                                num(get(&style, "weight"), 400.0)
+                            } else {
+                                0.0
+                            }
+                        });
                         let target = num(axis_val, base);
-                        style.insert(axis_key.clone(), JsValue::Number(base + (target - base) * w));
+                        style.insert(
+                            axis_key.clone(),
+                            JsValue::Number(base + (target - base) * w),
+                        );
                     }
                 }
                 PosedGlyph {

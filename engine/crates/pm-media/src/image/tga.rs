@@ -95,11 +95,7 @@ fn decode(bytes: &[u8]) -> Result<(DynamicImage, bool)> {
     let bpp = bytes[16] as usize;
     let descriptor = bytes[17];
     let expected = if gray { 8 } else { 24 };
-    if width == 0
-        || height == 0
-        || bpp < expected
-        || !matches!(bpp, 8 | 16 | 24 | 32)
-    {
+    if width == 0 || height == 0 || bpp < expected || !matches!(bpp, 8 | 16 | 24 | 32) {
         return Err(unsupported("dimensions or depth"));
     }
     let count = width
@@ -270,9 +266,6 @@ mod tests {
         // Stored right-to-left: the right green pixel first, then the left red one.
         out.extend_from_slice(&[3, 2, 1, 30, 20, 10]);
         let (img, _) = decode(&out).unwrap();
-        assert_eq!(
-            img.to_rgba8().into_raw(),
-            [10, 20, 30, 255, 1, 2, 3, 255]
-        );
+        assert_eq!(img.to_rgba8().into_raw(), [10, 20, 30, 255, 1, 2, 3, 255]);
     }
 }

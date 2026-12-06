@@ -268,8 +268,11 @@ fn legacy_shader_uses_projected_resolution_on_a_camera_closeup() {
     let doc = document(256, 256, 30., vec![extension]);
     let (pixels, failures) = render(&mut r, &doc, (256, 256), 0.).unwrap();
     assert!(failures.is_empty(), "{failures:?}");
-    assert!(pixels.chunks_exact(4).any(|p| p[0] >= 0.625 && p[1] == p[0] && p[3] == 1.));
-
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|p| p[0] >= 0.625 && p[1] == p[0] && p[3] == 1.)
+    );
 }
 
 #[test]

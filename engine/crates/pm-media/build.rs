@@ -273,7 +273,10 @@ fn linux_main(out: &Path) {
     bindings(
         "dav1d",
         "#include <dav1d/dav1d.h>\n",
-        &dav1d_include.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        &dav1d_include
+            .iter()
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>(),
         &["dav1d_.*", "Dav1d.*", "DAV1D_.*"],
         out,
     );
