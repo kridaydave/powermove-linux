@@ -250,7 +250,11 @@ mod tests {
             .position(|op| op.id.starts_with("morph:"))
             .unwrap();
         assert_eq!(
-            frame.ops.iter().filter(|op| op.id.starts_with("morph:")).count(),
+            frame
+                .ops
+                .iter()
+                .filter(|op| op.id.starts_with("morph:"))
+                .count(),
             1,
             "moving a corresponding point should not draw a morph band"
         );

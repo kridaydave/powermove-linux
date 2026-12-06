@@ -95,7 +95,10 @@ fn effect_layers(p: &pm_kernel::Published) -> (IndexKey, Option<&pm_model::Node>
         .root()
         .and_then(|root| pm_kernel::model::comp_node(root, comp.as_deref()))
         .and_then(|comp| comp.get("layers"));
-    ((p.snapshot.doc_id, comp, layers.map(pm_model::Node::rev)), layers)
+    (
+        (p.snapshot.doc_id, comp, layers.map(pm_model::Node::rev)),
+        layers,
+    )
 }
 
 impl EffectIndex {
@@ -106,20 +109,27 @@ impl EffectIndex {
             for (i, layer) in layers.iter().enumerate() {
                 let kind = layer.get("type").and_then(crate::node_string);
                 let has_effect = matches!(layer.get("fx").map(pm_model::Node::kind),
-                    Some(pm_model::NodeKind::Array(fx)) if fx.iter().any(|effect| {
-                        !matches!(effect.get("on").map(pm_model::Node::kind),
-                            Some(pm_model::NodeKind::Bool(false)))
-                    }));
-                if (has_effect || kind == Some("extension")
+                Some(pm_model::NodeKind::Array(fx)) if fx.iter().any(|effect| {
+                    !matches!(effect.get("on").map(pm_model::Node::kind),
+                        Some(pm_model::NodeKind::Bool(false)))
+                }));
+                if (has_effect
+                    || kind == Some("extension")
                     || (kind == Some("shader")
-                        && layer.get("d").and_then(|d| d.get("viewerHandles")).is_some()))
+                        && layer
+                            .get("d")
+                            .and_then(|d| d.get("viewerHandles"))
+                            .is_some()))
                     && let Some(id) = layer.get("id").and_then(crate::node_string)
                 {
                     candidates.insert(id.to_owned(), i);
                 }
             }
         }
-        Self { key, layers: candidates }
+        Self {
+            key,
+            layers: candidates,
+        }
     }
 
     fn may_have_controls(&self, selected: &[String]) -> bool {
@@ -143,10 +153,13 @@ impl EffectIndex {
         let comp_id = p.snapshot.open_comp();
         let mut controls = Vec::new();
         for id in p.selection.layers() {
-            let loc = self.layers.get(id).map(|&index| pm_kernel::model::LayerLoc {
-                comp_id: comp_id.clone(),
-                index,
-            });
+            let loc = self
+                .layers
+                .get(id)
+                .map(|&index| pm_kernel::model::LayerLoc {
+                    comp_id: comp_id.clone(),
+                    index,
+                });
             let Some(loc) = loc else { continue };
             let Some(layer) = pm_kernel::model::layer_at(root, &loc) else {
                 continue;
@@ -347,9 +360,8 @@ mod tests {
         let index = EffectIndex::new(&p);
         assert!(index.layers.is_empty());
         let mut selection = p.clone();
-        selection.selection = pm_kernel::selection::Selection::from_parts(
-            vec!["layer-1654".into()], vec![], None,
-        );
+        selection.selection =
+            pm_kernel::selection::Selection::from_parts(vec!["layer-1654".into()], vec![], None);
         assert_eq!(index.key, effect_layers(&selection).0);
         assert!(!index.may_have_controls(selection.selection.layers()));
     }
@@ -363,11 +375,17 @@ impl GizmoSurface {
         self.effect_read += 1;
         self.effect_again = false;
         let published = self.kernel.published(&self.project);
-        let Some(p) = published.filter(|p| !p.selection.layers().is_empty() && !self.host.playing(cx)) else {
+        let Some(p) =
+            published.filter(|p| !p.selection.layers().is_empty() && !self.host.playing(cx))
+        else {
             self.clear_effect_controls(cx);
             return;
         };
-        if self.effect_controls.iter().any(|c| !p.selection.layers().contains(&c.layer)) {
+        if self
+            .effect_controls
+            .iter()
+            .any(|c| !p.selection.layers().contains(&c.layer))
+        {
             self.clear_effect_controls(cx);
         }
         let (key, _) = effect_layers(&p);
@@ -420,7 +438,9 @@ impl GizmoSurface {
         });
         controls.retain(|c| {
             c.visibility.as_ref().is_none_or(|(effect, open)| {
-                self.host.effect_visible(&c.layer, effect, cx).unwrap_or(*open)
+                self.host
+                    .effect_visible(&c.layer, effect, cx)
+                    .unwrap_or(*open)
             })
         });
         self.effect_controls = controls;
@@ -650,7 +670,7 @@ impl GizmoSurface {
     pub(super) fn effects_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         if self.effect_drag.is_some() && self.host.playing(cx) {
             #[cfg(target_os = "macos")]
-        if self.effect_colour.is_some() {
+            if self.effect_colour.is_some() {
                 self.effects_finish_colour(false, cx);
             } else {
                 self.on_up(false, None, cx);
@@ -1017,7 +1037,9 @@ impl GizmoSurface {
     fn effects_open_colour(&mut self, _: usize, _: usize, _: &mut Window, _: &mut Context<Self>) {}
 
     #[cfg(target_os = "linux")]
-    pub(super) fn effects_picker_element(&self, _: &App) -> Option<AnyElement> { None }
+    pub(super) fn effects_picker_element(&self, _: &App) -> Option<AnyElement> {
+        None
+    }
 
     #[cfg(all(test, target_os = "macos"))]
     pub fn effect_colour_entity(&self) -> Option<Entity<crate::colour_picker::Picker>> {

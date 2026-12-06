@@ -199,7 +199,11 @@ fn world_lighting_does_not_add_an_implicit_sun() {
         ).unwrap();
         c["layers"] = json!([world]);
         let scene = service::composition(&c, 1., &mut service::StaticEvaluator).unwrap();
-        assert_eq!(scene["lights"].as_array().unwrap().len(), usize::from(mode == "none"), "{mode}");
+        assert_eq!(
+            scene["lights"].as_array().unwrap().len(),
+            usize::from(mode == "none"),
+            "{mode}"
+        );
         // A hidden or out-of-range World must not change legacy lighting.
         c["layers"][0]["on"] = json!(false);
         let scene = service::composition(&c, 1., &mut service::StaticEvaluator).unwrap();
@@ -330,7 +334,9 @@ fn resolve_scene_applies_camera_rotation_on_top_of_point_of_interest() {
             Ok([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., x, y, z, 1.])
         }
         fn parent(&mut self, _: &Value, _: f64) -> pm_scene3d::Result<[f64; 16]> {
-            Ok([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.])
+            Ok([
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ])
         }
         fn opacity(&mut self, _: &Value, _: f64) -> pm_scene3d::Result<f64> {
             Ok(1.)
@@ -354,6 +360,9 @@ fn resolve_scene_applies_camera_rotation_on_top_of_point_of_interest() {
     let resolved = service::resolve(&c, 0., &mut IdentityWorld).unwrap();
     let target = resolved.targets["cam"];
     let up = resolved.camera_up.unwrap();
-    assert!(target[0].abs() > 1.0 && target[1].abs() > 1.0, "target={target:?}");
+    assert!(
+        target[0].abs() > 1.0 && target[1].abs() > 1.0,
+        "target={target:?}"
+    );
     assert!(up[0].abs() > 0.1, "up={up:?}");
 }

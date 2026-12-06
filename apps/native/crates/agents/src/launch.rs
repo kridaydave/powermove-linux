@@ -1,5 +1,7 @@
 //! Per-run provider launch: bundled-runtime discovery, isolated homes and the
 //! real process. Runs on the panel worker; `transport::spawn` never blocks.
+#[cfg(target_os = "linux")]
+use crate::edge::Secrets as _;
 use crate::{
     Access, ApprovalMode, Provider,
     approvals::Authority,
@@ -7,8 +9,6 @@ use crate::{
     runtime::{self, Runtime},
     transport::{self, Action, Handle, Machine, ProcessSpec},
 };
-#[cfg(target_os = "linux")]
-use crate::edge::Secrets as _;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -485,7 +485,9 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
     let token = grant.token().to_owned();
     if request.provider == Provider::Aero {
         use sha2::{Digest, Sha256};
-        let crate::aero::Launcher(open) = environment.aero.clone()
+        let crate::aero::Launcher(open) = environment
+            .aero
+            .clone()
             .ok_or("Aero's development switch is off.")?;
         let project = request
             .project
@@ -697,9 +699,13 @@ fn codex_app(
         env: env.codex_vars()?,
     };
     let mut config = editor_config(&command, &args, &env.composition_tools);
-    let servers = config["mcp_servers"].as_object_mut().expect("editor server map");
+    let servers = config["mcp_servers"]
+        .as_object_mut()
+        .expect("editor server map");
     for (name, server) in &user_mcp.servers {
-        servers.entry(name.clone()).or_insert_with(|| server.clone());
+        servers
+            .entry(name.clone())
+            .or_insert_with(|| server.clone());
     }
     let run = codex::Run {
         id: request.run,
@@ -912,7 +918,11 @@ mod tests {
         assert_eq!(written["model"].as_str(), Some("m"));
         assert_eq!(
             written["cli_auth_credentials_store"].as_str(),
-            Some(if cfg!(target_os = "linux") { "keyring" } else { "file" })
+            Some(if cfg!(target_os = "linux") {
+                "keyring"
+            } else {
+                "file"
+            })
         );
         assert_eq!(
             written["suppress_unstable_features_warning"].as_bool(),

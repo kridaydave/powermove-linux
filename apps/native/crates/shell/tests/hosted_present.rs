@@ -88,7 +88,11 @@ mod macos {
                 fade: [px(0.), px(0.)],
             }],
         );
-        slot.stage_in_region(1, rect(10., 10., 80., 20.), rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6));
+        slot.stage_in_region(
+            1,
+            rect(10., 10., 80., 20.),
+            rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6),
+        );
         probe::painted(&gpui);
         probe::place(&gpui);
         let clip = regions::clip(&gpui, 1).expect("its container");
@@ -98,7 +102,10 @@ mod macos {
         slot.keep();
         probe::painted(&gpui);
         assert!(probe::place(&gpui));
-        assert!(slot.wrapper().isHiddenOrHasHiddenAncestor(), "the kept slot does not show");
+        assert!(
+            slot.wrapper().isHiddenOrHasHiddenAncestor(),
+            "the kept slot does not show"
+        );
         assert!(clip.window().is_none(), "the container left the window");
         assert!(regions::clip(&gpui, 1).is_none(), "and is gone");
         drop(slot);
@@ -134,7 +141,9 @@ mod macos {
                 Retained::from_raw(raw).expect("a button")
             }
         };
-        let slots: Vec<_> = (0..60).map(|_| NativeControlSlot::new(&gpui, button())).collect();
+        let slots: Vec<_> = (0..60)
+            .map(|_| NativeControlSlot::new(&gpui, button()))
+            .collect();
         let open = rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
         // A 300-point view over rows 40 points apart.
         let at = |offset: f32, first: bool| {
@@ -168,7 +177,10 @@ mod macos {
         let now = joined(&slots);
         // Rows 0..7 show (0..300); row 8 starts at 320.
         assert!(now[..8].iter().all(|&j| j), "the rows shown join");
-        assert!(now[8..].iter().all(|&j| !j), "rows staged but not shown stay out");
+        assert!(
+            now[8..].iter().all(|&j| !j),
+            "rows staged but not shown stay out"
+        );
         // Scrolled 200: rows up to 12 show; 13 on stay out.
         at(-200., false);
         let now = joined(&slots);
@@ -232,11 +244,17 @@ mod macos {
         assert!(held(), "edited");
         // Partly out (the field spans 40..62 of the content; the view shows 50..150).
         at(-50.);
-        assert!(!slot.wrapper().isHiddenOrHasHiddenAncestor(), "partly shown: shown");
+        assert!(
+            !slot.wrapper().isHiddenOrHasHiddenAncestor(),
+            "partly shown: shown"
+        );
         assert!(held(), "still edited");
         // Wholly out above the view.
         at(-70.);
-        assert!(slot.wrapper().isHiddenOrHasHiddenAncestor(), "scrolled away: hidden, not read out");
+        assert!(
+            slot.wrapper().isHiddenOrHasHiddenAncestor(),
+            "scrolled away: hidden, not read out"
+        );
         let stray = !held() || field.isHiddenOrHasHiddenAncestor();
         assert!(stray, "no keys go to it");
         // Back in view.
@@ -283,12 +301,18 @@ mod macos {
                 .firstObject()
                 .expect("the control");
             let r = w.convertRect_toView(w.bounds(), Some(&gpui));
-            (r.origin.x, gpui.bounds().size.height - r.origin.y - r.size.height)
+            (
+                r.origin.x,
+                gpui.bounds().size.height - r.origin.y - r.size.height,
+            )
         };
         let region = |id, parent, frame: (f32, f32, f32, f32), origin_y: f32| SlotRegionGeometry {
             id,
             parent,
-            frame: Bounds::new(point(px(frame.0), px(frame.1)), size(px(frame.2), px(frame.3))),
+            frame: Bounds::new(
+                point(px(frame.0), px(frame.1)),
+                size(px(frame.2), px(frame.3)),
+            ),
             origin: point(px(0.), px(origin_y)),
             fade: [px(0.), px(0.)],
         };
@@ -317,9 +341,15 @@ mod macos {
         // Outside any region, then edited with "llo" selected.
         slot.stage(rect(10., 20., 120., 22.), rect(0., 0., 400., 600.));
         frame(&slot);
-        assert!(window.makeFirstResponder(Some(&field)), "the field takes the keyboard");
+        assert!(
+            window.makeFirstResponder(Some(&field)),
+            "the field takes the keyboard"
+        );
         let editor = field.currentEditor().expect("a field editor");
-        editor.downcast::<NSTextView>().expect("a text view").setSelectedRange(NSRange::new(2, 3));
+        editor
+            .downcast::<NSTextView>()
+            .expect("a text view")
+            .setSelectedRange(NSRange::new(2, 3));
         let before = editing();
         assert!(before.0, "editing");
         // Region 1 at (0, 50), region 2 inside it at (0, 100), scrolled 30.
@@ -347,18 +377,32 @@ mod macos {
         slot.keep();
         frame(&slot);
         let inner = regions::clip(&gpui, 2).expect("region 2's container");
-        assert!(slot.wrapper().isDescendantOf(&inner), "in its region once the edit ended");
+        assert!(
+            slot.wrapper().isDescendantOf(&inner),
+            "in its region once the edit ended"
+        );
         assert_eq!(shown(&slot), (10., 180.));
         // Edited again inside the region; the region's container changes parent.
         assert!(window.makeFirstResponder(Some(&field)));
         let editor = field.currentEditor().expect("a field editor");
-        editor.downcast::<NSTextView>().expect("a text view").setSelectedRange(NSRange::new(2, 3));
+        editor
+            .downcast::<NSTextView>()
+            .expect("a text view")
+            .setSelectedRange(NSRange::new(2, 3));
         let before = editing();
         both(false);
         slot.keep();
         frame(&slot);
-        assert_eq!(editing(), before, "a container changing parent keeps the edit");
-        assert_eq!(shown(&slot), (10., 180.), "region 2 now stands at 150 in the window");
+        assert_eq!(
+            editing(),
+            before,
+            "a container changing parent keeps the edit"
+        );
+        assert_eq!(
+            shown(&slot),
+            (10., 180.),
+            "region 2 now stands at 150 in the window"
+        );
         // Its row moves out of the regions while it is edited.
         slot.stage(rect(10., 300., 120., 22.), rect(0., 0., 400., 600.));
         frame(&slot);
@@ -368,7 +412,10 @@ mod macos {
         slot.keep();
         frame(&slot);
         let parent = unsafe { slot.wrapper().superview() }.expect("in the window");
-        assert!(std::ptr::eq(&*parent, &*content), "outside the regions once the edit ended");
+        assert!(
+            std::ptr::eq(&*parent, &*content),
+            "outside the regions once the edit ended"
+        );
         assert_eq!(shown(&slot), (10., 300.));
         drop(slot);
         window.close();
@@ -411,7 +458,10 @@ mod macos {
                 .firstObject()
                 .expect("the control");
             let r = w.convertRect_toView(w.bounds(), Some(&gpui));
-            (r.origin.x, gpui.bounds().size.height - r.origin.y - r.size.height)
+            (
+                r.origin.x,
+                gpui.bounds().size.height - r.origin.y - r.size.height,
+            )
         };
         // Scrolled 100 points: content y 150 shows at 50 - 100 + 150 = 100.
         regions::set(
@@ -436,11 +486,18 @@ mod macos {
         assert!(probe::place(&gpui));
         let parent = unsafe { slot.wrapper().superview() }.expect("in the window");
         assert!(std::ptr::eq(&*parent, &*content), "in GPUI's view's parent");
-        assert_eq!(shown(&slot), (10., 30.), "placed in its new parent's coordinates");
+        assert_eq!(
+            shown(&slot),
+            (10., 30.),
+            "placed in its new parent's coordinates"
+        );
         // A press at its centre (GPUI 50, 40) reaches the button.
         let at = gpui.convertPoint_toView(NSPoint::new(50., 500. - 40.), Some(&content));
         let hit = content.hitTest(at).expect("a hit");
-        assert!(hit.isDescendantOf(slot.wrapper()), "the press lands on the control");
+        assert!(
+            hit.isDescendantOf(slot.wrapper()),
+            "the press lands on the control"
+        );
         drop(slot);
         window.close();
     }
@@ -455,11 +512,29 @@ mod macos {
         let drawable = |supplied: bool, link_bound: bool| {
             gpui_apple::metal_renderer::supplied_from_link(supplied, link_bound)
         };
-        assert_eq!(present_mode(false, drawable(true, false)), PresentMode::Queued, "a direct window's drawable");
-        assert_eq!(present_mode(false, drawable(false, false)), PresentMode::Queued, "one asked for on the main thread");
-        assert_eq!(present_mode(false, drawable(true, true)), PresentMode::Link, "a CAMetalDisplayLink update");
-        assert_eq!(present_mode(true, drawable(true, false)), PresentMode::Transaction);
-        assert_eq!(present_mode(true, drawable(true, true)), PresentMode::Transaction);
+        assert_eq!(
+            present_mode(false, drawable(true, false)),
+            PresentMode::Queued,
+            "a direct window's drawable"
+        );
+        assert_eq!(
+            present_mode(false, drawable(false, false)),
+            PresentMode::Queued,
+            "one asked for on the main thread"
+        );
+        assert_eq!(
+            present_mode(false, drawable(true, true)),
+            PresentMode::Link,
+            "a CAMetalDisplayLink update"
+        );
+        assert_eq!(
+            present_mode(true, drawable(true, false)),
+            PresentMode::Transaction
+        );
+        assert_eq!(
+            present_mode(true, drawable(true, true)),
+            PresentMode::Transaction
+        );
     }
 
     /// PM-696 review: hosted views are published only with a frame that
@@ -507,9 +582,20 @@ mod macos {
         // The row moves; its frame gets no drawable.
         slot.stage(rect(10., 60., 80., 20.), clip);
         probe::painted(&gpui);
-        assert_eq!(probe::publish_frame(&gpui, false), None, "nothing published");
-        assert_eq!(top(&slot), 20., "the control stays where the picture shown has it");
-        assert!(probe::pending(&gpui), "its staging waits for the next attempt");
+        assert_eq!(
+            probe::publish_frame(&gpui, false),
+            None,
+            "nothing published"
+        );
+        assert_eq!(
+            top(&slot),
+            20.,
+            "the control stays where the picture shown has it"
+        );
+        assert!(
+            probe::pending(&gpui),
+            "its staging waits for the next attempt"
+        );
         assert_eq!(probe::publish_frame(&gpui, true), Some(true));
         assert_eq!(top(&slot), 60., "the frame that presents moves it");
         // A moving frame waits for an asynchronous present still in flight;
@@ -568,13 +654,21 @@ mod macos {
         let region = |id, parent, frame: (f32, f32, f32, f32), origin_y: f32| SlotRegionGeometry {
             id,
             parent,
-            frame: Bounds::new(point(px(frame.0), px(frame.1)), size(px(frame.2), px(frame.3))),
+            frame: Bounds::new(
+                point(px(frame.0), px(frame.1)),
+                size(px(frame.2), px(frame.3)),
+            ),
             origin: point(px(0.), px(origin_y)),
             fade: [px(0.), px(0.)],
         };
         let open = rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
-        let count: usize = std::env::var("PM_REGION_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-        let slots: Vec<_> = (0..count).map(|_| NativeControlSlot::new(&gpui, button())).collect();
+        let count: usize = std::env::var("PM_REGION_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300);
+        let slots: Vec<_> = (0..count)
+            .map(|_| NativeControlSlot::new(&gpui, button()))
+            .collect();
         // Region 1: a panel body at (0, 50), 200 x 300, scrolled to the top.
         let mut offset = 0f32;
         let stage = |slots: &[NativeControlSlot]| {
@@ -590,7 +684,10 @@ mod macos {
         for (i, slot) in slots.iter().enumerate().take(7) {
             assert_eq!(shown(slot), (10., 50. + 40. * i as f64), "slot {i} at rest");
             let parent = unsafe { slot.wrapper().superview() }.expect("in the window");
-            assert!(parent.isDescendantOf(&clip), "slot {i} is in its region's container");
+            assert!(
+                parent.isDescendantOf(&clip),
+                "slot {i} is in its region's container"
+            );
         }
         // Wheel steps: the slots are kept as painted; only the region moves.
         let frames: Vec<_> = slots.iter().map(|s| s.wrapper().frame()).collect();
@@ -601,8 +698,14 @@ mod macos {
                 slot.keep();
             }
             probe::painted(&gpui);
-            assert!(probe::pending(&gpui), "a moving region is a move, known before");
-            assert!(probe::place(&gpui), "a moving region presents with the transaction");
+            assert!(
+                probe::pending(&gpui),
+                "a moving region is a move, known before"
+            );
+            assert!(
+                probe::place(&gpui),
+                "a moving region presents with the transaction"
+            );
             // Those in the window (P-SLOT-LAZY keeps the rest out).
             for (i, slot) in slots.iter().enumerate().take(12) {
                 if unsafe { slot.wrapper().superview() }.is_none() {
@@ -611,14 +714,20 @@ mod macos {
                 let y = 50. + 40. * i as f64 + f64::from(offset);
                 assert_eq!(shown(slot), (10., y), "slot {i} after a step of {dy}");
             }
-            let same = slots.iter().zip(&frames).all(|(s, f)| s.wrapper().frame() == *f);
+            let same = slots
+                .iter()
+                .zip(&frames)
+                .all(|(s, f)| s.wrapper().frame() == *f);
             assert!(same, "no slot's own frame changed: the step moved one view");
             // The next frame, at the same offset (another view drew).
             for slot in &slots {
                 slot.keep();
             }
             probe::painted(&gpui);
-            assert!(!probe::pending(&gpui) && !probe::place(&gpui), "a frame that does not scroll moves nothing");
+            assert!(
+                !probe::pending(&gpui) && !probe::place(&gpui),
+                "a frame that does not scroll moves nothing"
+            );
         }
         // Nested: region 2 sits at (0, 80) in region 1's content, 200 x 100.
         let inner = NativeControlSlot::new(&gpui, button());
@@ -643,10 +752,17 @@ mod macos {
             probe::painted(&gpui);
             probe::place(&gpui);
             let y = 50. + f64::from(outer_y) + 80. + f64::from(inner_y) + 60.;
-            assert_eq!(shown(&inner), (10., y), "nested slot after ({outer_step}, {inner_step})");
+            assert_eq!(
+                shown(&inner),
+                (10., y),
+                "nested slot after ({outer_step}, {inner_step})"
+            );
         }
         let inner_clip = regions::clip(&gpui, 2).expect("a container for the inner region");
-        assert!(inner_clip.isDescendantOf(&clip), "the inner container is in the outer's content");
+        assert!(
+            inner_clip.isDescendantOf(&clip),
+            "the inner container is in the outer's content"
+        );
         // A frame that stages no slot of a region hides its container.
         regions::set(&gpui, &[region(1, None, (0., 50., 200., 300.), outer_y)]);
         probe::painted(&gpui);
@@ -668,7 +784,10 @@ mod macos {
         for step in 0..61 {
             let y = -(step as f32) * 7.;
             for (i, slot) in slots.iter().enumerate() {
-                slot.stage(rect(10., 50. + 40. * i as f64 + f64::from(y), 80., 20.), rect(0., 50., 200., 300.));
+                slot.stage(
+                    rect(10., 50. + 40. * i as f64 + f64::from(y), 80., 20.),
+                    rect(0., 50., 200., 300.),
+                );
             }
             probe::painted(&gpui);
             let at = Instant::now();
@@ -730,9 +849,18 @@ mod macos {
         field.stage(rect(10., 200., 90., 22.), clip);
         probe::painted(&gpui);
         assert!(probe::place(&gpui), "the editor shows");
-        assert!(field.is_editing(), "dense number field must stay in editing mode after focusing");
-        assert!(field.snapshot_visible(), "dense number field wrapper must stay visible");
-        assert!(field.has_keyboard(), "dense number field must hold AppKit's field editor");
+        assert!(
+            field.is_editing(),
+            "dense number field must stay in editing mode after focusing"
+        );
+        assert!(
+            field.snapshot_visible(),
+            "dense number field wrapper must stay visible"
+        );
+        assert!(
+            field.has_keyboard(),
+            "dense number field must hold AppKit's field editor"
+        );
         assert!(
             field.take_events().is_empty(),
             "focusing a dense number field must not immediately end/commit the edit"
@@ -1192,13 +1320,19 @@ mod macos {
         slot.keep();
         probe::painted(&gpui);
         probe::place(&gpui);
-        assert!(slot.wrapper().isHidden(), "kept after overlay must stay hidden");
+        assert!(
+            slot.wrapper().isHidden(),
+            "kept after overlay must stay hidden"
+        );
 
         // Overlay closes: control reappears on the next paint.
         slot.keep();
         probe::painted(&gpui);
         assert!(probe::place(&gpui));
-        assert!(!slot.wrapper().isHidden(), "control must reappear after overlay closes");
+        assert!(
+            !slot.wrapper().isHidden(),
+            "control must reappear after overlay closes"
+        );
 
         drop(slot);
         probe::forget(&gpui);

@@ -30,9 +30,8 @@ struct SliderDrag {
 
 impl SliderDrag {
     fn sample(&self, x: f64) -> Option<f64> {
-        (!self.cancelled).then(|| {
-            (self.start + (x - self.anchor) * self.points_to_value).clamp(0., 1.)
-        })
+        (!self.cancelled)
+            .then(|| (self.start + (x - self.anchor) * self.points_to_value).clamp(0., 1.))
     }
 
     fn cancel(&mut self) -> f64 {
@@ -278,7 +277,9 @@ impl SegmentedControl {
                 if !inside {
                     // Give a drag between tools back to AppKit's cell.
                     window.postEvent_atStart(&next, true);
-                    unsafe { let _: () = msg_send![super(self), mouseDown: event]; }
+                    unsafe {
+                        let _: () = msg_send![super(self), mouseDown: event];
+                    }
                     return true;
                 }
             }
@@ -1205,22 +1206,25 @@ fn make_control(
                 // A glyph segment: a template symbol the system tints,
                 // its name as the tip; a vendored glyph where one stands
                 // for the symbol (`crate::icons`).
-                let glyph = option.get("symbol").and_then(Value::as_str).and_then(|name| {
-                    if let Some(image) = crate::icons::glyph(name).and_then(|g| {
-                        crate::native::glyph_image(g, t.metrics.symbol_panel as f64, title)
-                    }) {
-                        return Some(image);
-                    }
-                    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                        &NSString::from_str(name),
-                        Some(&NSString::from_str(title)),
-                    )?;
-                    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-                        t.metrics.symbol_panel as f64,
-                        unsafe { NSFontWeightRegular },
-                    );
-                    Some(image.imageWithSymbolConfiguration(&config).unwrap_or(image))
-                });
+                let glyph = option
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .and_then(|name| {
+                        if let Some(image) = crate::icons::glyph(name).and_then(|g| {
+                            crate::native::glyph_image(g, t.metrics.symbol_panel as f64, title)
+                        }) {
+                            return Some(image);
+                        }
+                        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                            &NSString::from_str(name),
+                            Some(&NSString::from_str(title)),
+                        )?;
+                        let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                            t.metrics.symbol_panel as f64,
+                            unsafe { NSFontWeightRegular },
+                        );
+                        Some(image.imageWithSymbolConfiguration(&config).unwrap_or(image))
+                    });
                 let index = i as isize;
                 if let Some(image) = glyph {
                     v.set_segment_image(index, &image, title);
@@ -1229,10 +1233,7 @@ fn make_control(
                 }
                 let tip = option.get("tip").and_then(Value::as_str).unwrap_or(title);
                 v.setToolTip_forSegment(Some(&NSString::from_str(tip)), index);
-                v.setEnabled_forSegment(
-                    option.get("disabled") != Some(&Value::Bool(true)),
-                    index,
-                );
+                v.setEnabled_forSegment(option.get("disabled") != Some(&Value::Bool(true)), index);
             }
             unsafe {
                 v.setTarget(Some(&target));
@@ -1588,7 +1589,13 @@ impl NativeControl {
             field.setControlSize(NSControlSize::Large);
             field.sizeToFit();
             control.height = field.fittingSize().height as f32;
-            add_search_hint(field, shortcut, t.typography.body, f64::from(t.space.md), mtm);
+            add_search_hint(
+                field,
+                shortcut,
+                t.typography.body,
+                f64::from(t.space.md),
+                mtm,
+            );
             search_hint(field, value.is_empty());
         }
         control

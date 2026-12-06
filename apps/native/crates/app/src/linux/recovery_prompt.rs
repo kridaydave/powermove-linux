@@ -65,7 +65,12 @@ fn button(
         }))
         .text_size(px(12.))
         .text_color(rgb(tokens.colors.text))
-        .child(div().text_size(px(12.)).text_color(rgb(tokens.colors.text)).child(label))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(tokens.colors.text))
+                .child(label),
+        )
         .cursor_pointer()
         .focusable()
         .tab_stop(true)
@@ -74,28 +79,30 @@ fn button(
         .on_click(cx.listener(move |prompt, _, window, cx| {
             prompt.choose(index, window, cx);
         }))
-        .on_key_down(cx.listener(move |prompt, event: &KeyDownEvent, window, cx| {
-            let handled = match event.keystroke.key.as_str() {
-                "enter" | "space" => {
-                    prompt.choose(index, window, cx);
-                    true
+        .on_key_down(
+            cx.listener(move |prompt, event: &KeyDownEvent, window, cx| {
+                let handled = match event.keystroke.key.as_str() {
+                    "enter" | "space" => {
+                        prompt.choose(index, window, cx);
+                        true
+                    }
+                    "left" | "right" | "tab" => {
+                        prompt.selected = 1 - index;
+                        window.focus(&other_focus, cx);
+                        cx.notify();
+                        true
+                    }
+                    "escape" => {
+                        prompt.choose(1, window, cx);
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    cx.stop_propagation();
                 }
-                "left" | "right" | "tab" => {
-                    prompt.selected = 1 - index;
-                    window.focus(&other_focus, cx);
-                    cx.notify();
-                    true
-                }
-                "escape" => {
-                    prompt.choose(1, window, cx);
-                    true
-                }
-                _ => false,
-            };
-            if handled {
-                cx.stop_propagation();
-            }
-        }))
+            }),
+        )
 }
 
 impl Render for RecoveryPrompt {

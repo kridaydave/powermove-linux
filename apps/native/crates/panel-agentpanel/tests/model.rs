@@ -1665,7 +1665,10 @@ fn an_archived_rollback_notice_stays_out_of_the_conversation() {
     let window = pm_panel_agentpanel::v4::Window::new(&p, "t").unwrap();
     assert_eq!(window.count(&p).unwrap(), 2);
     let snapshot = window.snapshot(&p, 0..2, 2).unwrap();
-    assert_eq!(snapshot["rows"]["items"][1]["value"]["text"], "The rectangle is orange.");
+    assert_eq!(
+        snapshot["rows"]["items"][1]["value"]["text"],
+        "The rectangle is orange."
+    );
 }
 
 #[test]
@@ -1855,7 +1858,10 @@ fn settle_turn(p: &mut Panel, result: pm_agents::RunResult) {
 fn stopped_turn_before_text_has_no_assistant_reply() {
     let mut p = panel();
     start(&mut p);
-    settle_turn(&mut p, pm_agents::RunResult::failure("The run was stopped.", true));
+    settle_turn(
+        &mut p,
+        pm_agents::RunResult::failure("The run was stopped.", true),
+    );
     assert_eq!(p.session("t").unwrap().conversation.len(), 1);
 }
 
@@ -1863,8 +1869,15 @@ fn stopped_turn_before_text_has_no_assistant_reply() {
 fn stopped_turn_after_text_keeps_only_the_streamed_reply() {
     let mut p = panel();
     start(&mut p);
-    event(&mut p, 1, json!({"kind":"answer","text":"I found the opening shot."}));
-    settle_turn(&mut p, pm_agents::RunResult::failure("The run was stopped.", true));
+    event(
+        &mut p,
+        1,
+        json!({"kind":"answer","text":"I found the opening shot."}),
+    );
+    settle_turn(
+        &mut p,
+        pm_agents::RunResult::failure("The run was stopped.", true),
+    );
     let conversation = &p.session("t").unwrap().conversation;
     assert_eq!(conversation.len(), 2);
     let reply = &conversation.last().unwrap().value;
@@ -1877,7 +1890,10 @@ fn stopped_turn_after_text_keeps_only_the_streamed_reply() {
 fn empty_finished_turn_has_no_assistant_reply() {
     let mut p = panel();
     start(&mut p);
-    settle_turn(&mut p, pm_agents::RunResult::success(String::new(), Access::Editor));
+    settle_turn(
+        &mut p,
+        pm_agents::RunResult::success(String::new(), Access::Editor),
+    );
     assert_eq!(p.session("t").unwrap().conversation.len(), 1);
 }
 
@@ -1885,7 +1901,10 @@ fn empty_finished_turn_has_no_assistant_reply() {
 fn failed_turn_keeps_the_actionable_error() {
     let mut p = panel();
     start(&mut p);
-    settle_turn(&mut p, pm_agents::RunResult::failure("Sign in to continue.", false));
+    settle_turn(
+        &mut p,
+        pm_agents::RunResult::failure("Sign in to continue.", false),
+    );
     let conversation = &p.session("t").unwrap().conversation;
     assert_eq!(conversation.len(), 2);
     let error = &conversation.last().unwrap().value;
@@ -1920,8 +1939,16 @@ fn unexpected_runtime_exit_keeps_an_error() {
 fn stopped_subthread_keeps_its_prompt_without_a_filler_reply() {
     let mut p = panel();
     let settings = p.session("t").unwrap().settings.clone();
-    p.start_subthread("child", "t", "Check the cut", "Check the cut", settings, "task-run", 10)
-        .unwrap();
+    p.start_subthread(
+        "child",
+        "t",
+        "Check the cut",
+        "Check the cut",
+        settings,
+        "task-run",
+        10,
+    )
+    .unwrap();
     p.observe_subthread(
         "child",
         "task-run",

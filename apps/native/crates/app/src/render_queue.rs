@@ -316,8 +316,7 @@ impl Queue {
             if input.get("pinDirectory").is_none() && input.get("pinDirectoryBytes").is_none() {
                 continue;
             }
-            let key = PinDirectory::from_input(&input)
-                .and_then(|pin| self.pin_key(&pin.path()));
+            let key = PinDirectory::from_input(&input).and_then(|pin| self.pin_key(&pin.path()));
             if let Some(key) = key {
                 self.snapshot_pins.insert(key.clone());
                 by_id.insert(id, key);
@@ -463,8 +462,9 @@ impl Queue {
     }
 
     fn real_directory(path: &Path) -> bool {
-        fs::symlink_metadata(path)
-            .is_ok_and(|metadata| metadata.file_type().is_dir() && !metadata.file_type().is_symlink())
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.file_type().is_dir() && !metadata.file_type().is_symlink()
+        })
     }
 
     fn live_pin_keys(&self) -> HashSet<PathBuf> {
@@ -1084,7 +1084,9 @@ mod tests {
     }
 
     fn plant_pin(root: &Path, name: &str) -> PathBuf {
-        let pin = root.join("render-jobs").join(format!("export-media-{name}"));
+        let pin = root
+            .join("render-jobs")
+            .join(format!("export-media-{name}"));
         fs::create_dir_all(&pin).unwrap();
         fs::write(pin.join("media"), b"frozen media").unwrap();
         pin
@@ -1124,7 +1126,9 @@ mod tests {
         let mut queue = Queue::load(dir.path().join("queue.json"));
         let pin = plant_pin(dir.path(), "failed");
         let id = queue.add(pinned_input(&pin)).unwrap();
-        queue.finish(id, "Failed", "encoder stopped".into()).unwrap();
+        queue
+            .finish(id, "Failed", "encoder stopped".into())
+            .unwrap();
         assert!(pin.exists(), "a failed export's Try Again keeps its pins");
         queue.action(id, "remove").unwrap();
         assert!(!pin.exists());
@@ -1136,7 +1140,9 @@ mod tests {
         let mut queue = Queue::load(dir.path().join("queue.json"));
         let pin = plant_pin(dir.path(), "retried");
         let failed = queue.add(pinned_input(&pin)).unwrap();
-        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        queue
+            .finish(failed, "Failed", "encoder stopped".into())
+            .unwrap();
         let retry = queue.add_rendering(pinned_input(&pin)).unwrap();
         queue.finish(retry, "Done", String::new()).unwrap();
         assert!(!pin.exists());
@@ -1149,7 +1155,9 @@ mod tests {
         let mut queue = Queue::load(path.clone());
         let failed_pin = plant_pin(dir.path(), "failed-before-restart");
         let failed = queue.add(pinned_input(&failed_pin)).unwrap();
-        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        queue
+            .finish(failed, "Failed", "encoder stopped".into())
+            .unwrap();
         assert!(failed_pin.exists());
         drop(queue);
         let orphan = plant_pin(dir.path(), "orphaned");
@@ -1164,7 +1172,9 @@ mod tests {
         let mut queue = Queue::load(dir.path().join("queue.json"));
         let pin = plant_pin(dir.path(), "panel-retry");
         let failed = queue.add(pinned_input(&pin)).unwrap();
-        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        queue
+            .finish(failed, "Failed", "encoder stopped".into())
+            .unwrap();
         queue.retain_failed_pin(&pin).unwrap();
         queue.action(failed, "remove").unwrap();
         assert!(pin.exists(), "the panel retry still owns the pins");
@@ -1178,7 +1188,9 @@ mod tests {
         let mut queue = Queue::load(dir.path().join("queue.json"));
         let pin = plant_pin(dir.path(), "panel-transfer");
         let failed = queue.add(pinned_input(&pin)).unwrap();
-        queue.finish(failed, "Failed", "encoder stopped".into()).unwrap();
+        queue
+            .finish(failed, "Failed", "encoder stopped".into())
+            .unwrap();
         queue.retain_failed_pin(&pin).unwrap();
         queue.action(failed, "remove").unwrap();
         let retry = queue.add_rendering(pinned_input(&pin)).unwrap();
@@ -1212,9 +1224,15 @@ mod tests {
             queue.add(pinned_input(&pin_relative)).unwrap();
         }
         let queue = Queue::load(absolute.join("queue.json"));
-        assert!(pin_absolute.exists(), "the live pin survived the path spelling change");
+        assert!(
+            pin_absolute.exists(),
+            "the live pin survived the path spelling change"
+        );
         let index = fs::read_to_string(absolute.join("queue.json")).unwrap();
-        assert!(index.contains("render-jobs/export-media-relative"), "{index}");
+        assert!(
+            index.contains("render-jobs/export-media-relative"),
+            "{index}"
+        );
         drop(queue);
         fs::remove_dir_all(absolute).unwrap();
     }
@@ -1230,7 +1248,10 @@ mod tests {
         let path = dir.path().join("queue.json");
         fs::write(&path, legacy.to_string()).unwrap();
         let queue = Queue::load(path.clone());
-        assert!(legacy_pin.exists(), "a legacy job's pin is still referenced");
+        assert!(
+            legacy_pin.exists(),
+            "a legacy job's pin is still referenced"
+        );
         assert!(!orphan.exists(), "an unreferenced pin directory is swept");
         drop(queue);
 
@@ -1250,7 +1271,10 @@ mod tests {
         fs::write(&path, index.to_string()).unwrap();
         drop(queue);
         let _queue = Queue::load(path);
-        assert!(recovered_pin.exists(), "the snapshot restored the pin reference");
+        assert!(
+            recovered_pin.exists(),
+            "the snapshot restored the pin reference"
+        );
     }
 
     #[cfg(unix)]
@@ -1267,14 +1291,20 @@ mod tests {
         fs::create_dir_all(&linked_profile).unwrap();
         std::os::unix::fs::symlink(&outside, linked_profile.join("render-jobs")).unwrap();
         let _queue = Queue::load(linked_profile.join("queue.json"));
-        assert!(outside_pin.exists(), "a symlinked render-jobs directory is not followed");
+        assert!(
+            outside_pin.exists(),
+            "a symlinked render-jobs directory is not followed"
+        );
 
         let profile = dir.path().join("profile");
         let jobs = profile.join("render-jobs");
         fs::create_dir_all(&jobs).unwrap();
         std::os::unix::fs::symlink(&outside_pin, jobs.join("export-media-link")).unwrap();
         let _queue = Queue::load(profile.join("queue.json"));
-        assert!(outside_pin.exists(), "a symlinked pin candidate is not followed");
+        assert!(
+            outside_pin.exists(),
+            "a symlinked pin candidate is not followed"
+        );
         assert!(jobs.join("export-media-link").symlink_metadata().is_ok());
     }
 
@@ -1302,10 +1332,7 @@ mod tests {
         let destination = dir
             .path()
             .join(std::ffi::OsString::from_vec(b"export-\xff.mp4".to_vec()));
-        let bytes: Vec<u8> = destination
-            .as_os_str()
-            .as_encoded_bytes()
-            .to_vec();
+        let bytes: Vec<u8> = destination.as_os_str().as_encoded_bytes().to_vec();
         let id = q
             .add(json!({
                 "name":"Non UTF-8",

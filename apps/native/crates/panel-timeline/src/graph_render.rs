@@ -302,7 +302,9 @@ pub fn sample(
     let mut handled_scale: std::collections::HashSet<String> = Default::default();
     let mut handled_position: std::collections::HashSet<String> = Default::default();
     for (lid, ch) in &chosen {
-        let Some(layer) = index.layer(lid) else { continue };
+        let Some(layer) = index.layer(lid) else {
+            continue;
+        };
         if !layer.scale_unlinked && matches!(ch.as_str(), "scale.x" | "scale.y" | "scale.z") {
             let scale_axes: Vec<_> = chosen
                 .iter()
@@ -360,8 +362,12 @@ pub fn sample(
     for item in items {
         match item {
             PlotItem::CombinedPositionSpeed { layer_id, axes } => {
-                let Some(layer) = index.layer(&layer_id) else { continue };
-                let Some(primary) = index.channel(&layer_id, &axes[0]) else { continue };
+                let Some(layer) = index.layer(&layer_id) else {
+                    continue;
+                };
+                let Some(primary) = index.channel(&layer_id, &axes[0]) else {
+                    continue;
+                };
                 if primary.keys.is_empty() {
                     continue;
                 }
@@ -400,8 +406,14 @@ pub fn sample(
                 let mut segments = vec![];
                 if start < first - 1e-9 {
                     segments.push(Segment {
-                        from: Point { seconds: start, value: 0. },
-                        to: Point { seconds: first, value: 0. },
+                        from: Point {
+                            seconds: start,
+                            value: 0.,
+                        },
+                        to: Point {
+                            seconds: first,
+                            value: 0.,
+                        },
                         controls: None,
                     });
                     range = (range.0.min(0.), range.1.max(0.));
@@ -434,8 +446,14 @@ pub fn sample(
                 }
                 if end > last + 1e-9 {
                     segments.push(Segment {
-                        from: Point { seconds: last, value: 0. },
-                        to: Point { seconds: end, value: 0. },
+                        from: Point {
+                            seconds: last,
+                            value: 0.,
+                        },
+                        to: Point {
+                            seconds: end,
+                            value: 0.,
+                        },
                         controls: None,
                     });
                     range = (range.0.min(0.), range.1.max(0.));
@@ -470,8 +488,9 @@ pub fn sample(
                         stored[idx].get(field).and_then(pm_model::Value::as_str) == Some("bezier")
                     };
                     let holds = |idx: usize| KeyShape::of(&stored[idx]) == KeyShape::Hold;
-                    let out_ok =
-                        i + 1 < primary.keys.len() && !holds(i) && (selected || interp(i, "outInterp"));
+                    let out_ok = i + 1 < primary.keys.len()
+                        && !holds(i)
+                        && (selected || interp(i, "outInterp"));
                     let in_ok = i > 0 && !holds(i - 1) && (selected || interp(i, "inInterp"));
                     let mut handles = vec![];
                     if in_ok {
@@ -533,8 +552,12 @@ pub fn sample(
                 if !speed {
                     all_speed = false;
                 }
-                let Some(layer) = index.layer(&layer_id) else { continue; };
-                let Some(channel) = index.channel(&layer_id, &channel_path) else { continue; };
+                let Some(layer) = index.layer(&layer_id) else {
+                    continue;
+                };
+                let Some(channel) = index.channel(&layer_id, &channel_path) else {
+                    continue;
+                };
                 if channel.keys.is_empty() {
                     continue;
                 }
@@ -614,22 +637,38 @@ pub fn sample(
                     .expression
                     .as_ref()
                     .is_some_and(|e| !e.to_string_lossy().trim().is_empty());
-                let exact_bezier = !speed
-                    && !has_expr
-                    && stored.iter().all(|k| k.get("spring").is_none());
+                let exact_bezier =
+                    !speed && !has_expr && stored.iter().all(|k| k.get("spring").is_none());
                 segments.extend(lead);
                 for (seg_idx, pair) in channel.keys.windows(2).enumerate() {
                     let (from, to) = (at(&pair[0]), at(&pair[1]));
                     if exact_bezier {
                         let v0 = pair[0].value.as_f64().or_else(|| plot(from, 1, 1e-3))?;
                         let v1 = pair[1].value.as_f64().or_else(|| plot(to, -1, 1e-3))?;
-                        let p0 = Point { seconds: from, value: v0 };
-                        let p3 = Point { seconds: to, value: v1 };
+                        let p0 = Point {
+                            seconds: from,
+                            value: v0,
+                        };
+                        let p3 = Point {
+                            seconds: to,
+                            value: v1,
+                        };
                         range = (range.0.min(v0).min(v1), range.1.max(v0).max(v1));
                         if KeyShape::of(&stored[seg_idx]) == KeyShape::Hold {
-                            let corner = Point { seconds: to, value: v0 };
-                            segments.push(Segment { from: p0, to: corner, controls: None });
-                            segments.push(Segment { from: corner, to: p3, controls: None });
+                            let corner = Point {
+                                seconds: to,
+                                value: v0,
+                            };
+                            segments.push(Segment {
+                                from: p0,
+                                to: corner,
+                                controls: None,
+                            });
+                            segments.push(Segment {
+                                from: corner,
+                                to: p3,
+                                controls: None,
+                            });
                         } else {
                             let out_is_bezier = stored[seg_idx]
                                 .get("outInterp")
@@ -645,7 +684,10 @@ pub fn sample(
                                 let c1 = value_handles
                                     .get(seg_idx)
                                     .and_then(|h| h[1])
-                                    .map(|(t, v)| Point { seconds: layer.from + t, value: v })
+                                    .map(|(t, v)| Point {
+                                        seconds: layer.from + t,
+                                        value: v,
+                                    })
                                     .unwrap_or_else(|| Point {
                                         seconds: from + (to - from) / 3.,
                                         value: v0 + (v1 - v0) / 3.,
@@ -653,7 +695,10 @@ pub fn sample(
                                 let c2 = value_handles
                                     .get(seg_idx + 1)
                                     .and_then(|h| h[0])
-                                    .map(|(t, v)| Point { seconds: layer.from + t, value: v })
+                                    .map(|(t, v)| Point {
+                                        seconds: layer.from + t,
+                                        value: v,
+                                    })
                                     .unwrap_or_else(|| Point {
                                         seconds: from + (to - from) * (2. / 3.),
                                         value: v0 + (v1 - v0) * (2. / 3.),
@@ -674,7 +719,11 @@ pub fn sample(
                             } else {
                                 None
                             };
-                            segments.push(Segment { from: p0, to: p3, controls });
+                            segments.push(Segment {
+                                from: p0,
+                                to: p3,
+                                controls,
+                            });
                         }
                         continue;
                     }
@@ -934,11 +983,7 @@ impl Graph {
     /// Value change for a vertical pointer travel across `height` points.
     pub fn playhead_marks(&self, v: Viewport, bounds: Rect, time: f64, _t: &Tokens) -> Vec<Mark> {
         let x = v.x(time);
-        if !time.is_finite()
-            || self.merged
-            || x < v.layer_column + 35.
-            || x >= v.width - 40.
-        {
+        if !time.is_finite() || self.merged || x < v.layer_column + 35. || x >= v.width - 40. {
             return vec![];
         }
         let (top, bottom) = (bounds.y, bounds.y + bounds.height);
@@ -949,7 +994,8 @@ impl Graph {
             let Some(value) = curve.value_at(time) else {
                 continue;
             };
-            let y = bounds.y + bounds.height - (value-self.min)/(self.max-self.min)*bounds.height;
+            let y = bounds.y + bounds.height
+                - (value - self.min) / (self.max - self.min) * bounds.height;
             if !y.is_finite() || y < top || y > bottom {
                 continue;
             }
@@ -1100,7 +1146,9 @@ impl Graph {
         span
     }
     /// The value a curve has at `seconds` (its plotted samples).
-    pub fn value_of(curve: &Curve, seconds: f64) -> Option<f64> { curve.value_at(seconds) }
+    pub fn value_of(curve: &Curve, seconds: f64) -> Option<f64> {
+        curve.value_at(seconds)
+    }
     /// Whether this graph, shown over `min`..`max` (the range on screen),
     /// still reads well there: every value fits, and the values fill at
     /// least a quarter of it. Keeping wider hysteresis prevents sudden Y-axis
@@ -1126,13 +1174,17 @@ impl Graph {
     /// Single authoritative hit test shared by clicks, drags, hover highlights,
     /// and cursors.
     pub fn hit_test(&self, v: Viewport, region: Rect, x: f64, y: f64) -> Option<GraphHit> {
-        if x < region.x || x > region.x + region.width || y < region.y || y > region.y + region.height
+        if x < region.x
+            || x > region.x + region.width
+            || y < region.y
+            || y > region.y + region.height
         {
             return None;
         }
         if y < region.y + LEGEND {
             let (mode, fit) = self.legend_controls(region);
-            let inside = |r: Rect| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+            let inside =
+                |r: Rect| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
             if inside(fit) {
                 return Some(GraphHit::LegendFit);
             }
@@ -1177,13 +1229,8 @@ impl Graph {
                             }
                         };
                         if better {
-                            best_handle = Some((
-                                key.selected,
-                                d,
-                                layer.to_owned(),
-                                key.id.clone(),
-                                *side,
-                            ));
+                            best_handle =
+                                Some((key.selected, d, layer.to_owned(), key.id.clone(), *side));
                         }
                     }
                 }
@@ -1218,16 +1265,13 @@ impl Graph {
             (Some(_), None) => true,
             _ => false,
         };
-        if !key_wins
-            && let Some((_, _, layer, key, side)) = best_handle
-        {
+        if !key_wins && let Some((_, _, layer, key, side)) = best_handle {
             return Some(GraphHit::Handle { layer, key, side });
         }
         if let Some((_, _, layer, key)) = best_key {
             return Some(GraphHit::Key { layer, key });
         }
-        if boxed
-            .is_some_and(|b| x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height)
+        if boxed.is_some_and(|b| x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height)
         {
             return Some(GraphHit::SelectionBox);
         }
@@ -1237,14 +1281,15 @@ impl Graph {
     pub fn marquee_keys(&self, v: Viewport, region: Rect, area: Rect) -> Vec<(String, String)> {
         let plot = plot(region);
         let from = v.scroll_time + (area.x.max(v.layer_column) - v.layer_column) / v.pps;
-        let to = v.scroll_time
-            + ((area.x + area.width).min(v.width) - v.layer_column) / v.pps;
+        let to = v.scroll_time + ((area.x + area.width).min(v.width) - v.layer_column) / v.pps;
         let mut keys = Vec::new();
         if from > to {
             return keys;
         }
         for curve in &self.curves {
-            let Some((layer, _)) = curve.id.rsplit_once(':') else { continue };
+            let Some((layer, _)) = curve.id.rsplit_once(':') else {
+                continue;
+            };
             let start = curve.points.partition_point(|key| key.point.seconds < from);
             let end = curve.points.partition_point(|key| key.point.seconds <= to);
             for key in &curve.points[start..end] {
@@ -1380,12 +1425,15 @@ impl Graph {
             let mut marks = vec![];
             let layer = curve.id.rsplit_once(':').map(|(layer, _)| layer);
             for key in &curve.points[start..stop] {
-                let selected = selection.zip(layer)
-                    .map_or(key.selected, |(selection, layer)| selection.key(layer, &key.id));
+                let selected = selection
+                    .zip(layer)
+                    .map_or(key.selected, |(selection, layer)| {
+                        selection.key(layer, &key.id)
+                    });
                 let p = point(key.point);
-                let key_hovered = decor.is_some_and(|d| {
-                    matches!(&d.hover, Some(GraphHit::Key { key: hk, .. }) if hk == &key.id)
-                });
+                let key_hovered = decor.is_some_and(
+                    |d| matches!(&d.hover, Some(GraphHit::Key { key: hk, .. }) if hk == &key.id),
+                );
                 // In Speed Graph, a discontinuous key has distinct incoming &
                 // outgoing speed anchors: draw a vertical dashed connector when
                 // they differ so each handle stems cleanly from its own speed.
@@ -1403,12 +1451,8 @@ impl Graph {
                     if let (Some(iy), Some(oy)) = (in_y, out_y)
                         && (iy - oy).abs() > 1.
                     {
-                        let mut jump = Op::new(
-                            format!("graph-speed-jump:{}", key.id),
-                            "line",
-                            region,
-                            ink,
-                        );
+                        let mut jump =
+                            Op::new(format!("graph-speed-jump:{}", key.id), "line", region, ink);
                         jump.stroke = 1.;
                         jump.opacity = 0.55;
                         jump.detail = json!({"from":[p[0], iy],"to":[p[0], oy],"dash":[2.,2.]});
@@ -1419,14 +1463,14 @@ impl Graph {
                 // Tangents & handle knobs: hovered or active handles enlarge and
                 // draw solid arms for crisp feedback when interactive decor is on.
                 let interactive = decor.is_some();
-                let handle_ink = if selected { t.graph_handle_selected() } else { ink };
+                let handle_ink = if selected {
+                    t.graph_handle_selected()
+                } else {
+                    ink
+                };
                 for (side, handle) in &key.handles {
                     let h = point(*handle);
-                    let anchor = if self.speed {
-                        [p[0], h[1]]
-                    } else {
-                        p
-                    };
+                    let anchor = if self.speed { [p[0], h[1]] } else { p };
                     let side_name = side_name(*side);
                     let active = interactive
                         && (key.active_handle == Some(*side)
@@ -1443,7 +1487,11 @@ impl Graph {
                         format!("graph-tangent:{}:{side_name}", key.id),
                         "line",
                         region,
-                        if emphasized { t.graph_handle_selected() } else { handle_ink },
+                        if emphasized {
+                            t.graph_handle_selected()
+                        } else {
+                            handle_ink
+                        },
                     );
                     line.stroke = if emphasized { 1.6 } else { 1. };
                     line.detail = if emphasized {
@@ -1460,12 +1508,20 @@ impl Graph {
                     } else {
                         6.
                     };
-                    let knob_ink = if emphasized { t.graph_handle_selected() } else { handle_ink };
+                    let knob_ink = if emphasized {
+                        t.graph_handle_selected()
+                    } else {
+                        handle_ink
+                    };
                     let mut dot = Op::new(
                         format!("graph-handle:{}:{side_name}", key.id),
                         "circle",
                         Rect::new(h[0] - knob / 2., h[1] - knob / 2., knob, knob),
-                        if selected || emphasized { knob_ink } else { c.panel },
+                        if selected || emphasized {
+                            knob_ink
+                        } else {
+                            c.panel
+                        },
                     );
                     dot.detail = json!({
                         "keyline": if active { c.text } else { knob_ink },
@@ -1710,7 +1766,11 @@ impl Graph {
                 format!("graph-pill:{id}"),
                 "text",
                 rect,
-                if active || hovered { c.text } else { c.secondary },
+                if active || hovered {
+                    c.text
+                } else {
+                    c.secondary
+                },
             );
             lbl.text = Some(text.to_owned());
             lbl.font_size = small;
@@ -1904,14 +1964,23 @@ mod tests {
         assert!(g.speed);
         // Velocity magnitude of (300/2, 400/2) = (150, 200) is 250 px/s.
         assert!((g.curves()[0].points[0].point.value - 250.).abs() < 1e-3);
-        assert!(!g.curves()[0].points[0].handles.is_empty(), "speed handle shown");
+        assert!(
+            !g.curves()[0].points[0].handles.is_empty(),
+            "speed handle shown"
+        );
 
         // Unlinked scale + separated position: X and Y plot separately again.
-        let m = make(r#""scaleLinked": false, "separateDimensions": true,"#, "sx0");
+        let m = make(
+            r#""scaleLinked": false, "separateDimensions": true,"#,
+            "sx0",
+        );
         let g = sample(&m, &tokens, eval).expect("unlinked scale graph");
         assert_eq!(g.curves().len(), 2);
 
-        let m = make(r#""scaleLinked": false, "separateDimensions": true,"#, "px0");
+        let m = make(
+            r#""scaleLinked": false, "separateDimensions": true,"#,
+            "px0",
+        );
         let g = sample(&m, &tokens, eval).expect("separated position graph");
         assert_eq!(g.curves().len(), 2);
         assert!(!g.speed);

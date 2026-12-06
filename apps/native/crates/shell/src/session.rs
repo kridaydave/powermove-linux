@@ -41,9 +41,7 @@ fn bounded(plan: Vec<WindowState>, key: Option<u64>) -> Vec<WindowState> {
     if plan.len() <= MAX_RESTORED {
         return plan;
     }
-    let key_group = key
-        .and_then(|k| plan.iter().find(|w| w.id == k))
-        .map(group);
+    let key_group = key.and_then(|k| plan.iter().find(|w| w.id == k)).map(group);
     // Groups in the order they were opened (a group's place: its last window).
     let mut groups: Vec<u64> = Vec::new();
     for w in &plan {
@@ -283,9 +281,14 @@ impl Session {
 pub fn front_first(plan: Vec<WindowState>, front: Option<u64>) -> Vec<WindowState> {
     let group = |s: &WindowState| s.tab_group.unwrap_or(s.id);
     let front_group = plan.iter().find(|s| Some(s.id) == front).map(group);
-    let (mut ordered, mut last): (Vec<_>, Vec<_>) =
-        plan.into_iter().partition(|s| Some(group(s)) != front_group);
-    if let Some(at) = last.iter().position(|s| Some(s.id) == front).filter(|at| *at > 1) {
+    let (mut ordered, mut last): (Vec<_>, Vec<_>) = plan
+        .into_iter()
+        .partition(|s| Some(group(s)) != front_group);
+    if let Some(at) = last
+        .iter()
+        .position(|s| Some(s.id) == front)
+        .filter(|at| *at > 1)
+    {
         let window = last.remove(at);
         last.insert(1, window);
     }
@@ -629,7 +632,11 @@ mod upgrade_tests {
         let mut s = history();
         s.complete = true;
         assert_eq!(s.launch_plan(true, true).len(), 21);
-        assert_eq!(s.launch_plan(false, true).len(), 19, "a group is one window");
+        assert_eq!(
+            s.launch_plan(false, true).len(),
+            19,
+            "a group is one window"
+        );
     }
 
     #[test]
@@ -637,7 +644,10 @@ mod upgrade_tests {
         let mut s = history();
         s.keep(&[2, 3, 4]);
         assert!(s.complete);
-        assert_eq!(s.windows.iter().map(|w| w.id).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(
+            s.windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
         // The group's leader went: its tabs no longer point at it.
         assert!(s.windows.iter().all(|w| w.tab_group.is_none()));
         assert_eq!(s.key, Some(4));
@@ -667,7 +677,12 @@ mod order_tests {
         // Opened 1, 2, 3, 4; the strip was then reordered to 1, 4, 2, 3.
         let s = Session {
             version: 1,
-            windows: vec![tab(1, None, 0), tab(2, Some(1), 2), tab(3, Some(1), 3), tab(4, Some(1), 1)],
+            windows: vec![
+                tab(1, None, 0),
+                tab(2, Some(1), 2),
+                tab(3, Some(1), 3),
+                tab(4, Some(1), 1),
+            ],
             key: Some(4),
             complete: true,
         };
@@ -696,10 +711,18 @@ mod bound_tests {
         // PM-400's profile: 70 windows, 65 of them Home.
         let mut windows: Vec<WindowState> = (1..=65).map(|id| w(id, NO_PROJECT, None)).collect();
         windows.extend((66..=70).map(|id| w(id, &format!("p{id}"), None)));
-        let s = Session { version: 1, windows, key: Some(3), complete: true };
+        let s = Session {
+            version: 1,
+            windows,
+            key: Some(3),
+            complete: true,
+        };
         for tabs in [true, false] {
             let plan = s.launch_plan(tabs, true);
-            assert_eq!(plan.iter().map(|w| w.id).collect::<Vec<_>>(), [66, 67, 68, 69, 70]);
+            assert_eq!(
+                plan.iter().map(|w| w.id).collect::<Vec<_>>(),
+                [66, 67, 68, 69, 70]
+            );
         }
         // Home alone: one window, not 65.
         let s = Session {
@@ -715,7 +738,12 @@ mod bound_tests {
         // 40 windows; the key window's group (1 with tabs 2 and 3) opened first.
         let mut windows = vec![w(1, "a", None), w(2, "b", Some(1)), w(3, "c", Some(1))];
         windows.extend((4..=40).map(|id| w(id, &format!("p{id}"), None)));
-        let s = Session { version: 1, windows, key: Some(2), complete: true };
+        let s = Session {
+            version: 1,
+            windows,
+            key: Some(2),
+            complete: true,
+        };
         let plan = s.launch_plan(true, true);
         assert_eq!(plan.len(), MAX_RESTORED);
         let ids: Vec<u64> = plan.iter().map(|w| w.id).collect();
@@ -744,13 +772,25 @@ mod quit_front_tests {
             name: None,
         };
         for id in 1..=3 {
-            write(&path, Change::Upsert { state: w(id), key: id == 1 });
+            write(
+                &path,
+                Change::Upsert {
+                    state: w(id),
+                    key: id == 1,
+                },
+            );
         }
         // The quit: windows 1 to 3 are open, 2 in front; then the windows it
         // closes record themselves without claiming the front.
         write(&path, Change::Keep(vec![1, 2, 3]));
         write(&path, Change::Front(2));
-        write(&path, Change::Upsert { state: w(3), key: false });
+        write(
+            &path,
+            Change::Upsert {
+                state: w(3),
+                key: false,
+            },
+        );
         flush().unwrap();
         let s = Session::load(&path).unwrap();
         assert_eq!(s.key, Some(2));
@@ -767,7 +807,8 @@ mod name_tests {
     /// written before the name was kept still reads, without one.
     #[test]
     fn a_window_keeps_its_projects_name_and_old_sessions_still_read() {
-        let named = r#"{"id":3,"frame":[0,0,800,600],"project":"P1","workspace":"design","name":"Paper"}"#;
+        let named =
+            r#"{"id":3,"frame":[0,0,800,600],"project":"P1","workspace":"design","name":"Paper"}"#;
         let state: WindowState = serde_json::from_str(named).unwrap();
         assert_eq!(state.name.as_deref(), Some("Paper"));
         let again: WindowState =

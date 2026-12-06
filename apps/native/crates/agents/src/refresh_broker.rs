@@ -137,7 +137,10 @@ impl Broker {
         if let Some((_, status, answer)) = kept.answers.get(&key) {
             return (*status, answer.clone());
         }
-        let headers = [("Content-Type", content_type), ("Accept", "application/json")];
+        let headers = [
+            ("Content-Type", content_type),
+            ("Accept", "application/json"),
+        ];
         let request = NetRequest {
             method: "POST",
             url: UPSTREAM,

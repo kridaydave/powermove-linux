@@ -36,10 +36,10 @@ pub fn scale() -> &'static pm_design::Tokens {
 }
 pub mod menu;
 pub use menu::{MenuEntry, opens_in_place, project_menu_entries};
+mod host_contract;
 pub mod icons;
 pub mod menu_input;
 pub mod motion;
-mod host_contract;
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "linux")]
@@ -59,12 +59,12 @@ pub mod session;
 pub mod settings_window;
 #[cfg(target_os = "macos")]
 pub mod slot_stage;
+mod spinner;
 pub mod symbol;
 pub mod telemetry;
 #[cfg(target_os = "macos")]
 pub mod text;
 pub mod theme;
-mod spinner;
 pub mod transient;
 pub mod typing;
 pub mod view;

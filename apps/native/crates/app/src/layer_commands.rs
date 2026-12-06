@@ -1,8 +1,11 @@
 //! Menu commands over the selected layers: plain plans over a publication, so
 //! they run and test without a window. The kernel validates at execution.
-pub(crate) use crate::layer_placement::{comp_number, expanded_layer_selection, place_on_top, shows_tracks, text_layer_duration, transform_roots};
 #[cfg(target_os = "macos")]
 use crate::dialogs::PrecomposeDraft;
+pub(crate) use crate::layer_placement::{
+    comp_number, expanded_layer_selection, place_on_top, shows_tracks, text_layer_duration,
+    transform_roots,
+};
 #[cfg(target_os = "macos")]
 use pm_kernel::commands::comps::PrecomposeMode;
 use pm_kernel::commands::content::ContentCommand;
@@ -246,7 +249,9 @@ enum Source {
 /// map sources (an asset id, or `{compositionId}`), and world and terrain
 /// sources.
 fn visit_sources(layer: &mut Value, visit: &mut dyn FnMut(Source, &mut Value)) {
-    let Some(fields) = layer.as_object_mut() else { return };
+    let Some(fields) = layer.as_object_mut() else {
+        return;
+    };
     for (key, value) in fields.iter_mut() {
         match key.as_str() {
             Some("asset" | "assetId") => visit(Source::Asset, value),
@@ -308,7 +313,9 @@ fn references(layer: &Value, kind: Source) -> Vec<String> {
 }
 
 fn remap_fields(node: &mut Value, fields: &[&str], ids: &HashMap<String, String>) {
-    let Some(node) = node.as_object_mut() else { return };
+    let Some(node) = node.as_object_mut() else {
+        return;
+    };
     for field in fields {
         if let Some(value) = node.get_mut(*field)
             && let Some(id) = value.as_str().and_then(|id| ids.get(id))
@@ -318,7 +325,11 @@ fn remap_fields(node: &mut Value, fields: &[&str], ids: &HashMap<String, String>
     }
 }
 
-fn remap_sources(layer: &mut Value, assets: &HashMap<String, String>, comps: &HashMap<String, String>) {
+fn remap_sources(
+    layer: &mut Value,
+    assets: &HashMap<String, String>,
+    comps: &HashMap<String, String>,
+) {
     visit_sources(layer, &mut |kind, value| {
         let ids = if kind == Source::Asset { assets } else { comps };
         if let Some(id) = value.as_str().and_then(|id| ids.get(id)) {
@@ -356,7 +367,9 @@ fn copied_asset(
             .or_else(|| fields.get("path"))
             .and_then(Value::as_str)
             .map(Path::new);
-        let absolute = path.filter(|path| path.is_absolute()).map(Path::to_owned)
+        let absolute = path
+            .filter(|path| path.is_absolute())
+            .map(Path::to_owned)
             .or_else(|| resolved.map(Path::to_owned))
             .or_else(|| Some(published.path.as_deref()?.parent()?.join(path?)));
         if let Some(path) = absolute {
@@ -394,7 +407,12 @@ pub fn copy_layers(
     let open = published.snapshot.open_comp();
     let source_comp = pm_kernel::model::comp_node(root, open.as_deref())?;
     let layers: Vec<_> = pm_kernel::model::layers_of(source_comp)
-        .filter(|layer| layer.get("id").and_then(crate::node_string).is_some_and(|id| expanded.contains(id)))
+        .filter(|layer| {
+            layer
+                .get("id")
+                .and_then(crate::node_string)
+                .is_some_and(|id| expanded.contains(id))
+        })
         .map(pm_model::Node::to_value)
         .collect();
     if layers.is_empty() {
@@ -421,7 +439,10 @@ pub fn copy_layers(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let Some(comp) = comps.and_then(|comps| comps.get(&id)).map(pm_model::Node::to_value) else {
+        let Some(comp) = comps
+            .and_then(|comps| comps.get(&id))
+            .map(pm_model::Node::to_value)
+        else {
             continue;
         };
         if let Some(layers) = comp.get("layers").and_then(Value::as_array) {
@@ -432,7 +453,12 @@ pub fn copy_layers(
     if let Some(records) = root.get("assets") {
         for id in assets {
             if let Some(asset) = records.get(&id).and_then(|node| {
-                copied_asset(published, &id, node.to_value(), originals.get(&id).map(PathBuf::as_path))
+                copied_asset(
+                    published,
+                    &id,
+                    node.to_value(),
+                    originals.get(&id).map(PathBuf::as_path),
+                )
             }) {
                 clipboard.assets.insert(id, asset);
             }
@@ -449,18 +475,31 @@ impl CopiedLayers {
             return Some(plan);
         }
         let root = target.snapshot.root()?;
-        let asset_ids = self.assets.keys().map(|id| {
-            let taken = root.get("assets").is_some_and(|assets| assets.get(id).is_some())
-                || target.media.get(id).is_some();
-            (id.clone(), if taken { new_id("A") } else { id.clone() })
-        }).collect::<HashMap<_, _>>();
-        let comp_ids = self.comps.keys().map(|id| {
-            let taken = root.get("comps").is_some_and(|comps| comps.get(id).is_some())
-                || root.get("id").and_then(crate::node_string) == Some(id);
-            (id.clone(), if taken { new_id("C") } else { id.clone() })
-        }).collect::<HashMap<_, _>>();
+        let asset_ids = self
+            .assets
+            .keys()
+            .map(|id| {
+                let taken = root
+                    .get("assets")
+                    .is_some_and(|assets| assets.get(id).is_some())
+                    || target.media.get(id).is_some();
+                (id.clone(), if taken { new_id("A") } else { id.clone() })
+            })
+            .collect::<HashMap<_, _>>();
+        let comp_ids = self
+            .comps
+            .keys()
+            .map(|id| {
+                let taken = root
+                    .get("comps")
+                    .is_some_and(|comps| comps.get(id).is_some())
+                    || root.get("id").and_then(crate::node_string) == Some(id);
+                (id.clone(), if taken { new_id("C") } else { id.clone() })
+            })
+            .collect::<HashMap<_, _>>();
         let taken = |id: &str| {
-            root.get("assets").is_some_and(|assets| assets.get(id).is_some())
+            root.get("assets")
+                .is_some_and(|assets| assets.get(id).is_some())
                 || target.media.get(id).is_some()
         };
         let mut commands = Vec::new();
@@ -491,16 +530,19 @@ impl CopiedLayers {
                     remap_fields(source, &["id"], &source_ids);
                 }
             }
-            commands.push(MediaCommand::AddCopy {
-                asset_id,
-                asset: record,
-                media: copied.media.clone(),
-                originals: copied
-                    .originals
-                    .iter()
-                    .map(|(source, media)| (source_ids[source].clone(), media.clone()))
-                    .collect(),
-            }.into());
+            commands.push(
+                MediaCommand::AddCopy {
+                    asset_id,
+                    asset: record,
+                    media: copied.media.clone(),
+                    originals: copied
+                        .originals
+                        .iter()
+                        .map(|(source, media)| (source_ids[source].clone(), media.clone()))
+                        .collect(),
+                }
+                .into(),
+            );
         }
         let mut layer_ids = HashMap::new();
         for comp in self.comps.values() {
@@ -509,14 +551,18 @@ impl CopiedLayers {
                     if let Some(id) = layer.get("id").and_then(Value::as_str)
                         && pm_kernel::model::find_layer(root, id).is_some()
                     {
-                        layer_ids.entry(id.to_owned()).or_insert_with(|| new_id("L"));
+                        layer_ids
+                            .entry(id.to_owned())
+                            .or_insert_with(|| new_id("L"));
                     }
                 }
             }
         }
         for (id, comp) in &self.comps {
             let mut comp = comp.clone();
-            let Some(fields) = comp.as_object_mut() else { continue };
+            let Some(fields) = comp.as_object_mut() else {
+                continue;
+            };
             let comp_id = comp_ids[id].clone();
             fields.insert("id", Value::from(comp_id.as_str()));
             fields.remove("folder");
@@ -524,9 +570,17 @@ impl CopiedLayers {
                 for layer in layers {
                     remap_sources(layer, &asset_ids, &comp_ids);
                     remap_fields(layer, &["id", "group", "parent", "matteSource"], &layer_ids);
-                    if let Some(effects) = layer.as_object_mut().and_then(|layer| layer.get_mut("fx")).and_then(Value::as_array_mut) {
+                    if let Some(effects) = layer
+                        .as_object_mut()
+                        .and_then(|layer| layer.get_mut("fx"))
+                        .and_then(Value::as_array_mut)
+                    {
                         for effect in effects {
-                            if let Some(inputs) = effect.as_object_mut().and_then(|effect| effect.get_mut("inputs")).and_then(Value::as_object_mut) {
+                            if let Some(inputs) = effect
+                                .as_object_mut()
+                                .and_then(|effect| effect.get_mut("inputs"))
+                                .and_then(Value::as_object_mut)
+                            {
                                 for (_, input) in inputs.iter_mut() {
                                     remap_fields(input, &["layerId"], &layer_ids);
                                 }
@@ -535,9 +589,16 @@ impl CopiedLayers {
                     }
                 }
             }
-            commands.push(CompCommand::AddCopy { comp_id, composition: comp }.into());
+            commands.push(
+                CompCommand::AddCopy {
+                    comp_id,
+                    composition: comp,
+                }
+                .into(),
+            );
         }
-        if let Some(Command::Layer(LayerCommand::Paste { layers, .. })) = plan.commands.first_mut() {
+        if let Some(Command::Layer(LayerCommand::Paste { layers, .. })) = plan.commands.first_mut()
+        {
             for layer in layers {
                 remap_sources(layer, &asset_ids, &comp_ids);
             }
@@ -691,7 +752,9 @@ impl Facts {
     }
     fn cuttable(&self) -> bool {
         let expanded = self.expanded();
-        self.layers.iter().all(|l| !expanded.contains(l.id.as_str()) || !l.effectively_locked)
+        self.layers
+            .iter()
+            .all(|l| !expanded.contains(l.id.as_str()) || !l.effectively_locked)
     }
     fn info(&self, id: &str) -> Option<&LayerInfo> {
         self.layers.iter().find(|l| l.id == id)
@@ -971,7 +1034,12 @@ fn shown(published: &Published, info: &LayerInfo, time: f64) -> bool {
 /// (`layer-menu.ts`): the same rows in the same order, shown and enabled by
 /// the same rules. Each row is a command with its arguments; `null` is a
 /// separator and `children` a submenu. Preorder positions identify rows.
-pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bool) -> Vec<serde_json::Value> {
+pub fn layer_menu(
+    published: &Published,
+    pressed: &str,
+    time: f64,
+    can_paste: bool,
+) -> Vec<serde_json::Value> {
     use serde_json::json;
     let Some(facts) = Facts::read(published, Some(pressed)) else {
         return vec![];
@@ -1137,8 +1205,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
     }
     if every(&|l| l.kind == "precomp") {
         let on = facts.selected.iter().all(|l| {
-            layer(published, &l.id)
-                .and_then(|v| v.get("continuousRaster").and_then(Value::as_bool))
+            layer(published, &l.id).and_then(|v| v.get("continuousRaster").and_then(Value::as_bool))
                 == Some(true)
         });
         let mut raster = plain("Continuously Rasterize", "toggleContinuousRaster");
@@ -1258,7 +1325,18 @@ fn new_layer(published: &Published, kind: &str, name: &str, centred: bool, time:
             (Some(from), Some((dur - from).max(1.)))
         })
         .unwrap_or((None, None));
-    let duration = if kind == "text" && published.ui_state.timeline.get("mode").and_then(Value::as_str) == Some("tracks") { text_layer_duration(published, time).or(duration) } else { duration };
+    let duration = if kind == "text"
+        && published
+            .ui_state
+            .timeline
+            .get("mode")
+            .and_then(Value::as_str)
+            == Some("tracks")
+    {
+        text_layer_duration(published, time).or(duration)
+    } else {
+        duration
+    };
     let add = AddLayer {
         id: id.clone(),
         layer_type: kind.into(),
@@ -2400,7 +2478,10 @@ pub(crate) fn disabled_indexed(
     for name in ["copyLayers", "delete"] {
         set(name, chosen || keys);
     }
-    set("cutLayers", (chosen || keys) && selected.iter().all(|l| !l.effectively_locked));
+    set(
+        "cutLayers",
+        (chosen || keys) && selected.iter().all(|l| !l.effectively_locked),
+    );
     for name in [
         "nudgeKeyframes",
         "easyEase",
@@ -2462,7 +2543,9 @@ pub(crate) fn disabled_indexed(
     // command's key was silent).
     set(
         "slipLayers",
-        selected.iter().any(|l| !l.effectively_locked && l.kind != "group"),
+        selected
+            .iter()
+            .any(|l| !l.effectively_locked && l.kind != "group"),
     );
     set("speedDuration", free(&["video", "audio"]));
     for name in ["timeRemapLayers", "freezeFrame", "reverseLayers"] {

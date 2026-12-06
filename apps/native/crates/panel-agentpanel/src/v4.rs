@@ -999,23 +999,40 @@ mod tests {
             act(&mut p, json!({"type":"submit"})).unwrap();
             for (index, text) in chunks.into_iter().enumerate() {
                 p.receive(
-                    "thread", "run", index as u64 + 1,
-                    Update::Trace(json!({"kind":"answer","text":text})), 11,
-                ).unwrap();
+                    "thread",
+                    "run",
+                    index as u64 + 1,
+                    Update::Trace(json!({"kind":"answer","text":text})),
+                    11,
+                )
+                .unwrap();
             }
             p.receive(
-                "thread", "run", 3,
+                "thread",
+                "run",
+                3,
                 Update::Complete {
                     text: r#"{"reply":"Done\n\nA \"title\"."}"#.into(),
                     error: false,
                     cancelled: false,
                 },
                 20,
-            ).unwrap();
+            )
+            .unwrap();
             let snapshot = snapshot(&p);
-            let visible = snapshot["rows"]["items"].as_array().unwrap()
-                .iter().filter_map(|row| row["value"]["text"].as_str()).collect::<Vec<_>>();
-            assert_eq!(visible.iter().filter(|&&text| text == "Done\n\nA \"title\".").count(), 1);
+            let visible = snapshot["rows"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["value"]["text"].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|&&text| text == "Done\n\nA \"title\".")
+                    .count(),
+                1
+            );
             assert!(visible.iter().all(|text| !text.contains(r#"{"reply""#)));
         }
     }
@@ -1460,8 +1477,10 @@ mod admission_tests {
         let effect = dispatch_at(&mut panel, 1, &submit, context())
             .unwrap()
             .unwrap();
-        let starting = Window::new(&panel, "t").unwrap()
-            .snapshot(&panel, 0..1, 1).unwrap();
+        let starting = Window::new(&panel, "t")
+            .unwrap()
+            .snapshot(&panel, 0..1, 1)
+            .unwrap();
         assert_eq!(starting["starting"], true);
         assert_eq!(starting["rows"]["items"][0]["id"], "history:message-0");
         crate::runtime::ProviderRuns::default()
@@ -1477,9 +1496,12 @@ mod admission_tests {
         assert_eq!(session.draft.text(), "Keep this");
         assert!(session.run.is_none());
         assert!(!session.starting);
-        assert_eq!(session.conversation.at(0).unwrap().value["delivery"], "failed");
-        let retried = retry_turn(&mut panel, "t", Some("message-0"), "retry", "request", 2)
-            .unwrap();
+        assert_eq!(
+            session.conversation.at(0).unwrap().value["delivery"],
+            "failed"
+        );
+        let retried =
+            retry_turn(&mut panel, "t", Some("message-0"), "retry", "request", 2).unwrap();
         assert!(matches!(retried.kind, EffectKind::Send { text, .. } if text == "Keep this"));
     }
     #[test]
@@ -1491,7 +1513,10 @@ mod admission_tests {
             .unwrap()
             .unwrap();
         let window = Window::new(&panel, "t").unwrap();
-        assert_eq!(window.snapshot(&panel, 0..1, 301).unwrap()["starting"], true);
+        assert_eq!(
+            window.snapshot(&panel, 0..1, 301).unwrap()["starting"],
+            true
+        );
         panel.provider_started(&effect, 301).unwrap();
         let active = window.snapshot(&panel, 0..1, 301).unwrap();
         assert_eq!(active["starting"], false);
@@ -1535,7 +1560,10 @@ mod admission_tests {
         let session = panel.session("t").unwrap();
         assert!(session.run.is_none());
         assert_eq!(session.draft.text(), "Keep the original draft");
-        assert_eq!(session.conversation.at(0).unwrap().value["delivery"], "failed");
+        assert_eq!(
+            session.conversation.at(0).unwrap().value["delivery"],
+            "failed"
+        );
     }
     #[test]
     fn the_sent_attachment_is_previewable_without_republishing_its_full_payload() {
@@ -1641,7 +1669,12 @@ mod scoped_tests {
         assert_eq!(open(&mut panel), capture);
         panel.submit("t", "run", "request", 1).unwrap();
         assert!(
-            panel.session("t").unwrap().draft.attachment("region").is_none()
+            panel
+                .session("t")
+                .unwrap()
+                .draft
+                .attachment("region")
+                .is_none()
         );
         let sent = open(&mut panel);
         assert_eq!(sent["dataUrl"], capture["dataUrl"]);

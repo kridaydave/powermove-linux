@@ -463,7 +463,11 @@ impl paint::ModelPresenter for Presentation {
         paint::Media::Ready
     }
     fn waveform(&self, _: &Layer) -> Option<Option<paint::Waveform>> {
-        Some(Some(paint::Waveform::from_peaks(&[0., 0.25, 0.5], 100., 0.)))
+        Some(Some(paint::Waveform::from_peaks(
+            &[0., 0.25, 0.5],
+            100.,
+            0.,
+        )))
     }
     fn interpolation(&self, _: &Key) -> paint::Interpolation {
         paint::Interpolation::Linear
@@ -675,10 +679,21 @@ fn the_diamond_puts_its_property_in_the_graph() {
         .unwrap()
         .unwrap();
     let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
-    dispatch(&mut c, json!({"type":"selectRow","id":id("t"),"modifiers":{}})).unwrap();
-    assert_eq!(c.model.graph_series().0, [("t".to_owned(), "opacity".to_owned())]);
+    dispatch(
+        &mut c,
+        json!({"type":"selectRow","id":id("t"),"modifiers":{}}),
+    )
+    .unwrap();
+    assert_eq!(
+        c.model.graph_series().0,
+        [("t".to_owned(), "opacity".to_owned())]
+    );
     let position = "position";
-    dispatch(&mut c, json!({"type":"keyToggle","layer":"t","path":position})).unwrap();
+    dispatch(
+        &mut c,
+        json!({"type":"keyToggle","layer":"t","path":position}),
+    )
+    .unwrap();
     assert_eq!(
         c.model.graph_series().0,
         [
@@ -1350,7 +1365,11 @@ fn option_track_disclosure_closes_and_opens_every_track() {
     let header = track_row_id(lane_of(&c, "a"));
     let open_rows = frame_rows(&mut c);
     for layer in ["a", "b"] {
-        assert!(open_rows.iter().any(|row| row["kind"] == "property" && row["layer"] == layer));
+        assert!(
+            open_rows
+                .iter()
+                .any(|row| row["kind"] == "property" && row["layer"] == layer)
+        );
     }
     dispatch(
         &mut c,

@@ -73,7 +73,7 @@ pub struct ExportRequest {
     pub studio_quality: Option<serde_json::Value>,
     /// Explicit 3D-only render fraction. Omitted is full size; never automatic.
     #[serde(default)]
-    pub studio_render_scale:Option<f32>,
+    pub studio_render_scale: Option<f32>,
     /// The fonts the asking process resolves from. The job draws with
     /// exactly these (a font activated for the app alone included) or
     /// fails: an export is the viewer's picture, and a frame rendered into
@@ -421,7 +421,9 @@ enum ParentMessage {
         #[serde(default)]
         deferred_us: u64,
     },
-    QueueQos { foreground: bool },
+    QueueQos {
+        foreground: bool,
+    },
     Cancel,
     /// Whether the app's registry answers the questions of
     /// [`ChildMessage::Faces`] `id` with the same faces, or why not.
@@ -797,7 +799,10 @@ impl ExportHandle {
     /// Only queue callers opt into live app foreground QoS; ordinary exports
     /// retain their scheduling and quality settings.
     pub fn queue_foreground(&self, foreground: bool) {
-        let _ = send(&mut *self.control.input.lock().unwrap(), &ParentMessage::QueueQos { foreground });
+        let _ = send(
+            &mut *self.control.input.lock().unwrap(),
+            &ParentMessage::QueueQos { foreground },
+        );
     }
 
     /// Call from a job worker: process spawn and snapshot serialization are
@@ -1079,7 +1084,10 @@ fn end_with_parent() {
 const EXPORT_LEDGER_ENV: &str = "PM_EXPORT_LEDGER";
 static EXPORT_LEDGER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 fn export_ledger() -> Option<std::path::PathBuf> {
-    EXPORT_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    EXPORT_LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 /// At launch, before any export: removes the export temporaries an earlier
 /// session ended by force left, as its ledger in `dir` names them (and
@@ -1417,9 +1425,15 @@ pub fn run_child() -> Result<()> {
         }
         #[cfg(feature = "kernel")]
         crate::studio::attach_with_export_options_fonts(
-            &mut renderer,Arc::new(doc.clone()),&media,composition.as_str(),
-            request.studio_quality,request.studio_render_scale.unwrap_or(1.),Some(&fonts),
-        ).map_err(anyhow::Error::msg)?;
+            &mut renderer,
+            Arc::new(doc.clone()),
+            &media,
+            composition.as_str(),
+            request.studio_quality,
+            request.studio_render_scale.unwrap_or(1.),
+            Some(&fonts),
+        )
+        .map_err(anyhow::Error::msg)?;
         fonts.sync(&mut renderer, &mut None);
         if let Some(fill) = fill {
             let job = request.job.clone();
@@ -1485,15 +1499,14 @@ pub fn run_child() -> Result<()> {
                             .map(|c| (c as f64 / p.frames.max(1) as f64).min(1.0)),
                         // Only when a new one was made (at most every 250 ms):
                         // the parent keeps the last one between them.
-                        preview: p
-                            .preview
-                            .as_ref()
-                            .map(|frame| pm_protocol::priority::JobPreview {
+                        preview: p.preview.as_ref().map(|frame| {
+                            pm_protocol::priority::JobPreview {
                                 frame: u32::try_from(frame.frame).unwrap_or(u32::MAX),
                                 width: frame.width,
                                 height: frame.height,
                                 jpeg: pm_protocol::common::Bytes(frame.jpeg.clone()),
-                            }),
+                            }
+                        }),
                         ..status(&request.job, JobState::Running, p.fraction(), None, None)
                     });
                 },
@@ -2725,8 +2738,12 @@ impl ChildGate {
 impl pm_export::render::GpuGate for ChildGate {
     fn admit(&self, _: u64, units: u32, cancel: &AtomicBool) -> Option<u32> {
         match self.queue_qos.load(Ordering::Acquire) {
-            1 => { let _ = crate::qos::set_job_qos(crate::qos::JobQos::Default); }
-            2 => { let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility); }
+            1 => {
+                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Default);
+            }
+            2 => {
+                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility);
+            }
             _ => {}
         }
         {

@@ -45,7 +45,8 @@ fn panels_use_the_kit_segmented_control_and_draw_none_of_their_own() {
         for line in text.lines() {
             let line = line.trim_start();
             assert!(
-                !(line.starts_with("function Segment") || line.starts_with("export function Segment")
+                !(line.starts_with("function Segment")
+                    || line.starts_with("export function Segment")
                     || line.starts_with("const Segment")),
                 "{}: a local segmented control ({line})",
                 file.display()
@@ -63,11 +64,17 @@ fn the_kit_has_one_segmented_control() {
         body.contains("SegmentedControl("),
         "ui.Segmented must be the kit's SegmentedControl"
     );
-    assert!(!ui.contains("control: \"segmented\""), "a second segmented control in ui.ts");
+    assert!(
+        !ui.contains("control: \"segmented\""),
+        "a second segmented control in ui.ts"
+    );
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "checks the AppKit NSSegmentedControl implementation")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "checks the AppKit NSSegmentedControl implementation"
+)]
 fn every_native_segmented_control_is_the_glass_one() {
     let mut sources = vec![];
     files(&root().join("crates/app/src"), &[".rs"], &mut sources);

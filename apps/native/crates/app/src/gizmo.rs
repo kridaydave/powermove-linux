@@ -2,10 +2,10 @@
 //! they register with the picture at any zoom; this element owns hit testing and
 //! runs each drag as one kernel gesture on a worker, never through V8.
 use crate::gizmo_layer::{Mark, Shape};
-#[cfg(target_os = "macos")]
-use crate::v4_view::PanelDrag;
 #[cfg(target_os = "linux")]
 use crate::linux::panel_view::PanelDrag;
+#[cfg(target_os = "macos")]
+use crate::v4_view::PanelDrag;
 use gpui::{prelude::*, *};
 use pm_engine_service::OverlayLine;
 use pm_kernel::{
@@ -22,23 +22,23 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-#[path = "marquee.rs"]
-mod marquee;
 #[path = "effect_handles.rs"]
 mod effect_handles;
+#[path = "marquee.rs"]
+mod marquee;
 #[path = "pen_tool.rs"]
 pub mod pen;
 pub(crate) use pen::PointKey;
-#[path = "snap.rs"]
-mod snap;
 #[path = "fly.rs"]
 pub mod fly;
+#[path = "snap.rs"]
+mod snap;
 #[path = "gizmo3d.rs"]
 pub mod studio3d;
-#[path = "viewer_rulers.rs"]
-pub mod viewer_rulers;
 #[path = "text_edit.rs"]
 pub mod text;
+#[path = "viewer_rulers.rs"]
+pub mod viewer_rulers;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -82,7 +82,10 @@ pub(crate) struct ZoomInput {
 }
 impl ZoomInput {
     fn owns_pinch(&self) -> bool {
-        self.pinching || self.pinch_until.is_some_and(|until| std::time::Instant::now() < until)
+        self.pinching
+            || self
+                .pinch_until
+                .is_some_and(|until| std::time::Instant::now() < until)
     }
     pub(crate) fn pinch(&mut self, event: &PinchEvent) -> Option<Navigate> {
         self.pinching = !matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled);
@@ -552,7 +555,11 @@ pub struct GizmoSurface {
     effect_stop: Option<(usize, usize)>,
     effect_picker: Option<(usize, usize)>,
     #[cfg(target_os = "macos")]
-    effect_colour: Option<(Entity<crate::colour_picker::Picker>, Subscription, AnyWindowHandle)>,
+    effect_colour: Option<(
+        Entity<crate::colour_picker::Picker>,
+        Subscription,
+        AnyWindowHandle,
+    )>,
     /// The layer a click would select under the pointer, outlined
     /// (viewer.ts hoverTargetId): its id and composition corners.
     hover_box: Option<(String, [[f64; 2]; 4])>,
@@ -910,22 +917,33 @@ fn read_poses(
     list: &[pm_kernel::LayerInfo],
     geometry: &mut FrameGeometry,
 ) -> Vec<Pose> {
-    let FrameGeometry { query: mirror, groups } = geometry;
+    let FrameGeometry {
+        query: mirror,
+        groups,
+    } = geometry;
     let selected = p.selection.layers();
     if selected.is_empty() {
         return vec![];
     }
-    let roots = (selected.len() > 1).then(|| crate::layer_placement::transform_roots(list, selected));
-    let layers: std::collections::HashMap<_, _> =
-        list.iter().map(|layer| (layer.id.as_str(), layer)).collect();
+    let roots =
+        (selected.len() > 1).then(|| crate::layer_placement::transform_roots(list, selected));
+    let layers: std::collections::HashMap<_, _> = list
+        .iter()
+        .map(|layer| (layer.id.as_str(), layer))
+        .collect();
     let comp = p.snapshot.open_comp();
-    let nodes = pm_kernel::model::comp_node(root, comp.as_deref()).and_then(|comp| comp.get("layers"));
+    let nodes =
+        pm_kernel::model::comp_node(root, comp.as_deref()).and_then(|comp| comp.get("layers"));
     let layer_node = |id: &str| nodes?.at(layers.get(id)?.index);
     let mut poses = vec![];
     for id in selected {
-        let Some(row) = layers.get(id.as_str()) else { continue };
+        let Some(row) = layers.get(id.as_str()) else {
+            continue;
+        };
         let (locked, kind) = (row.effectively_locked, row.kind.as_str());
-        let transform_root = roots.as_ref().is_none_or(|roots| roots.contains(id.as_str()));
+        let transform_root = roots
+            .as_ref()
+            .is_none_or(|roots| roots.contains(id.as_str()));
         if let Some(cached) = groups.get(id) {
             if let Some(mut pose) = cached.clone() {
                 pose.root = transform_root;
@@ -946,8 +964,10 @@ fn read_poses(
         };
         if kind == "group"
             && (matches!(bounds, Ok(None))
-                || (matches!(bounds, Err(pm_kernel::QueryError::NeedsFonts | pm_kernel::QueryError::NeedsInk))
-                    && crate::text_host::render_fonts().is_none()))
+                || (matches!(
+                    bounds,
+                    Err(pm_kernel::QueryError::NeedsFonts | pm_kernel::QueryError::NeedsInk)
+                ) && crate::text_host::render_fonts().is_none()))
         {
             // The frame key includes font availability. Do not cache a
             // measurement failure that could recover while a registry is live.
@@ -1042,7 +1062,10 @@ fn read_poses(
         } else {
             None
         };
-        let is_3d = mirror.queries().is_3d_layer(None, id, time).unwrap_or(false);
+        let is_3d = mirror
+            .queries()
+            .is_3d_layer(None, id, time)
+            .unwrap_or(false);
         let effective_bounds = bounds;
         let mut screen_box = false;
         let mut drag_3d = None;
@@ -1051,9 +1074,7 @@ fn read_poses(
                 continue;
             };
             let plane_pos = mirror.queries().plane_matrix(None, id, time, true).ok();
-            if own_3d
-                && let Ok(world_pos) = mirror.queries().world_3d(None, id, time, true)
-            {
+            if own_3d && let Ok(world_pos) = mirror.queries().world_3d(None, id, time, true) {
                 let parent3d = pm_eval::space3d::multiply(
                     &world_pos,
                     &pm_eval::space3d::translation(0.0, 0.0, -position_z),
@@ -1137,7 +1158,8 @@ fn read_poses(
                         else {
                             continue;
                         };
-                        if let Ok(matrix) = mirror.queries().plane_matrix(None, &child, time, false) {
+                        if let Ok(matrix) = mirror.queries().plane_matrix(None, &child, time, false)
+                        {
                             for point in [
                                 [bounds.x0, bounds.y0],
                                 [bounds.x1, bounds.y0],
@@ -1160,8 +1182,8 @@ fn read_poses(
                         [hi[0], hi[1]],
                         [lo[0], hi[1]],
                     ];
-                    let anchor = anchor_3d
-                        .unwrap_or_else(|| [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]);
+                    let anchor =
+                        anchor_3d.unwrap_or_else(|| [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]);
                     (Some(plane), plane_pos, corners, anchor)
                 } else {
                     let (Some(c0), Some(c1), Some(c2), Some(c3)) = planar_corners else {
@@ -1180,8 +1202,8 @@ fn read_poses(
                 ) else {
                     continue;
                 };
-                let anchor = anchor_3d
-                    .unwrap_or_else(|| lerp(lerp(c0, c1, 0.5), lerp(c3, c2, 0.5), 0.5));
+                let anchor =
+                    anchor_3d.unwrap_or_else(|| lerp(lerp(c0, c1, 0.5), lerp(c3, c2, 0.5), 0.5));
                 (Some(plane), plane_pos, [c0, c1, c2, c3], anchor)
             }
         } else {
@@ -1198,7 +1220,11 @@ fn read_poses(
                 let mut lo = [f64::INFINITY; 2];
                 let mut hi = [f64::NEG_INFINITY; 2];
                 for child_id in group_descendants(list, id) {
-                    if !mirror.queries().active(None, &child_id, time).unwrap_or(false) {
+                    if !mirror
+                        .queries()
+                        .active(None, &child_id, time)
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     let cb_res = geometry_query(p, mirror, |q| q.bounds(None, &child_id, time));
@@ -1324,7 +1350,10 @@ impl GizmoSurface {
             space_hand: false,
             space_panned: false,
             #[cfg(target_os = "macos")]
-            rulers: viewer_rulers::Rulers { guides_locked: pm_shell::viewer_preference("PowermoveGuidesLocked", false), ..Default::default() },
+            rulers: viewer_rulers::Rulers {
+                guides_locked: pm_shell::viewer_preference("PowermoveGuidesLocked", false),
+                ..Default::default()
+            },
             #[cfg(target_os = "linux")]
             rulers: Default::default(),
             #[cfg(target_os = "linux")]
@@ -1407,8 +1436,12 @@ impl GizmoSurface {
         }
         let published = self.kernel.published(&self.project);
         let selected = published.as_ref().map_or(&[][..], |p| p.selection.layers());
-        let ids = (selected.len() > 1)
-            .then(|| selected.iter().map(String::as_str).collect::<std::collections::HashSet<_>>());
+        let ids = (selected.len() > 1).then(|| {
+            selected
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::HashSet<_>>()
+        });
         let keeps = |layer: &str| match &ids {
             Some(ids) => ids.contains(layer),
             None => selected.first().is_some_and(|id| layer == id),
@@ -1439,10 +1472,12 @@ impl GizmoSurface {
     /// Lines depend on the shown scale; repaint them from the current poses.
     pub fn redraw(&mut self, cx: &mut Context<Self>) {
         let this = cx.entity();
-        cx.defer(move |cx| this.update(cx, |s, cx| {
-            s.draw(cx);
-            cx.notify();
-        }));
+        cx.defer(move |cx| {
+            this.update(cx, |s, cx| {
+                s.draw(cx);
+                cx.notify();
+            })
+        });
     }
     fn draws_live_outline(&self) -> bool {
         !self.studio.free_look
@@ -1537,7 +1572,10 @@ impl GizmoSurface {
             });
             let mut scene = frame.scene.clone();
             let mut poses = {
-                let mut geometry = frame.geometry.lock().unwrap_or_else(|error| error.into_inner());
+                let mut geometry = frame
+                    .geometry
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 read_poses(&p, time, root, &frame.layers, &mut geometry)
             };
             poses.retain(|pose| {
@@ -1862,7 +1900,9 @@ impl GizmoSurface {
     }
     /// Space went down over the viewer: the hand, until it comes up.
     pub fn arm_space(&mut self, cx: &mut Context<Self>) {
-        if self.pen_space_down() { return; }
+        if self.pen_space_down() {
+            return;
+        }
         self.space_hand = true;
         self.space_panned = false;
         self.set_cursor(CursorStyle::OpenHand, cx);
@@ -1914,7 +1954,12 @@ impl GizmoSurface {
             return;
         };
         let at = self.to_comp(position, frame);
-        if self.effects_hover(at, frame) && self.controls && self.text_session().is_none() && self.host.tool(cx) == Tool::Select && !self.host.playing(cx) {
+        if self.effects_hover(at, frame)
+            && self.controls
+            && self.text_session().is_none()
+            && self.host.tool(cx) == Tool::Select
+            && !self.host.playing(cx)
+        {
             self.set_cursor(CursorStyle::Crosshair, cx);
             return;
         }
@@ -2183,7 +2228,9 @@ impl GizmoSurface {
         {
             return;
         }
-        if tool == Tool::Select && self.effects_down(event, frame, window, cx) { return; }
+        if tool == Tool::Select && self.effects_down(event, frame, window, cx) {
+            return;
+        }
         let start = |hit, click| Drag {
             hit,
             origin: event.position,
@@ -2341,9 +2388,8 @@ impl GizmoSurface {
                 Some(DoubleClick::FocusGroup { group, select }) => {
                     let _ = this.update(cx, |s, cx| {
                         s.host.focus_group(group, cx);
-                        s.queue.push_back(Job::SelectLayers(
-                            select.into_iter().collect(),
-                        ));
+                        s.queue
+                            .push_back(Job::SelectLayers(select.into_iter().collect()));
                         s.pump(cx);
                     });
                 }
@@ -2548,7 +2594,9 @@ impl GizmoSurface {
         self.host.navigate(change, cx);
         self.draw(cx);
         #[cfg(target_os = "macos")]
-        unsafe { let _: () = objc2::msg_send![objc2::class!(CATransaction), commit]; }
+        unsafe {
+            let _: () = objc2::msg_send![objc2::class!(CATransaction), commit];
+        }
     }
     fn on_wheel(&mut self, event: &ScrollWheelEvent, line: Pixels, cx: &mut Context<Self>) {
         if event.is_momentum || self.zoom_input.owns_pinch() {
@@ -2621,7 +2669,9 @@ impl GizmoSurface {
             self.studio_fly_pointer(event.position, cx);
             return;
         }
-        if self.effects_move(event, cx) { return; }
+        if self.effects_move(event, cx) {
+            return;
+        }
         if self.rulers.dragging.is_some()
             && let Some(frame) = self.host.frame(self.bounds, cx)
             && self.rulers_move(event.position, frame)
@@ -2767,7 +2817,10 @@ impl GizmoSurface {
         let mods = Mods {
             shift: event.modifiers.shift,
             alt: event.modifiers.alt,
-            snap: snapping_suspended(self.snapping_enabled, event.modifiers.platform || event.modifiers.control),
+            snap: snapping_suspended(
+                self.snapping_enabled,
+                event.modifiers.platform || event.modifiers.control,
+            ),
         };
         // Moves align with the composition and other layers; Command
         // bypasses, and a Shift-locked axis stays put.
@@ -2837,7 +2890,13 @@ impl GizmoSurface {
     }
     fn on_up(&mut self, commit: bool, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.picking = None;
-        if self.effect_drag.as_ref().is_some_and(|d| d.color_channel.is_some()) { return; }
+        if self
+            .effect_drag
+            .as_ref()
+            .is_some_and(|d| d.color_channel.is_some())
+        {
+            return;
+        }
         if self.effect_drag.is_some() {
             self.effects_release_drag(commit, cx);
             return;
@@ -2953,7 +3012,10 @@ impl GizmoSurface {
 
     fn pointer_drag_held(&self) -> bool {
         self.drag.is_some()
-            || self.effect_drag.as_ref().is_some_and(|d| d.color_channel.is_none())
+            || self
+                .effect_drag
+                .as_ref()
+                .is_some_and(|d| d.color_channel.is_none())
             || self.pen_drag.is_some()
             || matches!(
                 self.pen_waiting.back(),
@@ -2990,11 +3052,15 @@ impl GizmoSurface {
         }
         #[cfg(target_os = "macos")]
         if self.effect_colour.is_some() {
-            self.effects_finish_colour(false, cx); return true;
+            self.effects_finish_colour(false, cx);
+            return true;
         }
         if self.effect_picker.take().is_some() {
-            if self.effect_drag.is_some() { self.on_up(false, None, cx); }
-            cx.notify(); return true;
+            if self.effect_drag.is_some() {
+                self.on_up(false, None, cx);
+            }
+            cx.notify();
+            return true;
         }
         if self.finish_text(false, cx) {
             return true;
@@ -3005,7 +3071,11 @@ impl GizmoSurface {
         if self.studio.busy() {
             return self.studio_up(false, cx);
         }
-        if self.drag.is_none() && self.effect_drag.is_none() && self.sketch.is_none() && self.text_sketch.is_none() {
+        if self.drag.is_none()
+            && self.effect_drag.is_none()
+            && self.sketch.is_none()
+            && self.text_sketch.is_none()
+        {
             return false;
         }
         self.on_up(false, None, cx);
@@ -3058,7 +3128,10 @@ impl GizmoSurface {
                     let call = Call::TransactWithSelection {
                         selection: plan.select.map_or_else(
                             || SelectionCall::Batch(vec![]),
-                            |id| SelectionCall::Layers { ids: vec![id], add: false },
+                            |id| SelectionCall::Layers {
+                                ids: vec![id],
+                                add: false,
+                            },
                         ),
                         label: Some(plan.label.into()),
                         body: WriteBody::Commands(plan.commands),
@@ -3124,7 +3197,9 @@ impl GizmoSurface {
                 .background_executor()
                 .spawn(async move {
                     let job = match job {
-                        Job::Vector(write) => return pen::write_vector(&kernel, &project, write).await,
+                        Job::Vector(write) => {
+                            return pen::write_vector(&kernel, &project, write).await;
+                        }
                         other => other,
                     };
                     let result = async {
@@ -3162,7 +3237,9 @@ impl GizmoSurface {
                                     .ok_or("Kernel closed")?
                                     .map_err(|e| e.to_string());
                             }
-                            (Job::Undo, _) => Call::History(pm_kernel::HistoryCall::EditorUndo { seal_left_open: false }),
+                            (Job::Undo, _) => Call::History(pm_kernel::HistoryCall::EditorUndo {
+                                seal_left_open: false,
+                            }),
                             (Job::Begin(label), _) => GestureCall::Begin {
                                 label: label.into(),
                             }
@@ -3186,7 +3263,8 @@ impl GizmoSurface {
                             .await
                             .ok_or("Kernel closed")?
                             .map_err(|e| e.to_string())
-                    }.await;
+                    }
+                    .await;
                     (result, None)
                 })
                 .await;
@@ -3286,7 +3364,10 @@ impl GizmoSurface {
     /// The latest pose read finished; an empty selection is a completed read too.
     #[cfg(test)]
     pub fn refresh_complete(&self) -> bool {
-        !self.refreshing && !self.effect_out && !self.pen_read_out && self.completed_read == self.latest
+        !self.refreshing
+            && !self.effect_out
+            && !self.pen_read_out
+            && self.completed_read == self.latest
     }
     #[cfg(test)]
     pub fn idle(&self) -> bool {
@@ -3802,7 +3883,12 @@ fn resize(
             set(&pose.id, "scale.y", round(scale_y, 3), t),
         ];
         if let Some(sz) = pose.scale_z {
-            cmds.push(set(&pose.id, "scale.z", round((sz * kept).max(MIN_SCALE), 3), t));
+            cmds.push(set(
+                &pose.id,
+                "scale.z",
+                round((sz * kept).max(MIN_SCALE), 3),
+                t,
+            ));
         }
         return cmds;
     }
@@ -3876,10 +3962,13 @@ fn resize(
             t,
         ),
     ];
-    if uniform_scale
-        && let Some(sz) = pose.scale_z
-    {
-        cmds.push(set(&pose.id, "scale.z", round((sz * kept_x).max(MIN_SCALE), 3), t));
+    if uniform_scale && let Some(sz) = pose.scale_z {
+        cmds.push(set(
+            &pose.id,
+            "scale.z",
+            round((sz * kept_x).max(MIN_SCALE), 3),
+            t,
+        ));
     }
     cmds
 }
@@ -3961,7 +4050,11 @@ fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4
         let mut lo = [f64::INFINITY; 2];
         let mut hi = [f64::NEG_INFINITY; 2];
         for child_id in &descendants {
-            if !mirror.queries().active(None, child_id, time).unwrap_or(false) {
+            if !mirror
+                .queries()
+                .active(None, child_id, time)
+                .unwrap_or(false)
+            {
                 continue;
             }
             if let Ok(true) = mirror.queries().is_3d_layer(None, child_id, time)
@@ -4035,8 +4128,7 @@ fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleC
         include_locked: false,
         focus_group: focus.clone(),
     };
-    let hit = viewer_pick(p, press, &pick_opts)?
-    .layer_id;
+    let hit = viewer_pick(p, press, &pick_opts)?.layer_id;
     let layers = pm_kernel::model::list_layers(root, None);
     let group_of = |id: &str| {
         layers
@@ -4172,7 +4264,11 @@ const BOX_KEYLINE_ALPHA: f32 = 0.4;
 /// accent lines, and the marks that keep their size on screen (filled
 /// handles, the rotation knob, the anchor's rings, the box's keyline) as
 /// viewer-chrome.md specifies them.
-fn overlay(poses: &[Pose], frame: ViewFrame, t: &pm_design::Tokens) -> (Vec<OverlayLine>, Vec<Mark>) {
+fn overlay(
+    poses: &[Pose],
+    frame: ViewFrame,
+    t: &pm_design::Tokens,
+) -> (Vec<OverlayLine>, Vec<Mark>) {
     let channels = |c: u32, alpha: f32| {
         let channel = |shift: u32| ((c >> shift) & 255) as f32 / 255.;
         [channel(16), channel(8), channel(0), alpha]
@@ -4280,11 +4376,12 @@ impl Render for GizmoSurface {
         if self.modifier_subscription.is_none() {
             // A hovered viewer need not own keyboard focus. A window observer
             // keeps Alt-release cursor updates independent of the focus path.
-            self.modifier_subscription = Some(cx.observe_window_modifiers(window, |s, window, cx| {
-                if s.bounds.contains(&window.mouse_position()) {
-                    s.on_modifiers(window.modifiers().alt, cx);
-                }
-            }));
+            self.modifier_subscription =
+                Some(cx.observe_window_modifiers(window, |s, window, cx| {
+                    if s.bounds.contains(&window.mouse_position()) {
+                        s.on_modifiers(window.modifiers().alt, cx);
+                    }
+                }));
         }
         let this = cx.entity().downgrade();
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
@@ -4305,8 +4402,15 @@ impl Render for GizmoSurface {
             .size_full()
             .track_focus(&focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                if matches!(e.keystroke.key.as_str(), "backspace" | "delete") && s.effects_delete(cx) { cx.stop_propagation(); }
-                if e.keystroke.key=="escape" && s.effect_picker.is_some() {s.cancel(cx);cx.stop_propagation();}
+                if matches!(e.keystroke.key.as_str(), "backspace" | "delete")
+                    && s.effects_delete(cx)
+                {
+                    cx.stop_propagation();
+                }
+                if e.keystroke.key == "escape" && s.effect_picker.is_some() {
+                    s.cancel(cx);
+                    cx.stop_propagation();
+                }
             }))
             .on_key_up(cx.listener(|s, event: &KeyUpEvent, _, cx| {
                 s.studio_fly_key(&event.keystroke, false, cx);
@@ -4350,34 +4454,32 @@ impl Render for GizmoSurface {
                     style
                 }
             })
-            .on_drop(
-                cx.listener(|s, drag: &PanelDrag, window, cx| {
-                    if drag.panel == pm_builtins::PROJECT_PANEL {
-                        cx.stop_propagation();
-                        let point = s
-                            .host
-                            .frame(s.bounds, cx)
-                            .map(|frame| s.to_comp(window.mouse_position(), frame));
-                        s.host.drop_project_svg(window.modifiers().alt, point, cx);
-                    } else if drag.panel == crate::timeline_surface::EFFECTS_PANEL
-                        && let Some(definition) = &drag.item
-                    {
-                        cx.stop_propagation();
-                        s.host.drop_effect(
-                            crate::timeline_surface::EffectDrop {
-                                panel: drag.panel.clone(),
-                                definition: definition.to_string(),
-                                label: drag.label.to_string(),
-                                layer: None,
-                                edge: None,
-                                across: None,
-                                at: None,
-                            },
-                            cx,
-                        );
-                    }
-                }),
-            )
+            .on_drop(cx.listener(|s, drag: &PanelDrag, window, cx| {
+                if drag.panel == pm_builtins::PROJECT_PANEL {
+                    cx.stop_propagation();
+                    let point = s
+                        .host
+                        .frame(s.bounds, cx)
+                        .map(|frame| s.to_comp(window.mouse_position(), frame));
+                    s.host.drop_project_svg(window.modifiers().alt, point, cx);
+                } else if drag.panel == crate::timeline_surface::EFFECTS_PANEL
+                    && let Some(definition) = &drag.item
+                {
+                    cx.stop_propagation();
+                    s.host.drop_effect(
+                        crate::timeline_surface::EffectDrop {
+                            panel: drag.panel.clone(),
+                            definition: definition.to_string(),
+                            label: drag.label.to_string(),
+                            layer: None,
+                            edge: None,
+                            across: None,
+                            at: None,
+                        },
+                        cx,
+                    );
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, event: &MouseDownEvent, window, cx| {
@@ -4464,7 +4566,8 @@ impl Render for GizmoSurface {
                                 }
                                 if matches!(e.button, MouseButton::Left | MouseButton::Middle) {
                                     s.cancelled_press = None;
-                                } else if e.button == MouseButton::Right && !s.studio_flying()
+                                } else if e.button == MouseButton::Right
+                                    && !s.studio_flying()
                                     && (s.cancelled_press.is_some() || s.pointer_drag_held())
                                 {
                                     s.cancelled_press = Some(s.pointer_button);
@@ -4480,7 +4583,9 @@ impl Render for GizmoSurface {
                                     if s.studio_flying() {
                                         s.studio_fly_pointer(e.position, cx);
                                         cx.stop_propagation();
-                                    } else if s.cancelled_press.is_some() && e.pressed_button.is_some() {
+                                    } else if s.cancelled_press.is_some()
+                                        && e.pressed_button.is_some()
+                                    {
                                         cx.stop_propagation();
                                     } else {
                                         s.on_move(e, cx);
@@ -4499,7 +4604,9 @@ impl Render for GizmoSurface {
                                 } else if s.cancelled_press == Some(e.button) {
                                     s.cancelled_press = None;
                                     cx.stop_propagation();
-                                } else if s.cancelled_press.is_none() && s.pointer_button == e.button {
+                                } else if s.cancelled_press.is_none()
+                                    && s.pointer_button == e.button
+                                {
                                     s.on_up(true, Some(window), cx);
                                 }
                             });
@@ -4540,7 +4647,11 @@ fn extruded_item(
             .and_then(|v| v.as_f64())
             .unwrap_or(d)
     };
-    let position = [q("position.x", 0.), q("position.y", 0.), q("position.z", 0.)];
+    let position = [
+        q("position.x", 0.),
+        q("position.y", 0.),
+        q("position.z", 0.),
+    ];
     let rotation = [q("rotation.x", 0.), q("rotation.y", 0.), q("rotation", 0.)];
     let scale = [q("scale.x", 100.), q("scale.y", 100.), q("scale.z", 100.)];
     let depth = q("geo.depth", 0.).max(0.);
@@ -4585,7 +4696,9 @@ fn extruded_item(
         .and_then(|root| {
             let at = pm_kernel::model::find_layer(root, &pose.id)?;
             let l = pm_kernel::model::layer_at(root, &at)?.to_value();
-            l.get("name").and_then(pm_model::Value::as_str).map(str::to_owned)
+            l.get("name")
+                .and_then(pm_model::Value::as_str)
+                .map(str::to_owned)
         })
         .unwrap_or_default();
     const IDENTITY: [f64; 16] = [
@@ -4653,7 +4766,9 @@ pub(crate) fn is_studio(p: &pm_kernel::Published, id: &str) -> bool {
     })
 }
 
-fn snapping_suspended(enabled: bool, command_held: bool) -> bool { !enabled || command_held }
+fn snapping_suspended(enabled: bool, command_held: bool) -> bool {
+    !enabled || command_held
+}
 #[cfg(all(test, target_os = "macos"))]
 mod snapping_toggle_tests {
     use super::*;
@@ -4672,7 +4787,10 @@ fn on_divider_reach(bounds: Bounds<Pixels>, at: Point<Pixels>, t: &pm_design::To
     let (left, top) = (bounds.origin.x, bounds.origin.y);
     let (right, bottom) = (left + bounds.size.width, top + bounds.size.height);
     bounds.contains(&at)
-        && (at.x < left + reach || at.x > right - reach || at.y < top + reach || at.y > bottom - reach)
+        && (at.x < left + reach
+            || at.x > right - reach
+            || at.y < top + reach
+            || at.y > bottom - reach)
 }
 #[cfg(all(test, target_os = "macos"))]
 mod divider_reach_tests {
@@ -4682,8 +4800,16 @@ mod divider_reach_tests {
         let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
         let b = Bounds::new(point(px(100.), px(50.)), size(px(600.), px(400.)));
         let reach = t.metrics.splitter_reach + t.metrics.border;
-        assert!(super::on_divider_reach(b, point(px(100. + reach - 1.), px(200.)), &t));
-        assert!(super::on_divider_reach(b, point(px(400.), px(450. - reach + 1.)), &t));
+        assert!(super::on_divider_reach(
+            b,
+            point(px(100. + reach - 1.), px(200.)),
+            &t
+        ));
+        assert!(super::on_divider_reach(
+            b,
+            point(px(400.), px(450. - reach + 1.)),
+            &t
+        ));
         assert!(!super::on_divider_reach(b, point(px(400.), px(250.)), &t));
         assert!(!super::on_divider_reach(b, point(px(90.), px(250.)), &t));
     }
@@ -4756,7 +4882,10 @@ mod layer_drag_profile {
     fn selection_overlays_clear_before_a_pose_read_can_finish(cx: &mut TestAppContext) {
         let journal = tempfile::tempdir().unwrap();
         let (_actor, kernel) = fixture::open(journal.path().to_owned());
-        let select = |id: &str| SelectionCall::Layers { ids: vec![id.into()], add: false };
+        let select = |id: &str| SelectionCall::Layers {
+            ids: vec![id.into()],
+            add: false,
+        };
         let call = |call: Call| {
             let ack = kernel
                 .call(fixture::PROJECT, Request::new(Caller::native(), call))
@@ -4783,12 +4912,22 @@ mod layer_drag_profile {
             if delete {
                 call(Call::Transact {
                     label: Some("Delete selected layer".into()),
-                    body: WriteBody::Commands(vec![LayerCommand::Delete {
-                        layer_ids: vec!["solid".into()],
-                    }.into()]),
+                    body: WriteBody::Commands(vec![
+                        LayerCommand::Delete {
+                            layer_ids: vec!["solid".into()],
+                        }
+                        .into(),
+                    ]),
                     expected_revision: None,
                 });
-                assert!(kernel.published(fixture::PROJECT).unwrap().selection.layers().is_empty());
+                assert!(
+                    kernel
+                        .published(fixture::PROJECT)
+                        .unwrap()
+                        .selection
+                        .layers()
+                        .is_empty()
+                );
             } else {
                 call(select(fixture::TEXT).into());
             }
@@ -4817,7 +4956,13 @@ mod layer_drag_profile {
             (corners[0][0] + corners[2][0]) / 2.,
             (corners[0][1] + corners[2][1]) / 2.,
         ];
-        let press = super::Press { at, time, shift: false, deep: true, inside: false };
+        let press = super::Press {
+            at,
+            time,
+            shift: false,
+            deep: true,
+            inside: false,
+        };
         let before = crate::text_host::query_count();
         assert_eq!(super::pick_target(&p, press), Some(Some("solid".into())));
         assert_eq!(super::outline(&p, "solid", time), Some(corners));

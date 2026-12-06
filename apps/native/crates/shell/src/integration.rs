@@ -86,7 +86,9 @@ pub trait Integration {
     fn home(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
         None
     }
-    fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> { None }
+    fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
     /// Commands that cannot run now, so menus never offer a silent no-op.
     fn disabled(&self, _cx: &App) -> std::collections::BTreeSet<String> {
         Default::default()
@@ -149,7 +151,9 @@ pub trait Integration {
         Vec::new()
     }
     /// Discovery or activation is still running for this window.
-    fn panels_loading(&self, _cx: &App) -> bool { false }
+    fn panels_loading(&self, _cx: &App) -> bool {
+        false
+    }
     /// Titles of panels seen before, for a tab whose panel has not
     /// registered yet (its extension still starting).
     fn remembered_panel_titles(&self, _cx: &App) -> Vec<(String, String)> {

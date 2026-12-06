@@ -292,9 +292,7 @@ impl Durability {
                         // alone would mistake it for a rotated-away file.
                         shared.targets.lock().expect("targets").retain(|t| {
                             let sampled = targets.iter().any(|sample| Arc::ptr_eq(sample, t));
-                            !sampled
-                                || Arc::strong_count(t) > 2
-                                || t.dirty.load(Ordering::Acquire)
+                            !sampled || Arc::strong_count(t) > 2 || t.dirty.load(Ordering::Acquire)
                         });
                         if stop {
                             break;
@@ -523,9 +521,8 @@ fn sync_each(
         .into_iter()
         .zip(results)
         .map(|(project, result)| {
-            let result = result.unwrap_or_else(|| {
-                Err(format!("not confirmed within {} ms", bound.as_millis()))
-            });
+            let result = result
+                .unwrap_or_else(|| Err(format!("not confirmed within {} ms", bound.as_millis())));
             (project, result)
         })
         .collect()
@@ -2252,7 +2249,10 @@ mod durability_tests {
         assert_eq!(results[1].0, "Stalled");
         assert!(results[1].1.as_ref().unwrap_err().contains("not confirmed"));
         assert_eq!(results[2], ("Fine".into(), Ok(())));
-        assert!(!fine.dirty.load(Ordering::Acquire), "the fine journal was synced");
+        assert!(
+            !fine.dirty.load(Ordering::Acquire),
+            "the fine journal was synced"
+        );
         drop(hold);
         let _ = std::fs::remove_dir_all(&dir);
     }

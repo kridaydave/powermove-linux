@@ -428,12 +428,7 @@ pub async fn dispatch(
                         .into(),
                     );
                 }
-                let active = client
-                    .model
-                    .index
-                    .comp_id
-                    .as_deref()
-                    .unwrap_or("root");
+                let active = client.model.index.comp_id.as_deref().unwrap_or("root");
                 let effects = if id != active {
                     vec![HostEffect::OpenComposition(id.to_owned())]
                 } else {
@@ -499,11 +494,7 @@ pub async fn dispatch(
                     };
                 let baseline = evaluated(&mut mirror, &path)?;
                 if matches!(path.as_str(), "scale.x" | "scale.y" | "scale.z") {
-                    let three_d = client
-                        .model
-                        .index
-                        .layer(&layer)
-                        .is_some_and(|l| l.three_d);
+                    let three_d = client.model.index.layer(&layer).is_some_and(|l| l.three_d);
                     let mut peers = Vec::new();
                     for paired in ["scale.x", "scale.y", "scale.z"] {
                         if paired == path || (paired == "scale.z" && !three_d) {

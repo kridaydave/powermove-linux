@@ -80,8 +80,8 @@ pub fn hang_trace(
                 saw_ours = true;
                 let function = f.function.as_deref().and_then(symbol);
                 let in_app = function.as_deref().is_none_or(is_in_app_symbol);
-                let label = function
-                    .unwrap_or_else(|| format!("powermove+{:#x}", f.addr - image.base));
+                let label =
+                    function.unwrap_or_else(|| format!("powermove+{:#x}", f.addr - image.base));
                 if any_app_location.is_none() {
                     any_app_location = Some(label.clone());
                 }
@@ -93,9 +93,7 @@ pub fn hang_trace(
                 }
             }
             None => {
-                if stack.len() < MAX_HANG_FRAMES
-                    && stack.last().is_none_or(|last| last != OTHER)
-                {
+                if stack.len() < MAX_HANG_FRAMES && stack.last().is_none_or(|last| last != OTHER) {
                     stack.push(OTHER.to_owned());
                 }
             }
@@ -456,7 +454,10 @@ mod tests {
             },
         ];
         let (location, stack, debug_id) = hang_trace(&frames, Some(&img));
-        assert_eq!(location.as_deref(), Some("pm_app::extensions::mount_surfaces"));
+        assert_eq!(
+            location.as_deref(),
+            Some("pm_app::extensions::mount_surfaces")
+        );
         assert_eq!(
             stack.as_deref(),
             Some(

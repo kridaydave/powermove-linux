@@ -550,7 +550,11 @@ impl TimelineClient {
         let root = p.snapshot.root().ok_or(ClientError::Closed)?;
         let mut ops = Vec::with_capacity(starts.len());
         for command in &commands {
-            let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Set { layer_id: id, patch }) = command else {
+            let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Set {
+                layer_id: id,
+                patch,
+            }) = command
+            else {
                 continue;
             };
             let Some(from) = patch.from else { continue };
@@ -567,7 +571,10 @@ impl TimelineClient {
             if let Some(duration) = patch.duration {
                 let mut duration_path = path.clone();
                 duration_path.push("dur".into());
-                ops.push(Op::Leaf(Patch::set(duration_path, pm_model::Value::Number(duration))));
+                ops.push(Op::Leaf(Patch::set(
+                    duration_path,
+                    pm_model::Value::Number(duration),
+                )));
             }
             path.push("from".into());
             ops.push(Op::Leaf(Patch::set(path, pm_model::Value::Number(from))));
@@ -702,9 +709,7 @@ impl TimelineClient {
             let _ = self.call(GestureCall::Commit { gesture: old }.into()).await;
         }
         self.sync()?;
-        let ack = self
-            .call(GestureCall::Begin { label }.into())
-            .await?;
+        let ack = self.call(GestureCall::Begin { label }.into()).await?;
         let Reply::Gesture(id) = ack.reply else {
             return Err(ClientError::Rejected("gesture acknowledgement".into()));
         };

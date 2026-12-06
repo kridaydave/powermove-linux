@@ -9,12 +9,12 @@
 //! - Hover is a spring wash that arrives fast and leaves slowly; press answers
 //!   on pointer-down; a gliding selection keeps its velocity when retargeted.
 //! - The cursor stays an arrow. Focus rings are neutral and keyboard-only.
+#[cfg(target_os = "macos")]
+use crate::text::TextField;
 use crate::{
     motion::{Motion, animate},
     symbol::{Weight, rasterize},
 };
-#[cfg(target_os = "macos")]
-use crate::text::TextField;
 use gpui::{prelude::*, *};
 use pm_design::{
     Elevation, Text, Tokens,
@@ -35,7 +35,9 @@ pub fn dismiss_menu_on_press(
         let press = if trigger.is_some_and(|bounds| bounds.contains(&event.position)) {
             Press::Trigger
         } else if event.button == MouseButton::Left
-            && other_triggers.iter().any(|bounds| bounds.contains(&event.position))
+            && other_triggers
+                .iter()
+                .any(|bounds| bounds.contains(&event.position))
         {
             Press::OtherTrigger
         } else {
@@ -1112,4 +1114,3 @@ fn empty_state_at_scale(t: &Tokens, scale: f32, symbol: &str, title: &str, detai
                 .child(detail.to_string()),
         )
 }
-

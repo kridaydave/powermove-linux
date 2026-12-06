@@ -84,13 +84,14 @@ fn external_session_gates_replay_captured_cases_with_app_editor_admission() {
                 assert_eq!(args["context"], "app");
                 let result = session.call(tool, args);
                 assert_eq!(result["isError"], false, "{result}");
-                let opened: Value = serde_json::from_str(
-                    result["content"][0]["text"].as_str().unwrap(),
-                )
-                .unwrap();
+                let opened: Value =
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
                 assert_eq!(opened["access"], "editor");
                 assert_eq!(opened["projectId"], "powermove-global");
-                assert_eq!(session.call("get_project_state", json!({}))["isError"], true);
+                assert_eq!(
+                    session.call("get_project_state", json!({}))["isError"],
+                    true
+                );
                 admitted_app_editor_cases += 1;
                 covered.insert(tool.to_owned());
                 continue;

@@ -52,8 +52,12 @@ pub fn expecting() -> bool {
 /// Whether `chars` (what a key types, modifiers aside) is text: a printable
 /// key without Command, Control or Function.
 pub fn is_text(chars: &str, command_or_control: bool) -> bool {
-    !command_or_control && !chars.is_empty() && !chars.chars().any(char::is_control)
-        && !chars.chars().any(|c| ('\u{F700}'..='\u{F8FF}').contains(&c))
+    !command_or_control
+        && !chars.is_empty()
+        && !chars.chars().any(char::is_control)
+        && !chars
+            .chars()
+            .any(|c| ('\u{F700}'..='\u{F8FF}').contains(&c))
 }
 
 /// What the key monitor does with a key while a field is on its way.
@@ -150,14 +154,21 @@ mod tests {
         assert_eq!(decide(true, false, false), Hold::Pass, "nothing opened");
         expect();
         assert_eq!(decide(true, false, false), Hold::Held, "on its way: held");
-        assert_eq!(decide(false, false, false), Hold::Pass, "Escape and arrows pass");
+        assert_eq!(
+            decide(false, false, false),
+            Hold::Pass,
+            "Escape and arrows pass"
+        );
         assert_eq!(
             decide(false, false, true),
             Hold::Held,
             "but wait behind letters already held (PM-465)"
         );
         assert_eq!(decide(true, true, true), Hold::Release, "the field has it");
-        assert!(for_field("a", true, "cmd+a"), "Select All is the field's (PM-487)");
+        assert!(
+            for_field("a", true, "cmd+a"),
+            "Select All is the field's (PM-487)"
+        );
         assert!(for_field("v", true, "cmd+v"));
         assert!(!for_field("t", true, "cmd+t"), "a tool key is not");
         assert!(!for_field("\u{1b}", false, "escape"));

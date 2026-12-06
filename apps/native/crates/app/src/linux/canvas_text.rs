@@ -162,7 +162,11 @@ fn cancel_composition(state: &mut State) -> bool {
 
 fn document_key_after_commit(key: &str, shift: bool) -> Option<&'static str> {
     match key {
-        "z" => Some(if shift { "documentRedo" } else { "documentUndo" }),
+        "z" => Some(if shift {
+            "documentRedo"
+        } else {
+            "documentUndo"
+        }),
         "y" => Some("documentRedo"),
         _ => None,
     }
@@ -187,9 +191,9 @@ fn settle_composition(state: &mut State) -> bool {
 fn record_undo_before(state: &mut State, before: Snapshot, group: Option<UndoGroup>) {
     let now = Instant::now();
     let coalesce = group.is_some_and(|group| {
-        state.undo_group.is_some_and(|(last, at)| {
-            last == group && now.duration_since(at).as_millis() < 900
-        })
+        state
+            .undo_group
+            .is_some_and(|(last, at)| last == group && now.duration_since(at).as_millis() < 900)
     });
     if !coalesce {
         state.undo.push(before);
@@ -304,7 +308,8 @@ impl CanvasText {
         let shared = self.state.clone();
         let mut state = shared.borrow_mut();
         if !accepts_key(&state) {
-            let document_key = if state.commit_requested && modifiers.secondary() && !modifiers.alt {
+            let document_key = if state.commit_requested && modifiers.secondary() && !modifiers.alt
+            {
                 document_key_after_commit(&stroke.key, modifiers.shift)
             } else {
                 None
@@ -845,9 +850,9 @@ impl TextInput for CanvasTextInput {
 #[cfg(test)]
 mod tests {
     use super::{
-        Snapshot, State, accepts_key, cancel_composition, document_key_after_commit, end_undo_group, external_replace,
-        insert_group, record_edit_undo, record_undo, replace, selection, settle_composition,
-        snapshot, sync_focus, undo, vertical_key_name,
+        Snapshot, State, accepts_key, cancel_composition, document_key_after_commit,
+        end_undo_group, external_replace, insert_group, record_edit_undo, record_undo, replace,
+        selection, settle_composition, snapshot, sync_focus, undo, vertical_key_name,
     };
     use gpui::{utf8_to_utf16_offset, utf16_to_utf8_offset};
     use std::{cell::RefCell, rc::Rc};
@@ -1045,5 +1050,4 @@ mod tests {
         assert_eq!(document_key_after_commit("y", false), Some("documentRedo"));
         assert_eq!(document_key_after_commit("x", false), None);
     }
-
 }

@@ -18,10 +18,17 @@ fn separate_windows_command_w_is_close_tab_with_its_own_key() {
     for tabs in [true, false] {
         pm_shell::set_tabs_mode(tabs);
         let items = close_items();
-        let w = items.iter().find(|i| i.chord == default).expect("⌘W is in the File menu");
+        let w = items
+            .iter()
+            .find(|i| i.chord == default)
+            .expect("⌘W is in the File menu");
         assert_eq!(w.command, "closeTab", "tabs {tabs}");
         assert_eq!(w.label == "Close Project", !tabs);
-        assert!(items.iter().all(|i| i.command != "closeProject" || i.chord != default));
+        assert!(
+            items
+                .iter()
+                .all(|i| i.command != "closeProject" || i.chord != default)
+        );
 
         // Rebinding closeTab moves the item's key with it.
         keymap::set_user(&[keymap::Assign {

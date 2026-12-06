@@ -529,9 +529,11 @@ fn record_panel_away_findings() {
                 })
             })
             .unwrap();
-        window.update(&mut cx, |v, _, cx| {
-            v.run_shell_command("panels:ready", cx);
-        }).unwrap();
+        window
+            .update(&mut cx, |v, _, cx| {
+                v.run_shell_command("panels:ready", cx);
+            })
+            .unwrap();
         let shot = |cx: &mut HeadlessAppContext, name: &str| {
             cx.run_until_parked();
             cx.capture_screenshot(window.into())

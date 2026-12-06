@@ -103,9 +103,7 @@ impl Owner {
         // writer is dead, a match proves nothing by itself, and an unreadable
         // boot id is unknown. In either non-mismatch case the process number
         // and start decide whether the writer may still be running.
-        if !self.boot.is_empty()
-            && boot_id().is_some_and(|current| current != self.boot)
-        {
+        if !self.boot.is_empty() && boot_id().is_some_and(|current| current != self.boot) {
             return false;
         }
         if self.started == 0 {
@@ -259,11 +257,7 @@ fn started_of(pid: u32) -> Option<u64> {
     }
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close = stat.rfind(')')?;
-    stat[close + 2..]
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    stat[close + 2..].split_whitespace().nth(19)?.parse().ok()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1431,9 +1425,7 @@ fn ownership_uncertain(record: &Record) -> bool {
 fn writer_active_or_uncertain_alive(record: &Record) -> bool {
     match held_by_another(record) {
         Some(Undecided::Active) => true,
-        Some(Undecided::Elsewhere) => {
-            ownership_uncertain(record) && record.owner.is_alive_here()
-        }
+        Some(Undecided::Elsewhere) => ownership_uncertain(record) && record.owner.is_alive_here(),
         _ => false,
     }
 }
@@ -2368,11 +2360,8 @@ mod tests {
         let old = b"the saved version";
         let new = b"the unfinished version";
         let (staged, _) = write_legacy_mid_copy_record(&destination, old, new);
-        let legacy_record = private_name(
-            &destination,
-            "0f8fad5b-d9cb-469f-a165-70867728950e",
-            RECORD,
-        );
+        let legacy_record =
+            private_name(&destination, "0f8fad5b-d9cb-469f-a165-70867728950e", RECORD);
         let text = fs::read_to_string(&legacy_record).unwrap();
         let first = text.lines().next().unwrap();
         let json = first.split_once(' ').unwrap().1;
@@ -2436,12 +2425,12 @@ mod tests {
             PARTIAL,
         );
         assert_eq!(fs::read(&captured).unwrap(), partial);
-        let record = private_name(
-            &destination,
-            "0f8fad5b-d9cb-469f-a165-70867728950e",
-            RECORD,
+        let record = private_name(&destination, "0f8fad5b-d9cb-469f-a165-70867728950e", RECORD);
+        assert!(
+            !fs::read_to_string(record)
+                .unwrap()
+                .contains("\"step\":\"retained\"")
         );
-        assert!(!fs::read_to_string(record).unwrap().contains("\"step\":\"retained\""));
     }
 
     #[test]
@@ -2525,9 +2514,7 @@ mod tests {
         let me = Owner::this(None);
         STARTED_ANSWERS.with(|answers| answers.borrow_mut().insert(me.pid, None));
         assert!(me.is_alive_here());
-        STARTED_ANSWERS.with(|answers| {
-            answers.borrow_mut().insert(me.pid, Some(me.started + 1))
-        });
+        STARTED_ANSWERS.with(|answers| answers.borrow_mut().insert(me.pid, Some(me.started + 1)));
         assert!(!me.is_alive_here());
         STARTED_ANSWERS.with(|answers| answers.borrow_mut().remove(&me.pid));
     }

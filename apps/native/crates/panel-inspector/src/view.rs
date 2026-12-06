@@ -453,7 +453,10 @@ impl Inspector {
             // An animator, paint, stroke or Follow parameter may be stored
             // as a scalar until its first key. evP expects a channel object.
             if pm_eval::address::is_structured_key(id.path.as_bytes())
-                && matches!(prop.kind(), NodeKind::Number(_) | NodeKind::Bool(_) | NodeKind::String(_))
+                && matches!(
+                    prop.kind(),
+                    NodeKind::Number(_) | NodeKind::Bool(_) | NodeKind::String(_)
+                )
             {
                 return Ok(prop.to_value());
             }
@@ -463,7 +466,8 @@ impl Inspector {
             let legacy_path = pm_eval::node::truthy(prop.get("legacyVertices"))
                 || pm_eval::node::truthy(prop.get("legacyShape"));
             // The evaluator returns the stored value for ordinary static channels.
-            if !animated && !expressed && !legacy_path && matches!(prop.kind(), NodeKind::Object(_)) {
+            if !animated && !expressed && !legacy_path && matches!(prop.kind(), NodeKind::Object(_))
+            {
                 return Ok(prop.get("v").map(Node::to_value).unwrap_or(Value::Null));
             }
             let prop = prop.to_value();

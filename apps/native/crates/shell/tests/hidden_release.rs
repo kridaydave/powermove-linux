@@ -10,8 +10,8 @@
 fn main() {
     use gpui::{
         AppContext as _, Application, Bounds, Context, InteractiveElement, IntoElement,
-        MacActivationPolicy, MouseButton, ParentElement as _, Render, Styled, Window,
-        WindowBounds, WindowOptions, div, point, px, size,
+        MacActivationPolicy, MouseButton, ParentElement as _, Render, Styled, Window, WindowBounds,
+        WindowOptions, div, point, px, size,
     };
     use gpui_macos::child_window::{app_hidden, waiting_for_shown};
     use objc2::{msg_send, rc::Retained, runtime::AnyObject};
@@ -26,15 +26,15 @@ fn main() {
     impl Render for Editor {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let released = self.0.clone();
-            div().size_full().child(
-                div()
-                    .id("canvas")
-                    .size_full()
-                    .on_mouse_up(MouseButton::Left, move |_, window, _| {
+            div()
+                .size_full()
+                .child(div().id("canvas").size_full().on_mouse_up(
+                    MouseButton::Left,
+                    move |_, window, _| {
                         released.set(released.get() + 1);
                         window.activate();
-                    }),
-            )
+                    },
+                ))
         }
     }
     fn native(window: &Window) -> Retained<NSWindow> {

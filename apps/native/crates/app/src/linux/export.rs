@@ -13,8 +13,8 @@ use std::{
     ffi::OsString,
     future::Future,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    pin::Pin,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -35,8 +35,6 @@ impl ActiveExport {
             queue: Arc::new(OnceLock::new()),
         }
     }
-
-
 }
 
 fn cancel_active_queue_job(active: &ActiveExport, id: u64) -> bool {
@@ -105,16 +103,15 @@ impl FrozenExport {
         publication.snapshot.revision = 0;
         publication.project = record["project"].as_str().unwrap_or_default().into();
         let name = record["name"].as_str().unwrap_or("Untitled").to_owned();
-        let pin_directory = if record.get("pinDirectory").is_some()
-            || record.get("pinDirectoryBytes").is_some()
-        {
-            Some(path_from_bytes(
-                &record["pinDirectoryBytes"],
-                &record["pinDirectory"],
-            )?)
-        } else {
-            None
-        };
+        let pin_directory =
+            if record.get("pinDirectory").is_some() || record.get("pinDirectoryBytes").is_some() {
+                Some(path_from_bytes(
+                    &record["pinDirectoryBytes"],
+                    &record["pinDirectory"],
+                )?)
+            } else {
+                None
+            };
         Ok(Self {
             publication: Arc::new(publication),
             queue: Some(id),
@@ -250,9 +247,7 @@ fn path_from_bytes(bytes: &Value, display: &Value) -> Result<PathBuf, String> {
 
 fn restore_media_entries(value: &Value) -> Result<MediaTable, String> {
     let mut table = MediaTable::default();
-    let entries = value
-        .as_array()
-        .ok_or("Queued export media is missing")?;
+    let entries = value.as_array().ok_or("Queued export media is missing")?;
     for item in entries {
         let source = item
             .get("source")
@@ -416,9 +411,7 @@ fn replace_question_copy(existing: &[PathBuf]) -> (String, String) {
 
 fn source_sha256(source: &MediaSource) -> Option<String> {
     match source {
-        MediaSource::Embedded { sha256, .. } | MediaSource::File { sha256, .. } => {
-            sha256.clone()
-        }
+        MediaSource::Embedded { sha256, .. } | MediaSource::File { sha256, .. } => sha256.clone(),
         MediaSource::Memory(_) => None,
     }
 }
@@ -451,7 +444,10 @@ fn pin_media_entry(
                     .ok_or("Image sequence frame has no file name")?,
             );
             std::fs::copy(&source, &target).map_err(|error| {
-                format!("Could not pin image sequence frame {}: {error}", source.display())
+                format!(
+                    "Could not pin image sequence frame {}: {error}",
+                    source.display()
+                )
             })?;
         }
         let mut pinned_sequence = sequence;
@@ -509,9 +505,8 @@ fn pin_media_entries(
     document: &pm_model::Document,
     profile: &Path,
 ) -> Result<(MediaTable, Option<PathBuf>), String> {
-    let needed: std::collections::HashSet<_> = pm_export::render::asset_ids(document)
-        .into_iter()
-        .collect();
+    let needed: std::collections::HashSet<_> =
+        pm_export::render::asset_ids(document).into_iter().collect();
     let directory = profile
         .join("render-jobs")
         .join(pm_kernel::new_id("export-media-"));
@@ -639,7 +634,8 @@ fn portable_staged_with_options(
                     path: path.clone(),
                     length: metadata.len(),
                     sha256: Some(
-                        pm_kernel::project_io::hash_file(path).map_err(|error| error.to_string())?,
+                        pm_kernel::project_io::hash_file(path)
+                            .map_err(|error| error.to_string())?,
                     ),
                 },
             });
@@ -650,7 +646,8 @@ fn portable_staged_with_options(
     } else {
         Overwrite::Fail
     };
-    let output = AtomicOutput::new(destination, overwrite, None).map_err(|error| error.to_string())?;
+    let output =
+        AtomicOutput::new(destination, overwrite, None).map_err(|error| error.to_string())?;
     let staged = output.temp_path().to_path_buf();
     let plan = store
         .prepare_save(
@@ -848,7 +845,8 @@ impl Editor {
         let extension = options.format.extension();
         let suggested = format!("{}.{extension}", project_name(&published));
         let directory = self.export_destination_directory(&published);
-        let prompt = export_destination_prompt(&directory, &suggested, options.format == Format::Png, cx);
+        let prompt =
+            export_destination_prompt(&directory, &suggested, options.format == Format::Png, cx);
         if !self.take_export_busy() {
             let _ = runtime.observe_export_destination(Value::Null);
             return;
@@ -1094,10 +1092,7 @@ impl Editor {
                     PromptLevel::Warning,
                     &title,
                     Some(&detail),
-                    &[
-                        PromptButton::cancel("Cancel"),
-                        PromptButton::ok("Replace"),
-                    ],
+                    &[PromptButton::cancel("Cancel"), PromptButton::ok("Replace")],
                     cx,
                 )
             })
@@ -1257,7 +1252,11 @@ impl Editor {
         .detach();
     }
 
-    pub(super) fn render_pending_exports(&mut self, runtime: Arc<Builtins>, cx: &mut Context<Self>) {
+    pub(super) fn render_pending_exports(
+        &mut self,
+        runtime: Arc<Builtins>,
+        cx: &mut Context<Self>,
+    ) {
         if self.panels.export.is_some() {
             return;
         }
@@ -1373,10 +1372,7 @@ impl Editor {
         let id = input["id"].as_u64().unwrap_or(0);
         let store = crate::render_queue::store(&self.profile);
         cx.spawn(async move |editor, cx| {
-            if let Ok(Some(path)) = store
-                .run(move |queue| Ok(queue.completed_path(id)))
-                .await
-            {
+            if let Ok(Some(path)) = store.run(move |queue| Ok(queue.completed_path(id))).await {
                 let _ = editor.update(cx, |_, cx| cx.reveal_path(&path));
             }
         })
@@ -1481,7 +1477,10 @@ mod tests {
         assert!(path.is_absolute());
         assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mp4"));
         let path = fixed_destination(Path::new("clip.MP4").to_path_buf(), Format::Mp4);
-        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("clip.MP4"));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("clip.MP4")
+        );
     }
 
     #[test]
@@ -1609,10 +1608,8 @@ mod tests {
         });
         let document = pm_model::Document::new(
             Some(
-                pm_model::json::parse(
-                    r#"{"assets":{"sequence":{}},"layers":[],"w":1,"h":1}"#,
-                )
-                .unwrap(),
+                pm_model::json::parse(r#"{"assets":{"sequence":{}},"layers":[],"w":1,"h":1}"#)
+                    .unwrap(),
             ),
             0,
         );
@@ -1665,10 +1662,8 @@ mod tests {
         });
         let document = pm_model::Document::new(
             Some(
-                pm_model::json::parse(
-                    r#"{"assets":{"sequence":{}},"layers":[],"w":1,"h":1}"#,
-                )
-                .unwrap(),
+                pm_model::json::parse(r#"{"assets":{"sequence":{}},"layers":[],"w":1,"h":1}"#)
+                    .unwrap(),
             ),
             0,
         );
@@ -1766,14 +1761,12 @@ mod tests {
         );
         assert_eq!(result.unwrap_err(), "cancelled");
         assert!(!destination.exists());
-        assert!(
-            !std::fs::read_dir(dir.path())
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
                 .unwrap()
-                .any(|entry| entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".partial"))
-        );
+                .file_name()
+                .to_string_lossy()
+                .contains(".partial")
+        }));
     }
 }

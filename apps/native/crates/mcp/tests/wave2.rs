@@ -753,9 +753,12 @@ fn scene_digest_matches_owner_selected_3d_source_fixtures() {
         let before = f.read();
         let mut expected = fixture["result"].clone();
         expected["revision"] = before["revision"].clone();
-        if !fixture["project"]["layers"].as_array().unwrap().iter().any(|layer| {
-            layer["d"]["definition"] == "powermove.3d.camera"
-        }) {
+        if !fixture["project"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|layer| layer["d"]["definition"] == "powermove.3d.camera")
+        {
             // Only the fallback camera moved to the center. Authored shots retain their position.
             expected["scene"]["camera"]["p"]["x"]["v"] = json!(0);
             expected["scene"]["camera"]["p"]["y"]["v"] = json!(0);

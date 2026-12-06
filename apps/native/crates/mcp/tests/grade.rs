@@ -309,7 +309,9 @@ fn an_agent_adds_a_color_space_transform() {
 #[test]
 fn an_agent_adds_an_effect_whose_defaults_size_from_the_frame() {
     let f = Fixture::new();
-    f.agent(vec![json!({"type":"add_effect","target":"clip","effect":"gradient"})]);
+    f.agent(vec![
+        json!({"type":"add_effect","target":"clip","effect":"gradient"}),
+    ]);
     let fx = f.fx();
     assert_eq!(fx.len(), 1, "{fx:?}");
     assert_eq!(fx[0]["type"], "gradient");

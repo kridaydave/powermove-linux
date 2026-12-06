@@ -102,7 +102,9 @@ fn finish(view: &PickView, picked: Picked) {
     let parent = state.parent.borrow_mut().take();
     if let Some(overlay) = overlay {
         if let Some(parent) = parent.filter(|parent| {
-            overlay.parentWindow().is_some_and(|attached| std::ptr::eq(&*attached, &**parent))
+            overlay
+                .parentWindow()
+                .is_some_and(|attached| std::ptr::eq(&*attached, &**parent))
         }) {
             parent.removeChildWindow(&overlay);
         }
@@ -134,7 +136,13 @@ pub fn cancel_over(window: &NSWindow) -> bool {
     let Some(view) = PICKING.with(|p| p.borrow().clone()) else {
         return false;
     };
-    if !view.ivars().parent.borrow().as_ref().is_some_and(|parent| std::ptr::eq(&**parent, window)) {
+    if !view
+        .ivars()
+        .parent
+        .borrow()
+        .as_ref()
+        .is_some_and(|parent| std::ptr::eq(&**parent, window))
+    {
         return false;
     }
     let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
@@ -159,10 +167,18 @@ pub fn pick(window: &NSWindow) -> async_channel::Receiver<Picked> {
         return rx;
     };
     let frame = window.contentRectForFrameRect(window.frame());
-    if !window.isVisible() || window.contentView().is_none()
-        || ![frame.origin.x, frame.origin.y, frame.size.width, frame.size.height]
-            .into_iter().all(f64::is_finite)
-        || frame.size.width <= 0. || frame.size.height <= 0.
+    if !window.isVisible()
+        || window.contentView().is_none()
+        || ![
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+        || frame.size.width <= 0.
+        || frame.size.height <= 0.
     {
         let _ = tx.try_send(None);
         return rx;

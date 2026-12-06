@@ -3,8 +3,8 @@
 use gpui::{App, Application};
 
 mod menu_bar;
-pub use menu_bar::MenuBar;
 pub use crate::native::open_integrated;
+pub use menu_bar::MenuBar;
 
 pub const APP_ID: &str = "com.powermove.native";
 pub const LAYERS_CLIPBOARD_METADATA: &str = "powermove-linux/layers-v1";

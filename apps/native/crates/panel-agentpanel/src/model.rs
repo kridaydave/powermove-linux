@@ -310,9 +310,8 @@ impl Session {
                     v["nativeResult"] = result;
                 })?;
             } else {
-                self.result_message = Some(
-                    self.append(json!({"role":"assistant","nativeResult":result}))?,
-                );
+                self.result_message =
+                    Some(self.append(json!({"role":"assistant","nativeResult":result}))?);
             }
         }
         Ok(())
@@ -1668,7 +1667,11 @@ impl Panel {
                 };
                 // Use the same settled prose here and in the archived trail
                 // so escaping and hidden placement metadata cannot duplicate it.
-                let text = if error { text } else { pm_agents::launch::reply_text(&text) };
+                let text = if error {
+                    text
+                } else {
+                    pm_agents::launch::reply_text(&text)
+                };
                 let reply = crate::placement::split(&text, false).text;
                 let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
                 let streamed = flat(&s.trace.settled_answers().collect::<Vec<_>>().join(" "));
@@ -2610,9 +2613,7 @@ mod consent_tests {
     }
     #[test]
     fn a_saved_aero_thread_loads_and_an_unknown_provider_is_refused() {
-        let record = |provider: &str| {
-            json!({"id":"t","provider":provider,"conversation":[],"trace":[],"composerDraft":""})
-        };
+        let record = |provider: &str| json!({"id":"t","provider":provider,"conversation":[],"trace":[],"composerDraft":""});
         let aero = Session::from_record(&record("aero"));
         assert!(aero.is_ok(), "{:?}", aero.err());
         assert!(Session::from_record(&record("bogus")).is_err());

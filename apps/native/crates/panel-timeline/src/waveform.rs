@@ -31,7 +31,10 @@ impl Pyramid {
         };
         while p.peak.last().is_some_and(|l| l.len() > 1) {
             let (peak, rms) = (p.peak.last().unwrap(), p.rms.last().unwrap());
-            let next_peak = peak.chunks(2).map(|c| c.iter().copied().fold(0., f32::max)).collect();
+            let next_peak = peak
+                .chunks(2)
+                .map(|c| c.iter().copied().fold(0., f32::max))
+                .collect();
             let next_rms = rms
                 .chunks(2)
                 .map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt())
@@ -79,7 +82,10 @@ impl Levels {
     }
     /// The media's length in seconds.
     pub fn duration(&self) -> f64 {
-        self.combined.peak.first().map_or(0., |l| l.len() as f64 / self.rate)
+        self.combined
+            .peak
+            .first()
+            .map_or(0., |l| l.len() as f64 / self.rate)
     }
 }
 
@@ -332,7 +338,10 @@ mod tests {
     fn a_decay_draws_as_a_curve_not_a_ramp() {
         assert_eq!(perceptual(0.), 0.);
         assert_eq!(perceptual(1.), 1.);
-        assert!((perceptual(0.1) - 0.1f32.sqrt()).abs() < 1e-6, "−20 dB at a third");
+        assert!(
+            (perceptual(0.1) - 0.1f32.sqrt()).abs() < 1e-6,
+            "−20 dB at a third"
+        );
         assert_eq!(perceptual(1e-3), 0., "below the floor is silence");
         // An exponential decay: each step falls less than the one before.
         let drawn: Vec<f32> = (0..6).map(|t| perceptual((-(t as f32)).exp())).collect();
@@ -353,7 +362,13 @@ mod tests {
         assert_eq!(column(&p, 400., 0., 5.8).0, 0.1, "before it");
         // Narrower than a bucket: between the loud bucket and its neighbour.
         let centre = 2345.5 / 400.;
-        let half = column(&p, 400., centre + 0.5 / 400. - 1e-4, centre + 0.5 / 400. + 1e-4).0;
+        let half = column(
+            &p,
+            400.,
+            centre + 0.5 / 400. - 1e-4,
+            centre + 0.5 / 400. + 1e-4,
+        )
+        .0;
         assert!((half - 0.5).abs() < 0.02, "{half}");
     }
 
@@ -367,8 +382,17 @@ mod tests {
         let read = |trim: f64| {
             let source = move |t: f64| t + trim;
             // Columns 1/400 s apart from the clip's start.
-            let (cols, _) = columns(&p, 400., &source, 0., 1. / 400., 400 - (trim * 400.) as usize);
-            cols.iter().position(|v| *v == 255).map(|i| i as f64 / 400. + trim)
+            let (cols, _) = columns(
+                &p,
+                400.,
+                &source,
+                0.,
+                1. / 400.,
+                400 - (trim * 400.) as usize,
+            );
+            cols.iter()
+                .position(|v| *v == 255)
+                .map(|i| i as f64 / 400. + trim)
         };
         assert_eq!(read(0.), Some(0.5));
         assert_eq!(read(0.25), Some(0.5), "same media time after a 0.25 s trim");
@@ -392,7 +416,12 @@ mod tests {
     fn columns_survive_the_op() {
         let bytes = [0u8, 1, 127, 128, 254, 255];
         let back = decode(&encode(&bytes));
-        assert_eq!(back.iter().map(|v| (v * 255.).round() as u8).collect::<Vec<_>>(), bytes);
+        assert_eq!(
+            back.iter()
+                .map(|v| (v * 255.).round() as u8)
+                .collect::<Vec<_>>(),
+            bytes
+        );
     }
 
     /// A hit is drawn as a symmetric bell, tallest where it was, and the
@@ -424,6 +453,10 @@ mod tests {
         assert_eq!(levels.combined.peak[0][0], 0.8);
         let [l, r] = levels.sides.as_ref().unwrap();
         assert_eq!((l.peak[0][0], r.peak[0][0]), (0.2, 0.8));
-        assert!(Levels::new(400., 1, &[[0.5, 0.5]; 8], &[[0.2, 0.2]; 8]).sides.is_none());
+        assert!(
+            Levels::new(400., 1, &[[0.5, 0.5]; 8], &[[0.2, 0.2]; 8])
+                .sides
+                .is_none()
+        );
     }
 }

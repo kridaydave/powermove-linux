@@ -388,13 +388,16 @@ impl PanelView {
             .as_ref()
             .and_then(|key| crate::media_thumbs::resolve(key))
         {
-            let mut picture = img(path).absolute().inset_0().size_full().object_fit(
-                if node.contain {
-                    ObjectFit::Contain
-                } else {
-                    ObjectFit::Cover
-                },
-            );
+            let mut picture =
+                img(path)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(if node.contain {
+                        ObjectFit::Contain
+                    } else {
+                        ObjectFit::Cover
+                    });
             picture.style().corner_radii = node.style.corner_radii.clone();
             element = element.child(picture);
         }

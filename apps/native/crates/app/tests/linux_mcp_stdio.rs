@@ -551,7 +551,9 @@ fn detaching_a_window_never_displaces_a_newer_pending_placement() {
     )
     .unwrap();
     assert_eq!(
-        host.placed(1).as_ref().map(|session| session.project.as_str()),
+        host.placed(1)
+            .as_ref()
+            .map(|session| session.project.as_str()),
         Some("detached-older-placement")
     );
 
@@ -566,7 +568,9 @@ fn detaching_a_window_never_displaces_a_newer_pending_placement() {
     )
     .unwrap();
     assert_eq!(
-        host.placed(2).as_ref().map(|session| session.project.as_str()),
+        host.placed(2)
+            .as_ref()
+            .map(|session| session.project.as_str()),
         Some("surviving-newer-placement")
     );
     drop(operation);
@@ -574,7 +578,9 @@ fn detaching_a_window_never_displaces_a_newer_pending_placement() {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         assert_ne!(
-            host.placed(2).as_ref().map(|session| session.project.as_str()),
+            host.placed(2)
+                .as_ref()
+                .map(|session| session.project.as_str()),
             Some("detached-older-placement"),
             "the detached placement displaced the newer pending placement"
         );
@@ -592,7 +598,9 @@ fn detaching_a_window_never_displaces_a_newer_pending_placement() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
-        host.placed(2).as_ref().map(|session| session.project.as_str()),
+        host.placed(2)
+            .as_ref()
+            .map(|session| session.project.as_str()),
         Some("surviving-newer-placement")
     );
     actor.shutdown();

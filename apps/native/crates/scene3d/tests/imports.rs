@@ -319,9 +319,16 @@ fn headless_bounds_use_the_render_resource_without_an_editor() {
     let mut editor = LoadedAssets::default();
     editor.insert("model".into(), record.clone(), resource.model.clone());
     for time in [0., 1., 2.] {
-        assert_eq!(files.bounds("model", &record, time).unwrap(), editor.bounds("model", &record, time).unwrap());
+        assert_eq!(
+            files.bounds("model", &record, time).unwrap(),
+            editor.bounds("model", &record, time).unwrap()
+        );
     }
-    assert!(files.bounds("model", &json!({"revision":"changed"}), 0.).is_err());
+    assert!(
+        files
+            .bounds("model", &json!({"revision":"changed"}), 0.)
+            .is_err()
+    );
     assert!(files.bounds("missing", &record, 0.).is_err());
     assert!(files.bounds("model", &record, f64::NAN).is_err());
     std::fs::remove_dir_all(root).unwrap();
@@ -329,7 +336,11 @@ fn headless_bounds_use_the_render_resource_without_an_editor() {
 fn pm_scene3d_test_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!("pm-headless-bounds-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "pm-headless-bounds-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 #[test]
 fn archive_never_overwrites_conflicting_content_and_rejects_path_injection() {

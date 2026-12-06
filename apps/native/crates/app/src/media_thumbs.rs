@@ -378,9 +378,7 @@ pub(crate) fn make_cancellable(
                     .find(|f| f.is_file())?;
                 stacked(&still(&first, ffmpeg, cancel)?)
             }
-            _ if item.kind == "video" => {
-                frame(&item.path, item.at.unwrap_or(0.), ffmpeg, cancel)?
-            }
+            _ if item.kind == "video" => frame(&item.path, item.at.unwrap_or(0.), ffmpeg, cancel)?,
             _ => still(&item.path, ffmpeg, cancel)?,
         },
     };
@@ -487,7 +485,12 @@ fn frame_picture(path: &Path, stdout: &[u8]) -> Option<Picture> {
 }
 
 /// A frame through FFmpeg, scaled to fit.
-fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>, cancel: Option<&AtomicBool>) -> Option<Picture> {
+fn frame(
+    path: &Path,
+    at: f64,
+    ffmpeg: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Option<Picture> {
     let ffmpeg = ffmpeg?;
     let mut command = std::process::Command::new(ffmpeg);
     command

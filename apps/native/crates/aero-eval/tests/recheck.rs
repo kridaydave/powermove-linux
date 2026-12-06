@@ -561,7 +561,10 @@ fn script_harness(dir: &Path, actions: &str) -> PathBuf {
 // ------------------------------------------------------------ P1-4 isolation
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "the replay runner requires macOS Seatbelt")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "the replay runner requires macOS Seatbelt"
+)]
 fn recheck_an_extension_root_that_is_a_symlink_is_never_walked() {
     let (t, mut cfg) = setup();
     // An extension outside the run, behind a link the harness plants as the
@@ -588,7 +591,10 @@ fn recheck_an_extension_root_that_is_a_symlink_is_never_walked() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "the replay runner requires macOS Seatbelt")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "the replay runner requires macOS Seatbelt"
+)]
 fn recheck_a_saved_project_behind_a_symlinked_exports_folder_is_never_read() {
     let (t, mut cfg) = setup();
     // A project outside the run, reached through the run's exports folder
@@ -834,7 +840,10 @@ fn host_addresses() -> (Vec<String>, Vec<String>) {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "tests the macOS Seatbelt replay boundary")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "tests the macOS Seatbelt replay boundary"
+)]
 fn boundary_a_replay_succeeds_and_cannot_reach_an_unrelated_loopback_listener() {
     let (_t, mut cfg) = setup();
     let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -856,7 +865,10 @@ fn boundary_a_replay_succeeds_and_cannot_reach_an_unrelated_loopback_listener() 
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "tests the macOS Seatbelt replay boundary")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "tests the macOS Seatbelt replay boundary"
+)]
 fn boundary_a_replay_cannot_reach_a_listener_on_this_macs_own_address() {
     let (v4, _) = host_addresses();
     let ip = v4
@@ -947,7 +959,10 @@ fn try_bind(ip: &str, port: u16, reuse_addr: bool, reuse_port: bool) -> Result<(
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "checks macOS replay port ownership on ifconfig interfaces")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "checks macOS replay port ownership on ifconfig interfaces"
+)]
 fn boundary_no_other_listener_can_take_the_replay_port() {
     let rec = support::fake_recording("codex", CUT, "fake-model", "high", "prompt");
     let server = pm_aero_eval::replay::replayer::ReplayServer::start(

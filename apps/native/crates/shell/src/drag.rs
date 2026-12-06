@@ -72,7 +72,6 @@ pub fn lifted(start: (f32, f32), at: (f32, f32), threshold: f32) -> bool {
     (at.0 - start.0).hypot(at.1 - start.1) >= threshold
 }
 
-
 /// The target to show at `at`, given the one showing now: `target_at` says
 /// what a point would drop on. The current target is kept until the pointer
 /// is [`HYSTERESIS`] clear of it on every side, so a pointer on a boundary
@@ -230,9 +229,21 @@ mod tests {
     #[test]
     fn the_chip_stays_inside_the_window() {
         let (chip, window) = ((180., 24.), (1440., 900.));
-        assert_eq!(chip_origin((500., 300.), chip, window), (500., 300.), "free of the edges");
-        assert_eq!(chip_origin((1400., 890.), chip, window), (1252., 868.), "right and bottom");
-        assert_eq!(chip_origin((-20., 2.), chip, window), (8., 8.), "left and top");
+        assert_eq!(
+            chip_origin((500., 300.), chip, window),
+            (500., 300.),
+            "free of the edges"
+        );
+        assert_eq!(
+            chip_origin((1400., 890.), chip, window),
+            (1252., 868.),
+            "right and bottom"
+        );
+        assert_eq!(
+            chip_origin((-20., 2.), chip, window),
+            (8., 8.),
+            "left and top"
+        );
     }
     #[test]
     fn a_drag_near_a_column_edge_scrolls_towards_it() {
@@ -310,6 +321,9 @@ mod tests {
             assert!(a.value[0] >= -POINT_PRECISION, "overshoot: {}", a.value[0]);
             frames += 1;
         }
-        assert!(frames <= (MOVE * 120.) as usize, "at rest within MOVE: {frames} frames");
+        assert!(
+            frames <= (MOVE * 120.) as usize,
+            "at rest within MOVE: {frames} frames"
+        );
     }
 }

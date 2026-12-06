@@ -108,7 +108,10 @@ fn keymap_matches_every_w1_cell() {
     // The vector tools lane reassigned two W1 cells on purpose: Shift+G now
     // cycles path ghosts and P selects the Pen. Pin those overrides here
     // and keep checking every other cell against the frozen W1 table.
-    let overrides = [("K167", "shift+g", "vector.ghosts"), ("K172", "p", "toolPen")];
+    let overrides = [
+        ("K167", "shift+g", "vector.ghosts"),
+        ("K172", "p", "toolPen"),
+    ];
     for (id, chord, command) in overrides {
         let binding = bindings.iter().find(|b| b.id == id).unwrap();
         assert_eq!(binding.chord, chord, "{id}");
@@ -358,7 +361,10 @@ fn escape_in_a_field_waits_behind_the_keys_typed_before_it() {
     let mut r = Resolver::new();
     assert_eq!(r.submit(typed(1, "a")), [Effect::Replay(1)]);
     assert!(r.submit(typed(2, "b")).is_empty(), "b waits for a");
-    assert!(r.submit(typed(3, "escape")).is_empty(), "Escape waits for a and b");
+    assert!(
+        r.submit(typed(3, "escape")).is_empty(),
+        "Escape waits for a and b"
+    );
     assert_eq!(r.replayed(1), [Effect::Replay(2)]);
     let last = r.replayed(2);
     assert!(mentions(&last, 3), "Escape comes after b: {last:?}");
@@ -381,7 +387,10 @@ fn a_click_after_a_tool_key_waits_for_it_and_the_keys_after_it_type() {
     );
     assert!(r.busy(), "⌘T waits on the editor's answer");
     // The click (down, then up) and a key typed after it queue behind ⌘T.
-    assert!(r.submit(key(2, POINTER)).is_empty(), "the press waits for ⌘T");
+    assert!(
+        r.submit(key(2, POINTER)).is_empty(),
+        "the press waits for ⌘T"
+    );
     assert!(r.submit(key(3, POINTER)).is_empty());
     assert!(r.submit(key(4, "t")).is_empty());
     // The editor answers ⌘T (however late): the press goes on, alone.
@@ -394,7 +403,10 @@ fn a_click_after_a_tool_key_waits_for_it_and_the_keys_after_it_type() {
     assert!(!r.busy());
     // Unretargeted, the same t would have revealed Opacity on the timeline.
     let mut r = Resolver::new();
-    assert!(matches!(&r.submit(key(5, "t"))[..], [Effect::Dispatch { .. }]));
+    assert!(matches!(
+        &r.submit(key(5, "t"))[..],
+        [Effect::Dispatch { .. }]
+    ));
 }
 #[test]
 fn escape_decline_bypasses_without_resolving_held_command() {
@@ -412,7 +424,7 @@ fn escape_decline_bypasses_without_resolving_held_command() {
             ..
         }
     ));
-    let first = r.resolve(2,false);
+    let first = r.resolve(2, false);
     assert!(matches!(&first[0],Effect::Dispatch{command,..}if command=="vector.escape"));
     assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="deselect"));
     assert_eq!(r.resolve(2, false), [Effect::Replay(2)]);

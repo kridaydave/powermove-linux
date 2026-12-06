@@ -70,7 +70,9 @@ fn drag_to_dock_preview_and_result_render() {
         // The bottom dock stands, so the original app's rule puts the panel
         // into it, below the timeline (an edge strip only where no dock is).
         let bottom_dock = window
-            .update(&mut cx, |v, _, _| v.layout.docks.iter().position(|d| d.id == "bottom"))
+            .update(&mut cx, |v, _, _| {
+                v.layout.docks.iter().position(|d| d.id == "bottom")
+            })
             .unwrap()
             .unwrap();
         assert_eq!(

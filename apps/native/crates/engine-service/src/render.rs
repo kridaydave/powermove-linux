@@ -230,20 +230,23 @@ impl FrameSpec {
     pub(crate) fn wide_viewport(&self, scene: &Scene) -> bool {
         use pm_eval::node::{array, member, truthy};
 
-        let Some(crop) = self.output.crop.filter(|_| {
-            self.moment == Moment::Paused && !self.exact && self.output.is_zoomed()
-        }) else {
+        let Some(crop) = self
+            .output
+            .crop
+            .filter(|_| self.moment == Moment::Paused && !self.exact && self.output.is_zoomed())
+        else {
             return false;
         };
-        if f64::from(crop.canvas_width) * f64::from(crop.canvas_height)
-            * self.scale * self.scale < (12 << 20) as f64
+        if f64::from(crop.canvas_width) * f64::from(crop.canvas_height) * self.scale * self.scale
+            < (12 << 20) as f64
         {
             return false;
         }
         pm_eval::Comp::resolve(&scene.doc, &scene.comp).is_ok_and(|comp| {
             comp.layers().iter().any(|layer| {
                 array(member(Some(layer), "fx")).is_some_and(|fx| {
-                    fx.iter().any(|effect| member(Some(effect), "on").is_none_or(|on| truthy(Some(on))))
+                    fx.iter()
+                        .any(|effect| member(Some(effect), "on").is_none_or(|on| truthy(Some(on))))
                 })
             })
         })
@@ -320,10 +323,13 @@ impl FrameSpec {
         // capture asks for Final itself): a paused frame is not a delivery.
         request.viewer = true;
         #[cfg(test)]
-        SAMPLED
-            .lock()
-            .unwrap()
-            .push((scene.doc.edition(), self.exact, self.moment, self.scale, request.sampling));
+        SAMPLED.lock().unwrap().push((
+            scene.doc.edition(),
+            self.exact,
+            self.moment,
+            self.scale,
+            request.sampling,
+        ));
         #[cfg(test)]
         MEDIA_SAMPLED
             .lock()
@@ -384,8 +390,7 @@ fn static_title(node: &pm_model::Node, depth: usize, remaining: &mut usize) -> b
             }
         }),
         NodeKind::Array(values) => {
-            values.len() <= 64
-                && values.iter().all(|v| static_title(v, depth + 1, remaining))
+            values.len() <= 64 && values.iter().all(|v| static_title(v, depth + 1, remaining))
         }
         NodeKind::String(s) => s.as_bytes().len() <= 4096,
         _ => true,
@@ -1114,7 +1119,9 @@ impl Engine {
                 .apply_media_lease(pm_media::decode::service::MediaLease {
                     frame_cache: (frames + extra * 6 / 10) as usize,
                     decoders: knob("PM_ABL_DECODERS_MIB")
-                        .map_or((cache * decoder_part / 100) as usize, |m| (m << 20) as usize),
+                        .map_or((cache * decoder_part / 100) as usize, |m| {
+                            (m << 20) as usize
+                        }),
                 });
             self.renderer.set_converted_frame_budget(
                 knob("PM_ABL_CONVERTED_MIB")
@@ -1557,9 +1564,13 @@ impl Engine {
     }
     fn studio_activity(&mut self, scene: &Scene) -> &crate::frame_inputs::StudioActivity {
         let edition = self.setup_edition(scene);
-        if self.studio_presence.as_ref().is_none_or(|((known, content, comp), _)| {
-            *known != edition || *content != scene.content || *comp != scene.comp
-        }) {
+        if self
+            .studio_presence
+            .as_ref()
+            .is_none_or(|((known, content, comp), _)| {
+                *known != edition || *content != scene.content || *comp != scene.comp
+            })
+        {
             let activity = crate::frame_inputs::StudioActivity::new(&scene.doc, &scene.comp);
             self.studio_presence = Some(((edition, scene.content, scene.comp.clone()), activity));
         }
@@ -1603,7 +1614,8 @@ impl Engine {
         // other members): looked at again now, not in two seconds.
         let sequences = crate::sequence_watch::global().version();
         let fresh = at.is_some_and(|at| {
-            self.media_seen[at].looked.elapsed() < stands && self.media_seen[at].sequences == sequences
+            self.media_seen[at].looked.elapsed() < stands
+                && self.media_seen[at].sequences == sequences
         });
         if let (Some(at), true) = (at, fresh) {
             self.media_seen[at].identity()
@@ -1693,14 +1705,14 @@ impl Engine {
         if let Some((generation, armed)) = interrupt
             && large_scene(scene)
         {
-            let gate: pm_render::slices::Gate = Arc::new(move |_| {
-                generation.load(std::sync::atomic::Ordering::Acquire) != armed
-            });
+            let gate: pm_render::slices::Gate =
+                Arc::new(move |_| generation.load(std::sync::atomic::Ordering::Acquire) != armed);
             if let Some(slices) = self.renderer.slices_mut() {
                 slices.set_gate(gate);
             } else {
                 let budget = Duration::from_secs_f64(crate::policy::SETTLE_SLICE_SECONDS);
-                self.renderer.set_slices(Some(pm_render::slices::Slices::new(budget, gate)));
+                self.renderer
+                    .set_slices(Some(pm_render::slices::Slices::new(budget, gate)));
             }
         } else if self.frame_interrupt.is_some() {
             self.renderer.set_slices(None);
@@ -1711,9 +1723,13 @@ impl Engine {
     }
 
     fn check_frame_interrupt(&self) -> Result<()> {
-        if self.frame_interrupt.as_ref().is_some_and(|(generation, armed)| {
-            generation.load(std::sync::atomic::Ordering::Acquire) != *armed
-        }) {
+        if self
+            .frame_interrupt
+            .as_ref()
+            .is_some_and(|(generation, armed)| {
+                generation.load(std::sync::atomic::Ordering::Acquire) != *armed
+            })
+        {
             return Err(RenderError::Abandoned.into());
         }
         Ok(())
@@ -1783,7 +1799,8 @@ impl Engine {
     /// Pixel-neutral to skip: it only warms media caches. Kept per document,
     /// revision, content and composition.
     pub fn has_visual_media(&mut self, scene: &Scene) -> bool {
-        self.visual_media.get(&scene.doc, scene.content, &scene.comp)
+        self.visual_media
+            .get(&scene.doc, scene.content, &scene.comp)
     }
 
     /// Opens and warms the videos of a coming frame on background workers, so
@@ -1860,13 +1877,28 @@ impl Engine {
     }
     #[cfg(feature = "kernel")]
     pub(crate) fn start_export_calibration(
-        &mut self, scene: &Scene, time: Ticks, size: Size, frames: u64, render_scale:f32,wake:std::sync::mpsc::SyncSender<()>,
+        &mut self,
+        scene: &Scene,
+        time: Ticks,
+        size: Size,
+        frames: u64,
+        render_scale: f32,
+        wake: std::sync::mpsc::SyncSender<()>,
     ) -> Result<crate::export_estimate::Calibration> {
         self.sync_studio(scene, time)?;
         crate::export_estimate::Calibration::new(
-            self.gpu.device.clone(), self.gpu.queue.clone(), scene, time, size, frames,render_scale,
-            self.renderer.definitions(), self.fonts.as_ref(),wake,
-        ).map_err(anyhow::Error::msg)
+            self.gpu.device.clone(),
+            self.gpu.queue.clone(),
+            scene,
+            time,
+            size,
+            frames,
+            render_scale,
+            self.renderer.definitions(),
+            self.fonts.as_ref(),
+            wake,
+        )
+        .map_err(anyhow::Error::msg)
     }
     pub(crate) fn pick_surface(
         &mut self,
@@ -1894,12 +1926,17 @@ impl Engine {
         // answer; the same scene costs a comparison. Before the effects:
         // definitions still loading must not hold it back.
         let edition = self.setup_edition(scene);
-        if !self.drag_frame && let Some(fonts) = &self.fonts {
+        if !self.drag_frame
+            && let Some(fonts) = &self.fonts
+        {
             self.font_warm
                 .request(&scene.doc, &scene.comp, fonts, edition);
         }
         let studio = self.draws_studio(scene, time)
-            && !pm_eval::node::is_str(pm_eval::node::member(scene.doc.root(), "render3d"), "electron");
+            && !pm_eval::node::is_str(
+                pm_eval::node::member(scene.doc.root(), "render3d"),
+                "electron",
+            );
         let key = (
             studio,
             // A flat scene does not keep a Studio source holding its document.
@@ -1907,7 +1944,11 @@ impl Engine {
             if studio { scene.doc.edition() } else { edition },
             scene.content,
             scene.comp.clone(),
-            if studio { self.studio_preview } else { crate::studio::Preview::Fast },
+            if studio {
+                self.studio_preview
+            } else {
+                crate::studio::Preview::Fast
+            },
             // Selecting a named camera changes document evaluation. Free View
             // and orthographic poses only change projection.
             if studio && matches!(self.studio_view, crate::studio::ViewCamera::Layer { .. }) {
@@ -1915,9 +1956,16 @@ impl Engine {
             } else {
                 crate::studio::ViewCamera::Active.key()
             },
-            self.fonts.as_ref().filter(|_| studio).map(|f| f.generation()),
+            self.fonts
+                .as_ref()
+                .filter(|_| studio)
+                .map(|f| f.generation()),
             // A model or environment file saved again is read again.
-            if studio { self.observed_media(scene) } else { 0 },
+            if studio {
+                self.observed_media(scene)
+            } else {
+                0
+            },
         );
         let effects_for = (
             scene
@@ -2315,9 +2363,8 @@ impl Engine {
         };
         // A paused frame shows the frame on disk when it would draw the whole
         // composition at its own size (at Fit or zoomed/panned in Full/Auto).
-        let as_drawn = spec.moment != Moment::Paused
-            || spec.settles_final(scene)
-            || zoom_whole_size.is_some();
+        let as_drawn =
+            spec.moment != Moment::Paused || spec.settles_final(scene) || zoom_whole_size.is_some();
         let fits = |disk_size: &Size| {
             as_drawn
                 && ((canvas.0 <= disk_size.width && canvas.1 <= disk_size.height)
@@ -2435,8 +2482,9 @@ impl Engine {
                 let target = Target::wrap(surface.texture.clone());
                 let mut request = if let Some(cs) = zoom_whole_size {
                     let mut req = pm_render::RenderRequest::sized(cs, Precision::Float16);
-                    req.motion_blur =
-                        pm_render::motion::MotionBlur::Kind(pm_protocol::frame::MotionBlurKind::Export);
+                    req.motion_blur = pm_render::motion::MotionBlur::Kind(
+                        pm_protocol::frame::MotionBlurKind::Export,
+                    );
                     req.sampling = pm_render::sampling::Sampling::Final;
                     req.read_ahead = false;
                     req.output_kind = pm_render::OutputKind::Final;
@@ -2451,7 +2499,9 @@ impl Engine {
                 request.sampling = self.frame_sampling(scene, &spec);
                 request.output_tone = self.output_tone;
                 request.focus_group = (!spec.exact).then(|| self.focus_group.clone()).flatten();
-                request.point_edit_layer = (!spec.exact).then(|| self.point_edit_layer.clone()).flatten();
+                request.point_edit_layer = (!spec.exact)
+                    .then(|| self.point_edit_layer.clone())
+                    .flatten();
                 // An exact read never takes a stand-in, whatever the moment,
                 // and draws from original media without reused draws.
                 // PM_ABL_PREVIEW=0 turns preview-size media off (measurement only).
@@ -2792,7 +2842,9 @@ impl Engine {
         // completion, without executing a faulting shader.
         submission.command = objc2::rc::autoreleasepool(|_| {
             let command = self.queue.new_command_buffer_with_unretained_references();
-            let buffer = self.metal.new_buffer(4096, metal::MTLResourceOptions::StorageModePrivate);
+            let buffer = self
+                .metal
+                .new_buffer(4096, metal::MTLResourceOptions::StorageModePrivate);
             let blit = command.new_blit_command_encoder();
             blit.fill_buffer(&buffer, metal::NSRange::new(0, 4096), 0);
             blit.end_encoding();
@@ -2937,9 +2989,17 @@ impl Engine {
                 0
             } else if self.showing.iter().any(|(_, c)| Arc::ptr_eq(&c.surface, s)) {
                 1
-            } else if self.settled.as_ref().is_some_and(|c| Arc::ptr_eq(&c.surface, s)) {
+            } else if self
+                .settled
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.surface, s))
+            {
                 2
-            } else if self.disk_next.as_ref().is_some_and(|d| Arc::ptr_eq(&d.surface, s)) {
+            } else if self
+                .disk_next
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(&d.surface, s))
+            {
                 3
             } else {
                 4
@@ -2949,13 +3009,16 @@ impl Engine {
         for s in &self.pool {
             counts[held_by(s)] += 1;
         }
-        let sizes = self.pool.iter().fold(Vec::<(Size, usize)>::new(), |mut v, s| {
-            match v.iter_mut().find(|(size, _)| *size == s.size) {
-                Some((_, n)) => *n += 1,
-                None => v.push((s.size, 1)),
-            }
-            v
-        });
+        let sizes = self
+            .pool
+            .iter()
+            .fold(Vec::<(Size, usize)>::new(), |mut v, s| {
+                match v.iter_mut().find(|(size, _)| *size == s.size) {
+                    Some((_, n)) => *n += 1,
+                    None => v.push((s.size, 1)),
+                }
+                v
+            });
         let sizes: Vec<String> = sizes
             .iter()
             .map(|(s, n)| format!("{n} at {}×{}", s.width, s.height))
@@ -3015,7 +3078,9 @@ impl Engine {
         let mut request = spec.request(scene)?;
         request.output_tone = self.output_tone;
         request.focus_group = (!spec.exact).then(|| self.focus_group.clone()).flatten();
-        request.point_edit_layer = (!spec.exact).then(|| self.point_edit_layer.clone()).flatten();
+        request.point_edit_layer = (!spec.exact)
+            .then(|| self.point_edit_layer.clone())
+            .flatten();
         let surface = self.cache_surface(size)?;
         let job = crate::settle::Job {
             key,
@@ -3435,22 +3500,30 @@ mod lifetime_tests {
     }
     #[test]
     fn a_heavy_frame_can_give_way_after_planning() {
-        use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        };
 
-        let mut project = pm_model::json::parse(include_str!("../tests/fixtures/shapes.json")).unwrap();
+        let mut project =
+            pm_model::json::parse(include_str!("../tests/fixtures/shapes.json")).unwrap();
         let layers = project.as_object_mut().unwrap().get_mut("layers").unwrap();
         let layers = layers.as_array_mut().unwrap();
         let template = layers[0].clone();
-        *layers = (0..256).map(|i| {
-            let mut layer = template.clone();
-            layer.as_object_mut().unwrap().insert(
-                "id", pm_model::Value::String(format!("layer-{i}").into()),
-            );
-            layer
-        }).collect();
+        *layers = (0..256)
+            .map(|i| {
+                let mut layer = template.clone();
+                layer
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("id", pm_model::Value::String(format!("layer-{i}").into()));
+                layer
+            })
+            .collect();
         let scene = Scene {
             doc: Arc::new(pm_model::Document::new(
-                Some(pm_model::canonical::canonical_project(project)), 1,
+                Some(pm_model::canonical::canonical_project(project)),
+                1,
             )),
             comp: "Pshapes-primitives-root".into(),
             media: Default::default(),
@@ -3460,27 +3533,42 @@ mod lifetime_tests {
         let spec = FrameSpec {
             exact: false,
             moment: Moment::Scrub,
-            ..FrameSpec::exact(Ticks::ZERO, Output {
-                width: 64, height: 64, display: 0, headroom: 1., crop: None,
-            })
+            ..FrameSpec::exact(
+                Ticks::ZERO,
+                Output {
+                    width: 64,
+                    height: 64,
+                    display: 0,
+                    headroom: 1.,
+                    crop: None,
+                },
+            )
         };
         let generation = Arc::new(AtomicU64::new(0));
         engine.set_frame_interrupt(&scene, Some((generation.clone(), 0)));
         let inject_input = generation.clone();
-        engine.renderer.slices_mut().expect("large frames draw in slices").set_gate(
-            Arc::new(move |_| {
+        engine
+            .renderer
+            .slices_mut()
+            .expect("large frames draw in slices")
+            .set_gate(Arc::new(move |_| {
                 inject_input.store(1, Ordering::Release);
                 true
-            }),
-        );
+            }));
         let draw = |engine: &mut Engine| {
             engine.frame(
-                &scene, spec, None, &Default::default(), false,
+                &scene,
+                spec,
+                None,
+                &Default::default(),
+                false,
                 Arc::new(Mutex::new(Trace::default())),
             )
         };
         assert!(matches!(
-            draw(&mut engine).err().and_then(|e| e.downcast::<RenderError>().ok()),
+            draw(&mut engine)
+                .err()
+                .and_then(|e| e.downcast::<RenderError>().ok()),
             Some(RenderError::Abandoned)
         ));
         assert_eq!(generation.load(Ordering::Acquire), 1);
@@ -3867,7 +3955,14 @@ mod lifetime_tests {
         let trace = Arc::new(std::sync::Mutex::new(Trace::default()));
         let submission = loop {
             if let Some(submission) = engine
-                .frame(&scene, spec, None, &Default::default(), false, trace.clone())
+                .frame(
+                    &scene,
+                    spec,
+                    None,
+                    &Default::default(),
+                    false,
+                    trace.clone(),
+                )
                 .unwrap()
             {
                 break submission;
@@ -4036,7 +4131,10 @@ mod lifetime_tests {
             Arc::ptr_eq(&surface, &engine.showing[0].1.surface),
             "critical pressure dropped the visible frame"
         );
-        assert!(draw(&mut engine, viewer), "critical pressure forced a reload");
+        assert!(
+            draw(&mut engine, viewer),
+            "critical pressure forced a reload"
+        );
         let edited = Scene {
             doc: Arc::new(pm_model::Document::new(
                 Some(pm_model::canonical::canonical_project(
@@ -4473,11 +4571,9 @@ mod playback_pool_tests {
 
     #[test]
     fn a_playing_pool_returns_surplus_without_increasing_its_grant() {
-        let mut engine = Engine::without_definitions(
-            Gpu::new("playing-pool-returns-surplus").unwrap(),
-            None,
-        )
-        .unwrap();
+        let mut engine =
+            Engine::without_definitions(Gpu::new("playing-pool-returns-surplus").unwrap(), None)
+                .unwrap();
         let size = Size::new(1612, 850);
         let grant = engine.memory_client.grant();
         let held: Vec<_> = (0..6)
@@ -4491,7 +4587,11 @@ mod playback_pool_tests {
                 flights.pop_front();
             }
             flights.push_back(engine.cache_surface_for(size, true).unwrap());
-            assert_eq!(engine.pool.len(), 3, "free surfaces of past frames must return");
+            assert_eq!(
+                engine.pool.len(),
+                3,
+                "free surfaces of past frames must return"
+            );
             assert_eq!(
                 engine.memory_client.grant(),
                 grant,
@@ -4909,7 +5009,14 @@ mod viewer_output_tests {
             engine.mastering = mastering;
             engine.sync_tone(&scene);
             let sub = engine
-                .frame(&scene, spec, None, &Default::default(), true, Arc::default())
+                .frame(
+                    &scene,
+                    spec,
+                    None,
+                    &Default::default(),
+                    true,
+                    Arc::default(),
+                )
                 .unwrap()
                 .unwrap();
             sub.commit();
@@ -6154,7 +6261,10 @@ mod frame_cache_tests {
             sub.commit();
             sub.complete().unwrap();
             let t = trace.lock().unwrap();
-            assert!(t.cache_hit, "step {i}: zoom/pan must hit cached whole surface");
+            assert!(
+                t.cache_hit,
+                "step {i}: zoom/pan must hit cached whole surface"
+            );
             assert_eq!(
                 t.render_start, 0.,
                 "step {i}: zoom/pan must not invoke pm_render"
@@ -6400,9 +6510,17 @@ mod layer_drag_profile {
 
         let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":4,"layers":[]});
         let mut object = new_layer(
-            &comp, "sphere", "Sphere", Role::Object,
-            json!({"object":{"source":{"primitive":"sphere"}}}), json!({}), true, None, 0.,
-        ).unwrap();
+            &comp,
+            "sphere",
+            "Sphere",
+            Role::Object,
+            json!({"object":{"source":{"primitive":"sphere"}}}),
+            json!({}),
+            true,
+            None,
+            0.,
+        )
+        .unwrap();
         object["from"] = json!(1);
         object["dur"] = json!(1);
         let mut disabled = object.clone();
@@ -6411,11 +6529,14 @@ mod layer_drag_profile {
         disabled["dur"] = json!(4);
         disabled["on"] = json!(false);
         comp["layers"] = json!([object, disabled]);
-        let project = json!({"id":"inactive-studio","compId":"test","comps":{"test":comp},"assets":{}});
+        let project =
+            json!({"id":"inactive-studio","compId":"test","comps":{"test":comp},"assets":{}});
         let scene = Scene {
             doc: pm_kernel::DocumentStore::new_untitled(
                 pm_model::json::parse(&project.to_string()).unwrap(),
-            ).snapshot().document,
+            )
+            .snapshot()
+            .document,
             comp: "test".into(),
             media: Default::default(),
             content: 1,
@@ -6424,13 +6545,27 @@ mod layer_drag_profile {
         engine.studio_preview(crate::studio::Preview::Final);
         let draw_inactive = |engine: &mut Engine, t: Ticks| {
             assert!(!engine.draws_studio(&scene, t));
-            let spec = FrameSpec::exact(t, Output {
-                width: 64, height: 64, display: 0, headroom: 1., crop: None,
-            });
-            let frame = engine.frame(
-                &scene, spec, None, &Default::default(), false,
-                Arc::new(Mutex::new(Trace::default())),
-            ).unwrap().unwrap();
+            let spec = FrameSpec::exact(
+                t,
+                Output {
+                    width: 64,
+                    height: 64,
+                    display: 0,
+                    headroom: 1.,
+                    crop: None,
+                },
+            );
+            let frame = engine
+                .frame(
+                    &scene,
+                    spec,
+                    None,
+                    &Default::default(),
+                    false,
+                    Arc::new(Mutex::new(Trace::default())),
+                )
+                .unwrap()
+                .unwrap();
             frame.commit();
             frame.complete().unwrap();
             assert!(engine.studio_source.is_none());
@@ -6438,7 +6573,9 @@ mod layer_drag_profile {
         };
         draw_inactive(&mut engine, Ticks::ZERO);
         engine.studio_preview(crate::studio::Preview::Fast);
-        engine.sync_studio(&scene, Ticks::from_whole_seconds(1)).unwrap();
+        engine
+            .sync_studio(&scene, Ticks::from_whole_seconds(1))
+            .unwrap();
         assert!(engine.studio_source.is_some());
         let registrations = engine.effects_registered;
         draw_inactive(&mut engine, Ticks::from_whole_seconds(3));
@@ -6453,15 +6590,26 @@ mod layer_drag_profile {
 
         let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":1,"layers":[]});
         let object = new_layer(
-            &comp, "sphere", "Sphere", Role::Object,
-            json!({"object":{"source":{"primitive":"sphere"}}}), json!({}), true, None, 0.,
-        ).unwrap();
+            &comp,
+            "sphere",
+            "Sphere",
+            Role::Object,
+            json!({"object":{"source":{"primitive":"sphere"}}}),
+            json!({}),
+            true,
+            None,
+            0.,
+        )
+        .unwrap();
         comp["layers"] = json!([object]);
-        let project = json!({"id":"studio-camera-cache","compId":"test","comps":{"test":comp},"assets":{}});
+        let project =
+            json!({"id":"studio-camera-cache","compId":"test","comps":{"test":comp},"assets":{}});
         let scene = Scene {
             doc: pm_kernel::DocumentStore::new_untitled(
                 pm_model::json::parse(&project.to_string()).unwrap(),
-            ).snapshot().document,
+            )
+            .snapshot()
+            .document,
             comp: "test".into(),
             media: Default::default(),
             content: 1,
@@ -6472,14 +6620,24 @@ mod layer_drag_profile {
         let source = engine.studio_source.clone().unwrap();
         let effects_registered = engine.effects_registered;
         let request = crate::studio::SceneRequest {
-            composition: scene.comp.clone(), revision: scene.doc.revision(),
-            ticks: 0, width: 64, height: 64,
+            composition: scene.comp.clone(),
+            revision: scene.doc.revision(),
+            ticks: 0,
+            width: 64,
+            height: 64,
         };
 
         for x in [1., 2.] {
-            engine.studio_camera(Some(crate::studio::FreeView {
-                eye: [x, 2., 5.], target: [0.; 3], zoom: 1., ortho: false, roll: 0.,
-            }).into());
+            engine.studio_camera(
+                Some(crate::studio::FreeView {
+                    eye: [x, 2., 5.],
+                    target: [0.; 3],
+                    zoom: 1.,
+                    ortho: false,
+                    roll: 0.,
+                })
+                .into(),
+            );
             engine.sync_studio(&scene, Ticks::ZERO).unwrap();
             assert!(Arc::ptr_eq(engine.studio_source.as_ref().unwrap(), &source));
             assert_eq!(engine.effects_registered, effects_registered);

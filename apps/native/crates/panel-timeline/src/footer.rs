@@ -356,7 +356,10 @@ mod tests {
                 zoom("zoom-knob").x + ZOOM_KNOB / 2.,
                 track.x + track.width * l.zoom_fraction(),
             );
-            assert_eq!(zoom("zoom-in:h").x, track.x + track.width + t.metrics.gap as f64);
+            assert_eq!(
+                zoom("zoom-in:h").x,
+                track.x + track.width + t.metrics.gap as f64
+            );
         }
     }
 
@@ -424,11 +427,7 @@ mod tests {
         assert_eq!(l.rows_thumb(), None);
         assert_eq!(l.hit(700., l.top + 12., &t), None);
         assert_eq!(l.hit(l.width - 4., 100., &t), None);
-        assert!(
-            l.ops(None, &t)
-                .iter()
-                .all(|o| !o.id.ends_with("thumb"))
-        );
+        assert!(l.ops(None, &t).iter().all(|o| !o.id.ends_with("thumb")));
     }
     #[test]
     fn the_row_thumb_reads_back_the_scroll_it_stands_for() {
@@ -457,11 +456,7 @@ mod tests {
         let ops = l.ops(None, &t);
         assert!(ops.iter().any(|o| o.id == "zoom-knob"));
         l.layer_column = 120.;
-        assert!(
-            !l.ops(None, &t)
-                .iter()
-                .any(|o| o.id == "zoom-knob")
-        );
+        assert!(!l.ops(None, &t).iter().any(|o| o.id == "zoom-knob"));
         assert_eq!(l.hit(40., l.top + 12., &t), None);
     }
 }

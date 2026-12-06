@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 pub trait Source: SceneSource {
     /// Explicit per-export transport scale; preview and the 2D compositor stay full size.
-    fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32,String> {Ok(1.)}
+    fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32, String> {
+        Ok(1.)
+    }
 
     fn needs_materials(&self, _request: &SceneRequest) -> Result<bool, String> {
         Ok(false)
@@ -95,10 +97,16 @@ impl Pass {
         }
     }
     fn prepare_materials(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
-        if self.prepared_materials.as_ref().is_some_and(|(r,t)|r==request && *t==tier) { return Ok(()); }
+        if self
+            .prepared_materials
+            .as_ref()
+            .is_some_and(|(r, t)| r == request && *t == tier)
+        {
+            return Ok(());
+        }
         if !self.source.needs_materials(request)? {
             self.capture = None;
-            self.prepared_materials = Some((request.clone(),tier));
+            self.prepared_materials = Some((request.clone(), tier));
             return Ok(());
         }
         let service = self
@@ -122,13 +130,17 @@ impl Pass {
         let material_start = std::time::Instant::now();
         let changed = self.source.prepare_materials(capture, request, tier)?;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
-            eprintln!("STUDIO_MATERIAL_TIMING ticks={} screen_precomp_ms={:.3}", request.ticks, material_start.elapsed().as_secs_f64()*1000.);
+            eprintln!(
+                "STUDIO_MATERIAL_TIMING ticks={} screen_precomp_ms={:.3}",
+                request.ticks,
+                material_start.elapsed().as_secs_f64() * 1000.
+            );
         }
         if changed {
             self.cached = None;
             self.splat_cache = None;
         }
-        self.prepared_materials = Some((request.clone(),tier));
+        self.prepared_materials = Some((request.clone(), tier));
         Ok(())
     }
     fn render_texture(
@@ -138,10 +150,15 @@ impl Pass {
         tier: Tier,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<wgpu::Texture, String> {
-        let scaled=if matches!(tier,Tier::Final{..}) {
-            Some(scaled_export_request(request,self.source.final_render_scale(request)?)?)
-        } else {None};
-        let request=scaled.as_ref().unwrap_or(request);
+        let scaled = if matches!(tier, Tier::Final { .. }) {
+            Some(scaled_export_request(
+                request,
+                self.source.final_render_scale(request)?,
+            )?)
+        } else {
+            None
+        };
+        let request = scaled.as_ref().unwrap_or(request);
         self.prepare_materials(request, tier)?;
         let service = self.service.as_ref().unwrap();
         let device = service.device().unwrap();
@@ -217,8 +234,14 @@ impl Pass {
                     service.blas_builds(),
                     rendered.timings.pipeline,
                 );
-                #[cfg(feature="oidn")]
-                eprintln!("STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",request.ticks,rendered.timings.oidn,rendered.timings.oidn_init_ms,rendered.timings.oidn_reused);
+                #[cfg(feature = "oidn")]
+                eprintln!(
+                    "STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",
+                    request.ticks,
+                    rendered.timings.oidn,
+                    rendered.timings.oidn_init_ms,
+                    rendered.timings.oidn_reused
+                );
             }
             self.cached = Some((tier, rendered));
             self.traces += 1;
@@ -315,7 +338,7 @@ impl RenderSource for Adapter {
     fn final_samples(&self, request: &SceneRequest) -> Result<u32, String> {
         // Use the same cache key as transport, rather than alternating full
         // and reduced scene evaluation once for every compositor layer.
-        let scaled=scaled_export_request(request,self.0.final_render_scale(request)?)?;
+        let scaled = scaled_export_request(request, self.0.final_render_scale(request)?)?;
         self.0.final_samples(&scaled)
     }
     fn create(
@@ -350,15 +373,26 @@ mod scale_tests {
     use super::*;
     #[test]
     fn export_scale_preserves_request_identity_and_defaults_to_full_size() {
-        let r=SceneRequest{composition:"C".into(),revision:7,ticks:123,width:1920,height:1080};
-        assert_eq!(scaled_export_request(&r,1.).unwrap(),r);
-        let small=scaled_export_request(&r,0.75).unwrap();
-        assert_eq!((small.width,small.height),(1440,810));
-        assert_eq!((&small.composition,small.revision,small.ticks),(&r.composition,r.revision,r.ticks));
-        for invalid in [0.,-0.5,1.01,f32::NAN,f32::INFINITY] {
-            assert!(scaled_export_request(&r,invalid).is_err());
+        let r = SceneRequest {
+            composition: "C".into(),
+            revision: 7,
+            ticks: 123,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(scaled_export_request(&r, 1.).unwrap(), r);
+        let small = scaled_export_request(&r, 0.75).unwrap();
+        assert_eq!((small.width, small.height), (1440, 810));
+        assert_eq!(
+            (&small.composition, small.revision, small.ticks),
+            (&r.composition, r.revision, r.ticks)
+        );
+        for invalid in [0., -0.5, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(scaled_export_request(&r, invalid).is_err());
         }
-        let mut tiny=r;tiny.width=1;tiny.height=1;
-        assert_eq!(scaled_export_request(&tiny,0.75).unwrap(),tiny);
+        let mut tiny = r;
+        tiny.width = 1;
+        tiny.height = 1;
+        assert_eq!(scaled_export_request(&tiny, 0.75).unwrap(), tiny);
     }
 }

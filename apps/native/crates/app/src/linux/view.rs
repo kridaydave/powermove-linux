@@ -167,34 +167,34 @@ impl Editor {
         let can_work = self.ready && !self.busy;
         div()
             .when_else(hosted, |d| d.size_full(), |d| d.flex_1())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(tokens.space.lg))
+            .child(div().text_size(px(29.)).child("Powermove"))
+            .child(
+                div()
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(tokens.space.lg))
-                    .child(div().text_size(px(29.)).child("Powermove"))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(tokens.space.md))
-                            .child(button(
-                                "home-new",
-                                "New Project",
-                                can_work,
-                                cx,
-                                |editor, _, _, cx| {
-                                    editor.open(SessionSource::New(project::new_project()), cx)
-                                },
-                            ))
-                            .child(button(
-                                "home-open",
-                                "Open Project…",
-                                can_work,
-                                cx,
-                                |editor, _, _, cx| editor.pick(Pick::Project, cx),
-                            )),
-                    )
-                    .into_any_element()
+                    .gap(px(tokens.space.md))
+                    .child(button(
+                        "home-new",
+                        "New Project",
+                        can_work,
+                        cx,
+                        |editor, _, _, cx| {
+                            editor.open(SessionSource::New(project::new_project()), cx)
+                        },
+                    ))
+                    .child(button(
+                        "home-open",
+                        "Open Project…",
+                        can_work,
+                        cx,
+                        |editor, _, _, cx| editor.pick(Pick::Project, cx),
+                    )),
+            )
+            .into_any_element()
     }
 
     fn workspace(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -314,13 +314,15 @@ impl Editor {
             .border_l_1()
             .border_color(rgb(tokens.colors.hairline))
             .bg(rgb(tokens.colors.panel))
-            .when(!hosted, |d| d.child(
-                div()
-                    .px(px(tokens.space.md))
-                    .py(px(tokens.space.sm))
-                    .text_size(px(13.))
-                    .child("Inspector"),
-            ));
+            .when(!hosted, |d| {
+                d.child(
+                    div()
+                        .px(px(tokens.space.md))
+                        .py(px(tokens.space.sm))
+                        .text_size(px(13.))
+                        .child("Inspector"),
+                )
+            });
         let Some(inspector) = &mut self.inspector else {
             return panel;
         };
@@ -449,7 +451,11 @@ impl Editor {
             .p(px(tokens.space.sm))
             .border_b_1()
             .border_color(rgb(tokens.colors.hairline))
-            .child(div().flex_1().when(!hosted, |d| d.text_size(px(13.)).child("Timeline")))
+            .child(
+                div()
+                    .flex_1()
+                    .when(!hosted, |d| d.text_size(px(13.)).child("Timeline")),
+            )
             .child(button(
                 "add-solid",
                 "Add Solid",

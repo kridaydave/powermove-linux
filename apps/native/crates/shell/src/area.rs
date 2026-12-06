@@ -138,7 +138,6 @@ impl Layout {
         next.docks[d].groups.insert(
             g + usize::from(!top),
             crate::layout::Group {
-
                 tabs: vec![new.into()],
                 active: 0,
                 collapsed: false,
@@ -235,14 +234,12 @@ mod tests {
                     collapsed: false,
                     groups: vec![
                         Group {
-
                             tabs: vec!["assets".into()],
                             active: 0,
                             collapsed: false,
                             size: Some(300.),
                         },
                         Group {
-
                             tabs: vec!["inspector".into()],
                             active: 0,
                             collapsed: false,
@@ -255,7 +252,6 @@ mod tests {
                     size: None,
                     collapsed: false,
                     groups: vec![Group {
-
                         tabs: vec!["viewer".into()],
                         active: 0,
                         collapsed: false,

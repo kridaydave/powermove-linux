@@ -48,25 +48,38 @@ fn main() {
     }
     fn export_toolbar(host: &mut Host) {
         let toolbar = host.window.toolbar().unwrap();
-        let item = toolbar.items().iter().find(|item| item.itemIdentifier().to_string() == "export").unwrap();
+        let item = toolbar
+            .items()
+            .iter()
+            .find(|item| item.itemIdentifier().to_string() == "export")
+            .unwrap();
         let idle_image = item.image().unwrap();
         let action = item.action();
         assert_eq!(action, Some(sel!(act:)));
         assert_eq!(item.style(), objc2_app_kit::NSToolbarItemStyle::Prominent);
 
-        let preparing = ExportActivity { percent: None, count: 1 };
+        let preparing = ExportActivity {
+            percent: None,
+            count: 1,
+        };
         host.set_export_progress(Some(preparing));
         assert_eq!(item.title().to_string(), "Exporting…");
         let ring = item.image().unwrap();
         assert!(ring.isTemplate());
         assert_eq!(ring.size(), NSSize::new(16., 16.));
 
-        let rendering = ExportActivity { percent: Some(42), ..preparing };
+        let rendering = ExportActivity {
+            percent: Some(42),
+            ..preparing
+        };
         host.set_export_progress(Some(rendering));
         let progress_image = item.image().unwrap();
         assert_ne!(Retained::as_ptr(&ring), Retained::as_ptr(&progress_image));
         assert_eq!(item.title().to_string(), "Exporting 42%");
-        assert_eq!(item.toolTip().unwrap().to_string(), "Exporting · 42% — Click to view Export");
+        assert_eq!(
+            item.toolTip().unwrap().to_string(),
+            "Exporting · 42% — Click to view Export"
+        );
 
         let original = host.tokens.clone();
         let scheme = match original.scheme {
@@ -80,14 +93,20 @@ fn main() {
         assert_eq!(item.backgroundTintColor().unwrap(), accent);
         host.set_extension_toolbar_mods(&[]);
         host.set_export_progress(Some(rendering));
-        assert_eq!(Retained::as_ptr(&item.image().unwrap()), Retained::as_ptr(&progress_image));
+        assert_eq!(
+            Retained::as_ptr(&item.image().unwrap()),
+            Retained::as_ptr(&progress_image)
+        );
         assert_eq!(item.title().to_string(), "Exporting 42%");
         assert_eq!(item.action(), action);
 
         host.set_export_progress(None);
         assert_eq!(item.title().to_string(), "Export");
         assert_eq!(item.toolTip().unwrap().to_string(), "Export");
-        assert_eq!(Retained::as_ptr(&item.image().unwrap()), Retained::as_ptr(&idle_image));
+        assert_eq!(
+            Retained::as_ptr(&item.image().unwrap()),
+            Retained::as_ptr(&idle_image)
+        );
         host.update_tokens(original);
     }
     /// Home takes Panels out of the toolbar (a hidden member still sized the
@@ -203,8 +222,14 @@ fn main() {
         .find(|(title, _)| *title == "File")
         .unwrap();
     // Separate Windows names Command-W Close Project; it is still closeTab (w83 P1-3).
-    assert!(file.iter().any(|item| item.label == "Close Project" && item.command == "closeTab"));
-    assert!(file.iter().any(|item| item.label == "Close Window" && item.command == "closeWindow"));
+    assert!(
+        file.iter()
+            .any(|item| item.label == "Close Project" && item.command == "closeTab")
+    );
+    assert!(
+        file.iter()
+            .any(|item| item.label == "Close Window" && item.command == "closeWindow")
+    );
     pm_shell::set_tabs_mode(tabs_mode);
 
     let heard = Rc::new(RefCell::new(Vec::<String>::new()));

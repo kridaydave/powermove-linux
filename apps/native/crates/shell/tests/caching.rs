@@ -111,10 +111,7 @@ impl Render for DragShell {
         } else {
             self.workspace.clone().into_any_element()
         };
-        div()
-            .size_full()
-            .child(self.chip)
-            .child(workspace)
+        div().size_full().child(self.chip).child(workspace)
     }
 }
 
@@ -280,10 +277,18 @@ fn a_font_registered_between_cached_views_never_replays_a_cleared_range() {
         assert!(!load.get(), "the font was registered in prepaint");
         let settled = redraw(&mut cx);
         for _ in 0..4 {
-            assert_eq!(redraw(&mut cx), settled, "stable geometry draws the same pixels");
+            assert_eq!(
+                redraw(&mut cx),
+                settled,
+                "stable geometry draws the same pixels"
+            );
         }
         let cached = renders.get();
         redraw(&mut cx);
-        assert_eq!(renders.get(), cached, "the cached views replay again once settled");
+        assert_eq!(
+            renders.get(),
+            cached,
+            "the cached views replay again once settled"
+        );
     });
 }

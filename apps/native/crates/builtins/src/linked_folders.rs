@@ -718,7 +718,9 @@ impl Builtins {
                 let mut record = match asset_record(path, folder, tree.files[path]) {
                     Ok(record) => record,
                     Err(error) => {
-                        if crate::media_import::classify(path).is_some_and(|(kind, _)| kind == "model") {
+                        if crate::media_import::classify(path)
+                            .is_some_and(|(kind, _)| kind == "model")
+                        {
                             done.failed.push((base(path), error));
                         }
                         continue;

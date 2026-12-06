@@ -407,9 +407,11 @@ fn same_lock_path(a: &Path, b: &Path) -> io::Result<bool> {
             io::Error::new(io::ErrorKind::InvalidInput, "lock path has no parent")
         })?;
         fs::create_dir_all(parent)?;
-        Ok(fs::canonicalize(parent)?.join(path.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "lock path has no file name")
-        })?))
+        Ok(
+            fs::canonicalize(parent)?.join(path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "lock path has no file name")
+            })?),
+        )
     };
     Ok(canonical(a)? == canonical(b)?)
 }

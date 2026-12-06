@@ -395,13 +395,15 @@ impl TimelineModel {
                         layer_ids.push(id);
                     } else if selected.contains(&id) {
                         return Err(ModelError::KernelPlan(
-                            "Trim refused: the playhead must leave at least one frame in the clip.".into(),
+                            "Trim refused: the playhead must leave at least one frame in the clip."
+                                .into(),
                         ));
                     } else {
                         // A member that cannot keep a frame inside the new
                         // edge would go on drawing outside its group.
                         return Err(ModelError::KernelPlan(
-                            "Trim refused: a layer in the group would stay outside the new edge.".into(),
+                            "Trim refused: a layer in the group would stay outside the new edge."
+                                .into(),
                         ));
                     }
                 }
@@ -1705,9 +1707,9 @@ impl Drag {
                     EaseSide::In
                 };
                 let is_speed = model.graph_mode == GraphMode::Speed
-                    || index.key(id).is_some_and(|(l, c, _)| {
-                        model.is_combined_position_speed(&l.id, &c.path)
-                    });
+                    || index
+                        .key(id)
+                        .is_some_and(|(l, c, _)| model.is_combined_position_speed(&l.id, &c.path));
                 let expanded = model.expand_graph_keys(std::slice::from_ref(id));
                 let mut raw: Vec<HandleTarget> = Vec::new();
                 for target_id in expanded {
@@ -1739,8 +1741,10 @@ impl Drag {
                         .find(|(_, s, _)| *s == other)
                         .map(|(_, _, e)| e);
                     let stored = key.stored.to_value();
-                    let continuous = stored.get("continuous").and_then(Value::as_bool) == Some(true);
-                    let auto_bezier = stored.get("autoBezier").and_then(Value::as_bool) == Some(true);
+                    let continuous =
+                        stored.get("continuous").and_then(Value::as_bool) == Some(true);
+                    let auto_bezier =
+                        stored.get("autoBezier").and_then(Value::as_bool) == Some(true);
                     let in_interp = stored
                         .get("inInterp")
                         .and_then(Value::as_str)
@@ -1771,8 +1775,16 @@ impl Drag {
                     });
                 }
                 if is_speed && raw.len() > 1 {
-                    let side_norm = raw.iter().map(|r| r.side_dir * r.side_dir).sum::<f64>().sqrt();
-                    let opp_norm = raw.iter().map(|r| r.opp_dir * r.opp_dir).sum::<f64>().sqrt();
+                    let side_norm = raw
+                        .iter()
+                        .map(|r| r.side_dir * r.side_dir)
+                        .sum::<f64>()
+                        .sqrt();
+                    let opp_norm = raw
+                        .iter()
+                        .map(|r| r.opp_dir * r.opp_dir)
+                        .sum::<f64>()
+                        .sqrt();
                     for r in &mut raw {
                         r.side_dir = if side_norm > 1e-6 {
                             r.side_dir / side_norm
@@ -2096,9 +2108,19 @@ impl Drag {
                     frame(first.from + sample.time_delta, self.start.fps) - first.from
                 };
                 let step = if self.track_snap.is_some() {
-                    let earliest = self.start.expanded_ids(ids).iter().filter_map(|id| self.start.layer(id)).filter(|l| l.kind != "group").map(|l| l.from).reduce(f64::min).unwrap_or(0.);
+                    let earliest = self
+                        .start
+                        .expanded_ids(ids)
+                        .iter()
+                        .filter_map(|id| self.start.layer(id))
+                        .filter(|l| l.kind != "group")
+                        .map(|l| l.from)
+                        .reduce(f64::min)
+                        .unwrap_or(0.);
                     step.max(-earliest)
-                } else { step };
+                } else {
+                    step
+                };
                 out.push(
                     LayerCommand::Duplicate {
                         layer_ids: ids.clone(),
@@ -2158,13 +2180,18 @@ impl Drag {
                     });
                     batches[index].1.push(id.clone());
                 }
-                out.extend(legacy_groups.into_iter().chain(batches).map(|(time, layer_ids)| {
-                    if is_in {
-                        TimingCommand::TrimIn { layer_ids, time }.into()
-                    } else {
-                        TimingCommand::TrimOut { layer_ids, time }.into()
-                    }
-                }));
+                out.extend(
+                    legacy_groups
+                        .into_iter()
+                        .chain(batches)
+                        .map(|(time, layer_ids)| {
+                            if is_in {
+                                TimingCommand::TrimIn { layer_ids, time }.into()
+                            } else {
+                                TimingCommand::TrimOut { layer_ids, time }.into()
+                            }
+                        }),
+                );
             }
             DragKind::QuickOffsetLayers { ids } => {
                 let roots: Vec<_> = ids
@@ -2897,7 +2924,11 @@ impl TimelineModel {
                 drop(add);
                 row(
                     MenuItem::HEADER,
-                    if many { format!("{count} Keyframes") } else { "Keyframe".into() },
+                    if many {
+                        format!("{count} Keyframes")
+                    } else {
+                        "Keyframe".into()
+                    },
                     false,
                     false,
                 );
@@ -3283,15 +3314,21 @@ impl TimelineModel {
         if self.mode == crate::TimelineMode::Tracks {
             // Freeze the displayed lanes before Split creates its new pieces.
             // Otherwise the automatic layout can pack them into another track.
-            commands.push(TimingCommand::PinTracks {
-                lanes: crate::tracks::relative_lanes(&self.index, &self.reveal),
-            }.into());
+            commands.push(
+                TimingCommand::PinTracks {
+                    lanes: crate::tracks::relative_lanes(&self.index, &self.reveal),
+                }
+                .into(),
+            );
         }
-        commands.push(TimingCommand::Split {
-            layer_ids: ids,
-            time,
-            new_ids: tails,
-        }.into());
+        commands.push(
+            TimingCommand::Split {
+                layer_ids: ids,
+                time,
+                new_ids: tails,
+            }
+            .into(),
+        );
         let mut plan = Plan::edit(commands, self.index.revision);
         if let Some(Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
             *slot = Some(label);

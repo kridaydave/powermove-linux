@@ -80,7 +80,10 @@ pub fn layout_focused(
 ) -> Layout {
     let children = index.children();
     let roots = if let Some(gid) = focused_group {
-        children.get(&Some(gid.to_owned())).cloned().unwrap_or_default()
+        children
+            .get(&Some(gid.to_owned()))
+            .cloned()
+            .unwrap_or_default()
     } else {
         index.roots(&children)
     };

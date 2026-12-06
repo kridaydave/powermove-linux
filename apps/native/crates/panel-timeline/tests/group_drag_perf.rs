@@ -182,8 +182,16 @@ fn run(legacy: bool, snapping: bool) -> Value {
         }
         kernel_times.push(started.elapsed().as_secs_f64() * 1000.);
         let published = c.kernel.published("drag").unwrap();
-        actor_times.push(if legacy {published.actor_work.as_secs_f64() * 1000.} else {0.});
-        publication_times.push(if legacy {published.publication_work.as_secs_f64() * 1000.} else {0.});
+        actor_times.push(if legacy {
+            published.actor_work.as_secs_f64() * 1000.
+        } else {
+            0.
+        });
+        publication_times.push(if legacy {
+            published.publication_work.as_secs_f64() * 1000.
+        } else {
+            0.
+        });
         drop(published);
         let started_scene = Instant::now();
         if legacy {

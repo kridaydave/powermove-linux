@@ -163,7 +163,11 @@ impl Editor {
         }
         if let Some(preview) = d.preview {
             let tab = d.live && matches!(preview.target, DropTarget::Tab { .. });
-            let r = if tab { preview.rect } else { slot(preview.rect) };
+            let r = if tab {
+                preview.rect
+            } else {
+                slot(preview.rect)
+            };
             if r.w > 0. && r.h > 0. {
                 overlay = overlay.child(
                     positioned(r)

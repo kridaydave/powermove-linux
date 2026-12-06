@@ -47,8 +47,7 @@ pub fn path_keys<'a>(
     };
     let is_morph = |pair: &[&Keyframe]| {
         let [from, to] = pair else { return false };
-        let (Some(ChannelValue::Path(a)), Some(ChannelValue::Path(b))) = (&from.v, &to.v)
-        else {
+        let (Some(ChannelValue::Path(a)), Some(ChannelValue::Path(b))) = (&from.v, &to.v) else {
             return false;
         };
         from.t != to.t && (from.morph.is_some() || a.differs_as_morph_target(b))

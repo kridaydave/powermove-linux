@@ -56,7 +56,9 @@ pub enum ShellCall {
         electron_profile: Option<PathBuf>,
     },
     /// Abandon a prepared question, releasing its lock without choosing edits.
-    CancelRecovery { ticket: String },
+    CancelRecovery {
+        ticket: String,
+    },
     DecideRecovery {
         ticket: String,
         decision: RecoveryDecision,
@@ -901,7 +903,8 @@ impl Kernel {
                             Ok(text) => {
                                 record_exists = true;
                                 let modified = std::fs::metadata(&record)
-                                    .and_then(|meta| meta.modified()).map_err(failure)?;
+                                    .and_then(|meta| meta.modified())
+                                    .map_err(failure)?;
                                 apply_record = match std::fs::metadata(&applied) {
                                     Ok(marker) => marker.modified().map_err(failure)? < modified,
                                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -910,8 +913,10 @@ impl Kernel {
                                 if apply_record {
                                     let value = pm_model::json::parse(&text).map_err(failure)?;
                                     self.state.restore_durable(&value).map_err(failure)?;
-                                } else if !profile.join("kernel-state.pre-agent-storage.json")
-                                    .try_exists().map_err(failure)?
+                                } else if !profile
+                                    .join("kernel-state.pre-agent-storage.json")
+                                    .try_exists()
+                                    .map_err(failure)?
                                 {
                                     // Current library settings win. Only Agent keys can be
                                     // recovered from the snapshot already applied in .23.
@@ -922,7 +927,8 @@ impl Kernel {
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                             Err(e) => return Err(failure(e)),
                         }
-                        self.migrate_agent_storage(&profile, record_exists).map_err(failure)?;
+                        self.migrate_agent_storage(&profile, record_exists)
+                            .map_err(failure)?;
                         let next = &self.state;
                         let mut writes: Vec<_> = old
                             .settings
@@ -2084,7 +2090,10 @@ impl Kernel {
                         return self.reopen_copy(id, copy, decision, mode);
                     }
                     if let Value::Object(m) = &mut meta {
-                        m.insert("copyOf", entry_copy_record(&profile, &project, reason, &hash));
+                        m.insert(
+                            "copyOf",
+                            entry_copy_record(&profile, &project, reason, &hash),
+                        );
                     }
                 }
                 let source = match associated {
@@ -2495,19 +2504,18 @@ impl Kernel {
         // was opened (`journal_id`), for the recovered session and every
         // save after it, not what the recovery made of it.
         let opened_library = match &source {
-            OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
-                Some((lib.id.clone(), entry_of_copy(lib.session.as_ref()).is_some()))
-            }
+            OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => Some((
+                lib.id.clone(),
+                entry_of_copy(lib.session.as_ref()).is_some(),
+            )),
             _ => None,
         };
         // A slot opened without its backing file (away now), saved back to
         // that same slot: its association is kept (`Session::kept_file`).
         let kept_file = match (&source, &destination) {
-            (OpenSource::Library(lib), Destination::Library(slot)) if *slot == lib.id => lib
-                .session
-                .as_ref()
-                .and_then(|m| m.get("file"))
-                .cloned(),
+            (OpenSource::Library(lib), Destination::Library(slot)) if *slot == lib.id => {
+                lib.session.as_ref().and_then(|m| m.get("file")).cloned()
+            }
             _ => None,
         };
         let setting_aside = matches!(
@@ -3120,9 +3128,8 @@ fn birth_time(file: &std::fs::File) -> Option<i128> {
         return None;
     }
     let stx = unsafe { stx.assume_init() };
-    (stx.stx_mask & libc::STATX_BTIME != 0).then(|| {
-        stx.stx_btime.tv_sec as i128 * 1_000_000_000 + stx.stx_btime.tv_nsec as i128
-    })
+    (stx.stx_mask & libc::STATX_BTIME != 0)
+        .then(|| stx.stx_btime.tv_sec as i128 * 1_000_000_000 + stx.stx_btime.tv_nsec as i128)
 }
 
 #[cfg(target_os = "linux")]
@@ -3260,12 +3267,7 @@ impl Kernel {
     /// `library`) when it last could not open as itself, if the library
     /// still has it and the project is still what it was copied from
     /// (`hash`): the newest, were there several.
-    fn copy_of_entry(
-        &self,
-        library: &std::path::Path,
-        entry: &str,
-        hash: &str,
-    ) -> Option<String> {
+    fn copy_of_entry(&self, library: &std::path::Path, entry: &str, hash: &str) -> Option<String> {
         let store = self.library.as_ref()?.store();
         // A library is named by its profile or by its store folder (quit
         // compaction names the store): the same store is the same library.
@@ -3990,9 +3992,11 @@ impl Kernel {
         let recovered = self.recover(project, None, None);
         let r = match recovered {
             Recovery::Recovered(r) | Recovery::Copy { recovered: r, .. } => r,
-            Recovery::Unrecoverable { .. } => return Err(failure(
-                "The project’s file isn’t available, and its unsaved changes can’t be replayed without it. They are kept.",
-            )),
+            Recovery::Unrecoverable { .. } => {
+                return Err(failure(
+                    "The project’s file isn’t available, and its unsaved changes can’t be replayed without it. They are kept.",
+                ));
+            }
             Recovery::Nothing => return Err(failure(GONE)),
         };
         let stamp = format!(
@@ -4158,7 +4162,9 @@ impl Kernel {
             .map(|entry| entry.id.as_str().unwrap_or("?"))
             .collect();
         if std::env::var_os("PM_SAVE_TRACE").is_some() {
-            eprintln!("PM_SAVE slot {slot}: renamed {renamed}, media not in the library {unstored:?}");
+            eprintln!(
+                "PM_SAVE slot {slot}: renamed {renamed}, media not in the library {unstored:?}"
+            );
         }
         !renamed && unstored.is_empty()
     }

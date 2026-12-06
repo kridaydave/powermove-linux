@@ -10,7 +10,13 @@ pub struct ActionToast<A> {
 }
 impl<A> ActionToast<A> {
     pub fn new(message: String, action: A, now: Instant) -> Self {
-        Self { message, action, remaining: Duration::from_secs(6), updated: now, hovered: false }
+        Self {
+            message,
+            action,
+            remaining: Duration::from_secs(6),
+            updated: now,
+            hovered: false,
+        }
     }
     /// A toast with more to read (a question with two answers) stays longer.
     pub fn lasting(mut self, life: Duration) -> Self {
@@ -19,7 +25,9 @@ impl<A> ActionToast<A> {
     }
     pub fn update(&mut self, now: Instant, hovered: bool) -> bool {
         if !self.hovered {
-            self.remaining = self.remaining.saturating_sub(now.saturating_duration_since(self.updated));
+            self.remaining = self
+                .remaining
+                .saturating_sub(now.saturating_duration_since(self.updated));
         }
         self.updated = now;
         self.hovered = hovered;

@@ -74,11 +74,19 @@ pub fn format_db(db: f64) -> String {
 
 /// A gain factor (1 = 0 dB) as dB.
 pub fn gain_db(gain: f64) -> f64 {
-    if gain > 0. { 20. * gain.log10() } else { f64::NEG_INFINITY }
+    if gain > 0. {
+        20. * gain.log10()
+    } else {
+        f64::NEG_INFINITY
+    }
 }
 /// The gain factor of `db`, within the 0–4 an audio clip takes (+12 dB).
 pub fn db_gain(db: f64) -> f64 {
-    if db.is_finite() { 10f64.powf(db / 20.).clamp(0., 4.) } else { 0. }
+    if db.is_finite() {
+        10f64.powf(db / 20.).clamp(0., 4.)
+    } else {
+        0.
+    }
 }
 
 #[cfg(test)]

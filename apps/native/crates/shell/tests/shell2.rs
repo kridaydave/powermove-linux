@@ -73,11 +73,15 @@ fn drop_targets_cover_header_group_viewer_splits_and_edges() {
     // The panel under the pointer wins (the original app); every dock of
     // this workspace stands, so no edge strip: just outside the left dock,
     // the panel goes into it. Far outside is nothing.
-    let left = l
-        .drop_target(&g, BOUNDS, BOUNDS.x - 5., 300., &t)
-        .unwrap();
-    assert!(matches!(left.target, DropTarget::Split { dock: 0, .. }), "{left:?}");
-    assert!(l.drop_target(&g, BOUNDS, BOUNDS.x - 200., 300., &t).is_none());
+    let left = l.drop_target(&g, BOUNDS, BOUNDS.x - 5., 300., &t).unwrap();
+    assert!(
+        matches!(left.target, DropTarget::Split { dock: 0, .. }),
+        "{left:?}"
+    );
+    assert!(
+        l.drop_target(&g, BOUNDS, BOUNDS.x - 200., 300., &t)
+            .is_none()
+    );
     let mut bare = l.clone();
     bare.close_panel("timeline").unwrap();
     let g = bare.geometry(BOUNDS, &t);
@@ -204,8 +208,16 @@ fn close_and_show_panels_round_trip_to_their_home_dock() {
     // A panel that is not in this workspace's preset goes to the right dock.
     l.show_panel("notes", &panels).unwrap();
     let right = l.docks.iter().find(|d| d.id == "right").unwrap();
-    assert_eq!(right.groups[0].active(), "inspector", "Add preserves the existing area");
-    assert_eq!(right.groups.last().unwrap().tabs, ["notes"], "Add creates a separate area");
+    assert_eq!(
+        right.groups[0].active(),
+        "inspector",
+        "Add preserves the existing area"
+    );
+    assert_eq!(
+        right.groups.last().unwrap().tabs,
+        ["notes"],
+        "Add creates a separate area"
+    );
     // Showing an open panel only activates it.
     let before = l.open_panels().len();
     l.show_panel("assets", &panels).unwrap();
@@ -284,7 +296,10 @@ fn session_restores_one_window_per_tab_group_and_respects_close_windows_on_quit(
     let mut front = s.clone();
     front.key = Some(4);
     let plan = front.restore_plan(true);
-    assert_eq!(plan.iter().map(|w| w.project.as_str()).collect::<Vec<_>>(), ["p4", "p3"]);
+    assert_eq!(
+        plan.iter().map(|w| w.project.as_str()).collect::<Vec<_>>(),
+        ["p4", "p3"]
+    );
     assert!(plan.iter().all(|w| w.tab_group.is_none()));
     // "Close windows when quitting": only the key window, untabbed.
     let one = s.restore_plan(false);
@@ -360,7 +375,9 @@ fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
         // A submenu's parent row (Layer ▸ Add 3D Layer) has no chord of its
         // own, and a tool without a shipped shortcut (Bend) shows none.
         .filter(|i| {
-            !i.label.is_empty() && !i.chord.is_empty() && !menu::SUBMENUS.contains(&i.command.as_str())
+            !i.label.is_empty()
+                && !i.chord.is_empty()
+                && !menu::SUBMENUS.contains(&i.command.as_str())
         })
         .collect();
     items.extend(menu::tools());
@@ -403,7 +420,14 @@ fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
     // Workspace and panel menus exist (HIG placement), and v1's tab items
     // (for Open Projects In: Tabs). The system's own tab bar stays
     // hidden behind the toolbar's tabs: no Show Tab Bar.
-    for c in ["newTab", "mergeAllWindows", "nextTab", "moveTabToNewWindow", "panels", "workspaces"] {
+    for c in [
+        "newTab",
+        "mergeAllWindows",
+        "nextTab",
+        "moveTabToNewWindow",
+        "panels",
+        "workspaces",
+    ] {
         assert!(all.iter().any(|i| i.command == c), "{c}");
     }
     assert!(all.iter().all(|i| i.command != "toggleTabBar:"));
@@ -477,8 +501,21 @@ fn the_project_menu_holds_every_project_job_and_names_recent_projects() {
     assert_eq!(
         labels,
         [
-            "Home", "Open…", "New Project", "New Window", "", "Recent", "Film 0", "Film 2",
-            "Film 3", "Film 4", "Film 5", "", "Rename Project…", "Show in Finder", "",
+            "Home",
+            "Open…",
+            "New Project",
+            "New Window",
+            "",
+            "Recent",
+            "Film 0",
+            "Film 2",
+            "Film 3",
+            "Film 4",
+            "Film 5",
+            "",
+            "Rename Project…",
+            "Show in Finder",
+            "",
             "Close Project",
         ]
     );

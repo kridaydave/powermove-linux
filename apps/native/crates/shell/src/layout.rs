@@ -87,8 +87,16 @@ pub struct TabTrack {
 
 impl Group {
     pub fn tab_track(&self, available: f32, widths: &[f32]) -> TabTrack {
-        let Some(active) = self.tabs.len().checked_sub(1).map(|last| self.active.min(last)) else {
-            return TabTrack { widths: Vec::new(), scroll: 0. };
+        let Some(active) = self
+            .tabs
+            .len()
+            .checked_sub(1)
+            .map(|last| self.active.min(last))
+        else {
+            return TabTrack {
+                widths: Vec::new(),
+                scroll: 0.,
+            };
         };
         let count = self.tabs.len();
         let active_natural = widths.get(active).copied().unwrap_or(MIN_TAB_WIDTH);
@@ -96,7 +104,13 @@ impl Group {
         let inactive_floor = MIN_TAB_WIDTH * (count - 1) as f32;
         let floor = inactive_floor + active_floor;
         let mut widths: Vec<_> = (0..count)
-            .map(|i| widths.get(i).copied().unwrap_or(MIN_TAB_WIDTH).max(MIN_TAB_WIDTH))
+            .map(|i| {
+                widths
+                    .get(i)
+                    .copied()
+                    .unwrap_or(MIN_TAB_WIDTH)
+                    .max(MIN_TAB_WIDTH)
+            })
             .collect();
         let available = available.max(0.);
         if available <= floor {
@@ -225,7 +239,6 @@ fn dock_for(id: &str, g: Group) -> Dock {
 }
 fn group(ids: &[&str], size: Option<f32>) -> Group {
     Group {
-
         tabs: ids.iter().map(|s| s.to_string()).collect(),
         active: 0,
         size,
@@ -756,7 +769,10 @@ impl Layout {
                 .find(|(g, group)| group.size.is_none() && height(divider.dock, *g).is_some())
                 .map(|(g, _)| g)
                 .or_else(|| {
-                    geometry.panels.iter().filter(|p| p.dock == divider.dock)
+                    geometry
+                        .panels
+                        .iter()
+                        .filter(|p| p.dock == divider.dock)
                         .map(|p| p.group)
                         .max()
                 })
@@ -1061,9 +1077,11 @@ impl Layout {
             panels: geometry
                 .panels
                 .iter()
-                .filter(|p| self.docks.get(p.dock).is_some_and(|dock| {
-                    p.group < dock.groups.len() && matches!(dock.id.as_str(), "left" | "right")
-                }))
+                .filter(|p| {
+                    self.docks.get(p.dock).is_some_and(|dock| {
+                        p.group < dock.groups.len() && matches!(dock.id.as_str(), "left" | "right")
+                    })
+                })
                 .cloned()
                 .collect(),
             ..Geometry::default()
@@ -1465,7 +1483,6 @@ impl Layout {
         };
         let moved = if stack {
             Group {
-
                 tabs: std::mem::take(&mut source.tabs),
                 active: source.active,
                 size: source.size.filter(|_| same_dock),
@@ -2050,7 +2067,11 @@ fn is_agent_panel(id: &str) -> bool {
 }
 
 fn side_panel_floor(id: &str) -> f32 {
-    if is_properties(id) { 150. } else { SIDE_FLUID_FLOOR }
+    if is_properties(id) {
+        150.
+    } else {
+        SIDE_FLUID_FLOOR
+    }
 }
 
 fn side_panel_fraction(id: &str) -> f32 {
@@ -2107,7 +2128,8 @@ fn side_group_heights(
         .iter()
         .map(|g| {
             let measured = natural.get(g.active()).copied();
-            if !g.collapsed && g.size.is_none()
+            if !g.collapsed
+                && g.size.is_none()
                 && let Some(basis) = bases.get(&g.tabs[0])
             {
                 basis.max(side_group_resize_floor(g, t, measured))
@@ -2117,8 +2139,8 @@ fn side_group_heights(
                     let minimum = side_group_minimum(g, t, measured);
                     let id = g.active();
                     if is_agent_panel(id) && open_count >= 3 {
-                        let target = (viewport_height * 0.42)
-                            .clamp(minimum.max(AGENT_COMFORT_FLOOR), 400.);
+                        let target =
+                            (viewport_height * 0.42).clamp(minimum.max(AGENT_COMFORT_FLOOR), 400.);
                         h = h.min(target).max(minimum);
                     } else if measured_content(g).is_some() {
                         // In a multi-panel side column (e.g. left dock above the
@@ -2131,8 +2153,8 @@ fn side_group_heights(
                         } else {
                             0.68
                         };
-                        let cap = (viewport_height * share)
-                            .max(side_group_resize_floor(g, t, measured));
+                        let cap =
+                            (viewport_height * share).max(side_group_resize_floor(g, t, measured));
                         h = h.min(cap).max(minimum);
                     }
                 }
@@ -2320,12 +2342,22 @@ fn agent_floor_follows_the_composer_even_after_resizing() {
     group.size = None;
     let short_basis = BTreeMap::from([("agent".to_owned(), 88.)]);
     assert_eq!(
-        side_group_heights(&[group.clone()], 100., 600., &t, &BTreeMap::new(), &short_basis),
+        side_group_heights(
+            &[group.clone()],
+            100.,
+            600.,
+            &t,
+            &BTreeMap::new(),
+            &short_basis
+        ),
         [idle]
     );
     let natural = BTreeMap::from([("agent".to_owned(), tall)]);
     let bases = BTreeMap::from([("agent".to_owned(), 200.)]);
-    assert_eq!(side_group_heights(&[group], 100., 600., &t, &natural, &bases), [tall]);
+    assert_eq!(
+        side_group_heights(&[group], 100., 600., &t, &natural, &bases),
+        [tall]
+    );
 }
 
 #[cfg(test)]
@@ -2340,8 +2372,12 @@ fn properties_tracks_content_until_its_splitter_is_resized() {
     }];
     let height = |groups: &[Group], measured, bases| {
         side_group_heights(
-            groups, 700., 800., &t,
-            &BTreeMap::from([("inspector".into(), measured)]), &bases,
+            groups,
+            700.,
+            800.,
+            &t,
+            &BTreeMap::from([("inspector".into(), measured)]),
+            &bases,
         )[0]
     };
     assert_eq!(height(&groups, 140., BTreeMap::new()), 150.);
@@ -2404,7 +2440,10 @@ fn smart_column_keeps_short_panels_compact_and_gives_controls_enough_room() {
     ]);
     let h = side_group_heights(&groups, 750., 1050., &t, &natural, &BTreeMap::new());
     // Project stays tight at its measured content height instead of inflating to 200 pt.
-    assert_eq!(h[0], 148., "short Project shouldn't waste empty space: {h:?}");
+    assert_eq!(
+        h[0], 148.,
+        "short Project shouldn't waste empty space: {h:?}"
+    );
     // 3D Camera Tracker gets its full control height without internal double-scroll.
     assert_eq!(h[1], 510., "control panel should fit its controls: {h:?}");
     // Agent gets comfortable idle room (280 pt) instead of bloating to 400 pt or crushing.
@@ -2440,7 +2479,10 @@ fn smart_column_trims_scrolling_list_to_fit_and_directs_spare_space_to_demand() 
         (h.iter().sum::<f32>() + gaps - 920.).abs() < 0.01,
         "trimming already-scrolling Effects should let all 3 fit: {h:?}"
     );
-    assert!(h[1] >= 300., "Effects keeps generous browsing height: {h:?}");
+    assert!(
+        h[1] >= 300.,
+        "Effects keeps generous browsing height: {h:?}"
+    );
 
     // 2) Spare height goes to panels with unmet demand or expandable Agent,
     // never padding an already-complete short Project panel.
@@ -2453,8 +2495,14 @@ fn smart_column_trims_scrolling_list_to_fit_and_directs_spare_space_to_demand() 
         &BTreeMap::from([("assets".to_owned(), 148.)]),
         &BTreeMap::new(),
     );
-    assert_eq!(h2[0], 148., "short Project shouldn't soak up spare space: {h2:?}");
-    assert!((h2[0] + h2[1] + t.metrics.dock_gap - 750.).abs() < 0.01, "{h2:?}");
+    assert_eq!(
+        h2[0], 148.,
+        "short Project shouldn't soak up spare space: {h2:?}"
+    );
+    assert!(
+        (h2[0] + h2[1] + t.metrics.dock_gap - 750.).abs() < 0.01,
+        "{h2:?}"
+    );
 }
 
 fn group_heights(groups: &[Group], space: f32, t: &Tokens) -> Vec<f32> {
@@ -2635,7 +2683,11 @@ pub struct Panels {
 }
 impl Panels {
     pub fn new(contributed: Vec<(String, String)>) -> Self {
-        Self { contributed, loading: false, remembered: Vec::new() }
+        Self {
+            contributed,
+            loading: false,
+            remembered: Vec::new(),
+        }
     }
     pub fn while_loading(mut self, loading: bool) -> Self {
         self.loading = loading;
@@ -2665,7 +2717,11 @@ impl Panels {
             .find(|(p, _)| p == id)
             .map(|(_, t)| t.as_str())
             .unwrap_or_else(|| {
-                if self.loading && !PANELS.contains(&id) { "Loading…" } else { builtin_title(id) }
+                if self.loading && !PANELS.contains(&id) {
+                    "Loading…"
+                } else {
+                    builtin_title(id)
+                }
             })
     }
 }
@@ -3019,15 +3075,32 @@ mod build_slot_tests {
             docks: vec![],
         };
         let used = reserve_build(&mut l, "build", &serde_json::json!({"dock":"left"}), 280.);
-        assert_eq!(used["dock"], "left"); assert_eq!(l.docks[0].groups[0].size, Some(280.));
-        remove_build(&mut l,"build"); assert!(l.docks[0].groups.is_empty());
+        assert_eq!(used["dock"], "left");
+        assert_eq!(l.docks[0].groups[0].size, Some(280.));
+        remove_build(&mut l, "build");
+        assert!(l.docks[0].groups.is_empty());
     }
-    #[test] fn invalid_falls_back_and_tabs_keep_height() {
-        let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![] };
-        assert_eq!(reserve_build(&mut l,"one",&serde_json::json!({"beside":"missing"}),250.)["fallback"], true);
-        reserve_build(&mut l,"two",&serde_json::json!({"tab_in":"one"}),500.);
-        assert_eq!(l.docks[0].groups.len(),1); assert_eq!(l.docks[0].groups[0].size,Some(250.));
-        assert_eq!(l.docks[0].groups[0].active(),"two");
+    #[test]
+    fn invalid_falls_back_and_tabs_keep_height() {
+        let mut l = Layout {
+            flex_bases: Default::default(),
+            version: 1,
+            workspace: "test".into(),
+            docks: vec![],
+        };
+        assert_eq!(
+            reserve_build(
+                &mut l,
+                "one",
+                &serde_json::json!({"beside":"missing"}),
+                250.
+            )["fallback"],
+            true
+        );
+        reserve_build(&mut l, "two", &serde_json::json!({"tab_in":"one"}), 500.);
+        assert_eq!(l.docks[0].groups.len(), 1);
+        assert_eq!(l.docks[0].groups[0].size, Some(250.));
+        assert_eq!(l.docks[0].groups[0].active(), "two");
     }
     /// A build first in its group hands the group's fluid height to the next
     /// panel, and one alone takes it with it: no basis stays under a build.
@@ -3072,18 +3145,38 @@ mod dock_tabs_tests {
     #[test]
     fn plain_add_never_accumulates_panels_in_first_group() {
         let mut layout = Layout::preset("design");
-        let panels = Panels::new((0..7).map(|i| (format!("extension-{i}"), format!("Extension {i}"))).collect());
-        let original = layout.docks.iter().find(|d| d.id == "right").unwrap().groups.clone();
-        for i in 0..7 { layout.show_panel(&format!("extension-{i}"), &panels).unwrap(); }
+        let panels = Panels::new(
+            (0..7)
+                .map(|i| (format!("extension-{i}"), format!("Extension {i}")))
+                .collect(),
+        );
+        let original = layout
+            .docks
+            .iter()
+            .find(|d| d.id == "right")
+            .unwrap()
+            .groups
+            .clone();
+        for i in 0..7 {
+            layout
+                .show_panel(&format!("extension-{i}"), &panels)
+                .unwrap();
+        }
         let right = layout.docks.iter().find(|d| d.id == "right").unwrap();
         assert_eq!(&right.groups[..original.len()], original.as_slice());
         assert_eq!(right.groups.len(), original.len() + 7);
-        assert!(right.groups[original.len()..].iter().all(|g| g.tabs.len() == 1));
+        assert!(
+            right.groups[original.len()..]
+                .iter()
+                .all(|g| g.tabs.len() == 1)
+        );
         let before = layout.clone();
         layout.show_panel("extension-3", &panels).unwrap();
         assert_eq!(layout, before, "Show does not relocate an open panel");
-        layout.place_relative("extension-3", "inspector", "group").unwrap();
-        let (d,g,_) = layout.find("inspector").unwrap();
+        layout
+            .place_relative("extension-3", "inspector", "group")
+            .unwrap();
+        let (d, g, _) = layout.find("inspector").unwrap();
         assert_eq!(layout.docks[d].groups[g].tabs, ["inspector", "extension-3"]);
         let saved = crate::workspace::write(&layout, &crate::workspace::preset("design").unwrap());
         assert_eq!(crate::workspace::layout(&saved), layout);
@@ -3110,8 +3203,6 @@ mod dock_tabs_tests {
         let saved = crate::workspace::write(&layout, &record);
         assert_eq!(crate::workspace::layout(&saved), layout);
     }
-
-
 }
 
 #[cfg(test)]
@@ -3119,9 +3210,15 @@ mod restored_panel_title_tests {
     use super::Panels;
     #[test]
     fn restored_extension_tabs_wait_for_their_registered_title() {
-        assert_eq!(Panels::new(vec![]).while_loading(true).title("pexels"), "Loading…");
+        assert_eq!(
+            Panels::new(vec![]).while_loading(true).title("pexels"),
+            "Loading…"
+        );
         assert_eq!(Panels::new(vec![]).title("pexels"), "pexels");
-        let panels = Panels::new(vec![("pexels".into(), "Pexels".into()), ("bird".into(), "Flappy Bird".into())]);
+        let panels = Panels::new(vec![
+            ("pexels".into(), "Pexels".into()),
+            ("bird".into(), "Flappy Bird".into()),
+        ]);
         assert_eq!(panels.title("pexels"), "Pexels");
         assert_eq!(panels.title("bird"), "Flappy Bird");
     }

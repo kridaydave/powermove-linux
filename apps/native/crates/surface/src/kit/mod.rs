@@ -6,16 +6,16 @@ mod numeric;
 #[cfg(test)]
 mod part2_tests;
 mod recipe;
+mod toast;
 mod validation;
 mod visibility;
 mod wheel;
-mod toast;
-pub use toast::ActionToast;
 pub use accessibility::*;
 pub use additions::*;
 pub use colour::*;
 pub use numeric::*;
 pub use recipe::*;
+pub use toast::ActionToast;
 pub use validation::*;
 pub use visibility::*;
 pub use wheel::*;

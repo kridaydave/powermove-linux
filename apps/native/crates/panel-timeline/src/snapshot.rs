@@ -681,9 +681,17 @@ impl TimelineIndex {
         let content = layer.get("d");
         collect_vector_style(content, "c", &mut channels);
         if let Some(binding) = layer.get("followPath") {
-            for (name, label) in [("progress", "Follow Progress"), ("orient", "Orient to Path")] {
+            for (name, label) in [
+                ("progress", "Follow Progress"),
+                ("orient", "Orient to Path"),
+            ] {
                 if let Some(value) = binding.get(name) {
-                    collect_vector_channel(value, format!("followPath.{name}"), label.into(), &mut channels);
+                    collect_vector_channel(
+                        value,
+                        format!("followPath.{name}"),
+                        label.into(),
+                        &mut channels,
+                    );
                 }
             }
         }
@@ -710,9 +718,7 @@ impl TimelineIndex {
                     indexed
                         .channels
                         .iter()
-                        .filter(|c| {
-                            c.path.starts_with("g.")
-                        })
+                        .filter(|c| c.path.starts_with("g."))
                         .cloned(),
                 );
                 path_groups.extend(
@@ -731,16 +737,17 @@ impl TimelineIndex {
             }
         }
         for animator in array(content.and_then(|d| d.get("shapeAnimators"))) {
-            let (Some(id), Some(kind)) = (
-                string(animator.get("id")),
-                string(animator.get("kind")),
-            ) else {
+            let (Some(id), Some(kind)) = (string(animator.get("id")), string(animator.get("kind")))
+            else {
                 continue;
             };
             let prefix = format!("sa.{id}");
             if kind == "wiggle"
                 && animator.get("enabled").is_none_or(|enabled| {
-                    !matches!(enabled.get("v").unwrap_or(enabled).kind(), NodeKind::Bool(false))
+                    !matches!(
+                        enabled.get("v").unwrap_or(enabled).kind(),
+                        NodeKind::Bool(false)
+                    )
                 })
             {
                 out_live(&prefix, &mut channels);
@@ -756,7 +763,12 @@ impl TimelineIndex {
                         animator_name(&kind),
                         pm_surface::humanize(&field)
                     );
-                    collect_vector_channel(value, format!("{prefix}.{field}"), label, &mut channels);
+                    collect_vector_channel(
+                        value,
+                        format!("{prefix}.{field}"),
+                        label,
+                        &mut channels,
+                    );
                 }
             }
         }
@@ -878,7 +890,11 @@ impl TimelineIndex {
                     .iter()
                     .enumerate()
                 {
-                    collect_direct(region.get("p"), &format!("terrain.region{i}"), &mut channels);
+                    collect_direct(
+                        region.get("p"),
+                        &format!("terrain.region{i}"),
+                        &mut channels,
+                    );
                 }
                 if let Some(material) = object.get("material") {
                     collect_direct(material.get("p"), "m", &mut channels);
@@ -973,9 +989,8 @@ impl TimelineIndex {
             .filter_map(|m| string(m.get("id")))
             .collect();
         let field = |key: &str| layer.get("d").and_then(|d| d.get(key));
-        let channel_value = |n: Option<&Node>| {
-            number(n).or_else(|| number(n.and_then(|n| n.get("v"))))
-        };
+        let channel_value =
+            |n: Option<&Node>| number(n).or_else(|| number(n.and_then(|n| n.get("v"))));
         let gain_node = field("gain");
         let gain_animated = gain_node.is_some_and(|g| {
             matches!(g.get("kf").map(Node::kind), Some(NodeKind::Array(k)) if !k.is_empty())
@@ -1168,7 +1183,10 @@ impl TimelineIndex {
     /// The latest time the timeline shows: the composition's end, or a
     /// layer or the work area running past it.
     pub fn maximum_time(&self) -> f64 {
-        self.layer_time_bounds.1.max(self.duration).max(self.work[1])
+        self.layer_time_bounds
+            .1
+            .max(self.duration)
+            .max(self.work[1])
     }
     pub fn minimum_time(&self) -> f64 {
         self.layer_time_bounds.0.min(self.work[0])
@@ -1241,14 +1259,22 @@ impl TimelineIndex {
                 children[p] += 1;
             }
         }
-        let mut bounds: Vec<_> = self.layers.iter().map(|layer| {
-            (layer.kind != "group").then_some((layer.from, layer.from + layer.duration))
-        }).collect();
+        let mut bounds: Vec<_> = self
+            .layers
+            .iter()
+            .map(|layer| {
+                (layer.kind != "group").then_some((layer.from, layer.from + layer.duration))
+            })
+            .collect();
         let combine = |a: Option<(f64, f64)>, b: Option<(f64, f64)>| match (a, b) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
             _ => a.or(b),
         };
-        let mut leaves: Vec<_> = children.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)).collect();
+        let mut leaves: Vec<_> = children
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &n)| (n == 0).then_some(i))
+            .collect();
         while let Some(i) = leaves.pop() {
             if let Some(p) = parent(i) {
                 bounds[p] = combine(bounds[p], bounds[i]);
@@ -1427,12 +1453,26 @@ fn collect_path(
         if let Some(NodeKind::Object(fields)) = path.get("p").map(Node::kind) {
             for (field, value) in fields.iter() {
                 let field = field.to_string_lossy();
-                if matches!(field.as_str(), "path" | "closed" | "fill" | "fillOpacity" | "fillRule"
-                    | "stroke" | "strokeOpacity" | "strokeWidth") {
+                if matches!(
+                    field.as_str(),
+                    "path"
+                        | "closed"
+                        | "fill"
+                        | "fillOpacity"
+                        | "fillRule"
+                        | "stroke"
+                        | "strokeOpacity"
+                        | "strokeWidth"
+                ) {
                     continue;
                 }
                 if value.get("kf").is_some() {
-                    collect_vector_channel(value, format!("{prefix}.{field}"), pm_surface::humanize(&field), out);
+                    collect_vector_channel(
+                        value,
+                        format!("{prefix}.{field}"),
+                        pm_surface::humanize(&field),
+                        out,
+                    );
                 }
             }
         }
@@ -1465,15 +1505,37 @@ fn collect_path(
 
 fn collect_vector_style(owner: Option<&Node>, prefix: &str, out: &mut Vec<Channel>) {
     for (field, label, keys) in [
-        ("strokeStyle", "Stroke", &["cap", "join", "align", "miterLimit", "dashOffset"][..]),
-        ("strokePaint", "Stroke", &["color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY"][..]),
-        ("fillPaint", "Fill", &["color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY"][..]),
+        (
+            "strokeStyle",
+            "Stroke",
+            &["cap", "join", "align", "miterLimit", "dashOffset"][..],
+        ),
+        (
+            "strokePaint",
+            "Stroke",
+            &[
+                "color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY",
+            ][..],
+        ),
+        (
+            "fillPaint",
+            "Fill",
+            &[
+                "color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY",
+            ][..],
+        ),
     ] {
-        let Some(style) = owner.and_then(|node| node.get(field)) else { continue };
+        let Some(style) = owner.and_then(|node| node.get(field)) else {
+            continue;
+        };
         for key in keys {
             if let Some(value) = style.get(key) {
-                collect_vector_channel(value, format!("{prefix}.{field}.{key}"),
-                    format!("{label} {}", pm_surface::humanize(key)), out);
+                collect_vector_channel(
+                    value,
+                    format!("{prefix}.{field}.{key}"),
+                    format!("{label} {}", pm_surface::humanize(key)),
+                    out,
+                );
             }
         }
     }
@@ -1484,8 +1546,11 @@ fn collect_vector_channel(node: &Node, path: String, label: String, out: &mut Ve
     if node.get("kf").is_some() {
         collect_channels(Some(node), &path, out);
     } else if let Some(value) = node.get("v").or_else(|| {
-        matches!(node.kind(), NodeKind::Bool(_) | NodeKind::Number(_) | NodeKind::String(_))
-            .then_some(node)
+        matches!(
+            node.kind(),
+            NodeKind::Bool(_) | NodeKind::Number(_) | NodeKind::String(_)
+        )
+        .then_some(node)
     }) {
         out.push(Channel {
             path,

@@ -3,10 +3,7 @@
 //! `PM_MAIN {json}` so stdout stays reserved for MCP and the perf gate.
 #[cfg(target_os = "macos")]
 use std::time::Duration;
-use std::{
-    sync::OnceLock,
-    time::Instant,
-};
+use std::{sync::OnceLock, time::Instant};
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -160,7 +157,9 @@ impl Drop for Span {
                 #[cfg(target_os = "macos")]
                 line(serde_json::json!({"span":self.label,"ms":ms,"end":gpui_macos::feel::now()}));
                 #[cfg(target_os = "linux")]
-                line(serde_json::json!({"span":self.label,"ms":ms,"end":pm_audio::clock::host_now_us() as f64 / 1e6}));
+                line(
+                    serde_json::json!({"span":self.label,"ms":ms,"end":pm_audio::clock::host_now_us() as f64 / 1e6}),
+                );
             }
         }
     }

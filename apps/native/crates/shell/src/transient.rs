@@ -1083,8 +1083,18 @@ mod composer_tests {
 
     #[test]
     fn menu_aligns_its_checked_row_and_stays_attached_at_window_edges() {
-        let owner = Rect { x: 100., y: 200., w: 318., h: 540. };
-        let anchor = Rect { x: 388., y: 210., w: 24., h: 24. };
+        let owner = Rect {
+            x: 100.,
+            y: 200.,
+            w: 318.,
+            h: 540.,
+        };
+        let anchor = Rect {
+            x: 388.,
+            y: 210.,
+            w: 24.,
+            h: 24.,
+        };
         let frame = composer_picker_frame(owner, anchor, (360., 116.), Some(104.));
         assert_eq!(frame.x, owner.x + 8.);
         assert_eq!(frame.w, owner.w - 16.);

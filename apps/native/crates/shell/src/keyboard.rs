@@ -365,7 +365,11 @@ mod vector_tests {
                 "vector.morphMenu",
                 &["vector.canvasMorphMenu", "toggleLayerStrips"][..],
             ),
-            ("shift+a", "vector.addAnimator", &["timeline.revealProperty:a"][..]),
+            (
+                "shift+a",
+                "vector.addAnimator",
+                &["timeline.revealProperty:a"][..],
+            ),
             (
                 "k",
                 "vector.panelKeyPath",
@@ -373,7 +377,11 @@ mod vector_tests {
             ),
             ("tab", "vector.stepPoint", &["composition.flowchart"][..]),
             ("escape", "blurField", &["vector.escape", "deselect"][..]),
-            ("enter", "text.editSelected", &["vector.enter", "renameLayer"][..]),
+            (
+                "enter",
+                "text.editSelected",
+                &["vector.enter", "renameLayer"][..],
+            ),
             ("alt+left", "vector.jumpKey", &["nudgeKeyframes"][..]),
             ("alt+right", "vector.jumpKey", &["nudgeKeyframes"][..]),
         ] {
@@ -390,7 +398,10 @@ mod vector_tests {
                 assert!(matches!(resolver.submit(key.clone()).as_slice(),
                     [Effect::Dispatch { command, .. }] if command == first));
                 if handled {
-                    assert_eq!(resolver.resolve(key.token, true), vec![Effect::Consumed(key.token)]);
+                    assert_eq!(
+                        resolver.resolve(key.token, true),
+                        vec![Effect::Consumed(key.token)]
+                    );
                 } else {
                     for &fallback in fallbacks {
                         assert!(matches!(resolver.resolve(key.token, false).as_slice(),

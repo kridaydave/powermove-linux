@@ -9,7 +9,11 @@ use pm_protocol::{
     clock::{SeekMode, TransportCommand, TransportState},
     common::{HostMicros, PlaybackRate, TICKS_PER_SECOND, Ticks},
 };
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]

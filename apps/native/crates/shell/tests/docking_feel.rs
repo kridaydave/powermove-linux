@@ -132,11 +132,19 @@ fn every_drop_lands_where_its_preview_showed() {
                         match preview.near {
                             Near::Above(d, g) => {
                                 let (nd, ng, _) = named(d, g);
-                                assert!(nd == sd && ng == sg + 1, "{what}: not above {:?}", preview.near);
+                                assert!(
+                                    nd == sd && ng == sg + 1,
+                                    "{what}: not above {:?}",
+                                    preview.near
+                                );
                             }
                             Near::Below(d, g) => {
                                 let (nd, ng, _) = named(d, g);
-                                assert!(nd == sd && ng + 1 == sg, "{what}: not below {:?}", preview.near);
+                                assert!(
+                                    nd == sd && ng + 1 == sg,
+                                    "{what}: not below {:?}",
+                                    preview.near
+                                );
                             }
                             Near::Tab(d, g) => {
                                 let (nd, ng, _) = named(d, g);
@@ -170,10 +178,7 @@ fn zones_follow_the_original_app() {
     let g = l.geometry(bounds, &t);
     let viewer = rect_of(&l, bounds, "viewer");
     let at = |zone: &str| {
-        let (_, x, y) = spots(viewer, &t)
-            .into_iter()
-            .find(|s| s.0 == zone)
-            .unwrap();
+        let (_, x, y) = spots(viewer, &t).into_iter().find(|s| s.0 == zone).unwrap();
         l.drop_target_for(&g, bounds, (x, y), &t, "inspector", false)
             .unwrap()
             .target
@@ -256,13 +261,18 @@ fn window_edges_dock_where_no_dock_stands_and_overshooting_still_counts() {
     let t = tokens();
     let bounds = SIZES[1];
     let mut l = Layout::preset("design");
-    for id in ["assets", "layer-effects", "inspector", "fxbrowser", "timeline", "easing"] {
+    for id in [
+        "assets",
+        "layer-effects",
+        "inspector",
+        "fxbrowser",
+        "timeline",
+        "easing",
+    ] {
         l.close_panel(id).unwrap();
     }
     let g = l.geometry(bounds, &t);
-    let edge = |x: f32, y: f32| {
-        l.drop_target(&g, bounds, x, y, &t).map(|p| p.target)
-    };
+    let edge = |x: f32, y: f32| l.drop_target(&g, bounds, x, y, &t).map(|p| p.target);
     let mid = bounds.y + bounds.h / 3.;
     assert_eq!(edge(bounds.x - 6., mid), Some(DropTarget::Edge(Edge::Left)));
     assert_eq!(
@@ -279,7 +289,8 @@ fn window_edges_dock_where_no_dock_stands_and_overshooting_still_counts() {
     let full = Layout::preset("design");
     let g = full.geometry(bounds, &t);
     assert!(!matches!(
-        full.drop_target(&g, bounds, bounds.x - 6., mid, &t).map(|p| p.target),
+        full.drop_target(&g, bounds, bounds.x - 6., mid, &t)
+            .map(|p| p.target),
         Some(DropTarget::Edge(_))
     ));
 }
@@ -343,7 +354,8 @@ fn resizing_never_jumps_breaks_or_rescales_and_dragging_back_restores() {
                 .collect();
             assert_eq!(before.len(), after.len());
             for (a, b) in before.iter().zip(&after) {
-                let moved = (a.x - b.x).abs() + (a.y - b.y).abs() + (a.w - b.w).abs() + (a.h - b.h).abs();
+                let moved =
+                    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.w - b.w).abs() + (a.h - b.h).abs();
                 assert!(moved <= 2.01, "{what}: {a:?} jumped to {b:?}");
             }
             for delta in [-5000., -120., 120., 5000.] {
@@ -383,7 +395,10 @@ fn a_short_window_shrinks_the_timeline_too() {
         sound(&l, bounds, "short");
         let viewer = rect_of(&l, bounds, "viewer");
         // The original app leaves `band_room` above the timeline's dock.
-        assert!(viewer.h >= t.metrics.band_room - 0.5, "{h}: viewer {viewer:?}");
+        assert!(
+            viewer.h >= t.metrics.band_room - 0.5,
+            "{h}: viewer {viewer:?}"
+        );
         let timeline = rect_of(&l, bounds, "timeline");
         assert!(timeline.h >= least_height(&["timeline".to_owned()], &t) - 0.5 || h < 520.);
     }
@@ -418,7 +433,10 @@ fn the_top_edge_docks_a_band_above_the_columns() {
     let timeline = rect_of(&top, bounds, "timeline");
     assert_eq!(band.y, bounds.y);
     assert!(viewer.y > band.y + band.h, "the columns start below it");
-    assert!((band.w - timeline.w).abs() < 0.5, "it spans the timeline's row");
+    assert!(
+        (band.w - timeline.w).abs() < 0.5,
+        "it spans the timeline's row"
+    );
     // Its divider and every other resize and drop behave in this layout too.
     let g = top.geometry(bounds, &t);
     for divider in &g.dividers {
@@ -431,7 +449,11 @@ fn the_top_edge_docks_a_band_above_the_columns() {
         let mut back = top.clone();
         back.resize(divider, 0., bounds, &t);
         for (a, b) in before.iter().zip(back.geometry(bounds, &t).panels.iter()) {
-            assert!(close(*a, b.rect), "{divider:?}: {a:?} came back as {:?}", b.rect);
+            assert!(
+                close(*a, b.rect),
+                "{divider:?}: {a:?} came back as {:?}",
+                b.rect
+            );
         }
     }
     for target in &g.panels {

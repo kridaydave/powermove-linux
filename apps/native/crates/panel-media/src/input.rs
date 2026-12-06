@@ -265,7 +265,9 @@ impl MediaPanel {
             }
             Input::Invoke(command) => self.invoke(c, r, command, &mut out)?,
             Input::BeginRename(id) => {
-                if !c.contains(&id) { return Err(Error::MissingItem); }
+                if !c.contains(&id) {
+                    return Err(Error::MissingItem);
+                }
                 self.renaming = Some(id);
             }
             Input::CommitRename { id, value } => {
@@ -857,7 +859,12 @@ impl MediaPanel {
                     .assets
                     .get(&id)
                     .and_then(|a| a.source_path.clone())
-                    .or_else(|| c.folders.get(&id).and_then(|f| f.link.as_ref()).map(|l| l.path.clone()))
+                    .or_else(|| {
+                        c.folders
+                            .get(&id)
+                            .and_then(|f| f.link.as_ref())
+                            .map(|l| l.path.clone())
+                    })
                     .ok_or(Error::MissingItem)?;
                 if c.folders.contains_key(&id) {
                     self.select_exclusive(ItemId::Folder(id.clone()), &mut out.effects);

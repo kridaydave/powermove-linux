@@ -580,9 +580,16 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
     let port = app_desc["port"].as_u64().unwrap() as u16;
     let token = app_desc["token"].as_str().unwrap();
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
-    writeln!(stream, "{}", json!({"id":0,"method":"connect","token":token})).unwrap();
+    writeln!(
+        stream,
+        "{}",
+        json!({"id":0,"method":"connect","token":token})
+    )
+    .unwrap();
     let mut line = String::new();
     assert!(reader.read_line(&mut line).unwrap() > 0);
     line.clear();
@@ -612,7 +619,9 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
     // Unauthenticated handoff is rejected without touching the server.
     let port = desc["port"].as_u64().unwrap() as u16;
     let mut unauth = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    unauth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    unauth
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let mut reader = BufReader::new(unauth.try_clone().unwrap());
     writeln!(unauth, "{}", json!({"id":1,"method":"handoff"})).unwrap();
     let mut line = String::new();
@@ -739,7 +748,11 @@ fn linux_repairs_owned_permissive_mcp_directory() {
     fs::set_permissions(profile.0.join("mcp"), fs::Permissions::from_mode(0o755)).unwrap();
     let mut server = profile.start().expect("owned directory should be repaired");
     assert_eq!(
-        fs::metadata(profile.0.join("mcp")).unwrap().permissions().mode() & 0o777,
+        fs::metadata(profile.0.join("mcp"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o700
     );
     server.shutdown();
@@ -769,9 +782,11 @@ fn handoff_reservation_is_bounded_and_owner_scoped() {
     )
     .unwrap();
     drop(file);
-    assert!(pm_mcp::transport::handoff_reservation_remaining(&profile.0)
-        .unwrap()
-        .is_some());
+    assert!(
+        pm_mcp::transport::handoff_reservation_remaining(&profile.0)
+            .unwrap()
+            .is_some()
+    );
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(
         pm_mcp::transport::handoff_reservation_remaining(&profile.0)
