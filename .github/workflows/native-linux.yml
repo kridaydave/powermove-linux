@@ -63,6 +63,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The tagged-reader parity targets run the shipped app's own readers with
+      # `git show v1.2.0:<path>`, and the main-reference targets read an older
+      # `main` commit the same way. No remote carries these tags, so the clone
+      # has neither, and reaching the commits by fetch would need a full clone
+      # of a repository too big for that. Declaring the remote a promisor lets
+      # git fetch each missing object by id when a test asks for it, so tagging
+      # the release commits the crate documents is enough: one round trip per
+      # file the readers load, about a second each. `file_guard.rs` names these
+      # four as the audited release sources; `pro_main_reference.mjs` pins the
+      # v1.3.2 commit as current main.
+      - name: Release tags the tagged-reader parity targets read
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git tag --force v1.2.0 07ed5fa17ee640659cb075f9cad1af2095011d60
+          git tag --force v1.3.0 3a4edb1f912eb2ab05af821406ac1181d35dee1e
+          git tag --force v1.3.1 5458b544927c6633490d916132d1fbec6114695a
+          git tag --force v1.3.2 c7f46a05641b23944d3692c9d80f9677c7e1ef1d
+          git show v1.2.0:apps/desktop/src/shared/history-memory.ts > /dev/null
       - name: System libraries and software Vulkan
         shell: bash
         run: |
