@@ -863,7 +863,7 @@ impl Kernel {
                 } else {
                     model::hash_reopened_stripped(document)
                 };
-                let actual = current.canonical_hash().unwrap_or_default();
+                let actual = model::file_hash(current);
                 let rekeyed = reopened.as_ref().is_some_and(|hash| hash != &actual);
                 (
                     reopened.unwrap_or(actual),
@@ -956,14 +956,13 @@ impl Kernel {
         // back; once a session moved some, its names differ from that read,
         // so it continues from a checkpoint as for a base it does not read.
         let reopened = model::reopened_hash(current);
+        let actual = model::file_hash(current);
         if let Some(reopened) = &reopened
-            && Some(reopened) != current.canonical_hash().as_ref()
+            && *reopened != actual
         {
             base_is_read_back = false;
         }
-        let hash = library_hash.unwrap_or_else(|| {
-            reopened.unwrap_or_else(|| current.canonical_hash().unwrap_or_default())
-        });
+        let hash = library_hash.unwrap_or_else(|| reopened.unwrap_or(actual));
         if let (Some(d), Some(dir)) = (&self.durability, dir) {
             if let Some(j) = &slot.journal {
                 j.sync_now()

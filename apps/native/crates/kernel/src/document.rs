@@ -2015,11 +2015,12 @@ impl DocumentStore {
             doc_id: self.doc_id,
             state_token: self.state_token,
             outside_writes: self.outside_writes,
-            // Ids given to keys stored without one stay in memory.
+            // Ids given to keys stored without one, and the channels the
+            // open-time legacy-vertex upgrade added, stay in memory.
             document: if unchanged.is_some() {
                 self.current.clone()
             } else {
-                stripped.unwrap_or_else(|| model::without_derived_key_ids(&self.current))
+                stripped.unwrap_or_else(|| model::written_form(&self.current))
             },
             had_comps: self.file.envelope.had_comps,
             history,

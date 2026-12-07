@@ -917,7 +917,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
 /// A recovery journal's base is that document: a session whose keys moved
 /// since they were named differs from it.
 pub(crate) fn reopened_hash(document: &std::sync::Arc<pm_model::Document>) -> Option<String> {
-    hash_reopened_stripped(&without_derived_key_ids(document))
+    hash_reopened_stripped(&written_form(document))
 }
 
 pub(crate) fn hash_reopened_stripped(stripped: &pm_model::Document) -> Option<String> {
@@ -1046,6 +1046,139 @@ pub fn strip_derived_key_ids(project: &mut pm_model::Value) {
     }
 }
 
+// ── legacy vertex channels ─────────────────────────────────────────────────
+//
+// A shape path stores its geometry in `vertices`; the open-time upgrade
+// (`pm_eval::vector::migrate_project`) gives each one a `p.path` channel that
+// snapshots the evaluated geometry, marked `legacyVertices`, so the timeline,
+// inspector and evaluator address the path as a channel while the vertices
+// stay the playback source. The shipped app writes no such channel, so it
+// lives for the session and is taken off whenever the project is written
+// ([`without_legacy_vertex_channels`]): the file keeps main's form. A path an
+// edit materialised loses its marker (`commands::channels::materialize`), so
+// its channel is real data and stays.
+
+/// Whether `value` is a channel the legacy-vertex upgrade wrote.
+fn is_legacy_vertex_channel(value: &pm_model::Value) -> bool {
+    matches!(value, pm_model::Value::Object(map)
+        if map.get("legacyVertices").is_some_and(pm_model::Value::is_truthy))
+}
+
+fn is_legacy_vertex_channel_node(node: &Node) -> bool {
+    node.get("legacyVertices")
+        .is_some_and(|v| matches!(v.kind(), NodeKind::Bool(true)))
+}
+
+/// Takes every [`is_legacy_vertex_channel`] off a project value (stored or
+/// canonical) about to be written.
+pub fn strip_legacy_vertex_channels(project: &mut pm_model::Value) {
+    use pm_model::Value;
+    match project {
+        Value::Object(m) => {
+            if m.get("path").is_some_and(is_legacy_vertex_channel) {
+                m.remove("path");
+            }
+            for (_, child) in m.iter_mut() {
+                strip_legacy_vertex_channels(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_legacy_vertex_channels),
+        _ => {}
+    }
+}
+
+/// The document without its [`is_legacy_vertex_channel`]s, for a save: the
+/// same document when it has none.
+pub fn without_legacy_vertex_channels(
+    document: &std::sync::Arc<pm_model::Document>,
+) -> std::sync::Arc<pm_model::Document> {
+    std::sync::Arc::new(legacy_vertex_channels_stripped(document))
+}
+
+/// [`without_legacy_vertex_channels`] for a document the caller borrows.
+pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_model::Document {
+    fn walk(node: &Node, path: &mut Vec<PathPart>, out: &mut Vec<Vec<PathPart>>) {
+        match node.kind() {
+            NodeKind::Object(map) => {
+                for (name, child) in map.iter() {
+                    if name.as_bytes() == b"path" && is_legacy_vertex_channel_node(child) {
+                        let mut at = path.clone();
+                        at.push(PathPart::Key(name.clone()));
+                        out.push(at);
+                        continue;
+                    }
+                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
+                        path.push(PathPart::Key(name.clone()));
+                        walk(child, path, out);
+                        path.pop();
+                    }
+                }
+            }
+            NodeKind::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
+                        path.push(PathPart::Index(i as f64));
+                        walk(child, path, out);
+                        path.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(root) = document.root() else {
+        return document.clone();
+    };
+    let mut deletes = Vec::new();
+    walk(root, &mut Vec::new(), &mut deletes);
+    if deletes.is_empty() {
+        return document.clone();
+    }
+    let ops: Vec<pm_model::Op> = deletes
+        .into_iter()
+        .map(|path| pm_model::Op::Leaf(pm_model::patch::Patch::delete(path)))
+        .collect();
+    apply_strip(document, root, &ops, strip_legacy_vertex_channels)
+}
+
+/// The document as a save writes it: no [`derived_key_id`]s, and no channels
+/// the open-time legacy-vertex upgrade added.
+pub fn written_form(
+    document: &std::sync::Arc<pm_model::Document>,
+) -> std::sync::Arc<pm_model::Document> {
+    without_legacy_vertex_channels(&without_derived_key_ids(document))
+}
+
+/// The canonical hash of `document` as the file holds it. A base identity
+/// (a journal's base, a save point, the file a reopen reads) is taken from
+/// this: the legacy-vertex channels are not in the file, and one a session
+/// edited a path under is a snapshot from the open, so it must not decide
+/// whether a document is the one a journal was written against.
+pub fn file_hash(document: &pm_model::Document) -> String {
+    legacy_vertex_channels_stripped(document)
+        .canonical_hash()
+        .unwrap_or_default()
+}
+
+/// `document` with the leaf deletes `ops` taken off, or a copy stripped by
+/// `fallback` when a delete does not apply.
+fn apply_strip(
+    document: &pm_model::Document,
+    root: &Node,
+    ops: &[pm_model::Op],
+    fallback: fn(&mut pm_model::Value),
+) -> pm_model::Document {
+    let revision = document.revision();
+    let mut stripped = pm_model::Document::from_root(Some(root.clone()), revision);
+    if stripped.apply_ops_at(ops, revision + 1).is_err() {
+        // Not expected (the paths come from this tree): strip a copy.
+        let mut value = root.to_value();
+        fallback(&mut value);
+        stripped = pm_model::Document::new(Some(value), revision);
+    }
+    stripped
+}
+
 /// The document without its [`derived_key_id`]s, for a save: the same
 /// document when it has none.
 pub fn without_derived_key_ids(
@@ -1108,6 +1241,72 @@ pub fn without_derived_key_ids(
         stripped = pm_model::Document::new(Some(value), revision);
     }
     std::sync::Arc::new(stripped)
+}
+
+#[cfg(test)]
+mod legacy_channel_tests {
+    use super::*;
+    use pm_model::json::parse;
+
+    /// A save leaves the file as main wrote it: the channels the open-time
+    /// upgrade added go, an edit's own channel and the shape conversion's
+    /// stay.
+    #[test]
+    fn the_legacy_vertex_upgrades_channels_are_not_written() {
+        let mut project = parse(
+            r##"{"id":"P","compId":"C","w":10,"h":10,"fps":30,"dur":4,"assets":{},
+            "layers":[{"id":"L","d":{"paths":[
+                {"id":"legacy","vertices":[{"id":"v0","p":{"x":{"v":1,"kf":[],"expr":null}}}],
+                 "p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyVertices":true}}},
+                {"id":"edited","p":{"path":{"v":{"contours":[]},"kf":[],"expr":null}}},
+                {"id":"converted","p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyShape":true}}}],
+              "masks":[{"id":"m","path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyVertices":true}}]}}]}"##,
+        )
+        .unwrap();
+        let paths = |project: &pm_model::Value| -> Vec<Option<pm_model::Value>> {
+            let layer = project
+                .get("layers")
+                .and_then(|l| l.as_array())
+                .and_then(|l| l.first());
+            let paths = layer
+                .and_then(|l| l.get("d"))
+                .and_then(|d| d.get("paths"))
+                .and_then(|p| p.as_array())
+                .cloned()
+                .unwrap_or_default();
+            paths
+                .iter()
+                .map(|p| p.get("p").and_then(|p| p.get("path")).cloned())
+                .collect()
+        };
+        strip_legacy_vertex_channels(&mut project);
+        let channels = paths(&project);
+        assert!(
+            channels[0].is_none(),
+            "the upgrade's channel stays in memory"
+        );
+        assert!(channels[1].is_some(), "an edit's channel is written");
+        assert!(channels[2].is_some(), "the shape conversion's is written");
+        let mask = project
+            .get("layers")
+            .and_then(|l| l.as_array())
+            .and_then(|l| l.first())
+            .and_then(|l| l.get("masks"))
+            .and_then(|m| m.as_array())
+            .and_then(|m| m.first())
+            .and_then(|m| m.get("path"));
+        assert!(mask.is_none(), "a mask's upgrade channel goes too");
+        let vertices = project
+            .get("layers")
+            .and_then(|l| l.as_array())
+            .and_then(|l| l.first())
+            .and_then(|l| l.get("d"))
+            .and_then(|d| d.get("paths"))
+            .and_then(|p| p.as_array())
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("vertices"));
+        assert!(vertices.is_some(), "the vertices the upgrade reads stay");
+    }
 }
 
 #[cfg(test)]

@@ -89,6 +89,31 @@ fn as_opened(doc: &Value) -> Value {
     doc
 }
 
+/// The `p.path` channel of one shape path (`d.paths[path]` of `layers[layer]`),
+/// in a stored document (`proj.layers`) or a canonical one (`comps[compId]`).
+fn path_channel(doc: &Value, layer: usize, path: usize) -> Option<Value> {
+    let layers = doc
+        .get("proj")
+        .and_then(|p| p.get("layers"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            doc.get("compId")
+                .and_then(Value::as_str)
+                .and_then(|id| doc.get("comps").and_then(|c| c.get(id)))
+                .and_then(|c| c.get("layers"))
+                .and_then(Value::as_array)
+        })?;
+    layers
+        .get(layer)
+        .and_then(|l| l.get("d"))
+        .and_then(|d| d.get("paths"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(path))
+        .and_then(|p| p.get("p"))
+        .and_then(|p| p.get("path"))
+        .cloned()
+}
+
 fn layer_index(doc: &Value, name: &str) -> usize {
     doc.get("proj")
         .unwrap()
@@ -174,6 +199,29 @@ fn main_saved_project_opens_and_an_untouched_save_keeps_every_document_value() {
     let mut changed = vec![];
     diff(&opened, &saved, "", &mut changed);
     assert!(changed.is_empty(), "untouched save changed {changed:?}");
+    // The legacy-vertex upgrade is the session's view of `vertices`, never a
+    // file member: each shape path has a channel in memory and main's
+    // `vertices` form in the save.
+    let session = store.root().unwrap().to_value();
+    for (layer, path) in [
+        (16, 0),
+        (16, 1),
+        (33, 0),
+        (35, 0),
+        (36, 0),
+        (36, 1),
+        (38, 0),
+    ] {
+        assert!(
+            path_channel(&session, layer, path).is_some(),
+            "the open gives layer {layer} path {path} a channel"
+        );
+        assert!(
+            path_channel(&saved, layer, path).is_none(),
+            "a save keeps layer {layer} path {path} in main's form"
+        );
+        assert!(path_channel(&original, layer, path).is_none());
+    }
     // V2 writes canonical JSON (sorted keys); every number and string is
     // otherwise identical to main's bytes. Main's reader re-checks it below.
     assert_eq!(to_canonical_string(&saved), to_canonical_string(&opened));
