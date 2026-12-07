@@ -65,30 +65,35 @@ jobs:
           persist-credentials: false
       # The tagged-reader parity targets run the shipped app's own readers with
       # `git show v1.2.0:<path>` and `git show v1.3.0:<path>`. No remote carries
-      # either tag, so the clone has neither the names nor the commits behind
-      # them, and fetching them would need a full clone of a repository too big
-      # for that. Declaring the remote a promisor lets git fetch each missing
-      # object by id when a test asks for it: one round trip per file the
-      # readers load, about a second each, and the same route serves the raw
-      # commits `pro_main_reference.mjs` and `main_current/main-ref.mjs` read by
-      # id. `file_guard.rs` names these commits as the audited release sources.
-      # The step fails if origin ever publishes either tag, rather than quietly
-      # shadowing it with these pins.
-      # The v1.3.1 and v1.3.2 sources are not read through a tag: the parity
-      # target that would is `#[ignore]`d behind PM_V1_SRC, and the main pin
-      # uses its sha.
+      # either tag, so `actions/checkout`'s depth-1 clone has neither the names
+      # nor the commits behind them. They are restored here from the two commits
+      # the crate documents as its audited release sources (`file_guard.rs`),
+      # fetched by id: a plain fetch refuses an id no ref advertises, while a
+      # blob-filtered one takes it and marks the remote a promisor, so the trees
+      # arrive here and each blob a reader loads arrives on demand, about a
+      # second apiece. The same route serves the raw commits
+      # `pro_main_reference.mjs` and `main_current/main-ref.mjs` read by id.
+      # v1.3.1 and v1.3.2 are not tagged: the parity target that would read the
+      # v1.3.2 sources is `#[ignore]`d behind PM_V1_SRC, and the main pin uses a
+      # sha. The step fails if origin ever publishes either tag rather than
+      # shadowing it, and pins each tag by the content its readers load.
       - name: Release tags the tagged-reader parity targets read
         shell: bash
         run: |
           set -euo pipefail
           for tag in v1.2.0 v1.3.0; do
-            if [ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]; then
+            published=$(git ls-remote --tags origin "refs/tags/$tag") || {
+              echo "cannot list origin's tags" >&2
+              exit 1
+            }
+            if [ -n "$published" ]; then
               echo "origin publishes $tag now; read it and delete this step" >&2
               exit 1
             fi
           done
-          git config remote.origin.promisor true
-          git config remote.origin.partialclonefilter blob:none
+          git fetch --depth=1 --filter=blob:none origin \
+            07ed5fa17ee640659cb075f9cad1af2095011d60 \
+            3a4edb1f912eb2ab05af821406ac1181d35dee1e
           git tag --force v1.2.0 07ed5fa17ee640659cb075f9cad1af2095011d60
           git tag --force v1.3.0 3a4edb1f912eb2ab05af821406ac1181d35dee1e
           # Pin each tag by the content its readers load, not by the name alone:
