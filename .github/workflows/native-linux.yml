@@ -68,15 +68,16 @@ jobs:
       # either tag, so `actions/checkout`'s depth-1 clone has neither the names
       # nor the commits behind them. They are restored here from the two commits
       # the crate documents as its audited release sources (`file_guard.rs`),
-      # fetched by id: a plain fetch refuses an id no ref advertises, while a
-      # blob-filtered one takes it and marks the remote a promisor, so the trees
-      # arrive here and each blob a reader loads arrives on demand, about a
-      # second apiece. The same route serves the raw commits
-      # `pro_main_reference.mjs` and `main_current/main-ref.mjs` read by id.
-      # v1.3.1 and v1.3.2 are not tagged: the parity target that would read the
-      # v1.3.2 sources is `#[ignore]`d behind PM_V1_SRC, and the main pin uses a
-      # sha. The step fails if origin ever publishes either tag rather than
-      # shadowing it, and pins each tag by the content its readers load.
+      # fetched by id with a blob filter: the filter is a cost choice, not a
+      # gate — GitHub serves any reachable commit — because it keeps the
+      # download to trees and lets each blob a reader loads arrive on demand,
+      # about a second apiece. That fetch also marks the remote a promisor, so
+      # the raw commits `pro_main_reference.mjs` and `main_current/main-ref.mjs`
+      # read by id arrive the same way. v1.3.1 and v1.3.2 are not tagged: the
+      # parity target that would read the v1.3.2 sources is `#[ignore]`d behind
+      # PM_V1_SRC, and the main pin uses a sha. The step fails if origin ever
+      # publishes either tag rather than shadowing it, and pins each tag by the
+      # content its readers load.
       - name: Release tags the tagged-reader parity targets read
         shell: bash
         run: |
