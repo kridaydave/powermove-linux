@@ -608,11 +608,26 @@ fn source_read(
     target
 }
 
-/// BT.709 linear from linear light in `gamut`, through the reference's
-/// matrices (pm_reference shares no code with pm-color).
+/// Linear light in `gamut` to BT.709, through the reference's matrices
+/// (pm_reference shares no code with pm-color).
+fn rec709_matrix(gamut: &pm_reference::color::Primaries) -> [[f64; 3]; 3] {
+    use pm_reference::color::{Primaries as P, invert, mul};
+    mul(&invert(&P::BT709.to_xyz()), &gamut.to_xyz())
+}
+
+/// BT.709 linear from linear light in `gamut`.
 fn to_rec709(gamut: &pm_reference::color::Primaries, light: [f64; 3]) -> [f64; 3] {
-    use pm_reference::color::{Primaries as P, apply, invert, mul};
-    apply(&mul(&invert(&P::BT709.to_xyz()), &gamut.to_xyz()), light)
+    pm_reference::color::apply(&rec709_matrix(gamut), light)
+}
+
+/// The arithmetic magnitude behind each `to_rec709` channel: its row's
+/// absolute weights times the linear inputs it sums. This bounds the f32
+/// rounding a channel's result can carry, which its own magnitude does not
+/// where the row cancels.
+fn rec709_terms(gamut: &pm_reference::color::Primaries, light: [f64; 3]) -> [f64; 3] {
+    let m = rec709_matrix(gamut);
+    let light = light.map(f64::abs);
+    std::array::from_fn(|r| (0..3).map(|k| m[r][k].abs() * light[k]).sum())
 }
 
 #[test]
@@ -726,12 +741,25 @@ fn hdr_projects_keep_bt2100_light_and_sdr_projects_tone_map_it() {
     for (i, p) in pixels.iter().enumerate() {
         let nits = [p[0], p[1], p[2]].map(|v| T::Pq.to_linear(f64::from(v)) * 10000.0 / 203.0);
         let expected = to_rec709(&P::BT2020, nits);
+        let terms = rec709_terms(&P::BT2020, nits);
         for c in 0..3 {
             let a = f64::from(kept[i * 4 + c]);
+            // Two cancellations compound here. The PQ EOTF's denominator
+            // `c2 - c3p` is 0.19 from operands of 18.85 and 18.66, so one
+            // f32 rounding of it is ~1e-5 relative before the 6.3 exponent
+            // multiplies it; the BT.2020 to Rec.709 row then produces 0.036
+            // out of terms of 1.5. A channel's deviation therefore follows
+            // the row's arithmetic magnitude (`terms`), not its result.
+            // Lavapipe measured 6.0e-5 of that magnitude over these 63
+            // values; 2e-4 leaves room for a driver a couple of ulps worse
+            // and still fails on any error that moves a row by a
+            // thousandth of what it sums.
+            let bound = 2e-4 * terms[c] + 1e-7;
             assert!(
-                (a - expected[c]).abs() <= 1e-5 + 1e-4 * expected[c].abs(),
-                "pixel {i}: {a} {}",
-                expected[c]
+                (a - expected[c]).abs() <= bound,
+                "pixel {i} channel {c}: {a} {} (terms {}, bound {bound:e})",
+                expected[c],
+                terms[c]
             );
         }
     }
@@ -1725,15 +1753,24 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
     let mut media = MediaCache::new(&gpu.device);
     media.trim_frames(1);
     let mut seen = Vec::new();
+    let window = std::time::Duration::from_secs(30);
     for frame in 0u32..3 {
-        media.playback = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        media.playback = Some(std::time::Instant::now() + window);
         media.begin_frame(false);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let before = pm_perf::snapshot();
         let mut targets = Vec::new();
         for instance in 0..3 {
+            // Every instance must show its own frame: a playing viewer
+            // stands in with a decoded neighbour once its window is spent,
+            // and two layers that stand in on one frame legitimately share
+            // that frame's converted texture. A cold decode on the software
+            // rasterizer spent a whole five-second window before the second
+            // instance of the first frame asked (runner, 2026-12-07), so
+            // each instance gets a window of its own that outlives a decode.
+            media.playback = Some(std::time::Instant::now() + window);
             let time = f64::from(instance * 7 + frame) / 30.;
-            let t = media
+            let drawn = media
                 .video(
                     &gpu.device,
                     &gpu.queue,
@@ -1749,15 +1786,21 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
                     pm_time::Rate::FPS_30,
                     false,
                 )
-                .unwrap()
                 .unwrap();
+            let t = drawn.unwrap_or_else(|| {
+                panic!("frame {frame} instance {instance} at {time:.4} decoded nothing")
+            });
+            assert!(
+                media.stand_ins.is_empty(),
+                "frame {frame} instance {instance} stood in with {:?}",
+                media.stand_ins
+            );
             assert!(targets.iter().all(|other| other != &t.texture));
             if frame > 0 {
                 assert!(seen.contains(&t.texture));
             }
             targets.push(t.texture);
         }
-        assert!(media.stand_ins.is_empty());
         if frame > 0 {
             let allocations = pm_perf::snapshot()
                 .since(&before)
