@@ -1052,11 +1052,31 @@ pub fn strip_derived_key_ids(project: &mut pm_model::Value) {
 // (`pm_eval::vector::migrate_project`) gives each one a `p.path` channel that
 // snapshots the evaluated geometry, marked `legacyVertices`, so the timeline,
 // inspector and evaluator address the path as a channel while the vertices
-// stay the playback source. The shipped app writes no such channel, so it
-// lives for the session and is taken off whenever the project is written
-// ([`without_legacy_vertex_channels`]): the file keeps main's form. A path an
-// edit materialised loses its marker (`commands::channels::materialize`), so
-// its channel is real data and stays.
+// stay the playback source. The same upgrade turns a non-default trim or
+// repeater into a `d.shapeAnimators` record marked `legacyNative`. The
+// shipped app writes neither, so both live for the session and are taken off
+// whenever the project is written ([`without_legacy_vertex_channels`]): the
+// file keeps main's form. A path an edit materialises loses its marker
+// (`commands::channels::materialize`, `commands::vector::edit_path`), so its
+// channel is real data and stays; so is an authored animator record.
+
+/// Whether `node` is a marker the legacy-vertex upgrade wrote.
+fn legacy_marker(node: &Node) -> bool {
+    match node.kind() {
+        NodeKind::Bool(marked) => *marked,
+        NodeKind::Number(n) => *n != 0.0 && !n.is_nan(),
+        NodeKind::String(s) => !s.as_bytes().is_empty(),
+        _ => false,
+    }
+}
+
+fn is_legacy_vertex_channel_node(node: &Node) -> bool {
+    node.get("legacyVertices").is_some_and(legacy_marker)
+}
+
+fn is_legacy_native_animator_node(node: &Node) -> bool {
+    node.get("legacyNative").is_some_and(legacy_marker)
+}
 
 /// Whether `value` is a channel the legacy-vertex upgrade wrote.
 fn is_legacy_vertex_channel(value: &pm_model::Value) -> bool {
@@ -1064,19 +1084,25 @@ fn is_legacy_vertex_channel(value: &pm_model::Value) -> bool {
         if map.get("legacyVertices").is_some_and(pm_model::Value::is_truthy))
 }
 
-fn is_legacy_vertex_channel_node(node: &Node) -> bool {
-    node.get("legacyVertices")
-        .is_some_and(|v| matches!(v.kind(), NodeKind::Bool(true)))
+fn is_legacy_native_animator(value: &pm_model::Value) -> bool {
+    matches!(value, pm_model::Value::Object(map)
+        if map.get("legacyNative").is_some_and(pm_model::Value::is_truthy))
 }
 
-/// Takes every [`is_legacy_vertex_channel`] off a project value (stored or
-/// canonical) about to be written.
+/// Takes every member the legacy-vertex upgrade wrote off a project value
+/// (stored or canonical) about to be written.
 pub fn strip_legacy_vertex_channels(project: &mut pm_model::Value) {
     use pm_model::Value;
     match project {
         Value::Object(m) => {
             if m.get("path").is_some_and(is_legacy_vertex_channel) {
                 m.remove("path");
+            }
+            if let Some(Value::Array(records)) = m.get_mut("shapeAnimators") {
+                records.retain(|record| !is_legacy_native_animator(record));
+                if records.is_empty() {
+                    m.remove("shapeAnimators");
+                }
             }
             for (_, child) in m.iter_mut() {
                 strip_legacy_vertex_channels(child);
@@ -1106,6 +1132,31 @@ pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_mode
                         at.push(PathPart::Key(name.clone()));
                         out.push(at);
                         continue;
+                    }
+                    if name.as_bytes() == b"shapeAnimators"
+                        && let NodeKind::Array(records) = child.kind()
+                    {
+                        let legacy: Vec<usize> = records
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, record)| is_legacy_native_animator_node(record))
+                            .map(|(i, _)| i)
+                            .collect();
+                        if !legacy.is_empty() {
+                            let mut at = path.clone();
+                            at.push(PathPart::Key(name.clone()));
+                            if legacy.len() == records.len() {
+                                out.push(at);
+                            } else {
+                                // Deleting walks the array down: highest first.
+                                for i in legacy.into_iter().rev() {
+                                    let mut at = at.clone();
+                                    at.push(PathPart::Index(i as f64));
+                                    out.push(at);
+                                }
+                            }
+                            continue;
+                        }
                     }
                     if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
                         path.push(PathPart::Key(name.clone()));
@@ -1248,27 +1299,30 @@ mod legacy_channel_tests {
     use super::*;
     use pm_model::json::parse;
 
-    /// A save leaves the file as main wrote it: the channels the open-time
-    /// upgrade added go, an edit's own channel and the shape conversion's
-    /// stay.
+    /// A save leaves the file as main wrote it: what the open-time upgrade
+    /// added goes, an edit's own channel and the shape conversion's stay.
     #[test]
-    fn the_legacy_vertex_upgrades_channels_are_not_written() {
+    fn what_the_legacy_vertex_upgrade_added_is_not_written() {
         let mut project = parse(
             r##"{"id":"P","compId":"C","w":10,"h":10,"fps":30,"dur":4,"assets":{},
-            "layers":[{"id":"L","d":{"paths":[
-                {"id":"legacy","vertices":[{"id":"v0","p":{"x":{"v":1,"kf":[],"expr":null}}}],
-                 "p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyVertices":true}}},
-                {"id":"edited","p":{"path":{"v":{"contours":[]},"kf":[],"expr":null}}},
-                {"id":"converted","p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyShape":true}}}],
-              "masks":[{"id":"m","path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyVertices":true}}]}}]}"##,
+            "layers":[{"id":"L","d":{"paths":[{"id":"legacy","vertices":[{"id":"v0","p":{"x":{"v":1,"kf":[],"expr":null}}}],"p":{"path":{"v":{"contours":[]},
+            "kf":[],"expr":null,"legacyVertices":true}}},
+            {"id":"edited","p":{"path":{"v":{"contours":[]},"kf":[],"expr":null}}},
+            {"id":"converted","p":{"path":{"v":{"contours":[]},
+            "kf":[],"expr":null,"legacyShape":true}}}],"shapeAnimators":[{"id":"legacy-g.legacy-trim","kind":"trim","pathId":"legacy","legacyNative":true},
+            {"id":"authored","kind":"trim","pathId":"legacy"}]},
+            "masks":[{"id":"m","path":{"p":{"path":{"v":{"contours":[]},
+            "kf":[],"expr":null,"legacyVertices":true}}}}]}]}"##,
         )
         .unwrap();
-        let paths = |project: &pm_model::Value| -> Vec<Option<pm_model::Value>> {
-            let layer = project
+        fn layer(project: &pm_model::Value) -> Option<&pm_model::Value> {
+            project
                 .get("layers")
                 .and_then(|l| l.as_array())
-                .and_then(|l| l.first());
-            let paths = layer
+                .and_then(|l| l.first())
+        }
+        let channels = |project: &pm_model::Value| -> Vec<Option<pm_model::Value>> {
+            let paths = layer(project)
                 .and_then(|l| l.get("d"))
                 .and_then(|d| d.get("paths"))
                 .and_then(|p| p.as_array())
@@ -1280,26 +1334,51 @@ mod legacy_channel_tests {
                 .collect()
         };
         strip_legacy_vertex_channels(&mut project);
-        let channels = paths(&project);
+        let written = channels(&project);
+        assert!(written[0].is_none(), "the upgrade's channel is not written");
+        assert!(written[1].is_some(), "an edit's channel is written");
         assert!(
-            channels[0].is_none(),
-            "the upgrade's channel stays in memory"
+            written[2].is_some(),
+            "the shape conversion's channel is written"
         );
-        assert!(channels[1].is_some(), "an edit's channel is written");
-        assert!(channels[2].is_some(), "the shape conversion's is written");
-        let mask = project
-            .get("layers")
-            .and_then(|l| l.as_array())
-            .and_then(|l| l.first())
+        let ids = |project: &pm_model::Value| -> Vec<String> {
+            layer(project)
+                .and_then(|l| l.get("d"))
+                .and_then(|d| d.get("shapeAnimators"))
+                .and_then(|a| a.as_array())
+                .map(|records| {
+                    records
+                        .iter()
+                        .filter_map(|r| r.get("id").and_then(pm_model::Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(ids(&project), ["authored"], "only the authored animator");
+        // A shape whose animators were all the upgrade's keeps no member.
+        let mut only_legacy =
+            parse(r##"{"layers":[{"d":{"shapeAnimators":[{"id":"x","legacyNative":true}]}}]}"##)
+                .unwrap();
+        strip_legacy_vertex_channels(&mut only_legacy);
+        assert!(
+            layer(&only_legacy)
+                .and_then(|l| l.get("d"))
+                .and_then(|d| d.get("shapeAnimators"))
+                .is_none(),
+            "an emptied shapeAnimators goes"
+        );
+        let mask = layer(&project)
             .and_then(|l| l.get("masks"))
             .and_then(|m| m.as_array())
             .and_then(|m| m.first())
-            .and_then(|m| m.get("path"));
-        assert!(mask.is_none(), "a mask's upgrade channel goes too");
-        let vertices = project
-            .get("layers")
-            .and_then(|l| l.as_array())
-            .and_then(|l| l.first())
+            .and_then(|m| m.get("path"))
+            .and_then(|p| p.get("p"));
+        assert!(
+            mask.is_some_and(|p| p.get("path").is_none()),
+            "a mask's upgraded channel goes and its path record stays"
+        );
+        let vertices = layer(&project)
             .and_then(|l| l.get("d"))
             .and_then(|d| d.get("paths"))
             .and_then(|p| p.as_array())

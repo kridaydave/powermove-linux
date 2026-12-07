@@ -2015,13 +2015,11 @@ impl DocumentStore {
             doc_id: self.doc_id,
             state_token: self.state_token,
             outside_writes: self.outside_writes,
-            // Ids given to keys stored without one, and the channels the
-            // open-time legacy-vertex upgrade added, stay in memory.
-            document: if unchanged.is_some() {
-                self.current.clone()
-            } else {
-                stripped.unwrap_or_else(|| model::written_form(&self.current))
-            },
+            // Ids given to keys stored without one, and what the open-time
+            // legacy-vertex upgrade added, stay in memory. A save with
+            // nothing to write plans this form too: `unchanged_receipt`
+            // decides that later, and a destination that moved writes it.
+            document: stripped.unwrap_or_else(|| model::written_form(&self.current)),
             had_comps: self.file.envelope.had_comps,
             history,
             workspace: self.file.envelope.workspace.clone(),

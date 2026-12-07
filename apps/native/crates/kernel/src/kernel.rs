@@ -1151,7 +1151,9 @@ impl Kernel {
 /// The canonical hash the journal uses for a project value (stored or
 /// canonical form): pass it as `current_base` to [`Kernel::recover`].
 pub fn base_hash_of(project: &Value) -> String {
-    pm_model::hash::canonical_hash(&model::to_canonical(project.clone()))
+    let mut project = project.clone();
+    model::strip_legacy_vertex_channels(&mut project);
+    pm_model::hash::canonical_hash(&model::to_canonical(project))
 }
 
 #[allow(dead_code)]
