@@ -25,13 +25,16 @@ jobs:
   test:
     runs-on: ubuntu-latest
     # A cold native workspace debug build (GPUI, wgpu, the pinned V8 archive
-    # and the FFmpeg bindings) takes most of the 4-core runner's time; the
-    # cached build afterwards runs eleven suites in a few minutes each. The
-    # kernel suite is the widest: 55 targets and fifteen minutes of test time
-    # on an idle four-core machine, forty-eight minutes wall clock on a loaded
-    # one, most of it hostile_open, whose default case gives each answer up to
-    # a 900 s hang limit before calling it a hang. The ceiling keeps room for a
-    # cold build plus one such limit instead of failing a slow healthy run.
+    # and the FFmpeg bindings) takes most of the 4-core runner's time. Three of
+    # the suites below are engine-workspace steps, and engine/Cargo.toml builds
+    # its test profile at opt-level 2, so they also add an optimized engine tree
+    # the app-workspace build does not produce. Of the suites themselves the
+    # kernel is the widest: 55 targets and fifteen minutes of test time on an
+    # idle four-core machine, forty-eight minutes wall clock on a loaded one,
+    # most of it hostile_open, whose default case gives each answer up to a
+    # 900 s hang limit before calling it a hang. The ceiling is the old 90
+    # minutes plus that wall clock and one such limit, so a cold build, an
+    # optimized engine tree and a slow-but-healthy kernel run all fit.
     timeout-minutes: 150
     env:
       CARGO_TERM_COLOR: never
@@ -202,9 +205,9 @@ jobs:
           # each fixture inside every layer's interval, so a fixture that
           # would fail the viewer is caught here. Planning and compositing
           # are CPU code; the effects and shader-layer tests draw on the
-          # lavapipe ICD this job selected above and spawn the
-          # pm-glsl-compiler the step above built, so none of it wants a real
-          # GPU or a window.
+          # lavapipe ICD this job selected in *Software Vulkan ICD* and spawn
+          # the pm-glsl-compiler that *GLSL compiler binary* built, so none of
+          # it wants a real GPU or a window.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-render --lib
       - name: pm-media probe tests
         if: ${{ !cancelled() }}
@@ -214,8 +217,8 @@ jobs:
           # Probe reads a container's streams, colour tags, field order,
           # audio priming, cost class and content hash. It demuxes and reads
           # headers instead of decoding into a surface, and it generates its
-          # own media with the distro FFmpeg the step above installs, so it
-          # needs neither a GPU nor a desktop session.
+          # own media with the distro FFmpeg that *System libraries and software
+          # Vulkan* installs, so it needs neither a GPU nor a desktop session.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test probe
       - name: pm-export lib tests
         if: ${{ !cancelled() }}
