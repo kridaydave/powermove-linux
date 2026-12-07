@@ -1006,14 +1006,28 @@ fn rewrite_in_place(path: &Path) {
 
 /// Review w31 clean save, finding 3, as decided: on APFS (fine stamps) an
 /// ordinary open then Cmd-S skips without reading the file.
+///
+/// The stamps are the volume's, not this build's, and a CI container's overlay,
+/// FAT, exFAT and many network volumes stamp whole microseconds or seconds —
+/// `a_coarse_volume_reads_the_bytes_on_every_clean_cmd_s` covers what holds
+/// there. This test does not need such a volume: it stamps its file fine, the
+/// way APFS does, and asserts the same skip from whatever filesystem it runs
+/// on.
 #[test]
 fn an_apfs_open_then_cmd_s_skips_without_reading() {
     let dir = TempDir::new("fine");
     let path = dir.path("project.pmv");
     let mut store = saved_and_opened(&path);
     let version = store.file().version.clone().unwrap();
-    assert!(durable::fine_timestamps(&version.stat), "APFS stamps");
-    assert!(version.stat_proves_content());
+    durable::test_hooks::treat_as_fine(&version.stat);
+    assert!(
+        durable::fine_timestamps(&version.stat),
+        "the stamps this run proves with"
+    );
+    assert!(
+        version.stat_proves_content(),
+        "fine stamps sampled after their tick"
+    );
     let bytes = fs::read(&path).unwrap();
     assert_eq!(clean_cmd_s(&mut store, None), Some(SaveLayout::Unchanged));
     assert_eq!(durable::test_hooks::reads(&path), 0);
