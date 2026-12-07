@@ -1741,6 +1741,15 @@ impl HistorySnapshot {
     /// `PM.hist.export()`: `{ version: 1, paths: "composition", index,
     /// entries: [{ label, forward, backward }] }`.
     pub fn to_saved(&self) -> Value {
+        // An entry holds whole subtree values captured while a channel still
+        // carried the open's marker; the file keeps main's form, so the saved
+        // copy keeps none of them.
+        let mut saved = self.saved_value();
+        crate::model::strip_legacy_vertex_channels(&mut saved);
+        saved
+    }
+
+    fn saved_value(&self) -> Value {
         let mut out = Map::new();
         out.insert("version", Value::Number(1.0));
         out.insert("paths", Value::from("composition"));

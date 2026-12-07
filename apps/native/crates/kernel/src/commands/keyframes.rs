@@ -536,6 +536,25 @@ fn edit_tracks(
                 prop.remove("legacyShape");
                 prop.remove("legacyNative");
             }
+            // An animator field's marker lives on its record, not on the field:
+            // the record is the person's from now on, and the stack with it.
+            if let Some(Step::Index(i)) = path
+                .iter()
+                .rev()
+                .nth(1)
+                .filter(|_| channel.starts_with("sa."))
+                && let Some(d) = layer
+                    .as_object_mut()
+                    .and_then(|l| l.get_mut("d"))
+                    .and_then(Value::as_object_mut)
+            {
+                if let Some(Value::Array(records)) = d.get_mut("shapeAnimators")
+                    && let Some(Value::Object(record)) = records.get_mut(*i)
+                {
+                    record.remove("legacyNative");
+                }
+                d.insert("shapeStackEdited", Value::Bool(true));
+            }
         }
         cx.put_layer(&loc, layer)?;
     }
