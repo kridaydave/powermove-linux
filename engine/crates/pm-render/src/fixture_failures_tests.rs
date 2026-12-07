@@ -149,7 +149,7 @@ fn every_fixture_layer_carries_its_transform_channels() {
 
 /// The transform block `baseLayer` writes: an audio layer has none of the
 /// channels (`transformable()` is false for it) but keeps the block, empty.
-fn check_transform_block(layer: &pm_model::Value, w: f64, h: f64, name: &str) {
+fn check_transform_block(layer: &pm_model::Node, w: f64, h: f64, name: &str) {
     let id = crate::js::layer_id(layer);
     let p =
         pm_eval::node::member(Some(layer), "p").filter(|p| matches!(p.kind(), NodeKind::Object(_)));
@@ -347,16 +347,32 @@ fn every_fixture_plans_without_a_layer_failure() {
 }
 
 /// An audio layer's block is present and empty, and the check says so when it
-/// is absent: `generate.py` writes `p: {}` for one, and a generator that went
-/// back to deleting the block has to fail here rather than at a viewer.
+/// is absent. The shape is what `generate.py` writes (`p: {}`, the reference
+/// `baseLayer`'s empty block for a layer that is not transformable); no
+/// committed fixture has an audio layer, so this is the check a future one
+/// meets first.
 #[test]
 fn an_audio_layer_carries_an_empty_transform_block() {
-    let layer = pm_model::json::parse(r#"{"id":"A1","type":"audio","from":0,"dur":2,"p":{}}"#)
-        .unwrap();
-    check_transform_block(&layer, 1280., 720., "synthetic");
-    let bare = pm_model::json::parse(r#"{"id":"A1","type":"audio","from":0,"dur":2}"#).unwrap();
-    let failed = std::panic::catch_unwind(|| check_transform_block(&bare, 1280., 720., "synthetic"));
-    assert!(failed.is_err(), "an audio layer without `p` passed the check");
+    fn node(json: &str) -> pm_model::Node {
+        pm_model::Node::from_value(pm_model::json::parse(json).unwrap(), 0)
+    }
+    check_transform_block(
+        &node(r#"{"id":"A1","type":"audio","from":0,"dur":2,"p":{}}"#),
+        1280.,
+        720.,
+        "synthetic",
+    );
+    let bare = node(r#"{"id":"A1","type":"audio","from":0,"dur":2}"#);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check_transform_block(&bare, 1280., 720., "synthetic");
+    }))
+    .expect_err("an audio layer without `p` passed the check");
+    let message = failed
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| failed.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(message.contains("no `p`"), "{message}");
 }
 
 /// A layer that starts on screen and runs past the composition end is sampled
