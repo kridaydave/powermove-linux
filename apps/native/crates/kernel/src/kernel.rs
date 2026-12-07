@@ -313,15 +313,15 @@ impl Kernel {
     /// names (whose next open would try to replay it onto the file).
     ///
     /// `upgraded`: the document and history an open upgrades old 3D objects
-    /// to, already computed by the open (the same upgrade the store would
-    /// otherwise run again).
+    /// to, already computed by the open for this file or library slot (the
+    /// same upgrade the store would otherwise run again).
     pub(crate) fn open_known(
         &mut self,
         id: &str,
         source: OpenSource,
         known_base: Option<String>,
         durable_id: Option<&str>,
-        upgraded: Option<(pm_model::Document, Option<crate::History>)>,
+        upgraded: Option<(pm_model::Document, crate::History)>,
     ) -> Result<OpenInfo, KernelFailure> {
         if crate::library::parse_key(&format!("project.{id}")).is_none() {
             return Err(KernelFailure::Storage("Invalid project id".into()));
@@ -342,6 +342,7 @@ impl Kernel {
             OpenSource::LibraryWithFile { file, .. } => Some(file.clone()),
             _ => None,
         };
+        let mut upgraded = upgraded;
         let mut store = match source {
             OpenSource::Untitled(project) => DocumentStore::new_untitled(project),
             OpenSource::File(opened) => {
@@ -351,7 +352,7 @@ impl Kernel {
                     .workspace
                     .clone()
                     .unwrap_or(Value::Null);
-                match upgraded {
+                match upgraded.take() {
                     Some((document, history)) => {
                         DocumentStore::open_upgraded(opened, document, history)
                     }
@@ -398,7 +399,10 @@ impl Kernel {
                 }) {
                     workspace = ws;
                 }
-                DocumentStore::adopt(Document::new(Some(canonical), 1), history)
+                match upgraded.take() {
+                    Some((document, history)) => DocumentStore::adopt_upgraded(document, history),
+                    None => DocumentStore::adopt(Document::new(Some(canonical), 1), history),
+                }
             }
             OpenSource::Recovered {
                 recovered,

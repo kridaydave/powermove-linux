@@ -225,7 +225,7 @@ pub(crate) struct Prepared {
     from_other: Option<String>,
     /// The document and history the open upgrades old 3D objects to, when it
     /// upgrades them: the state its journal base is written from.
-    upgraded: Option<(pm_model::Document, Option<crate::History>)>,
+    upgraded: Option<(pm_model::Document, crate::History)>,
 }
 /// Sizes and modification times of the files an open read.
 type Freshness = Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
@@ -505,7 +505,7 @@ pub struct OpenPrelude {
     recovery: Option<FileRecovery>,
     opened: Option<Result<project_io::OpenedProject, crate::ProjectIoError>>,
     /// The state the open upgrades the document to, when it upgrades one.
-    upgraded: Option<(pm_model::Document, Option<crate::History>)>,
+    upgraded: Option<(pm_model::Document, crate::History)>,
 }
 struct FileRecovery {
     dir: PathBuf,
@@ -574,7 +574,7 @@ impl OpenJob {
                 // so the verdict here is computed from it too.
                 let upgrade = open_upgrade(opened.document.clone(), opened.history.clone());
                 let (document, history) = match &upgrade {
-                    Some((document, history)) => (document.clone(), history.clone()),
+                    Some((document, history)) => (document.clone(), Some(history.clone())),
                     None => (opened.document.clone(), opened.history.clone()),
                 };
                 let hash = document.canonical_hash().unwrap_or_default();
@@ -884,30 +884,30 @@ fn saved_state(source: &OpenSource) -> Option<(crate::History, Value)> {
 fn open_upgrade(
     document: pm_model::Document,
     history: Option<crate::History>,
-) -> Option<(pm_model::Document, Option<crate::History>)> {
-    let saved = history.clone().unwrap_or_default();
+) -> Option<(pm_model::Document, crate::History)> {
+    let saved = history.unwrap_or_default();
     if !crate::commands::scene3d::needs_upgrade(&document, &saved) {
         return None;
     }
     let (document, history) = crate::commands::scene3d::upgrade_document_history(document, saved);
-    Some((document, Some(history)))
+    Some((document, history))
 }
 
 /// What recovery compares `source` against: the state above for a file an open
 /// upgraded, the saved history and workspace from the open source otherwise.
 fn recovery_inputs(
     source: &OpenSource,
-    upgraded: Option<&(pm_model::Document, Option<crate::History>)>,
+    upgraded: Option<&(pm_model::Document, crate::History)>,
 ) -> (pm_model::Document, Option<(crate::History, Value)>) {
-    match upgraded {
-        Some((document, history)) => (
-            document.clone(),
-            saved_state(source).map(|(saved, workspace)| {
-                (history.clone().unwrap_or(saved), workspace)
-            }),
-        ),
-        None => (source_document(source), saved_state(source)),
-    }
+    let document = upgraded.map_or_else(
+        || source_document(source),
+        |(document, _)| document.clone(),
+    );
+    let saved = saved_state(source).map(|(saved, workspace)| {
+        let history = upgraded.map_or(saved, |(_, history)| history.clone());
+        (history, workspace)
+    });
+    (document, saved)
 }
 
 impl Kernel {
@@ -1961,7 +1961,7 @@ impl Kernel {
         let mut pre_recovered = None;
         // A file an open upgrades is held, journaled and recovered as the
         // upgrade leaves it: its journal base is written from that state.
-        let mut upgraded_state: Option<(pm_model::Document, Option<crate::History>)> = None;
+        let mut upgraded_state: Option<(pm_model::Document, crate::History)> = None;
         let (source, destination, base) = match source {
             SessionSource::New(value) => {
                 let w = self
@@ -2045,7 +2045,29 @@ impl Kernel {
                 }
                 meta = p.session.clone().unwrap_or(meta);
                 rejected_history = p.history.clone();
-                let hash = crate::kernel::base_hash_of(&p.project);
+                // The slot's document as its open holds it: the same
+                // canonical form and history `open_known` adopts, upgraded
+                // where an open upgrades, so the base matches its journal.
+                let canonical = crate::project_io::canonical_with_vectors(p.project.clone());
+                let saved_history = match &p.history {
+                    None => crate::History::new(),
+                    Some(saved) => crate::History::import(
+                        saved,
+                        canonical.get("compId").and_then(Value::as_str),
+                    )
+                    .unwrap_or_default(),
+                };
+                let upgrade = open_upgrade(
+                    pm_model::Document::new(Some(canonical), 1),
+                    Some(saved_history),
+                );
+                let hash = match &upgrade {
+                    Some((document, _)) => document
+                        .canonical_hash()
+                        .unwrap_or_else(|| crate::kernel::base_hash_of(&p.project)),
+                    None => crate::kernel::base_hash_of(&p.project),
+                };
+                upgraded_state = upgrade;
                 let media_only = meta.get("file").is_none() && meta.get("embeddedMedia").is_some();
                 let association = meta.get("file").or_else(|| meta.get("embeddedMedia"));
                 let associated = association
@@ -2351,17 +2373,6 @@ impl Kernel {
                 (OpenSource::File(opened), Destination::File(path), hash)
             }
         };
-        // A library slot is upgraded by its adopt; its journal base and the
-        // recovery comparison must use that same upgraded state.
-        if upgraded_state.is_none()
-            && matches!(
-                source,
-                OpenSource::Library(_) | OpenSource::LibraryWithFile { .. }
-            )
-        {
-            upgraded_state =
-                open_upgrade(source_document(&source), saved_state(&source).map(|(h, _)| h));
-        }
         let recovery_file = match &source {
             OpenSource::File(o) => Some(o.file.clone()),
             OpenSource::LibraryWithFile { file, .. } => Some(file.clone()),

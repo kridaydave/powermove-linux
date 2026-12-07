@@ -430,6 +430,18 @@ fn an_actor_open_offers_the_work_of_an_upgraded_file() {
         matches!(opened, ShellReply::Opened { .. }),
         "the work is recovered in place"
     );
+    let name = h
+        .published("file")
+        .and_then(|published| {
+            published
+                .snapshot
+                .root()
+                .and_then(|root| root.get("name"))
+                .map(|node| node.to_value())
+        })
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert_eq!(name, "Edited after the upgrade");
 }
 
 /// Work that cannot be replayed (its base file was replaced by another

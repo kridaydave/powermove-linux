@@ -380,16 +380,10 @@ impl DocumentStore {
     pub fn open_upgraded(
         opened: OpenedProject,
         document: pm_model::Document,
-        history: Option<crate::History>,
+        history: crate::History,
     ) -> DocumentStore {
         let OpenedProject { file, .. } = opened;
-        DocumentStore::assemble(
-            file,
-            std::sync::Arc::new(document),
-            history.unwrap_or_default(),
-            false,
-            true,
-        )
+        DocumentStore::assembled(file, document, history, false, true)
     }
 
     /// A never-saved project from a project value (stored or canonical form).
@@ -405,11 +399,23 @@ impl DocumentStore {
         history_owned: bool,
     ) -> DocumentStore {
         let upgraded_on_open = crate::commands::scene3d::needs_upgrade(&document, &history);
-        let (mut document, history) = if upgraded_on_open {
+        let (document, history) = if upgraded_on_open {
             crate::commands::scene3d::upgrade_document_history(document, history)
         } else {
             (document, history)
         };
+        DocumentStore::assembled(file, document, history, history_owned, upgraded_on_open)
+    }
+
+    /// [`DocumentStore::assemble`] for a document whose upgrade state is
+    /// already known, with the saving version every store carries.
+    fn assembled(
+        file: ProjectFile,
+        mut document: Document,
+        history: History,
+        history_owned: bool,
+        upgraded_on_open: bool,
+    ) -> DocumentStore {
         // Native saves preserve the original effect-generation evidence even
         // though the envelope's own application version changes on Save.
         let version = file
@@ -2697,6 +2703,11 @@ impl DocumentStore {
     /// A store over a library project (clean: it matches its slot).
     pub(crate) fn adopt(document: Document, history: History) -> DocumentStore {
         DocumentStore::from_parts(ProjectFile::untitled(), document, history, true)
+    }
+
+    /// [`DocumentStore::adopt`] for a library slot the caller already upgraded.
+    pub(crate) fn adopt_upgraded(document: Document, history: History) -> DocumentStore {
+        DocumentStore::assembled(ProjectFile::untitled(), document, history, true, true)
     }
 
     pub(crate) fn inherit_file(&mut self, file: ProjectFile) {
