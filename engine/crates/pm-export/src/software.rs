@@ -401,9 +401,10 @@ impl HardwareEncoder {
 }
 
 /// How many probe children may exist at once on one device. A driver that
-/// leaves ffmpeg in D-state keeps that child's slot until the child is
-/// actually reaped, so a wedged device refuses further probes, which fall back
-/// to software, instead of stacking more ffmpeg processes on the driver.
+/// leaves ffmpeg in D-state keeps each child's slot until that child is
+/// actually reaped, so once this many are wedged the device refuses further
+/// probes, which then fall back to software, instead of stacking more ffmpeg
+/// processes on the driver.
 #[cfg(target_os = "linux")]
 const MAX_CONCURRENT_PROBES_PER_DEVICE: usize = 2;
 
@@ -433,7 +434,9 @@ impl Drop for ProbeSlot {
             None => {}
         }
         drop(running);
-        ready.notify_one();
+        // Waiters re-check their own device under the lock, so waking all of
+        // them is what keeps a freed NVENC slot from starving a VA-API waiter.
+        ready.notify_all();
     }
 }
 
@@ -2250,9 +2253,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn probe_gate_lock() -> std::sync::MutexGuard<'static, ()> {
+        PROBE_TEST_LOCK.lock().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
     impl ProbeTestState {
         fn new(mode: HwMode, timeout: Duration) -> Self {
-            let lock = PROBE_TEST_LOCK.lock().unwrap();
+            let lock = probe_gate_lock();
             TEST_HW_MODE_OVERRIDE.store(
                 match mode {
                     HwMode::Off => 0,
@@ -2368,8 +2376,11 @@ mod tests {
         let pid_file = root.join("probe-pid");
         write_executable(
             &ffmpeg,
+            // Only the first probe invocation records itself: a second one may
+            // start if the cache entry clears, and the software encoder both
+            // sinks spawn afterwards uses this same binary.
             &format!(
-                "#!/bin/sh\nprobe=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *hardware-probe.nv12) probe=1 ;;\n  esac\ndone\nprintf '%s' \"$$\" > {}/probe-pid\nif [ \"$probe\" = 1 ]; then\n  : > {}/probe-started\nfi\nexec sleep 60\n",
+                "#!/bin/sh\nprobe=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *hardware-probe.nv12) probe=1 ;;\n  esac\ndone\nif [ \"$probe\" = 1 ] && [ ! -e {}/probe-pid ]; then\n  printf '%s' \"$$\" > {}/probe-pid\n  : > {}/probe-started\nfi\nexec sleep 60\n",
                 root.display(),
                 root.display()
             ),
@@ -2536,6 +2547,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_probe_chain_that_spends_its_budget_does_not_start_another_probe() {
+        let deadline = Instant::now() + Duration::from_millis(60);
+        assert!(!probe_cache_result_until(
+            hardware_probe_test_key(0),
+            deadline,
+            || {
+                std::thread::sleep(Duration::from_millis(90));
+                HardwareProbeOutcome::Compatible
+            }
+        ));
+
+        // Every candidate in `auto` shares that one budget, so the next device
+        // is refused rather than given a fresh timeout of its own.
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        assert!(!probe_cache_result_until(
+            hardware_probe_test_key(1),
+            deadline,
+            || {
+                runs.fetch_add(1, Ordering::Relaxed);
+                HardwareProbeOutcome::Compatible
+            }
+        ));
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_saturated_device_refuses_a_probe_instead_of_starting_a_child() {
         let root = probe_test_dir("saturated-probe");
         let _cleanup = Scratch(root.clone());
@@ -2579,6 +2617,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_timed_out_probe_child_keeps_the_device_busy_until_it_is_reaped() {
+        let _gate = probe_gate_lock();
         let reap_gate = InstalledReapGate::install();
         let root = probe_test_dir("stuck-probe");
         let _cleanup = Scratch(root.clone());
