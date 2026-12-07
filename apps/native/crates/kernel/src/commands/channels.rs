@@ -141,6 +141,13 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
                 .and_then(Value::as_object_mut)
         {
             d.insert("shapeStackEdited", Value::Bool(true));
+            // A person's edit makes the record theirs: the save writes it.
+            if let Some(Value::Array(records)) = d.get_mut("shapeAnimators")
+                && let Some(Step::Index(i)) = path.iter().rev().nth(1)
+                && let Some(Value::Object(record)) = records.get_mut(*i)
+            {
+                record.remove("legacyNative");
+            }
         }
     }
     if channel.ends_with(".path")

@@ -1078,15 +1078,25 @@ fn is_legacy_native_animator_node(node: &Node) -> bool {
     node.get("legacyNative").is_some_and(legacy_marker)
 }
 
+/// The value twin of [`legacy_marker`], so the two walks agree on a file.
+fn marker_value(value: &pm_model::Value) -> bool {
+    match value {
+        pm_model::Value::Bool(marked) => *marked,
+        pm_model::Value::Number(n) => *n != 0.0 && !n.is_nan(),
+        pm_model::Value::String(s) => !s.as_bytes().is_empty(),
+        _ => false,
+    }
+}
+
 /// Whether `value` is a channel the legacy-vertex upgrade wrote.
 fn is_legacy_vertex_channel(value: &pm_model::Value) -> bool {
     matches!(value, pm_model::Value::Object(map)
-        if map.get("legacyVertices").is_some_and(pm_model::Value::is_truthy))
+        if map.get("legacyVertices").is_some_and(marker_value))
 }
 
 fn is_legacy_native_animator(value: &pm_model::Value) -> bool {
     matches!(value, pm_model::Value::Object(map)
-        if map.get("legacyNative").is_some_and(pm_model::Value::is_truthy))
+        if map.get("legacyNative").is_some_and(marker_value))
 }
 
 /// Takes every member the legacy-vertex upgrade wrote off a project value
@@ -1142,7 +1152,7 @@ pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_mode
                             .filter(|(_, record)| is_legacy_native_animator_node(record))
                             .map(|(i, _)| i)
                             .collect();
-                        if !legacy.is_empty() {
+                        if !legacy.is_empty() || records.is_empty() {
                             let mut at = path.clone();
                             at.push(PathPart::Key(name.clone()));
                             if legacy.len() == records.len() {
@@ -1198,6 +1208,16 @@ pub fn written_form(
     document: &std::sync::Arc<pm_model::Document>,
 ) -> std::sync::Arc<pm_model::Document> {
     without_legacy_vertex_channels(&without_derived_key_ids(document))
+}
+
+/// The two identities a journal base is compared by, over one stripped form:
+/// the hash a reopen of the written document reads (keys named by place), and
+/// the document's own hash as written.
+pub(crate) fn identity(document: &std::sync::Arc<pm_model::Document>) -> (Option<String>, String) {
+    let written = without_legacy_vertex_channels(document);
+    let reopened = hash_reopened_stripped(&without_derived_key_ids(&written));
+    let actual = written.canonical_hash().unwrap_or_default();
+    (reopened, actual)
 }
 
 /// The canonical hash of `document` as the file holds it. A base identity

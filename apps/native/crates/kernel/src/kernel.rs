@@ -427,11 +427,7 @@ impl Kernel {
         saved &= supersedes.is_empty() && history_error.is_none() && !store.upgraded_on_open();
         let base_hash = match known_base.filter(|_| !store.upgraded_on_open()) {
             Some(hash) => hash,
-            None => store
-                .current()
-                .root()
-                .map(pm_model::hash::canonical_hash)
-                .unwrap_or_default(),
+            None => model::file_hash(&store.current()),
         };
         if store
             .root()
@@ -858,12 +854,14 @@ impl Kernel {
         let (hash, history, rekeyed) = match proof {
             Some(proof) => (proof.hash.clone(), proof.history.clone(), proof.rekeyed),
             None => {
-                let reopened = if std::sync::Arc::ptr_eq(document, current) {
-                    model::reopened_hash(current)
+                let (reopened, actual) = if std::sync::Arc::ptr_eq(document, current) {
+                    model::identity(current)
                 } else {
-                    model::hash_reopened_stripped(document)
+                    (
+                        model::hash_reopened_stripped(document),
+                        model::file_hash(current),
+                    )
                 };
-                let actual = model::file_hash(current);
                 let rekeyed = reopened.as_ref().is_some_and(|hash| hash != &actual);
                 (
                     reopened.unwrap_or(actual),
@@ -955,8 +953,7 @@ impl Kernel {
         // Keys stored without ids are named by place when the base is read
         // back; once a session moved some, its names differ from that read,
         // so it continues from a checkpoint as for a base it does not read.
-        let reopened = model::reopened_hash(current);
-        let actual = model::file_hash(current);
+        let (reopened, actual) = model::identity(current);
         if let Some(reopened) = &reopened
             && *reopened != actual
         {
