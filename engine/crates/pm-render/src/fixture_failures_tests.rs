@@ -148,7 +148,8 @@ fn every_fixture_layer_carries_its_transform_channels() {
 }
 
 /// The transform block `baseLayer` writes: an audio layer has none of the
-/// channels (`transformable()` is false for it) but keeps the block, empty.
+/// channels (`TYPE_META[type].transform` is false for audio) but keeps the block,
+/// empty.
 fn check_transform_block(layer: &pm_model::Node, w: f64, h: f64, name: &str) {
     let id = crate::js::layer_id(layer);
     let p =
@@ -377,7 +378,7 @@ fn an_audio_layer_carries_an_empty_transform_block() {
 
 /// A layer that starts on screen and runs past the composition end is sampled
 /// inside the composition, so its channels are read before it is cut off. The
-/// rule this pins is the one that plan the layer at all: a layer whose midpoint
+/// rule this pins is the one that plans the layer at all: a layer whose midpoint
 /// falls after the end used to be dropped from the sample list entirely.
 #[test]
 fn a_layer_running_past_the_composition_end_is_still_sampled() {

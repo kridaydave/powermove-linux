@@ -42,7 +42,8 @@ Broken extensions (written by the script, installed into the run's clean profile
 Every layer carries its transform block: `p` with the planar channels at their
 `baseLayer` defaults (position centred in the 1280 × 720 composition) plus
 `CHANNELS_3D`, its `fx` and `masks` lists, its blend mode and its timing. An
-audio layer has no transform (`transformable()`), so it carries an empty `p`. Nothing
+audio layer has no transform (`TYPE_META[type].transform` is false for it), so it carries
+an empty `p`. Nothing
 hydrates a loaded document — a channel is read as `L.p[key]` (`PM.ev`), so a
 layer without `p` throws on its first channel and never draws. `pm-render`'s
 `src/fixture_failures_tests.rs` pins the data and plans every fixture to prove no
