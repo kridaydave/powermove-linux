@@ -408,6 +408,25 @@ fn a_layer_running_past_the_composition_end_is_still_sampled() {
         "{}: a sample outside the composition, {times:?}",
         f.name
     );
+    // A layer that starts at or after the composition ends is never on screen
+    // and contributes no sample: the `from < f.duration` half of the guard.
+    let late = fixture_where(&path, |project| {
+        let layer = project
+            .as_object_mut()
+            .and_then(|project| project.get_mut("layers"))
+            .and_then(|layers| layers.as_array_mut())
+            .and_then(|layers| layers.first_mut());
+        if let Some(layer) = layer.and_then(|layer| layer.as_object_mut()) {
+            layer.insert("from", pm_model::Value::Number(100.));
+            layer.insert("dur", pm_model::Value::Number(1.));
+        }
+    });
+    let times = sample_times(&late);
+    assert!(
+        times.iter().all(|t| *t >= 0. && *t < late.duration),
+        "{}: a layer after the end was sampled at {times:?}",
+        late.name
+    );
 }
 
 /// The draw rule fires on a fixture that would otherwise pass: moving the
