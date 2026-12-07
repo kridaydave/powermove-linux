@@ -374,6 +374,19 @@ impl DocumentStore {
         DocumentStore::from_parts(file, document, history.unwrap_or_default(), false)
     }
 
+    /// [`DocumentStore::open`] for a document an open already read: `upgraded`
+    /// is that open's answer on whether it upgraded the document, so the store
+    /// does not walk the trees again.
+    pub(crate) fn opened_with(
+        opened: OpenedProject,
+        document: pm_model::Document,
+        history: crate::History,
+        upgraded: bool,
+    ) -> DocumentStore {
+        let OpenedProject { file, .. } = opened;
+        DocumentStore::assembled(file, document, history, false, upgraded)
+    }
+
     /// A never-saved project from a project value (stored or canonical form).
     pub fn new_untitled(project: Value) -> DocumentStore {
         let document = Document::new(Some(model::to_canonical(project)), 1);
@@ -387,11 +400,23 @@ impl DocumentStore {
         history_owned: bool,
     ) -> DocumentStore {
         let upgraded_on_open = crate::commands::scene3d::needs_upgrade(&document, &history);
-        let (mut document, history) = if upgraded_on_open {
+        let (document, history) = if upgraded_on_open {
             crate::commands::scene3d::upgrade_document_history(document, history)
         } else {
             (document, history)
         };
+        DocumentStore::assembled(file, document, history, history_owned, upgraded_on_open)
+    }
+
+    /// [`DocumentStore::assemble`] for a document whose upgrade state is
+    /// already known, with the saving version every store carries.
+    fn assembled(
+        file: ProjectFile,
+        mut document: Document,
+        history: History,
+        history_owned: bool,
+        upgraded_on_open: bool,
+    ) -> DocumentStore {
         // Native saves preserve the original effect-generation evidence even
         // though the envelope's own application version changes on Save.
         let version = file
@@ -2679,6 +2704,16 @@ impl DocumentStore {
     /// A store over a library project (clean: it matches its slot).
     pub(crate) fn adopt(document: Document, history: History) -> DocumentStore {
         DocumentStore::from_parts(ProjectFile::untitled(), document, history, true)
+    }
+
+    /// [`DocumentStore::adopt`] for a library slot an open already read, with
+    /// its answer on whether it upgraded the document.
+    pub(crate) fn adopted_with(
+        document: Document,
+        history: History,
+        upgraded: bool,
+    ) -> DocumentStore {
+        DocumentStore::assembled(ProjectFile::untitled(), document, history, true, upgraded)
     }
 
     pub(crate) fn inherit_file(&mut self, file: ProjectFile) {

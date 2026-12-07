@@ -301,7 +301,7 @@ impl Kernel {
 
     /// Opens a project under `id` (the library id, or any unique id).
     pub fn open(&mut self, id: &str, source: OpenSource) -> Result<OpenInfo, KernelFailure> {
-        self.open_known(id, source, None, None)
+        self.open_known(id, source, None, None, None)
     }
     /// [`Kernel::open`] given the canonical hash of `source`'s document,
     /// which a large project should not pay for twice.
@@ -311,12 +311,17 @@ impl Kernel {
     /// starts in that slot's folder, where its later sessions go and where
     /// recovery of that slot looks, never in the folder of the file `id`
     /// names (whose next open would try to replay it onto the file).
+    ///
+    /// `opened`: the state the open holds, already computed by the open job
+    /// for this file or library slot (the same migration and upgrade the store
+    /// would otherwise run again, and the history it would import).
     pub(crate) fn open_known(
         &mut self,
         id: &str,
         source: OpenSource,
         known_base: Option<String>,
         durable_id: Option<&str>,
+        mut opened_state: Option<crate::session::OpenedState>,
     ) -> Result<OpenInfo, KernelFailure> {
         if crate::library::parse_key(&format!("project.{id}")).is_none() {
             return Err(KernelFailure::Storage("Invalid project id".into()));
@@ -346,7 +351,15 @@ impl Kernel {
                     .workspace
                     .clone()
                     .unwrap_or(Value::Null);
-                DocumentStore::open(opened)
+                match opened_state.take() {
+                    Some(state) => DocumentStore::opened_with(
+                        opened,
+                        state.document,
+                        state.history,
+                        state.upgraded,
+                    ),
+                    None => DocumentStore::open(opened),
+                }
             }
             OpenSource::RecoveredFile {
                 opened,
@@ -366,20 +379,6 @@ impl Kernel {
                 store
             }
             OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
-                let canonical = crate::project_io::canonical_with_vectors(lib.project);
-                let open_comp = canonical
-                    .get("compId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let history = match &lib.history {
-                    None => History::new(),
-                    Some(saved) => {
-                        History::import(saved, open_comp.as_deref()).unwrap_or_else(|e| {
-                            history_error = Some(e);
-                            History::new()
-                        })
-                    }
-                };
                 if let Some(ws) = lib.workspace.or_else(|| {
                     lib.session
                         .as_ref()
@@ -388,7 +387,27 @@ impl Kernel {
                 }) {
                     workspace = ws;
                 }
-                DocumentStore::adopt(Document::new(Some(canonical), 1), history)
+                match opened_state.take() {
+                    Some(state) => {
+                        DocumentStore::adopted_with(state.document, state.history, state.upgraded)
+                    }
+                    None => {
+                        let canonical = crate::project_io::canonical_with_vectors(lib.project);
+                        let open_comp = canonical
+                            .get("compId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let history = match &lib.history {
+                            None => History::new(),
+                            Some(saved) => History::import(saved, open_comp.as_deref())
+                                .unwrap_or_else(|e| {
+                                    history_error = Some(e);
+                                    History::new()
+                                }),
+                        };
+                        DocumentStore::adopt(Document::new(Some(canonical), 1), history)
+                    }
+                }
             }
             OpenSource::Recovered {
                 recovered,

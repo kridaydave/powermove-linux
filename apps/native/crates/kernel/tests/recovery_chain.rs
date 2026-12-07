@@ -177,6 +177,20 @@ fn saved_file(root: &TempDir, project: Value) -> std::path::PathBuf {
     path
 }
 
+/// Saves `project` as the app's older container holds it: the value is written
+/// as it is, so old 3D objects are still in the file for an open to upgrade.
+fn saved_legacy_file(root: &TempDir, project: Value) -> std::path::PathBuf {
+    let path = root.path("project.pmv");
+    let mut container = pm_model::json::Map::new();
+    container.insert("proj", project);
+    std::fs::write(
+        &path,
+        pm_model::json::to_canonical_string(&Value::Object(container)),
+    )
+    .unwrap();
+    path
+}
+
 /// The newest journal session in `folder` with its checkpoints removed: the
 /// app was killed before the session's first checkpoint landed (a large
 /// project takes seconds to write one).
@@ -348,7 +362,7 @@ fn an_upgraded_open_killed_before_its_first_checkpoint_recovers() {
         "layers",
         pm_model::json::parse(r#"[{"id":"M","type":"shape","name":"Model","from":0,"dur":1,"on":true,"p":{},"d":{"definition":"powermove.3d.obj-model"},"fx":[]}]"#).unwrap(),
     );
-    let path = saved_file(&root, p);
+    let path = saved_legacy_file(&root, p);
     {
         let mut k = kernel(&root.0);
         let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);
@@ -362,6 +376,72 @@ fn an_upgraded_open_killed_before_its_first_checkpoint_recovers() {
     let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);
     let id = id.unwrap_or_else(|| panic!("{offered}"));
     assert_eq!(name(&k, &id), "Edited after the upgrade");
+}
+
+/// The app opens through the actor, which runs the disk work in a prelude and
+/// reports recovery from there: an upgraded file's base has to be right in
+/// that job too, not only in a direct shell call.
+#[test]
+fn an_actor_open_offers_the_work_of_an_upgraded_file() {
+    let root = TempDir::new("recovery-upgraded-prelude");
+    let mut p = value();
+    p.as_object_mut().unwrap().insert(
+        "layers",
+        pm_model::json::parse(r#"[{"id":"M","type":"shape","name":"Model","from":0,"dur":1,"on":true,"p":{},"d":{"definition":"powermove.3d.obj-model"},"fx":[]}]"#).unwrap(),
+    );
+    let path = saved_legacy_file(&root, p);
+    {
+        let mut k = kernel(&root.0);
+        let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);
+        let id = id.unwrap_or_else(|| panic!("{offered}"));
+        assert!(k.project(&id).unwrap().store().upgraded_on_open());
+        rename(&mut k, &id, "Edited after the upgrade");
+        k.durability_barrier().unwrap();
+    }
+    kill_before_first_checkpoint(&root.path("journals/file"));
+    let actor = KernelActor::spawn(config(&root.0));
+    let h = actor.handle();
+    let reply = h
+        .shell(ShellCall::PrepareOpen {
+            id: "file".into(),
+            source: SessionSource::File(path.clone()),
+            electron_profile: None,
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+    let (ticket, recovery) = match reply {
+        ShellReply::RecoveryRequired { ticket, recovery } => (ticket, recovery),
+        other => panic!("the prelude reported no recovery: {other:?}"),
+    };
+    assert!(
+        matches!(recovery, RecoveryResult::Recovered { .. }),
+        "{recovery:?}"
+    );
+    let opened = h
+        .shell(ShellCall::DecideRecovery {
+            ticket,
+            decision: RecoveryDecision::Recover,
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(opened, ShellReply::Opened { .. }),
+        "the work is recovered in place"
+    );
+    let name = h
+        .published("file")
+        .and_then(|published| {
+            published
+                .snapshot
+                .root()
+                .and_then(|root| root.get("name"))
+                .map(|node| node.to_value())
+        })
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert_eq!(name, "Edited after the upgrade");
 }
 
 /// Work that cannot be replayed (its base file was replaced by another
