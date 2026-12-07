@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     # A cold native workspace debug build (GPUI, wgpu, the pinned V8 archive
     # and the FFmpeg bindings) takes most of the 4-core runner's time; the
-    # cached build afterwards runs ten suites in a few minutes each. The
+    # cached build afterwards runs eleven suites in a few minutes each. The
     # kernel suite is the widest: 55 targets and fifteen minutes of test time
     # on an idle four-core machine, forty-eight minutes wall clock on a loaded
     # one, most of it hostile_open, whose default case gives each answer up to
@@ -224,9 +224,11 @@ jobs:
           set -euo pipefail
           # The delivery encoders and their policies: PNG/EXR/MP4 boxes,
           # colour and chroma policy, dithering, HDR, the parallel pipeline and
-          # the evidence a delivery writes. Everything is frames and byte
-          # streams in tempdirs, and the media fixtures come from the distro
-          # FFmpeg installed above, so no GPU and no session is involved.
+          # the evidence a delivery writes. Frames and byte streams in
+          # tempdirs, media from the distro FFmpeg installed above, no session;
+          # the one test that reads back through a device
+          # (`readback::gpu_readback_matches_existing_decoder_…`) uses the
+          # lavapipe ICD this job selected before the suites.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-export --lib
       - name: pm-kernel tests
         if: ${{ !cancelled() }}
@@ -239,7 +241,9 @@ jobs:
           # fixtures; the one test that composes a frame renders on the
           # lavapipe ICD like the suites above, and the parity tests that shell
           # out for a reference implementation find `node` and the pinned `bun`
-          # already on the runner. No display, no GPU, no keyring.
+          # already on the runner — `pro_main_reference.mjs` imports
+          # `stripTypeScriptTypes`, so `node` must be 22.13 or newer. No
+          # display, no GPU, no keyring.
           #
           # --no-fail-fast because this crate has known reds on main: without
           # it the first failing target ends the step, and the fifty-four
