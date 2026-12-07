@@ -1753,15 +1753,24 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
     let mut media = MediaCache::new(&gpu.device);
     media.trim_frames(1);
     let mut seen = Vec::new();
+    let window = std::time::Duration::from_secs(30);
     for frame in 0u32..3 {
-        media.playback = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        media.playback = Some(std::time::Instant::now() + window);
         media.begin_frame(false);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let before = pm_perf::snapshot();
         let mut targets = Vec::new();
         for instance in 0..3 {
+            // Every instance must show its own frame: a playing viewer
+            // stands in with a decoded neighbour once its window is spent,
+            // and two layers that stand in on one frame legitimately share
+            // that frame's converted texture. A cold decode on the software
+            // rasterizer spent a whole five-second window before the second
+            // instance of the first frame asked (runner, 2026-12-07), so
+            // each instance gets a window of its own that outlives a decode.
+            media.playback = Some(std::time::Instant::now() + window);
             let time = f64::from(instance * 7 + frame) / 30.;
-            let t = media
+            let drawn = media
                 .video(
                     &gpu.device,
                     &gpu.queue,
@@ -1777,15 +1786,21 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
                     pm_time::Rate::FPS_30,
                     false,
                 )
-                .unwrap()
                 .unwrap();
+            let t = drawn.unwrap_or_else(|| {
+                panic!("frame {frame} instance {instance} at {time:.4} decoded nothing")
+            });
+            assert!(
+                media.stand_ins.is_empty(),
+                "frame {frame} instance {instance} stood in with {:?}",
+                media.stand_ins
+            );
             assert!(targets.iter().all(|other| other != &t.texture));
             if frame > 0 {
                 assert!(seen.contains(&t.texture));
             }
             targets.push(t.texture);
         }
-        assert!(media.stand_ins.is_empty());
         if frame > 0 {
             let allocations = pm_perf::snapshot()
                 .since(&before)
