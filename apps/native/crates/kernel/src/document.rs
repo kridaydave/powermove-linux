@@ -374,6 +374,24 @@ impl DocumentStore {
         DocumentStore::from_parts(file, document, history.unwrap_or_default(), false)
     }
 
+    /// [`DocumentStore::open`] where the caller already upgraded the document
+    /// and history an open upgrades (old 3D objects), so the same upgrade is
+    /// not run again here.
+    pub fn open_upgraded(
+        opened: OpenedProject,
+        document: pm_model::Document,
+        history: Option<crate::History>,
+    ) -> DocumentStore {
+        let OpenedProject { file, .. } = opened;
+        DocumentStore::assemble(
+            file,
+            std::sync::Arc::new(document),
+            history.unwrap_or_default(),
+            false,
+            true,
+        )
+    }
+
     /// A never-saved project from a project value (stored or canonical form).
     pub fn new_untitled(project: Value) -> DocumentStore {
         let document = Document::new(Some(model::to_canonical(project)), 1);

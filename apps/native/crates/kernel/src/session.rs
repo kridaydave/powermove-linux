@@ -223,6 +223,9 @@ pub(crate) struct Prepared {
     /// `recovered` is another file entry's work (its id), offered to this
     /// file: see [`RecoveryResult::FromOtherFile`].
     from_other: Option<String>,
+    /// The document and history the open upgrades old 3D objects to, when it
+    /// upgrades them: the state its journal base is written from.
+    upgraded: Option<(pm_model::Document, Option<crate::History>)>,
 }
 /// Sizes and modification times of the files an open read.
 type Freshness = Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
@@ -501,6 +504,8 @@ pub struct OpenPrelude {
     durability: Result<(), String>,
     recovery: Option<FileRecovery>,
     opened: Option<Result<project_io::OpenedProject, crate::ProjectIoError>>,
+    /// The state the open upgrades the document to, when it upgrades one.
+    upgraded: Option<(pm_model::Document, Option<crate::History>)>,
 }
 struct FileRecovery {
     dir: PathBuf,
@@ -523,6 +528,7 @@ impl OpenJob {
             lock: None,
             settled: project_io::Settled::default(),
             opened: None,
+            upgraded: None,
             durability: self
                 .barrier
                 .map_or(Ok(()), |barrier| barrier().map_err(|e| e.to_string())),
@@ -564,7 +570,15 @@ impl OpenJob {
         {
             pre.opened = Some(project_io::open_project(&path, OpenOptions::default()));
             if let Some(Ok(opened)) = &pre.opened {
-                let hash = opened.document.canonical_hash().unwrap_or_default();
+                // The session holds, journals and recovers the upgraded state,
+                // so the verdict here is computed from it too.
+                let upgrade = open_upgrade(opened.document.clone(), opened.history.clone());
+                let (document, history) = match &upgrade {
+                    Some((document, history)) => (document.clone(), history.clone()),
+                    None => (opened.document.clone(), opened.history.clone()),
+                };
+                let hash = document.canonical_hash().unwrap_or_default();
+                pre.upgraded = upgrade;
                 if let Some(dir) = self.journal_dir {
                     let inputs = freshness(journal_inputs(&dir));
                     if !inputs.is_empty() {
@@ -578,8 +592,8 @@ impl OpenJob {
                             &dir,
                             Some(&hash),
                             Some(crate::journal::Base {
-                                document: &opened.document,
-                                history: opened.history.as_ref(),
+                                document: &document,
+                                history: history.as_ref(),
                                 workspace: Some(&ws),
                             }),
                         );
@@ -863,19 +877,20 @@ fn saved_state(source: &OpenSource) -> Option<(crate::History, Value)> {
     }
 }
 
-/// The document and history a session holds once a file is open: an open that
-/// upgrades old 3D objects does so before the journal base is written, so the
-/// upgraded state is what the session journals and what recovery must compare.
-fn opened_state(
-    opened: &project_io::OpenedProject,
-) -> (pm_model::Document, Option<crate::History>) {
-    let history = opened.history.clone().unwrap_or_default();
-    if !crate::commands::scene3d::needs_upgrade(&opened.document, &history) {
-        return (opened.document.clone(), opened.history.clone());
+/// The document and history an open upgrades old 3D objects to, when it
+/// upgrades them. An open upgrades before its journal base is written, so this
+/// is the state the session journals, saves and recovers; computing it once
+/// keeps the store from upgrading the same trees again.
+fn open_upgrade(
+    document: pm_model::Document,
+    history: Option<crate::History>,
+) -> Option<(pm_model::Document, Option<crate::History>)> {
+    let saved = history.clone().unwrap_or_default();
+    if !crate::commands::scene3d::needs_upgrade(&document, &saved) {
+        return None;
     }
-    let (document, history) =
-        crate::commands::scene3d::upgrade_document_history(opened.document.clone(), history);
-    (document, Some(history))
+    let (document, history) = crate::commands::scene3d::upgrade_document_history(document, saved);
+    Some((document, Some(history)))
 }
 
 /// What recovery compares `source` against: the state above for a file an open
@@ -2325,15 +2340,28 @@ impl Kernel {
                 // (memoized on the document, which recovery reuses). An open
                 // that upgrades it holds the upgraded tree, so that is the
                 // base its journal is written from and what recovery compares.
-                let state = opened_state(&opened);
-                let hash = state
-                    .0
+                let upgrade = pre
+                    .upgraded
+                    .or_else(|| open_upgrade(opened.document.clone(), opened.history.clone()));
+                let document = upgrade.as_ref().map_or(&opened.document, |(d, _)| d);
+                let hash = document
                     .canonical_hash()
                     .unwrap_or_else(|| crate::kernel::base_hash_of(&Value::Null));
-                upgraded_state = Some(state);
+                upgraded_state = upgrade;
                 (OpenSource::File(opened), Destination::File(path), hash)
             }
         };
+        // A library slot is upgraded by its adopt; its journal base and the
+        // recovery comparison must use that same upgraded state.
+        if upgraded_state.is_none()
+            && matches!(
+                source,
+                OpenSource::Library(_) | OpenSource::LibraryWithFile { .. }
+            )
+        {
+            upgraded_state =
+                open_upgrade(source_document(&source), saved_state(&source).map(|(h, _)| h));
+        }
         let recovery_file = match &source {
             OpenSource::File(o) => Some(o.file.clone()),
             OpenSource::LibraryWithFile { file, .. } => Some(file.clone()),
@@ -2476,6 +2504,7 @@ impl Kernel {
                 recovered,
                 recovery_file,
                 from_other: from_other.map(|(entry, _)| entry),
+                upgraded: upgraded_state.take(),
             };
             let fresh = freshness(prepared.inputs(journals, library.as_deref()));
             self.pending_recovery.insert(
@@ -2513,6 +2542,7 @@ impl Kernel {
                 recovered,
                 recovery_file,
                 from_other: from_other.map(|(entry, _)| entry),
+                upgraded: upgraded_state,
             },
             choice,
         )
@@ -2535,6 +2565,7 @@ impl Kernel {
             recovered,
             recovery_file,
             from_other,
+            upgraded,
         } = prepared;
         // The library project this open read, decided before a recovery
         // replaces the source: who keeps the session's journal follows what
@@ -2642,7 +2673,9 @@ impl Kernel {
                 // the undo history it holds now. A start base alone matches any
                 // history, so another writer's same document with its own
                 // history would be adopted in place and its history replaced.
-                let history = saved_state(&source).map(|(h, _)| h.identity());
+                let history = recovery_inputs(&source, upgraded.as_ref())
+                    .1
+                    .map(|(h, _)| h.identity());
                 let ancestors: Vec<crate::journal::Ancestor> = recovered
                     .bases
                     .iter()
@@ -2735,7 +2768,7 @@ impl Kernel {
             _ => id.clone(),
         };
         let durable_id = (journal_id != id).then(|| journal_id.clone());
-        let mut info = self.open_known(&id, source, known, durable_id.as_deref())?;
+        let mut info = self.open_known(&id, source, known, durable_id.as_deref(), upgraded)?;
         // What the first save would work out about a long undo history on
         // this thread is worked out beside it instead, from now.
         if let Some(p) = self.project(&id) {

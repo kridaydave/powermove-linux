@@ -301,7 +301,7 @@ impl Kernel {
 
     /// Opens a project under `id` (the library id, or any unique id).
     pub fn open(&mut self, id: &str, source: OpenSource) -> Result<OpenInfo, KernelFailure> {
-        self.open_known(id, source, None, None)
+        self.open_known(id, source, None, None, None)
     }
     /// [`Kernel::open`] given the canonical hash of `source`'s document,
     /// which a large project should not pay for twice.
@@ -311,12 +311,17 @@ impl Kernel {
     /// starts in that slot's folder, where its later sessions go and where
     /// recovery of that slot looks, never in the folder of the file `id`
     /// names (whose next open would try to replay it onto the file).
+    ///
+    /// `upgraded`: the document and history an open upgrades old 3D objects
+    /// to, already computed by the open (the same upgrade the store would
+    /// otherwise run again).
     pub(crate) fn open_known(
         &mut self,
         id: &str,
         source: OpenSource,
         known_base: Option<String>,
         durable_id: Option<&str>,
+        upgraded: Option<(pm_model::Document, Option<crate::History>)>,
     ) -> Result<OpenInfo, KernelFailure> {
         if crate::library::parse_key(&format!("project.{id}")).is_none() {
             return Err(KernelFailure::Storage("Invalid project id".into()));
@@ -346,7 +351,12 @@ impl Kernel {
                     .workspace
                     .clone()
                     .unwrap_or(Value::Null);
-                DocumentStore::open(opened)
+                match upgraded {
+                    Some((document, history)) => {
+                        DocumentStore::open_upgraded(opened, document, history)
+                    }
+                    None => DocumentStore::open(opened),
+                }
             }
             OpenSource::RecoveredFile {
                 opened,
