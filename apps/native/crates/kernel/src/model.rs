@@ -1131,6 +1131,26 @@ pub fn strip_legacy_vertex_channels(project: &mut pm_model::Value) {
     }
 }
 
+/// Takes the open's markers off a value, leaving whatever they are on. A
+/// history entry records a channel or a stack whole, and marks a step whose
+/// value is the state at capture time; the file keeps main's form, so the
+/// saved copy keeps no marker. The value stays: an undo restores the state it
+/// recorded, and a marker only means "recompute from the legacy source".
+pub fn strip_derived_markers(value: &mut pm_model::Value) {
+    use pm_model::Value;
+    match value {
+        Value::Object(map) => {
+            map.remove("legacyVertices");
+            map.remove("legacyNative");
+            for (_, child) in map.iter_mut() {
+                strip_derived_markers(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_derived_markers),
+        _ => {}
+    }
+}
+
 /// The document without its [`is_legacy_vertex_channel`]s, for a save: the
 /// same document when it has none.
 pub fn without_legacy_vertex_channels(

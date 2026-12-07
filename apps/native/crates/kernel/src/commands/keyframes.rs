@@ -534,7 +534,6 @@ fn edit_tracks(
             if let Some(prop) = prop.as_object_mut() {
                 prop.remove("legacyVertices");
                 prop.remove("legacyShape");
-                prop.remove("legacyNative");
             }
             // An animator field's marker lives on its record, not on the field:
             // the record is the person's from now on, and the stack with it.
