@@ -506,6 +506,9 @@ pub struct OpenPrelude {
     opened: Option<Result<project_io::OpenedProject, crate::ProjectIoError>>,
     /// The state the open upgrades the document to, when it upgrades one.
     upgraded: Option<(pm_model::Document, crate::History)>,
+    /// Whether `upgraded` is the answer: an open job checked, so a caller does
+    /// not walk the trees again to find out there was nothing to upgrade.
+    upgrade_checked: bool,
 }
 struct FileRecovery {
     dir: PathBuf,
@@ -529,6 +532,7 @@ impl OpenJob {
             settled: project_io::Settled::default(),
             opened: None,
             upgraded: None,
+            upgrade_checked: false,
             durability: self
                 .barrier
                 .map_or(Ok(()), |barrier| barrier().map_err(|e| e.to_string())),
@@ -573,12 +577,11 @@ impl OpenJob {
                 // The session holds, journals and recovers the upgraded state,
                 // so the verdict here is computed from it too.
                 let upgrade = open_upgrade(opened.document.clone(), opened.history.clone());
-                let (document, history) = match &upgrade {
-                    Some((document, history)) => (document.clone(), Some(history.clone())),
-                    None => (opened.document.clone(), opened.history.clone()),
-                };
-                let hash = document.canonical_hash().unwrap_or_default();
-                pre.upgraded = upgrade;
+                let hash = upgrade
+                    .as_ref()
+                    .map_or(&opened.document, |(document, _)| document)
+                    .canonical_hash()
+                    .unwrap_or_default();
                 if let Some(dir) = self.journal_dir {
                     let inputs = freshness(journal_inputs(&dir));
                     if !inputs.is_empty() {
@@ -588,12 +591,19 @@ impl OpenJob {
                             .workspace
                             .clone()
                             .unwrap_or(Value::Null);
+                        let document = upgrade
+                            .as_ref()
+                            .map_or(&opened.document, |(document, _)| document);
+                        let history = upgrade
+                            .as_ref()
+                            .map(|(_, history)| history)
+                            .or(opened.history.as_ref());
                         let result = crate::journal::recover_from(
                             &dir,
                             Some(&hash),
                             Some(crate::journal::Base {
-                                document: &document,
-                                history: history.as_ref(),
+                                document,
+                                history,
                                 workspace: Some(&ws),
                             }),
                         );
@@ -613,6 +623,8 @@ impl OpenJob {
                         });
                     }
                 }
+                pre.upgraded = upgrade;
+                pre.upgrade_checked = true;
             }
         }
         pre
@@ -899,10 +911,20 @@ fn recovery_inputs(
     source: &OpenSource,
     upgraded: Option<&(pm_model::Document, crate::History)>,
 ) -> (pm_model::Document, Option<(crate::History, Value)>) {
-    let document = upgraded.map_or_else(
-        || source_document(source),
-        |(document, _)| document.clone(),
-    );
+    let document = match upgraded {
+        Some((document, _)) => document.clone(),
+        None => match source {
+            // A slot's store adopts `canonical_with_vectors`, so a journal
+            // replayed onto it must start from that same form.
+            OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
+                pm_model::Document::new(
+                    Some(crate::project_io::canonical_with_vectors(lib.project.clone())),
+                    1,
+                )
+            }
+            _ => source_document(source),
+        },
+    };
     let saved = saved_state(source).map(|(saved, workspace)| {
         let history = upgraded.map_or(saved, |(_, history)| history.clone());
         (history, workspace)
@@ -2048,25 +2070,26 @@ impl Kernel {
                 // The slot's document as its open holds it: the same
                 // canonical form and history `open_known` adopts, upgraded
                 // where an open upgrades, so the base matches its journal.
+                // Its own `copyOf` row stays keyed by the project as written,
+                // which is what an earlier build recorded.
+                let slot_hash = crate::kernel::base_hash_of(&p.project);
                 let canonical = crate::project_io::canonical_with_vectors(p.project.clone());
+                let document = pm_model::Document::new(Some(canonical), 1);
                 let saved_history = match &p.history {
                     None => crate::History::new(),
                     Some(saved) => crate::History::import(
                         saved,
-                        canonical.get("compId").and_then(Value::as_str),
+                        document.root().and_then(|root| root.get("compId"))
+                            .and_then(crate::model::str_of),
                     )
                     .unwrap_or_default(),
                 };
-                let upgrade = open_upgrade(
-                    pm_model::Document::new(Some(canonical), 1),
-                    Some(saved_history),
-                );
-                let hash = match &upgrade {
-                    Some((document, _)) => document
-                        .canonical_hash()
-                        .unwrap_or_else(|| crate::kernel::base_hash_of(&p.project)),
-                    None => crate::kernel::base_hash_of(&p.project),
-                };
+                let upgrade = open_upgrade(document.clone(), Some(saved_history));
+                let hash = upgrade
+                    .as_ref()
+                    .map_or(&document, |(document, _)| document)
+                    .canonical_hash()
+                    .unwrap_or_else(|| slot_hash.clone());
                 upgraded_state = upgrade;
                 let media_only = meta.get("file").is_none() && meta.get("embeddedMedia").is_some();
                 let association = meta.get("file").or_else(|| meta.get("embeddedMedia"));
@@ -2144,7 +2167,7 @@ impl Kernel {
                 // reopens that copy, where its work since went (PM-379).
                 if offline
                     && decision == OpenDecision::Writable
-                    && let Some(copy) = self.copy_of_entry(&profile, &project, &hash)
+                    && let Some(copy) = self.copy_of_entry(&profile, &project, &slot_hash)
                 {
                     return self.reopen_copy(
                         id,
@@ -2158,13 +2181,13 @@ impl Kernel {
                 // project, unchanged, opens that copy again, never another
                 // one (PM-379). A project changed since gets a copy of its own.
                 if let OpenDecision::AsCopy(reason) = &decision {
-                    if let Some(copy) = self.copy_of_entry(&profile, &project, &hash) {
+                    if let Some(copy) = self.copy_of_entry(&profile, &project, &slot_hash) {
                         return self.reopen_copy(id, copy, decision, mode);
                     }
                     if let Value::Object(m) = &mut meta {
                         m.insert(
                             "copyOf",
-                            entry_copy_record(&profile, &project, reason, &hash),
+                            entry_copy_record(&profile, &project, reason, &slot_hash),
                         );
                     }
                 }
@@ -2362,9 +2385,13 @@ impl Kernel {
                 // (memoized on the document, which recovery reuses). An open
                 // that upgrades it holds the upgraded tree, so that is the
                 // base its journal is written from and what recovery compares.
-                let upgrade = pre
-                    .upgraded
-                    .or_else(|| open_upgrade(opened.document.clone(), opened.history.clone()));
+                let upgrade = match (pre.upgraded, pre.upgrade_checked) {
+                    (Some(upgrade), _) => Some(upgrade),
+                    (None, true) => None,
+                    (None, false) => {
+                        open_upgrade(opened.document.clone(), opened.history.clone())
+                    }
+                };
                 let document = upgrade.as_ref().map_or(&opened.document, |(d, _)| d);
                 let hash = document
                     .canonical_hash()

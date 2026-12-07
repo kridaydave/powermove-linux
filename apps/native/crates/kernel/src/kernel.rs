@@ -321,7 +321,7 @@ impl Kernel {
         source: OpenSource,
         known_base: Option<String>,
         durable_id: Option<&str>,
-        upgraded: Option<(pm_model::Document, crate::History)>,
+        mut upgraded: Option<(pm_model::Document, crate::History)>,
     ) -> Result<OpenInfo, KernelFailure> {
         if crate::library::parse_key(&format!("project.{id}")).is_none() {
             return Err(KernelFailure::Storage("Invalid project id".into()));
@@ -342,7 +342,6 @@ impl Kernel {
             OpenSource::LibraryWithFile { file, .. } => Some(file.clone()),
             _ => None,
         };
-        let mut upgraded = upgraded;
         let mut store = match source {
             OpenSource::Untitled(project) => DocumentStore::new_untitled(project),
             OpenSource::File(opened) => {
@@ -377,20 +376,6 @@ impl Kernel {
                 store
             }
             OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
-                let canonical = crate::project_io::canonical_with_vectors(lib.project);
-                let open_comp = canonical
-                    .get("compId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let history = match &lib.history {
-                    None => History::new(),
-                    Some(saved) => {
-                        History::import(saved, open_comp.as_deref()).unwrap_or_else(|e| {
-                            history_error = Some(e);
-                            History::new()
-                        })
-                    }
-                };
                 if let Some(ws) = lib.workspace.or_else(|| {
                     lib.session
                         .as_ref()
@@ -401,7 +386,22 @@ impl Kernel {
                 }
                 match upgraded.take() {
                     Some((document, history)) => DocumentStore::adopt_upgraded(document, history),
-                    None => DocumentStore::adopt(Document::new(Some(canonical), 1), history),
+                    None => {
+                        let canonical = crate::project_io::canonical_with_vectors(lib.project);
+                        let open_comp = canonical
+                            .get("compId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let history = match &lib.history {
+                            None => History::new(),
+                            Some(saved) => History::import(saved, open_comp.as_deref())
+                                .unwrap_or_else(|e| {
+                                    history_error = Some(e);
+                                    History::new()
+                                }),
+                        };
+                        DocumentStore::adopt(Document::new(Some(canonical), 1), history)
+                    }
                 }
             }
             OpenSource::Recovered {

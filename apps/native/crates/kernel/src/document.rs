@@ -377,11 +377,15 @@ impl DocumentStore {
     /// [`DocumentStore::open`] where the caller already upgraded the document
     /// and history an open upgrades (old 3D objects), so the same upgrade is
     /// not run again here.
-    pub fn open_upgraded(
+    pub(crate) fn open_upgraded(
         opened: OpenedProject,
         document: pm_model::Document,
         history: crate::History,
     ) -> DocumentStore {
+        debug_assert!(
+            !crate::commands::scene3d::needs_upgrade(&document, &history),
+            "open_upgraded takes the document the open already upgraded"
+        );
         let OpenedProject { file, .. } = opened;
         DocumentStore::assembled(file, document, history, false, true)
     }
@@ -2707,6 +2711,10 @@ impl DocumentStore {
 
     /// [`DocumentStore::adopt`] for a library slot the caller already upgraded.
     pub(crate) fn adopt_upgraded(document: Document, history: History) -> DocumentStore {
+        debug_assert!(
+            !crate::commands::scene3d::needs_upgrade(&document, &history),
+            "adopt_upgraded takes the document the open already upgraded"
+        );
         DocumentStore::assembled(ProjectFile::untitled(), document, history, true, true)
     }
 

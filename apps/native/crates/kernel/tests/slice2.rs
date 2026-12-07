@@ -7038,12 +7038,17 @@ fn workspace_mutations_keep_partial_writes_without_document_undo_and_emit_events
     assert_eq!(p.history.entries, 0);
     // The open is answered before its own `Opened` is emitted, so that event
     // can arrive on this subscription; the mutation's events are asserted here.
-    let published = loop {
-        match events.recv_timeout(Duration::from_secs(1)).unwrap() {
-            KernelEvent::Opened { project, .. } if project == "P" => continue,
-            event => break event,
-        }
-    };
+    let published = (0..4)
+        .find_map(|_| {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an event after the workspace mutation");
+            match event {
+                KernelEvent::Opened { project, .. } if project == "P" => None,
+                event => Some(event),
+            }
+        })
+        .expect("the mutation's Published event");
     assert!(matches!(published, KernelEvent::Published { .. }));
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(1)).unwrap(),
