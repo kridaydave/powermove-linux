@@ -312,16 +312,16 @@ impl Kernel {
     /// recovery of that slot looks, never in the folder of the file `id`
     /// names (whose next open would try to replay it onto the file).
     ///
-    /// `upgraded`: the document and history an open upgrades old 3D objects
-    /// to, already computed by the open for this file or library slot (the
-    /// same upgrade the store would otherwise run again).
+    /// `opened`: the state the open holds, already computed by the open job
+    /// for this file or library slot (the same migration and upgrade the store
+    /// would otherwise run again, and the history it would import).
     pub(crate) fn open_known(
         &mut self,
         id: &str,
         source: OpenSource,
         known_base: Option<String>,
         durable_id: Option<&str>,
-        mut upgraded: Option<(pm_model::Document, crate::History)>,
+        mut opened_state: Option<crate::session::OpenedState>,
     ) -> Result<OpenInfo, KernelFailure> {
         if crate::library::parse_key(&format!("project.{id}")).is_none() {
             return Err(KernelFailure::Storage("Invalid project id".into()));
@@ -351,11 +351,11 @@ impl Kernel {
                     .workspace
                     .clone()
                     .unwrap_or(Value::Null);
-                match upgraded.take() {
-                    Some((document, history)) => {
-                        DocumentStore::open_upgraded(opened, document, history)
+                match opened_state.take() {
+                    Some(state) if state.upgraded => {
+                        DocumentStore::open_upgraded(opened, state.document, state.history)
                     }
-                    None => DocumentStore::open(opened),
+                    _ => DocumentStore::open(opened),
                 }
             }
             OpenSource::RecoveredFile {
@@ -384,8 +384,11 @@ impl Kernel {
                 }) {
                     workspace = ws;
                 }
-                match upgraded.take() {
-                    Some((document, history)) => DocumentStore::adopt_upgraded(document, history),
+                match opened_state.take() {
+                    Some(state) if state.upgraded => {
+                        DocumentStore::adopt_upgraded(state.document, state.history)
+                    }
+                    Some(state) => DocumentStore::adopt(state.document, state.history),
                     None => {
                         let canonical = crate::project_io::canonical_with_vectors(lib.project);
                         let open_comp = canonical

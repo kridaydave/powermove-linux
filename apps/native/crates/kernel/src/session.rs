@@ -208,6 +208,13 @@ pub(crate) struct PendingRecovery {
     prepared: Option<Box<Prepared>>,
     fresh: Freshness,
 }
+/// The state an open holds before it decides what to recover: the document
+/// and history it adopts, and whether the open upgraded them.
+pub(crate) struct OpenedState {
+    pub(crate) document: pm_model::Document,
+    pub(crate) history: crate::History,
+    pub(crate) upgraded: bool,
+}
 /// An open read up to its recovery decision.
 pub(crate) struct Prepared {
     id: String,
@@ -223,9 +230,9 @@ pub(crate) struct Prepared {
     /// `recovered` is another file entry's work (its id), offered to this
     /// file: see [`RecoveryResult::FromOtherFile`].
     from_other: Option<String>,
-    /// The document and history the open upgrades old 3D objects to, when it
-    /// upgrades them: the state its journal base is written from.
-    upgraded: Option<(pm_model::Document, crate::History)>,
+    /// The state the open holds: the document and history it adopts, and
+    /// whether it upgraded them. Its journal base is written from it.
+    opened: Option<OpenedState>,
 }
 /// Sizes and modification times of the files an open read.
 type Freshness = Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
@@ -504,11 +511,16 @@ pub struct OpenPrelude {
     durability: Result<(), String>,
     recovery: Option<FileRecovery>,
     opened: Option<Result<project_io::OpenedProject, crate::ProjectIoError>>,
-    /// The state the open upgrades the document to, when it upgrades one.
-    upgraded: Option<(pm_model::Document, crate::History)>,
-    /// Whether `upgraded` is the answer: an open job checked, so a caller does
-    /// not walk the trees again to find out there was nothing to upgrade.
-    upgrade_checked: bool,
+    /// What the open job found the entry opens into.
+    opened_state: PreludeState,
+}
+/// What an open job knows about the state its entry opens into.
+enum PreludeState {
+    /// The job did not read the entry.
+    Unknown,
+    /// The entry opens into this state, computed by the job so a caller does
+    /// not walk the trees again to find out.
+    Known(OpenedState),
 }
 struct FileRecovery {
     dir: PathBuf,
@@ -531,8 +543,7 @@ impl OpenJob {
             lock: None,
             settled: project_io::Settled::default(),
             opened: None,
-            upgraded: None,
-            upgrade_checked: false,
+            opened_state: PreludeState::Unknown,
             durability: self
                 .barrier
                 .map_or(Ok(()), |barrier| barrier().map_err(|e| e.to_string())),
@@ -576,12 +587,9 @@ impl OpenJob {
             if let Some(Ok(opened)) = &pre.opened {
                 // The session holds, journals and recovers the upgraded state,
                 // so the verdict here is computed from it too.
-                let upgrade = open_upgrade(opened.document.clone(), opened.history.clone());
-                let hash = upgrade
-                    .as_ref()
-                    .map_or(&opened.document, |(document, _)| document)
-                    .canonical_hash()
-                    .unwrap_or_default();
+                let (document, history, upgraded) =
+                    open_upgrade(opened.document.clone(), opened.history.clone());
+                let hash = document.canonical_hash().unwrap_or_default();
                 if let Some(dir) = self.journal_dir {
                     let inputs = freshness(journal_inputs(&dir));
                     if !inputs.is_empty() {
@@ -591,18 +599,16 @@ impl OpenJob {
                             .workspace
                             .clone()
                             .unwrap_or(Value::Null);
-                        let document = upgrade
-                            .as_ref()
-                            .map_or(&opened.document, |(document, _)| document);
-                        let history = upgrade
-                            .as_ref()
-                            .map(|(_, history)| history)
-                            .or(opened.history.as_ref());
+                        let history = if upgraded {
+                            Some(&history)
+                        } else {
+                            opened.history.as_ref()
+                        };
                         let result = crate::journal::recover_from(
                             &dir,
                             Some(&hash),
                             Some(crate::journal::Base {
-                                document,
+                                document: &document,
                                 history,
                                 workspace: Some(&ws),
                             }),
@@ -623,8 +629,11 @@ impl OpenJob {
                         });
                     }
                 }
-                pre.upgraded = upgrade;
-                pre.upgrade_checked = true;
+                pre.opened_state = PreludeState::Known(OpenedState {
+                    document,
+                    history,
+                    upgraded,
+                });
             }
         }
         pre
@@ -896,23 +905,23 @@ fn saved_state(source: &OpenSource) -> Option<(crate::History, Value)> {
 fn open_upgrade(
     document: pm_model::Document,
     history: Option<crate::History>,
-) -> Option<(pm_model::Document, crate::History)> {
+) -> (pm_model::Document, crate::History, bool) {
     let saved = history.unwrap_or_default();
     if !crate::commands::scene3d::needs_upgrade(&document, &saved) {
-        return None;
+        return (document, saved, false);
     }
     let (document, history) = crate::commands::scene3d::upgrade_document_history(document, saved);
-    Some((document, history))
+    (document, history, true)
 }
 
-/// What recovery compares `source` against: the state above for a file an open
-/// upgraded, the saved history and workspace from the open source otherwise.
+/// What recovery compares `source` against: the state the open holds, or the
+/// saved history and workspace from the open source.
 fn recovery_inputs(
     source: &OpenSource,
-    upgraded: Option<&(pm_model::Document, crate::History)>,
+    opened: Option<&OpenedState>,
 ) -> (pm_model::Document, Option<(crate::History, Value)>) {
-    let document = match upgraded {
-        Some((document, _)) => document.clone(),
+    let document = match opened {
+        Some(state) => state.document.clone(),
         None => match source {
             // A slot's store adopts `canonical_with_vectors`, so a journal
             // replayed onto it must start from that same form.
@@ -926,7 +935,7 @@ fn recovery_inputs(
         },
     };
     let saved = saved_state(source).map(|(saved, workspace)| {
-        let history = upgraded.map_or(saved, |(_, history)| history.clone());
+        let history = opened.map_or(saved, |state| state.history.clone());
         (history, workspace)
     });
     (document, saved)
@@ -1983,7 +1992,7 @@ impl Kernel {
         let mut pre_recovered = None;
         // A file an open upgrades is held, journaled and recovered as the
         // upgrade leaves it: its journal base is written from that state.
-        let mut upgraded_state: Option<(pm_model::Document, crate::History)> = None;
+        let mut opened_state: Option<OpenedState> = None;
         let (source, destination, base) = match source {
             SessionSource::New(value) => {
                 let w = self
@@ -2075,22 +2084,33 @@ impl Kernel {
                 let slot_hash = crate::kernel::base_hash_of(&p.project);
                 let canonical = crate::project_io::canonical_with_vectors(p.project.clone());
                 let document = pm_model::Document::new(Some(canonical), 1);
-                let saved_history = match &p.history {
-                    None => crate::History::new(),
+                let imported = match &p.history {
+                    None => Some(crate::History::new()),
                     Some(saved) => crate::History::import(
                         saved,
                         document.root().and_then(|root| root.get("compId"))
                             .and_then(crate::model::str_of),
                     )
-                    .unwrap_or_default(),
+                    .ok(),
                 };
-                let upgrade = open_upgrade(document.clone(), Some(saved_history));
-                let hash = upgrade
+                // A history this open cannot read is not the session's to
+                // hold: leaving the state out sends `open_known` through its
+                // own import, which records the rejection so a save keeps the
+                // slot's history instead of this one.
+                let state = imported.map(|history| {
+                    let (document, history, upgraded) = open_upgrade(document.clone(), Some(history));
+                    OpenedState {
+                        document,
+                        history,
+                        upgraded,
+                    }
+                });
+                let hash = state
                     .as_ref()
-                    .map_or(&document, |(document, _)| document)
+                    .map_or(&document, |state| &state.document)
                     .canonical_hash()
                     .unwrap_or_else(|| slot_hash.clone());
-                upgraded_state = upgrade;
+                opened_state = state;
                 let media_only = meta.get("file").is_none() && meta.get("embeddedMedia").is_some();
                 let association = meta.get("file").or_else(|| meta.get("embeddedMedia"));
                 let associated = association
@@ -2385,18 +2405,23 @@ impl Kernel {
                 // (memoized on the document, which recovery reuses). An open
                 // that upgrades it holds the upgraded tree, so that is the
                 // base its journal is written from and what recovery compares.
-                let upgrade = match (pre.upgraded, pre.upgrade_checked) {
-                    (Some(upgrade), _) => Some(upgrade),
-                    (None, true) => None,
-                    (None, false) => {
-                        open_upgrade(opened.document.clone(), opened.history.clone())
+                let state = match pre.opened_state {
+                    PreludeState::Known(state) => state,
+                    PreludeState::Unknown => {
+                        let (document, history, upgraded) =
+                            open_upgrade(opened.document.clone(), opened.history.clone());
+                        OpenedState {
+                            document,
+                            history,
+                            upgraded,
+                        }
                     }
                 };
-                let document = upgrade.as_ref().map_or(&opened.document, |(d, _)| d);
-                let hash = document
+                let hash = state
+                    .document
                     .canonical_hash()
                     .unwrap_or_else(|| crate::kernel::base_hash_of(&Value::Null));
-                upgraded_state = upgrade;
+                opened_state = Some(state);
                 (OpenSource::File(opened), Destination::File(path), hash)
             }
         };
@@ -2422,7 +2447,7 @@ impl Kernel {
             .is_some_and(|dir| !crate::journal::sessions(dir).is_empty());
         let mut recovered = Recovery::Nothing;
         if journaled {
-            let (document, saved) = recovery_inputs(&source, upgraded_state.as_ref());
+            let (document, saved) = recovery_inputs(&source, opened_state.as_ref());
             let cached = pre_recovered.filter(|pre| {
                 journals.as_ref() == Some(&pre.dir)
                     && saved
@@ -2469,7 +2494,7 @@ impl Kernel {
             && !matches!(mode, RecoveryMode::Legacy)
             && let Some((entry, name)) = maybe_left
         {
-            let (document, saved) = recovery_inputs(&source, upgraded_state.as_ref());
+            let (document, saved) = recovery_inputs(&source, opened_state.as_ref());
             let found = self.recover_from(
                 &entry,
                 Some(&base),
@@ -2542,7 +2567,7 @@ impl Kernel {
                 recovered,
                 recovery_file,
                 from_other: from_other.map(|(entry, _)| entry),
-                upgraded: upgraded_state.take(),
+                opened: opened_state.take(),
             };
             let fresh = freshness(prepared.inputs(journals, library.as_deref()));
             self.pending_recovery.insert(
@@ -2580,7 +2605,7 @@ impl Kernel {
                 recovered,
                 recovery_file,
                 from_other: from_other.map(|(entry, _)| entry),
-                upgraded: upgraded_state,
+                opened: opened_state,
             },
             choice,
         )
@@ -2603,7 +2628,7 @@ impl Kernel {
             recovered,
             recovery_file,
             from_other,
-            upgraded,
+            opened,
         } = prepared;
         // The library project this open read, decided before a recovery
         // replaces the source: who keeps the session's journal follows what
@@ -2711,9 +2736,11 @@ impl Kernel {
                 // the undo history it holds now. A start base alone matches any
                 // history, so another writer's same document with its own
                 // history would be adopted in place and its history replaced.
-                let history = recovery_inputs(&source, upgraded.as_ref())
-                    .1
-                    .map(|(h, _)| h.identity());
+                let history = opened
+                    .as_ref()
+                    .map(|state| state.history.clone())
+                    .or_else(|| saved_state(&source).map(|(saved, _)| saved))
+                    .map(|h| h.identity());
                 let ancestors: Vec<crate::journal::Ancestor> = recovered
                     .bases
                     .iter()
@@ -2806,7 +2833,7 @@ impl Kernel {
             _ => id.clone(),
         };
         let durable_id = (journal_id != id).then(|| journal_id.clone());
-        let mut info = self.open_known(&id, source, known, durable_id.as_deref(), upgraded)?;
+        let mut info = self.open_known(&id, source, known, durable_id.as_deref(), opened)?;
         // What the first save would work out about a long undo history on
         // this thread is worked out beside it instead, from now.
         if let Some(p) = self.project(&id) {
