@@ -288,6 +288,27 @@ fn mean_matches(mean: f64, expected: u8) -> bool {
     (mean - f64::from(expected)).abs() <= 8.0
 }
 
+/// Largest mean absolute per-pixel error a probe plane may show. A flat
+/// channel quantizes within a code value or two at the probe's bit rate, so
+/// eight keeps a wide margin, while any banded corruption covering half a
+/// plane's pixels moves the error far past it. The 8x4 regional grid cannot
+/// see that case at export widths: an 8-pixel band is 1/240 of a 1920-wide
+/// region, so the region mean barely moves even though every other pixel is
+/// wrong.
+#[cfg(target_os = "linux")]
+const MAX_PLANE_MEAN_ERROR: f64 = 8.0;
+
+#[cfg(target_os = "linux")]
+fn plane_mean_error(bytes: impl IntoIterator<Item = u8>, expected: u8) -> f64 {
+    let mut sum = 0u64;
+    let mut len = 0u64;
+    for b in bytes {
+        sum += u64::from(b.abs_diff(expected));
+        len += 1;
+    }
+    sum as f64 / len.max(1) as f64
+}
+
 #[cfg(target_os = "linux")]
 fn regional_means_match(
     width: usize,
@@ -340,6 +361,9 @@ fn tagged_nv12_frame(frame: &[u8], w: usize, h: usize) -> bool {
     mean_matches(y, 40)
         && mean_matches(u, 90)
         && mean_matches(v, 170)
+        && plane_mean_error(frame[..ylen].iter().copied(), 40) <= MAX_PLANE_MEAN_ERROR
+        && plane_mean_error(chroma.iter().step_by(2).copied(), 90) <= MAX_PLANE_MEAN_ERROR
+        && plane_mean_error(chroma.iter().skip(1).step_by(2).copied(), 170) <= MAX_PLANE_MEAN_ERROR
         && regional_means_match(w, h, 40, |x, y| frame[y * w + x])
         && regional_means_match(cw, ch, 90, |x, y| frame[uv(x, y)])
         && regional_means_match(cw, ch, 170, |x, y| frame[uv(x, y) + 1])
@@ -357,16 +381,100 @@ enum HardwareProbeOutcome {
     Transient,
 }
 
+/// The GPU a probe runs on: NVENC is addressed by CUDA ordinal, VA-API by
+/// render node. An encoder without either shares one queue per API.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProbeDevice {
+    Nvenc(u32),
+    Vaapi(Option<PathBuf>),
+}
+
+#[cfg(target_os = "linux")]
+impl HardwareEncoder {
+    fn probe_device(&self) -> ProbeDevice {
+        match self.api {
+            HardwareApi::Nvenc => ProbeDevice::Nvenc(self.gpu.unwrap_or(0)),
+            HardwareApi::Vaapi => ProbeDevice::Vaapi(self.device.clone()),
+        }
+    }
+}
+
+/// How many probe children may exist at once on one device. A driver that
+/// leaves ffmpeg in D-state keeps each child's slot until that child is
+/// actually reaped, so once this many are wedged the device refuses further
+/// probes, which then fall back to software, instead of stacking more ffmpeg
+/// processes on the driver.
+#[cfg(target_os = "linux")]
+const MAX_CONCURRENT_PROBES_PER_DEVICE: usize = 2;
+
+#[cfg(target_os = "linux")]
+fn probe_device_slots() -> &'static (Mutex<HashMap<ProbeDevice, usize>>, Condvar) {
+    static SLOTS: OnceLock<(Mutex<HashMap<ProbeDevice, usize>>, Condvar)> = OnceLock::new();
+    SLOTS.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+/// One probe child's claim on a device, released when the child is reaped
+/// rather than when the caller stops waiting for it.
+#[cfg(target_os = "linux")]
+struct ProbeSlot {
+    device: ProbeDevice,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        let (slots, ready) = probe_device_slots();
+        let mut running = slots.lock().unwrap();
+        match running.get_mut(&self.device) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                running.remove(&self.device);
+            }
+            None => {}
+        }
+        drop(running);
+        // Waiters re-check their own device under the lock, so waking all of
+        // them is what keeps a freed NVENC slot from starving a VA-API waiter.
+        ready.notify_all();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_probe_slot(device: &ProbeDevice, deadline: Instant) -> Option<ProbeSlot> {
+    let (slots, ready) = probe_device_slots();
+    let mut running = slots.lock().unwrap();
+    loop {
+        let count = running.get(device).copied().unwrap_or(0);
+        if count < MAX_CONCURRENT_PROBES_PER_DEVICE {
+            running.insert(device.clone(), count + 1);
+            return Some(ProbeSlot {
+                device: device.clone(),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let (waited, _) = ready.wait_timeout(running, deadline - now).unwrap();
+        running = waited;
+    }
+}
+
 /// Probes the exact codec, dimensions, rate, bit rate and colour tags with a
 /// tagged raw frame before committing the export to a hardware encoder.
+///
+/// `deadline` is the absolute instant the whole probe request must end by. It
+/// is the caller's, not this stage's: every child either fits inside it or the
+/// probe reports a transient failure and the export stays on software.
 #[cfg(target_os = "linux")]
 fn probe_hardware_encoder(
     tools: &SoftwareTools,
     spec: &ExportSpec,
     encoder: &HardwareEncoder,
     scratch: &Path,
+    deadline: Instant,
 ) -> HardwareProbeOutcome {
-    let deadline = Instant::now() + hardware_probe_timeout();
     let input = scratch.join("hardware-probe.nv12");
     if fs::write(
         &input,
@@ -410,12 +518,12 @@ fn probe_hardware_encoder(
     }
     let encoded = scratch.join("hardware-probe.mp4");
     cmd.args(["-f", "mp4", "-y"]).arg(&encoded);
-    if run_with_deadline(cmd, &AtomicBool::new(false), scratch, Some(deadline)).is_err() {
+    if run_probe_stage(cmd, encoder, scratch, deadline).is_err() {
         // ffmpeg exits the same way for an absent/unsupported encoder and for
         // a transient device-session or I/O failure, so do not cache either.
         return HardwareProbeOutcome::Transient;
     }
-    validate_tagged_probe(tools, spec, &encoded, scratch, deadline)
+    validate_tagged_probe(tools, spec, encoder, &encoded, scratch, deadline)
 }
 
 /// Opening the encoder is not enough: it can accept the stream and still
@@ -425,6 +533,7 @@ fn probe_hardware_encoder(
 fn validate_tagged_probe(
     tools: &SoftwareTools,
     spec: &ExportSpec,
+    encoder: &HardwareEncoder,
     encoded: &Path,
     scratch: &Path,
     deadline: Instant,
@@ -432,8 +541,7 @@ fn validate_tagged_probe(
     let mut cmd = Command::new(&tools.ffprobe);
     cmd.args(["-v", "error", "-show_streams", "-of", "json"])
         .arg(encoded);
-    let Ok(probe_bytes) = run_with_deadline(cmd, &AtomicBool::new(false), scratch, Some(deadline))
-    else {
+    let Ok(probe_bytes) = run_probe_stage(cmd, encoder, scratch, deadline) else {
         return HardwareProbeOutcome::Transient;
     };
     let Ok(probe) = serde_json::from_slice::<Value>(&probe_bytes) else {
@@ -470,7 +578,7 @@ fn validate_tagged_probe(
     cmd.arg("-i")
         .arg(encoded)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
-    let Ok(frame) = run_with_deadline(cmd, &AtomicBool::new(false), scratch, Some(deadline)) else {
+    let Ok(frame) = run_probe_stage(cmd, encoder, scratch, deadline) else {
         return HardwareProbeOutcome::Transient;
     };
     if frame.len() == frame_bytes && tagged_nv12_frame(&frame, w, h) {
@@ -573,11 +681,6 @@ impl Drop for HardwareProbeGuard<'_> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_cache_result(key: HardwareProbeKey, probe: impl FnOnce() -> HardwareProbeOutcome) -> bool {
-    probe_cache_result_until(key, Instant::now() + hardware_probe_timeout(), probe)
-}
-
-#[cfg(target_os = "linux")]
 fn probe_cache_result_until(
     key: HardwareProbeKey,
     deadline: Instant,
@@ -630,6 +733,7 @@ fn probe_hardware_encoder_cached(
     spec: &ExportSpec,
     encoder: &HardwareEncoder,
     scratch: &Path,
+    deadline: Instant,
 ) -> bool {
     let key = HardwareProbeKey {
         ffmpeg: tools.ffmpeg.clone(),
@@ -642,8 +746,8 @@ fn probe_hardware_encoder_cached(
         container: spec.container,
         tags: spec.tags,
     };
-    probe_cache_result(key, || {
-        probe_hardware_encoder(tools, spec, encoder, scratch)
+    probe_cache_result_until(key, deadline, || {
+        probe_hardware_encoder(tools, spec, encoder, scratch, deadline)
     })
 }
 
@@ -653,8 +757,13 @@ fn select_hardware_encoder(
     spec: &ExportSpec,
     scratch: &Path,
 ) -> Option<HardwareEncoder> {
+    // One absolute deadline for the whole selection: the cache wait, the
+    // device slot, the probe encode, the ffprobe pass and the decode check all
+    // have to finish inside it. Minting a fresh one per stage would let a
+    // wedged driver hold an export for a multiple of the timeout.
+    let deadline = Instant::now() + hardware_probe_timeout();
     select_hardware_encoder_from(hardware_encoder_candidates(spec), |encoder| {
-        probe_hardware_encoder_cached(tools, spec, encoder, scratch)
+        probe_hardware_encoder_cached(tools, spec, encoder, scratch, deadline)
     })
 }
 
@@ -675,18 +784,45 @@ fn select_hardware_encoder(
     None
 }
 
-struct Process(Option<Child>);
+struct Process {
+    child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    slot: Option<ProbeSlot>,
+}
 impl Process {
+    fn new(child: Child) -> Self {
+        Self {
+            child: Some(child),
+            #[cfg(target_os = "linux")]
+            slot: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_probe_slot(child: Child, slot: ProbeSlot) -> Self {
+        Self {
+            child: Some(child),
+            slot: Some(slot),
+        }
+    }
+
     fn child(&mut self) -> &mut Child {
-        self.0.as_mut().expect("process child")
+        self.child.as_mut().expect("process child")
     }
 
     #[cfg(target_os = "linux")]
     fn detach_reaper(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             child.stdin.take();
             let _ = child.kill();
-            let _ = std::thread::spawn(move || reap_detached_child(child));
+            // The child can outlive this call (a driver in D-state ignores the
+            // kill), so its device slot travels with it and comes back only
+            // once the reaper has collected the process.
+            let slot = self.slot.take();
+            let _ = std::thread::spawn(move || {
+                reap_detached_child(child);
+                drop(slot);
+            });
         }
     }
 
@@ -724,7 +860,7 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             child.stdin.take();
             let _ = child.kill();
             let _ = child.wait();
@@ -791,26 +927,50 @@ fn run(cmd: Command, cancel: &AtomicBool, scratch: &Path) -> Result<Vec<u8>, Err
     fs::read(scratch.join("command-output")).map_err(io)
 }
 
-#[cfg(target_os = "linux")]
-fn run_with_deadline(
-    cmd: Command,
-    cancel: &AtomicBool,
-    scratch: &Path,
-    deadline: Option<Instant>,
-) -> Result<Vec<u8>, Error> {
-    run_to_file_with_deadline(cmd, cancel, scratch, deadline)?;
-    fs::read(scratch.join("command-output")).map_err(io)
-}
-
 fn run_to_file(cmd: Command, cancel: &AtomicBool, scratch: &Path) -> Result<(), Error> {
     run_to_file_with_deadline(cmd, cancel, scratch, None)
 }
 
+/// Runs one hardware probe stage's child and returns what it printed.
+///
+/// The child takes a slot on its device before it is spawned and gives it back
+/// when it is reaped, so a driver that wedges one probe child cannot be handed
+/// an unbounded number more: the next probe finds no slot and reports a
+/// transient failure, which keeps that export on software.
+#[cfg(target_os = "linux")]
+fn run_probe_stage(
+    cmd: Command,
+    encoder: &HardwareEncoder,
+    scratch: &Path,
+    deadline: Instant,
+) -> Result<Vec<u8>, Error> {
+    let slot = acquire_probe_slot(&encoder.probe_device(), deadline)
+        .ok_or_else(|| Error::Encode("hardware probe device is busy".into()))?;
+    run_to_file_with(
+        cmd,
+        &AtomicBool::new(false),
+        scratch,
+        Some(deadline),
+        move |child| Process::with_probe_slot(child, slot),
+    )?;
+    fs::read(scratch.join("command-output")).map_err(io)
+}
+
 fn run_to_file_with_deadline(
+    cmd: Command,
+    cancel: &AtomicBool,
+    scratch: &Path,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    run_to_file_with(cmd, cancel, scratch, deadline, Process::new)
+}
+
+fn run_to_file_with(
     mut cmd: Command,
     cancel: &AtomicBool,
     scratch: &Path,
     deadline: Option<Instant>,
+    wrap: impl FnOnce(Child) -> Process,
 ) -> Result<(), Error> {
     let output = scratch.join("command-output");
     // Each operation is sequential; remove only this job's previous capture.
@@ -821,7 +981,7 @@ fn run_to_file_with_deadline(
     cmd.stdout(Stdio::from(file))
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    let mut process = Process(Some(cmd.spawn().map_err(io)?));
+    let mut process = wrap(cmd.spawn().map_err(io)?);
     process.wait_with_deadline(cancel, deadline)?;
     Ok(())
 }
@@ -838,7 +998,7 @@ fn decode_frames(
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    let mut process = Process(Some(cmd.spawn().map_err(io)?));
+    let mut process = Process::new(cmd.spawn().map_err(io)?);
     let mut out = process.child().stdout.take().expect("piped output");
     let mut frame = vec![0u8; frame_bytes];
     let mut index = 0u64;
@@ -971,7 +1131,7 @@ impl SoftwareSink {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
-        let encoder = Process(Some(cmd.spawn().map_err(io)?));
+        let encoder = Process::new(cmd.spawn().map_err(io)?);
         Ok(Self {
             encoder,
             audio_file,
@@ -1927,7 +2087,7 @@ mod tests {
         let first_runs = runs.clone();
         let first_started = started.clone();
         let first = std::thread::spawn(move || {
-            probe_cache_result(first_key, || {
+            probe_within_timeout(first_key, || {
                 first_started.store(true, Ordering::Release);
                 first_runs.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(50));
@@ -1939,7 +2099,7 @@ mod tests {
         }
         let second_runs = runs.clone();
         let second = std::thread::spawn(move || {
-            probe_cache_result(key, || {
+            probe_within_timeout(key, || {
                 second_runs.fetch_add(1, Ordering::Relaxed);
                 HardwareProbeOutcome::Compatible
             })
@@ -1950,34 +2110,42 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn probe_within_timeout(
+        key: HardwareProbeKey,
+        probe: impl FnOnce() -> HardwareProbeOutcome,
+    ) -> bool {
+        probe_cache_result_until(key, Instant::now() + hardware_probe_timeout(), probe)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn hardware_probe_cache_keeps_durable_results_only() {
         let runs = std::sync::atomic::AtomicUsize::new(0);
         let key = hardware_probe_test_key(0);
         for _ in 0..2 {
-            assert!(!probe_cache_result(key.clone(), || {
+            assert!(!probe_within_timeout(key.clone(), || {
                 runs.fetch_add(1, Ordering::Relaxed);
                 HardwareProbeOutcome::Transient
             }));
         }
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
-        assert!(!probe_cache_result(key.clone(), || {
+        assert!(!probe_within_timeout(key.clone(), || {
             runs.fetch_add(1, Ordering::Relaxed);
             HardwareProbeOutcome::Incompatible
         }));
-        assert!(!probe_cache_result(key.clone(), || {
+        assert!(!probe_within_timeout(key.clone(), || {
             runs.fetch_add(1, Ordering::Relaxed);
             HardwareProbeOutcome::Incompatible
         }));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         let key = hardware_probe_test_key(0);
-        assert!(probe_cache_result(key.clone(), || {
+        assert!(probe_within_timeout(key.clone(), || {
             runs.fetch_add(1, Ordering::Relaxed);
             HardwareProbeOutcome::Compatible
         }));
-        assert!(probe_cache_result(key, || {
+        assert!(probe_within_timeout(key, || {
             runs.fetch_add(1, Ordering::Relaxed);
             HardwareProbeOutcome::Compatible
         }));
@@ -2085,9 +2253,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn probe_gate_lock() -> std::sync::MutexGuard<'static, ()> {
+        PROBE_TEST_LOCK.lock().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
     impl ProbeTestState {
         fn new(mode: HwMode, timeout: Duration) -> Self {
-            let lock = PROBE_TEST_LOCK.lock().unwrap();
+            let lock = probe_gate_lock();
             TEST_HW_MODE_OVERRIDE.store(
                 match mode {
                     HwMode::Off => 0,
@@ -2113,18 +2286,26 @@ mod tests {
     #[cfg(target_os = "linux")]
     struct InstalledReapGate {
         release: std::sync::Arc<(Mutex<bool>, Condvar)>,
+        entered: std::sync::mpsc::Receiver<()>,
     }
 
     #[cfg(target_os = "linux")]
     impl InstalledReapGate {
-        fn install() -> (Self, std::sync::mpsc::Receiver<()>) {
+        fn install() -> Self {
             let (entered, receiver) = std::sync::mpsc::channel();
             let release = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
             *DETACHED_REAP_TEST_GATE.lock().unwrap() = Some(DetachedReapTestGate {
                 entered,
                 release: release.clone(),
             });
-            (Self { release }, receiver)
+            Self {
+                release,
+                entered: receiver,
+            }
+        }
+
+        fn receiver(&self) -> &std::sync::mpsc::Receiver<()> {
+            &self.entered
         }
     }
 
@@ -2177,7 +2358,8 @@ mod tests {
     #[test]
     fn hanging_probe_times_out_and_a_concurrent_waiter_also_uses_software() {
         let _state = ProbeTestState::new(HwMode::Nvdec, Duration::from_millis(150));
-        let (_reap_gate, reaper_entered) = InstalledReapGate::install();
+        let reap_gate = InstalledReapGate::install();
+        let reaper_entered = reap_gate.receiver();
         let root = std::env::temp_dir().join(format!(
             "pm-export-hanging-probe-{}-{}",
             std::process::id(),
@@ -2191,10 +2373,16 @@ mod tests {
         let ffmpeg = root.join("ffmpeg");
         let ffprobe = root.join("ffprobe");
         let started = root.join("probe-started");
+        let pid_file = root.join("probe-pid");
         write_executable(
             &ffmpeg,
+            // Only the first probe invocation records itself: a second one may
+            // start if the cache entry clears, and the software encoder both
+            // sinks spawn afterwards uses this same binary.
             &format!(
-                "#!/bin/sh\nprobe=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *hardware-probe.nv12) probe=1 ;;\n  esac\ndone\nif [ \"$probe\" = 1 ]; then\n  : > {}/probe-started\nfi\nexec sleep 60\n",
+                "#!/bin/sh\nprobe=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *hardware-probe.nv12) probe=1 ;;\n  esac\ndone\nif [ \"$probe\" = 1 ] && [ ! -e {}/probe-pid ]; then\n  printf '%s' \"$$\" > {}/probe-pid\n  : > {}/probe-started\nfi\nexec sleep 60\n",
+                root.display(),
+                root.display(),
                 root.display()
             ),
         );
@@ -2252,9 +2440,291 @@ mod tests {
         );
         let (cache, _) = hardware_probe_cache();
         assert!(!cache.lock().unwrap().contains_key(&probe_key));
+
+        // The timed-out child outlives its caller, so the reaper still owes it
+        // a wait: the process is held here until the gate lets the reaper run.
+        let pid = fs::read_to_string(&pid_file).expect("the probe child recorded its pid");
+        assert!(
+            Path::new(&format!("/proc/{pid}")).exists(),
+            "the probe child vanished before it was reaped"
+        );
+        drop(reap_gate);
+        let wait = Instant::now();
+        while Path::new(&format!("/proc/{pid}")).exists() && wait.elapsed() < Duration::from_secs(3)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the timed-out probe child was left behind"
+        );
         drop(first_sink);
         drop(second_sink);
         drop(cleanup);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tagged_probe_rejects_eight_pixel_bands_at_export_width() {
+        let (w, h) = (1920, 1080);
+        let ylen = w * h;
+        let mut banded = tagged_nv12_input(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                banded[y * w + x] = if (x / 8) % 2 == 0 { 16 } else { 64 };
+            }
+        }
+        // Each 240-pixel region still averages back to the probe mean, so the
+        // regional grid and the whole-frame mean both accept this frame.
+        assert!(regional_means_match(w, h, 40, |x, y| banded[y * w + x]));
+        assert!(mean_matches(
+            channel_mean(banded[..ylen].iter().copied()),
+            40
+        ));
+        assert!(!tagged_nv12_frame(&banded, w, h));
+
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let mut chroma = tagged_nv12_input(w, h);
+        for y in 0..ch {
+            for x in 0..cw {
+                chroma[ylen + (y * cw + x) * 2] = if (x / 4) % 2 == 0 { 66 } else { 114 };
+            }
+        }
+        assert!(regional_means_match(cw, ch, 90, |x, y| chroma[ylen + (y * cw + x) * 2]));
+        assert!(mean_matches(
+            channel_mean(chroma[ylen..].iter().step_by(2).copied()),
+            90
+        ));
+        assert!(!tagged_nv12_frame(&chroma, w, h));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_test_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "pm-export-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_test_encoder(gpu: u32) -> HardwareEncoder {
+        HardwareEncoder {
+            api: HardwareApi::Nvenc,
+            codec: "h264_nvenc",
+            device: None,
+            gpu: Some(gpu),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_probe_children_per_device_are_bounded() {
+        let device = ProbeDevice::Nvenc(9_999);
+        let held: Vec<ProbeSlot> = (0..MAX_CONCURRENT_PROBES_PER_DEVICE)
+            .map(|_| {
+                acquire_probe_slot(&device, Instant::now() + Duration::from_secs(1)).expect("slot")
+            })
+            .collect();
+        assert!(
+            acquire_probe_slot(&device, Instant::now() + Duration::from_millis(50)).is_none(),
+            "a saturated device handed out another probe slot"
+        );
+
+        // A second VA-API node has its own queue.
+        let other = ProbeDevice::Vaapi(Some(PathBuf::from("/dev/dri/renderD999")));
+        let elsewhere = acquire_probe_slot(&other, Instant::now() + Duration::from_millis(50));
+        assert!(elsewhere.is_some());
+
+        drop(held);
+        assert!(acquire_probe_slot(&device, Instant::now() + Duration::from_millis(50)).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_chain_that_spends_its_budget_does_not_start_another_probe() {
+        let deadline = Instant::now() + Duration::from_millis(60);
+        assert!(!probe_cache_result_until(
+            hardware_probe_test_key(0),
+            deadline,
+            || {
+                std::thread::sleep(Duration::from_millis(90));
+                HardwareProbeOutcome::Compatible
+            }
+        ));
+
+        // Every candidate in `auto` shares that one budget, so the next device
+        // is refused rather than given a fresh timeout of its own.
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        assert!(!probe_cache_result_until(
+            hardware_probe_test_key(1),
+            deadline,
+            || {
+                runs.fetch_add(1, Ordering::Relaxed);
+                HardwareProbeOutcome::Compatible
+            }
+        ));
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_saturated_device_refuses_a_probe_instead_of_starting_a_child() {
+        let root = probe_test_dir("saturated-probe");
+        let _cleanup = Scratch(root.clone());
+        let marker = root.join("child-started");
+        let ffmpeg = root.join("ffmpeg");
+        write_executable(
+            &ffmpeg,
+            &format!("#!/bin/sh\n: > {}\nexec sleep 60\n", marker.display()),
+        );
+        let tools = SoftwareTools {
+            ffmpeg,
+            ffprobe: root.join("ffprobe"),
+        };
+        let spec = hanging_probe_spec(root.join("out.mp4"));
+        let encoder = probe_test_encoder(9_998);
+        let held: Vec<ProbeSlot> = (0..MAX_CONCURRENT_PROBES_PER_DEVICE)
+            .map(|_| {
+                acquire_probe_slot(
+                    &encoder.probe_device(),
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .expect("slot")
+            })
+            .collect();
+
+        let outcome = probe_hardware_encoder(
+            &tools,
+            &spec,
+            &encoder,
+            &root,
+            Instant::now() + Duration::from_millis(200),
+        );
+        assert_eq!(outcome, HardwareProbeOutcome::Transient);
+        assert!(
+            !marker.exists(),
+            "a probe child started on a saturated device"
+        );
+        drop(held);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timed_out_probe_child_keeps_the_device_busy_until_it_is_reaped() {
+        let _gate = probe_gate_lock();
+        let reap_gate = InstalledReapGate::install();
+        let root = probe_test_dir("stuck-probe");
+        let _cleanup = Scratch(root.clone());
+        let ffmpeg = root.join("ffmpeg");
+        write_executable(&ffmpeg, "#!/bin/sh\nexec sleep 60\n");
+        let tools = SoftwareTools {
+            ffmpeg,
+            ffprobe: root.join("ffprobe"),
+        };
+        let spec = hanging_probe_spec(root.join("out.mp4"));
+        let encoder = probe_test_encoder(9_997);
+        let device = encoder.probe_device();
+        // Leave exactly one slot for the probe that is about to wedge.
+        let held: Vec<ProbeSlot> = (0..MAX_CONCURRENT_PROBES_PER_DEVICE - 1)
+            .map(|_| acquire_probe_slot(&device, Instant::now() + Duration::from_secs(1)).unwrap())
+            .collect();
+
+        let outcome = probe_hardware_encoder(
+            &tools,
+            &spec,
+            &encoder,
+            &root,
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert_eq!(outcome, HardwareProbeOutcome::Transient);
+        reap_gate
+            .receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the timed-out probe child was not detached for reaping");
+        // ffmpeg in D-state is not collectable, so its slot must stay taken.
+        assert!(
+            acquire_probe_slot(&device, Instant::now() + Duration::from_millis(50)).is_none(),
+            "a stuck probe child released its device slot"
+        );
+
+        drop(reap_gate);
+        let wait = Instant::now();
+        let mut freed = None;
+        while wait.elapsed() < Duration::from_secs(3) && freed.is_none() {
+            freed = acquire_probe_slot(&device, Instant::now() + Duration::from_millis(50));
+            if freed.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            freed.is_some(),
+            "the reaped probe child never returned its device slot"
+        );
+        drop(held);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_stage_cannot_extend_the_callers_deadline() {
+        let _gate = probe_gate_lock();
+        let root = probe_test_dir("probe-deadline");
+        let _cleanup = Scratch(root.clone());
+        let ffmpeg = root.join("ffmpeg");
+        write_executable(&ffmpeg, "#!/bin/sh\nexec sleep 60\n");
+        let tools = SoftwareTools {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe: root.join("ffprobe"),
+        };
+        let spec = hanging_probe_spec(root.join("out.mp4"));
+        let start = Instant::now();
+        let outcome = probe_hardware_encoder(
+            &tools,
+            &spec,
+            &probe_test_encoder(9_996),
+            &root,
+            start + Duration::from_millis(100),
+        );
+        assert_eq!(outcome, HardwareProbeOutcome::Transient);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "the encode stage minted its own deadline: {:?}",
+            start.elapsed()
+        );
+
+        // The same deadline has to bound the ffprobe stage that follows it.
+        let probe_dir = probe_test_dir("probe-deadline-ffprobe");
+        let _cleanup = Scratch(probe_dir.clone());
+        write_executable(
+            &ffmpeg,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    */hardware-probe.mp4) printf 'x' > \"$arg\" ;;\n  esac\ndone\nexit 0\n",
+        );
+        let tools = SoftwareTools {
+            ffmpeg,
+            ffprobe: probe_dir.join("ffprobe"),
+        };
+        write_executable(&tools.ffprobe, "#!/bin/sh\nexec sleep 60\n");
+        let spec = hanging_probe_spec(probe_dir.join("out.mp4"));
+        let start = Instant::now();
+        let outcome = probe_hardware_encoder(
+            &tools,
+            &spec,
+            &probe_test_encoder(9_951),
+            &probe_dir,
+            start + Duration::from_millis(100),
+        );
+        assert_eq!(outcome, HardwareProbeOutcome::Transient);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "the ffprobe stage minted its own deadline: {:?}",
+            start.elapsed()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2263,7 +2733,7 @@ mod tests {
         let key = hardware_probe_test_key(0);
         let panic_key = key.clone();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            probe_cache_result(panic_key, || -> HardwareProbeOutcome {
+            probe_within_timeout(panic_key, || -> HardwareProbeOutcome {
                 panic!("injected probe panic")
             })
         }));
@@ -2272,7 +2742,7 @@ mod tests {
         assert!(!cache.lock().unwrap().contains_key(&key));
 
         let runs = std::sync::atomic::AtomicUsize::new(0);
-        assert!(!probe_cache_result(key, || {
+        assert!(!probe_within_timeout(key, || {
             runs.fetch_add(1, Ordering::Relaxed);
             HardwareProbeOutcome::Transient
         }));
