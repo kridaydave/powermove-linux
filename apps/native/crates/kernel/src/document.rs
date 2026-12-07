@@ -377,13 +377,17 @@ impl DocumentStore {
     /// [`DocumentStore::open`] where the caller already upgraded the document
     /// and history an open upgrades (old 3D objects), so the same upgrade is
     /// not run again here.
-    pub(crate) fn open_upgraded(
+    /// [`DocumentStore::open`] for a document an open already read: `upgraded`
+    /// is that open's answer on whether it upgraded the document, so the store
+    /// does not walk the trees again.
+    pub(crate) fn opened_with(
         opened: OpenedProject,
         document: pm_model::Document,
         history: crate::History,
+        upgraded: bool,
     ) -> DocumentStore {
         let OpenedProject { file, .. } = opened;
-        DocumentStore::assembled(file, document, history, false, true)
+        DocumentStore::assembled(file, document, history, false, upgraded)
     }
 
     /// A never-saved project from a project value (stored or canonical form).
@@ -2705,9 +2709,14 @@ impl DocumentStore {
         DocumentStore::from_parts(ProjectFile::untitled(), document, history, true)
     }
 
-    /// [`DocumentStore::adopt`] for a library slot the caller already upgraded.
-    pub(crate) fn adopt_upgraded(document: Document, history: History) -> DocumentStore {
-        DocumentStore::assembled(ProjectFile::untitled(), document, history, true, true)
+    /// [`DocumentStore::adopt`] for a library slot an open already read, with
+    /// its answer on whether it upgraded the document.
+    pub(crate) fn adopted_with(
+        document: Document,
+        history: History,
+        upgraded: bool,
+    ) -> DocumentStore {
+        DocumentStore::assembled(ProjectFile::untitled(), document, history, true, upgraded)
     }
 
     pub(crate) fn inherit_file(&mut self, file: ProjectFile) {

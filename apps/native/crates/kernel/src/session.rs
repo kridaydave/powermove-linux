@@ -599,17 +599,12 @@ impl OpenJob {
                             .workspace
                             .clone()
                             .unwrap_or(Value::Null);
-                        let history = if upgraded {
-                            Some(&history)
-                        } else {
-                            opened.history.as_ref()
-                        };
                         let result = crate::journal::recover_from(
                             &dir,
                             Some(&hash),
                             Some(crate::journal::Base {
                                 document: &document,
-                                history,
+                                history: Some(&history),
                                 workspace: Some(&ws),
                             }),
                         );
@@ -866,34 +861,46 @@ fn source_document(source: &OpenSource) -> pm_model::Document {
 // A durable rebase checkpoint after a clean close contains no unsaved work.
 // Compare history and workspace too; document equality alone would hide edits.
 fn saved_state(source: &OpenSource) -> Option<(crate::History, Value)> {
+    let workspace = saved_workspace(source)?;
+    let history = match source {
+        OpenSource::File(opened) => opened.history.clone().unwrap_or_default(),
+        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
+            let canonical = crate::model::to_canonical(lib.project.clone());
+            lib.history
+                .as_ref()
+                .and_then(|h| {
+                    crate::History::import(h, canonical.get("compId").and_then(Value::as_str))
+                        .ok()
+                })
+                .unwrap_or_default()
+        }
+        _ => Default::default(),
+    };
+    Some((history, workspace))
+}
+
+/// The workspace `source` carries, read without a slot's project or history.
+fn saved_workspace(source: &OpenSource) -> Option<Value> {
     match source {
-        OpenSource::File(opened) => Some((
-            opened.history.clone().unwrap_or_default(),
+        OpenSource::File(opened) => Some(
             opened
                 .file
                 .envelope
                 .workspace
                 .clone()
                 .unwrap_or(Value::Null),
-        )),
-        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
-            let canonical = crate::model::to_canonical(lib.project.clone());
-            let history = lib.history.as_ref().and_then(|h| {
-                crate::History::import(h, canonical.get("compId").and_then(Value::as_str)).ok()
-            });
-            Some((
-                history.unwrap_or_default(),
-                lib.workspace
-                    .clone()
-                    .or_else(|| {
-                        lib.session
-                            .as_ref()
-                            .and_then(|s| s.get("workspace"))
-                            .cloned()
-                    })
-                    .unwrap_or(Value::Null),
-            ))
-        }
+        ),
+        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => Some(
+            lib.workspace
+                .clone()
+                .or_else(|| {
+                    lib.session
+                        .as_ref()
+                        .and_then(|s| s.get("workspace"))
+                        .cloned()
+                })
+                .unwrap_or(Value::Null),
+        ),
         _ => None,
     }
 }
@@ -920,9 +927,8 @@ fn recovery_inputs(
     source: &OpenSource,
     opened: Option<&OpenedState>,
 ) -> (pm_model::Document, Option<(crate::History, Value)>) {
-    let document = match opened {
-        Some(state) => state.document.clone(),
-        None => match source {
+    let Some(state) = opened else {
+        let document = match source {
             // A slot's store adopts `canonical_with_vectors`, so a journal
             // replayed onto it must start from that same form.
             OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
@@ -932,13 +938,13 @@ fn recovery_inputs(
                 )
             }
             _ => source_document(source),
-        },
+        };
+        return (document, saved_state(source));
     };
-    let saved = saved_state(source).map(|(saved, workspace)| {
-        let history = opened.map_or(saved, |state| state.history.clone());
-        (history, workspace)
-    });
-    (document, saved)
+    // The state is the open's own: its history is the one recovery compares
+    // against, and the slot's project is not read for one at all.
+    let saved = saved_workspace(source).map(|workspace| (state.history.clone(), workspace));
+    (state.document.clone(), saved)
 }
 
 impl Kernel {
@@ -2093,24 +2099,27 @@ impl Kernel {
                     )
                     .ok(),
                 };
-                // A history this open cannot read is not the session's to
-                // hold: leaving the state out sends `open_known` through its
-                // own import, which records the rejection so a save keeps the
-                // slot's history instead of this one.
-                let state = imported.map(|history| {
-                    let (document, history, upgraded) = open_upgrade(document.clone(), Some(history));
-                    OpenedState {
-                        document,
-                        history,
-                        upgraded,
+                // The store upgrades the document it adopts even when it has
+                // to fall back to an empty history, so the base is written
+                // from that upgrade either way. A history this open cannot
+                // read is left out of the state, which sends `open_known`
+                // through its own import: that records the rejection, so a
+                // save keeps the slot's history instead of this one.
+                let (document, held) = match imported {
+                    Some(history) => {
+                        let (document, history, upgraded) = open_upgrade(document, Some(history));
+                        (document, Some((history, upgraded)))
                     }
-                });
-                let hash = state
-                    .as_ref()
-                    .map_or(&document, |state| &state.document)
+                    None => (open_upgrade(document, None).0, None),
+                };
+                let hash = document
                     .canonical_hash()
                     .unwrap_or_else(|| slot_hash.clone());
-                opened_state = state;
+                opened_state = held.map(|(history, upgraded)| OpenedState {
+                    document: document.clone(),
+                    history,
+                    upgraded,
+                });
                 let media_only = meta.get("file").is_none() && meta.get("embeddedMedia").is_some();
                 let association = meta.get("file").or_else(|| meta.get("embeddedMedia"));
                 let associated = association

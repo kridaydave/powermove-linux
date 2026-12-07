@@ -352,10 +352,13 @@ impl Kernel {
                     .clone()
                     .unwrap_or(Value::Null);
                 match opened_state.take() {
-                    Some(state) if state.upgraded => {
-                        DocumentStore::open_upgraded(opened, state.document, state.history)
-                    }
-                    _ => DocumentStore::open(opened),
+                    Some(state) => DocumentStore::opened_with(
+                        opened,
+                        state.document,
+                        state.history,
+                        state.upgraded,
+                    ),
+                    None => DocumentStore::open(opened),
                 }
             }
             OpenSource::RecoveredFile {
@@ -385,10 +388,9 @@ impl Kernel {
                     workspace = ws;
                 }
                 match opened_state.take() {
-                    Some(state) if state.upgraded => {
-                        DocumentStore::adopt_upgraded(state.document, state.history)
+                    Some(state) => {
+                        DocumentStore::adopted_with(state.document, state.history, state.upgraded)
                     }
-                    Some(state) => DocumentStore::adopt(state.document, state.history),
                     None => {
                         let canonical = crate::project_io::canonical_with_vectors(lib.project);
                         let open_comp = canonical
