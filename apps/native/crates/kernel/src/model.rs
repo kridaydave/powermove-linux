@@ -1110,7 +1110,9 @@ pub fn strip_legacy_vertex_channels(project: &mut pm_model::Value) {
             }
             if let Some(Value::Array(records)) = m.get_mut("shapeAnimators") {
                 records.retain(|record| !is_legacy_native_animator(record));
-                if records.is_empty() {
+                // An edited stack keeps its empty list: the open re-derives the
+                // records it knows from `d.trim*` the moment the member is gone.
+                if records.is_empty() && !m.contains_key("shapeStackEdited") {
                     m.remove("shapeAnimators");
                 }
             }
@@ -1152,10 +1154,14 @@ pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_mode
                             .filter(|(_, record)| is_legacy_native_animator_node(record))
                             .map(|(i, _)| i)
                             .collect();
-                        if !legacy.is_empty() || records.is_empty() {
+                        // An edited stack keeps its empty list: the open
+                        // re-derives the records it knows from `d.trim*` the
+                        // moment the member is gone.
+                        let edited = map.get("shapeStackEdited".as_bytes()).is_some();
+                        if !legacy.is_empty() || (records.is_empty() && !edited) {
                             let mut at = path.clone();
                             at.push(PathPart::Key(name.clone()));
-                            if legacy.len() == records.len() {
+                            if legacy.len() == records.len() && !edited {
                                 out.push(at);
                             } else {
                                 // Deleting walks the array down: highest first.
@@ -1405,6 +1411,78 @@ mod legacy_channel_tests {
             .and_then(|p| p.first())
             .and_then(|p| p.get("vertices"));
         assert!(vertices.is_some(), "the vertices the upgrade reads stay");
+    }
+}
+
+#[cfg(test)]
+mod written_form_tests {
+    use super::*;
+    use pm_model::json::parse;
+
+    /// The save's own walk (`written_form`) over a project with both kinds of
+    /// record: the derived one goes, the authored one stays, and a stack a
+    /// person edited keeps its empty list so the open cannot re-derive a card
+    /// they removed.
+    #[test]
+    fn a_written_form_keeps_what_a_person_made() {
+        let project = parse(
+            r##"{"id":"P","compId":"C","assets":{},"layers":[{"id":"L","d":{
+                "paths":[{"id":"g","vertices":[{"id":"v0","p":{"x":{"v":0,"kf":[],"expr":null}}}],
+                          "p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyVertices":true}}}],
+                "shapeAnimators":[{"id":"legacy-g.trim","kind":"trim","pathId":"g","legacyNative":true},
+                                  {"id":"authored","kind":"trim","pathId":"g"}]}}]}"##,
+        )
+        .unwrap();
+        let written = |project: &pm_model::Value| {
+            let document = pm_model::Document::new(Some(project.clone()), 1);
+            let written = without_legacy_vertex_channels(&std::sync::Arc::new(document));
+            written.to_value().unwrap_or(pm_model::Value::Null)
+        };
+        let layer = |project: &pm_model::Value| {
+            project
+                .get("layers")
+                .and_then(|l| l.as_array())
+                .and_then(|l| l.first())
+                .cloned()
+                .unwrap_or(pm_model::Value::Null)
+        };
+        let out = layer(&written(&project));
+        let path = out
+            .get("d")
+            .and_then(|d| d.get("paths"))
+            .and_then(|p| p.as_array())
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("p"))
+            .and_then(|p| p.get("path"));
+        assert!(path.is_none(), "the derived channel goes");
+        let records = out
+            .get("d")
+            .and_then(|d| d.get("shapeAnimators"))
+            .and_then(|a| a.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let ids: Vec<&str> = records
+            .iter()
+            .filter_map(|r| r.get("id").and_then(pm_model::Value::as_str))
+            .collect();
+        assert_eq!(ids, ["authored"], "the authored animator stays");
+
+        // Removing the last derived card marks the stack edited, and the
+        // empty list is written: the open must not re-derive the card.
+        let removed = parse(
+            r##"{"layers":[{"id":"L","d":{"shapeStackEdited":true,"shapeAnimators":[],
+                "paths":[{"id":"g","p":{"closed":{"v":true,"kf":[],"expr":null}}}],
+                "trimStart":{"v":10,"kf":[],"expr":null}}}]}"##,
+        )
+        .unwrap();
+        let out = layer(&written(&removed));
+        assert!(
+            out.get("d")
+                .and_then(|d| d.get("shapeAnimators"))
+                .and_then(|a| a.as_array())
+                .is_some_and(Vec::is_empty),
+            "an edited stack keeps its empty list"
+        );
     }
 }
 

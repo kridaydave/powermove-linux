@@ -529,6 +529,13 @@ fn edit_tracks(
         for (channel, path) in hits {
             let prop = channels::get_mut(&mut layer, &path).expect("found");
             f(&snapshot, prop, &channel)?;
+            // A key this command moved or removed makes the channel data, not
+            // what the open derived: the save writes it.
+            if let Some(prop) = prop.as_object_mut() {
+                prop.remove("legacyVertices");
+                prop.remove("legacyShape");
+                prop.remove("legacyNative");
+            }
         }
         cx.put_layer(&loc, layer)?;
     }

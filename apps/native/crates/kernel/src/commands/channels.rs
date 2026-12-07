@@ -616,3 +616,47 @@ pub(crate) fn all(layer: &Value) -> Vec<(String, Vec<Step>)> {
     }
     out
 }
+
+#[cfg(test)]
+mod legacy_marker_tests {
+    use super::*;
+    use pm_model::json::parse;
+
+    /// A channel `materialize` touches is the session's from then on: the
+    /// marker the open wrote goes, so the save writes the channel.
+    #[test]
+    fn materializing_a_derived_channel_keeps_it_written() {
+        let mut layer = parse(
+            r##"{"id":"L","d":{
+                "paths":[{"id":"g","p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,
+                                              "legacyVertices":true,"legacyShape":true}}}],
+                "shapeAnimators":[{"id":"legacy-g-trim","kind":"trim","pathId":"g","legacyNative":true,
+                                   "start":{"v":10,"kf":[],"expr":null}}]}}"##,
+        )
+        .unwrap();
+        assert!(materialize(&mut layer, "g.g.path").is_some());
+        assert!(materialize(&mut layer, "sa.legacy-g-trim.start").is_some());
+        let path = layer
+            .get("d")
+            .and_then(|d| d.get("paths"))
+            .and_then(|p| p.as_array())
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("p"))
+            .and_then(|p| p.get("path"));
+        assert!(
+            path.is_some_and(
+                |p| p.get("legacyVertices").is_none() && p.get("legacyShape").is_none()
+            ),
+            "a materialised path channel is written"
+        );
+        let record = layer
+            .get("d")
+            .and_then(|d| d.get("shapeAnimators"))
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first());
+        assert!(
+            record.is_some_and(|r| r.get("legacyNative").is_none()),
+            "a materialised animator record is written"
+        );
+    }
+}
