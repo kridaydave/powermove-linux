@@ -27,15 +27,18 @@ jobs:
     # A cold native workspace debug build (GPUI, wgpu, the pinned V8 archive
     # and the FFmpeg bindings) takes most of the 4-core runner's time. Three of
     # the suites below are engine-workspace steps, and engine/Cargo.toml builds
-    # its test profile at opt-level 2, so they also add an optimized engine tree
-    # the app-workspace build does not produce. Of the suites themselves the
-    # kernel is the widest: 55 targets and fifteen minutes of test time on an
-    # idle four-core machine, forty-eight minutes wall clock on a loaded one,
-    # most of it hostile_open, whose default case gives each answer up to a
-    # 900 s hang limit before calling it a hang. The ceiling is the old 90
-    # minutes plus that wall clock and one such limit, so a cold build, an
-    # optimized engine tree and a slow-but-healthy kernel run all fit.
-    timeout-minutes: 150
+    # its test profile at opt-level 2, so they also compile an optimized engine
+    # tree the app-workspace build does not produce; like the other quick
+    # suites, they run in minutes inside the old budget.
+    #
+    # The kernel suite is the one that does not fit: 55 targets, fifteen
+    # minutes of test time on an idle four-core machine, forty-eight minutes
+    # wall clock on a loaded one (load 12 to 24), most of it hostile_open,
+    # whose default case gives each answer up to a 900 s hang limit before
+    # calling it a hang. The old ceiling of 90 plus that 48 plus one 900 s
+    # limit is 153, so the ceiling is 160: a slow but healthy cold run keeps a
+    # seven-minute margin instead of being killed mid-suite.
+    timeout-minutes: 160
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
@@ -203,11 +206,12 @@ jobs:
           # particular: src/fixture_failures_tests.rs opens every Aero-eval
           # .pmv, asserts each layer carries its transform block, and plans
           # each fixture inside every layer's interval, so a fixture that
-          # would fail the viewer is caught here. Planning and compositing
-          # are CPU code; the effects and shader-layer tests draw on the
-          # lavapipe ICD this job selected in *Software Vulkan ICD* and spawn
-          # the pm-glsl-compiler that *GLSL compiler binary* built, so none of
-          # it wants a real GPU or a window.
+          # would fail the viewer is caught here. Planning is pure CPU and
+          # the fixture proof never touches a device; compositing and the
+          # effect and shader-layer tests drive wgpu passes on the lavapipe ICD
+          # this job selected in *Software Vulkan ICD* and spawn the
+          # pm-glsl-compiler that *GLSL compiler binary* built, so none of it
+          # wants a real GPU or a window.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-render --lib
       - name: pm-media probe tests
         if: ${{ !cancelled() }}
@@ -225,7 +229,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The delivery encoders and their policies: PNG/EXR/MP4 boxes,
+          # The delivery encoders and their policies: PNG and MP4 boxes,
           # colour and chroma policy, dithering, HDR, the parallel pipeline and
           # the evidence a delivery writes. Frames and byte streams in
           # tempdirs, media from the distro FFmpeg installed above, no session;
