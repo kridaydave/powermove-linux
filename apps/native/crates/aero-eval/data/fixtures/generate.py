@@ -160,10 +160,10 @@ def layer(id_, type_, name, from_, dur, d, **extra):
              lock=False, shy=False, collapsed=False, color='#6a8dff', blend='normal',
              mblur=False, parent=None, fx=[], masks=[], d=d, p=transform(),
              locked_intent={})
-    # `PM.mkLayer` gives an audio layer no transform (`transformable()`), and its
-    # channels are never read.
+    # `PM.mkLayer` gives an audio layer no transform (`transformable()`), so the
+    # block is present but empty, the way the reference `baseLayer` writes it.
     if type_ == 'audio':
-        del l['p']
+        l['p'] = {}
     l.update(extra)
     return l
 

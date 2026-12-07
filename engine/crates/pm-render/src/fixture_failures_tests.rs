@@ -194,11 +194,13 @@ fn sample_times(f: &Fixture) -> Vec<f64> {
         if !enabled || !(from.is_finite() && dur.is_finite()) || dur <= 0. {
             continue;
         }
-        // Inside the layer's own interval first, then inside the composition:
-        // a layer that starts after the composition ends is never on screen.
-        let mid = (from + dur / 2.).min(from + dur - 1e-3).max(from);
-        if mid < f.duration {
-            times.push(mid.max(0.));
+        // One time inside the layer's own interval and inside the composition:
+        // a layer that starts at or after the composition ends is never on
+        // screen, and one that starts before it but runs past the end is
+        // visible up to the end.
+        if from < f.duration && from + dur > 0. {
+            let mid = (from + dur / 2.).min(from + dur - 1e-3).max(from);
+            times.push(mid.min(f.duration - 1e-3).max(from.max(0.)));
         }
     }
     times.sort_by(f64::total_cmp);
