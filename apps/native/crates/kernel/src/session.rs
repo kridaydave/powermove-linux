@@ -932,10 +932,14 @@ fn recovery_inputs(
             // A slot's store adopts `canonical_with_vectors`, so a journal
             // replayed onto it must start from that same form.
             OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
-                pm_model::Document::new(
+                // The store upgrades the document it adopts even with only an
+                // empty history to upgrade, so the base it journals is that
+                // form, not the one it was read as.
+                let document = pm_model::Document::new(
                     Some(crate::project_io::canonical_with_vectors(lib.project.clone())),
                     1,
-                )
+                );
+                open_upgrade(document, None).0
             }
             _ => source_document(source),
         };
@@ -2086,8 +2090,10 @@ impl Kernel {
                 // canonical form and history `open_known` adopts, upgraded
                 // where an open upgrades, so the base matches its journal.
                 // Its own `copyOf` row stays keyed by the project as written,
-                // which is what an earlier build recorded.
-                let slot_hash = crate::kernel::base_hash_of(&p.project);
+                // which is what an earlier build recorded, and is only read
+                // when one of those rows is looked up.
+                let slot_hash = (offline || matches!(decision, OpenDecision::AsCopy(_)))
+                    .then(|| crate::kernel::base_hash_of(&p.project));
                 let canonical = crate::project_io::canonical_with_vectors(p.project.clone());
                 let document = pm_model::Document::new(Some(canonical), 1);
                 let imported = match &p.history {
@@ -2112,9 +2118,11 @@ impl Kernel {
                     }
                     None => (open_upgrade(document, None).0, None),
                 };
-                let hash = document
-                    .canonical_hash()
-                    .unwrap_or_else(|| slot_hash.clone());
+                let hash = document.canonical_hash().unwrap_or_else(|| {
+                    slot_hash
+                        .clone()
+                        .unwrap_or_else(|| crate::kernel::base_hash_of(&p.project))
+                });
                 opened_state = held.map(|(history, upgraded)| OpenedState {
                     document: document.clone(),
                     history,
@@ -2196,7 +2204,8 @@ impl Kernel {
                 // reopens that copy, where its work since went (PM-379).
                 if offline
                     && decision == OpenDecision::Writable
-                    && let Some(copy) = self.copy_of_entry(&profile, &project, &slot_hash)
+                    && let Some(slot_hash) = &slot_hash
+                    && let Some(copy) = self.copy_of_entry(&profile, &project, slot_hash)
                 {
                     return self.reopen_copy(
                         id,
@@ -2210,13 +2219,15 @@ impl Kernel {
                 // project, unchanged, opens that copy again, never another
                 // one (PM-379). A project changed since gets a copy of its own.
                 if let OpenDecision::AsCopy(reason) = &decision {
-                    if let Some(copy) = self.copy_of_entry(&profile, &project, &slot_hash) {
+                    if let Some(slot_hash) = &slot_hash
+                        && let Some(copy) = self.copy_of_entry(&profile, &project, slot_hash)
+                    {
                         return self.reopen_copy(id, copy, decision, mode);
                     }
-                    if let Value::Object(m) = &mut meta {
+                    if let (Value::Object(m), Some(slot_hash)) = (&mut meta, &slot_hash) {
                         m.insert(
                             "copyOf",
-                            entry_copy_record(&profile, &project, reason, &slot_hash),
+                            entry_copy_record(&profile, &project, reason, slot_hash),
                         );
                     }
                 }

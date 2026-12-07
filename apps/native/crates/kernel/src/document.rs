@@ -374,9 +374,6 @@ impl DocumentStore {
         DocumentStore::from_parts(file, document, history.unwrap_or_default(), false)
     }
 
-    /// [`DocumentStore::open`] where the caller already upgraded the document
-    /// and history an open upgrades (old 3D objects), so the same upgrade is
-    /// not run again here.
     /// [`DocumentStore::open`] for a document an open already read: `upgraded`
     /// is that open's answer on whether it upgraded the document, so the store
     /// does not walk the trees again.
