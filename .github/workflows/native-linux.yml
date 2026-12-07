@@ -31,8 +31,9 @@ jobs:
     # tree the app-workspace build does not produce; like the other quick
     # suites, they run in minutes inside the old budget.
     #
-    # The kernel suite is the one that does not fit: 55 targets, fifteen
-    # minutes of test time on an idle four-core machine, forty-eight minutes
+    # The kernel suite is the one that does not fit: 56 targets (the lib, the
+    # fifty-four integration files and the journal-soak bin), fifteen minutes
+    # of test time on an idle four-core machine, forty-eight minutes
     # wall clock on a loaded one (load 12 to 24), most of it hostile_open,
     # whose default case gives each answer up to a 900 s hang limit before
     # calling it a hang. The old ceiling of 90 plus that 48 is 138, which
