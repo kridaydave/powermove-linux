@@ -72,6 +72,8 @@ jobs:
       # readers load, about a second each, and the same route serves the raw
       # commits `pro_main_reference.mjs` and `main_current/main-ref.mjs` read by
       # id. `file_guard.rs` names these commits as the audited release sources.
+      # The step fails if origin ever publishes either tag, rather than quietly
+      # shadowing it with these pins.
       # The v1.3.1 and v1.3.2 sources are not read through a tag: the parity
       # target that would is `#[ignore]`d behind PM_V1_SRC, and the main pin
       # uses its sha.
@@ -79,12 +81,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          for tag in v1.2.0 v1.3.0; do
+            if [ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]; then
+              echo "origin publishes $tag now; read it and delete this step" >&2
+              exit 1
+            fi
+          done
           git config remote.origin.promisor true
           git config remote.origin.partialclonefilter blob:none
           git tag --force v1.2.0 07ed5fa17ee640659cb075f9cad1af2095011d60
           git tag --force v1.3.0 3a4edb1f912eb2ab05af821406ac1181d35dee1e
-          git show v1.2.0:apps/desktop/src/shared/history-memory.ts > /dev/null
-          git show v1.3.0:apps/desktop/src/main/storage-codec.ts > /dev/null
+          # Pin each tag by the content its readers load, not by the name alone:
+          # storage-codec.ts does not exist at v1.2.0, so a swapped pair fails
+          # here rather than inside cargo test.
+          test "$(git rev-parse v1.2.0:apps/desktop/src/renderer/src/legacy/core/projects.ts)" \
+            = 210ab04352befb49bcc5e0d0831b3f00a3567cc4
+          test "$(git rev-parse v1.3.0:apps/desktop/src/main/storage-codec.ts)" \
+            = 0c097493ec2dce4ab88a937a78f5fa38975cfb1e
       - name: System libraries and software Vulkan
         shell: bash
         run: |
