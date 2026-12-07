@@ -2089,11 +2089,6 @@ impl Kernel {
                 // The slot's document as its open holds it: the same
                 // canonical form and history `open_known` adopts, upgraded
                 // where an open upgrades, so the base matches its journal.
-                // Its own `copyOf` row stays keyed by the project as written,
-                // which is what an earlier build recorded, and is only read
-                // when one of those rows is looked up.
-                let slot_hash = (offline || matches!(decision, OpenDecision::AsCopy(_)))
-                    .then(|| crate::kernel::base_hash_of(&p.project));
                 let canonical = crate::project_io::canonical_with_vectors(p.project.clone());
                 let document = pm_model::Document::new(Some(canonical), 1);
                 let imported = match &p.history {
@@ -2118,11 +2113,9 @@ impl Kernel {
                     }
                     None => (open_upgrade(document, None).0, None),
                 };
-                let hash = document.canonical_hash().unwrap_or_else(|| {
-                    slot_hash
-                        .clone()
-                        .unwrap_or_else(|| crate::kernel::base_hash_of(&p.project))
-                });
+                let hash = document
+                    .canonical_hash()
+                    .unwrap_or_else(|| crate::kernel::base_hash_of(&p.project));
                 opened_state = held.map(|(history, upgraded)| OpenedState {
                     document: document.clone(),
                     history,
@@ -2201,11 +2194,17 @@ impl Kernel {
                     }
                 }
                 // One that an earlier build copied when its file was gone
-                // reopens that copy, where its work since went (PM-379).
+                // reopens that copy, where its work since went (PM-379). Its
+                // `copyOf` row is keyed by the project as written, which is
+                // what an earlier build recorded: read here, where a row is
+                // looked up, not on every open.
                 if offline
                     && decision == OpenDecision::Writable
-                    && let Some(slot_hash) = &slot_hash
-                    && let Some(copy) = self.copy_of_entry(&profile, &project, slot_hash)
+                    && let Some(copy) = self.copy_of_entry(
+                        &profile,
+                        &project,
+                        &crate::kernel::base_hash_of(&p.project),
+                    )
                 {
                     return self.reopen_copy(
                         id,
@@ -2219,15 +2218,14 @@ impl Kernel {
                 // project, unchanged, opens that copy again, never another
                 // one (PM-379). A project changed since gets a copy of its own.
                 if let OpenDecision::AsCopy(reason) = &decision {
-                    if let Some(slot_hash) = &slot_hash
-                        && let Some(copy) = self.copy_of_entry(&profile, &project, slot_hash)
-                    {
+                    let slot_hash = crate::kernel::base_hash_of(&p.project);
+                    if let Some(copy) = self.copy_of_entry(&profile, &project, &slot_hash) {
                         return self.reopen_copy(id, copy, decision, mode);
                     }
-                    if let (Value::Object(m), Some(slot_hash)) = (&mut meta, &slot_hash) {
+                    if let Value::Object(m) = &mut meta {
                         m.insert(
                             "copyOf",
-                            entry_copy_record(&profile, &project, reason, slot_hash),
+                            entry_copy_record(&profile, &project, reason, &slot_hash),
                         );
                     }
                 }
