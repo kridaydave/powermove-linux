@@ -2382,6 +2382,7 @@ mod tests {
             &format!(
                 "#!/bin/sh\nprobe=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *hardware-probe.nv12) probe=1 ;;\n  esac\ndone\nif [ \"$probe\" = 1 ] && [ ! -e {}/probe-pid ]; then\n  printf '%s' \"$$\" > {}/probe-pid\n  : > {}/probe-started\nfi\nexec sleep 60\n",
                 root.display(),
+                root.display(),
                 root.display()
             ),
         );
@@ -2672,6 +2673,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_probe_stage_cannot_extend_the_callers_deadline() {
+        let _gate = probe_gate_lock();
         let root = probe_test_dir("probe-deadline");
         let _cleanup = Scratch(root.clone());
         let ffmpeg = root.join("ffmpeg");
