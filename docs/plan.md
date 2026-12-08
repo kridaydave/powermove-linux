@@ -44,8 +44,11 @@ The remaining port should therefore proceed strangler-style:
 4. Treat extension hosting separately. It depends on a Linux webview and
    containment decision and is the largest uncertainty outside this estimate.
 
-The convergence design doc is forthcoming at `docs/native/linux-convergence.md`;
-its migration sequence becomes the detailed Wave 1 order.
+The convergence design is [native/linux-convergence.md](native/linux-convergence.md).
+Its ordered chunks C01–C28 are the detailed execution order: C01–C09 build the
+seams (sheets, platform IO, text input, controls/menus, windows, bootstrap,
+engine runtime), C10–C25 converge the feature chunks below, C26–C27 cut Linux
+over to `session::Controller`, and C28 covers the GPU-heavy Wave 3 work.
 
 ## Status table
 
@@ -147,12 +150,15 @@ the modules it touches rather than redoing the census as a separate coding lane.
 
 ### F0 — convergence seams and migration design
 
+Status: design landed in [native/linux-convergence.md](native/linux-convergence.md);
+implementation proceeds as its chunks C01–C09.
+
 - **Goal:** write the seam contracts and migration sequence that let macOS product
   modules compile on Linux without a second product shell.
 - **Start:** `apps/native/crates/app/src/desktop_modules.rs`,
   `apps/native/crates/app/src/session.rs`, `apps/native/crates/app/src/linux.rs`,
   `apps/native/crates/app/src/linux/workspace.rs`,
-  `apps/native/crates/shell/src/linux/host.rs` and the forthcoming convergence doc.
+  `apps/native/crates/shell/src/linux/host.rs` and [native/linux-convergence.md](native/linux-convergence.md).
 - **Done:** the design names each seam, Linux implementation, first modules, cfg
   boundaries, test strategy, the Linux engine adapter needed by `session::Controller`,
   and the extension-capability gate; one thin shared module compiles as proof without
