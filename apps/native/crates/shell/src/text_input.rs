@@ -1233,29 +1233,58 @@ impl Render for TextInputView {
                             );
                         }
                         let Some(text) = text else { return };
-                        let x = |index| {
-                            text.visual_position_for_byte_index(index, line_height)
-                                .map_or(px(0.), |p| p.x)
-                        };
+                        let position =
+                            |index| text.visual_position_for_byte_index(index, line_height);
+                        let x = |index| position(index).map_or(px(0.), |p| p.x);
                         let offset = if focused {
                             (x(cursor) - bounds.size.width + px(2.)).max(px(0.))
                         } else {
                             px(0.)
                         };
                         bounds.origin.x -= offset;
+                        if multiline {
+                            let caret_bottom = position(cursor)
+                                .map_or(px(0.), |p| p.y + line_height - bounds.size.height);
+                            bounds.origin.y -= caret_bottom.max(px(0.));
+                        }
                         if focused {
-                            let a = x(selected.start);
-                            let b = x(selected.end);
-                            let (left, width, ink) = if selected.is_empty() {
-                                (x(cursor), px(1.), accent)
+                            if selected.is_empty() {
+                                if let Some(caret) = position(cursor) {
+                                    let shade = Bounds::new(
+                                        bounds.origin + point(caret.x, caret.y + px(2.)),
+                                        size(px(1.), (line_height - px(4.)).max(px(1.))),
+                                    );
+                                    window
+                                        .paint_quad(PaintQuad::new(shade).background(rgb(accent)));
+                                }
                             } else {
-                                (a.min(b), (a - b).abs(), selection)
-                            };
-                            let shade = Bounds::new(
-                                bounds.origin + point(left, px(2.)),
-                                size(width, (bounds.size.height - px(4.)).max(px(0.))),
-                            );
-                            window.paint_quad(PaintQuad::new(shade).background(rgb(ink)));
+                                for line in text.visual_lines() {
+                                    let start = selected.start.max(line.text_range.start);
+                                    let end = selected.end.min(line.text_range.end);
+                                    if start >= end {
+                                        continue;
+                                    }
+                                    let Some(a) = position(start) else { continue };
+                                    let b = position(end);
+                                    let right = if let Some(b) = b
+                                        && b.y <= a.y
+                                    {
+                                        b.x
+                                    } else {
+                                        line.offset + line.advance_width
+                                    };
+                                    let shade = Bounds::new(
+                                        bounds.origin + point(a.x.min(right), a.y + px(2.)),
+                                        size(
+                                            (a.x - right).abs().max(px(1.)),
+                                            (line_height - px(4.)).max(px(1.)),
+                                        ),
+                                    );
+                                    window.paint_quad(
+                                        PaintQuad::new(shade).background(rgb(selection)),
+                                    );
+                                }
+                            }
                         }
                         let _ = text.paint(
                             bounds.origin,
