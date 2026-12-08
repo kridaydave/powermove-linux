@@ -1,9 +1,9 @@
 //! Add Expression… / Edit Expression… from a Properties row: the editor the
 //! shipped app opened, on the app's sheet recipe. Apply writes the source to
 //! every channel of the row as one Undo step; a cleared field removes it.
-use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
 use crate::session::Controller;
 use crate::sheets::{OpenSheet, from_surface};
+use crate::surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId};
 use gpui::Context;
 use pm_kernel::commands::properties::{PropertyCommand, expression_diagnostic};
 use pm_kernel::{Call, Caller, Reply, Request, WriteBody};

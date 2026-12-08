@@ -1,6 +1,7 @@
 //! The two shipped starter extensions, installed into the current profile.
 use crate::{
-    dialogs::{DialogId, Field, NativePiece, Surface, WindowId, sheet_layout::native::colour},
+    dialogs::sheet_layout::native::colour,
+    surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId},
     sheets::{OpenSheet, SheetParts},
 };
 use gpui::App;

@@ -3,6 +3,10 @@
 //! still waits for its owner is marked here, and listed in docs/native/surfaces.md.
 pub mod sheet_layout;
 
+pub mod dialog_model;
+pub mod library_failure;
+pub mod new_project;
+
 pub mod recovery;
 
 // Alerts are attached, except saving over a changed file, which needs a watcher.

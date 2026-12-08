@@ -1,12 +1,13 @@
 //! S029 Keyframe Value, Keyframe Velocity and Scale Keyframes, on the selected keys.
 use crate::{
     dialogs::{
-        DialogId, MixedNumber, ScaleDraft, VelocityDraft, WindowId,
+        MixedNumber, ScaleDraft, VelocityDraft,
         kernel::{Context as Dialog, DialogError, PreparedEdit},
         keyframe_value,
     },
     session::Controller,
     sheets::{OpenSheet, from_surface},
+    surfaces::dialog_model::{DialogId, WindowId},
 };
 use gpui::{prelude::*, *};
 use std::rc::Rc;
@@ -205,11 +206,15 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{Fields, Kind, property_label};
-    use crate::dialogs::{DialogId, MixedNumber, ScaleDraft, VelocityDraft, WindowId};
+    use crate::dialogs::{MixedNumber, ScaleDraft, VelocityDraft};
+    use crate::surfaces::dialog_model::{DialogId, WindowId};
     use std::collections::BTreeMap;
     /// What a person typed into the surface's own fields. An id the surface
     /// doesn't have reads blank, as `OpenSheet::text` does.
-    fn typed(fields: &[crate::dialogs::Field], text: &[&str]) -> BTreeMap<String, String> {
+    fn typed(
+        fields: &[crate::surfaces::dialog_model::Field],
+        text: &[&str],
+    ) -> BTreeMap<String, String> {
         fields
             .iter()
             .map(|f| f.id.clone())

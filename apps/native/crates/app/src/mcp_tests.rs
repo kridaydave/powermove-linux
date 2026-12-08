@@ -2225,9 +2225,9 @@ fn reopening_the_project_during_a_run_never_edits_the_new_document() {
 fn a_new_project_never_lists_another_open_projects_media() {
     use crate::library_surface::{
         controller::{Command, Outcome},
-        form::NewProjectForm,
         kernel::KernelLibrary,
     };
+    use crate::surfaces::new_project::NewProjectForm;
     let f = Fixture::new();
     // Window 1 shows the open project; window 2 is empty, as a new window is.
     let _first = f.host.attach_window(1);

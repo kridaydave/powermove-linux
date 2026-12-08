@@ -5,7 +5,7 @@
 //! Apply is one Undo step on the asset, so the viewer, proxies, the render
 //! cache and exports all read it the same way.
 use crate::{
-    dialogs::{DialogId, Field, FieldGroup, NativePiece, Surface, WindowId},
+    surfaces::dialog_model::{DialogId, Field, FieldGroup, NativePiece, Surface, WindowId},
     session::Controller,
     sheets::{OpenSheet, from_surface},
 };

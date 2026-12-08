@@ -1,6 +1,12 @@
 //! S018 typed drafts. Invalid input stays visible and never reaches the kernel.
-use super::model::Failure;
+use crate::surfaces::{dialog_model::number_text, library_failure::Failure};
 use pm_builtins::RESOLUTIONS;
+use pm_model::json::Value;
+use pm_services::ServiceErrorCode;
+
+#[cfg(test)]
+#[path = "new_project_tests.rs"]
+mod tests;
 
 pub const NAME_ERROR: &str = "Enter a name.";
 pub const SIZE_ERROR: &str = "Enter a size from 16 to 8192 pixels.";
@@ -72,11 +78,11 @@ impl NewProjectForm {
             name: unique("Untitled", names),
             width: seed.width.to_string(),
             height: seed.height.to_string(),
-            fps: crate::dialogs::number_text(seed.fps),
-            duration: crate::dialogs::number_text(seed.duration),
+            fps: number_text(seed.fps),
+            duration: number_text(seed.duration),
             seeded: [
-                (crate::dialogs::number_text(seed.fps), seed.fps),
-                (crate::dialogs::number_text(seed.duration), seed.duration),
+                (number_text(seed.fps), seed.fps),
+                (number_text(seed.duration), seed.duration),
             ],
             background: seed.background.clone(),
             preset: RESOLUTIONS
@@ -297,4 +303,36 @@ pub fn unique(base: &str, names: &[String]) -> String {
         }
     }
     unreachable!("finite library cannot contain every u64 suffix")
+}
+
+pub(crate) fn project_value(id: &str, values: &NewProject) -> Result<Value, Failure> {
+    let format = &values.format;
+    // Validate again at the drivable service boundary, not just in the form.
+    if values.name.trim().is_empty()
+        || !(16..=8192).contains(&format.width)
+        || !(16..=8192).contains(&format.height)
+        || !format.fps.is_finite()
+        || !(1.0..=240.0).contains(&format.fps)
+        || !format.duration.is_finite()
+        || !(0.1..=3600.0).contains(&format.duration)
+        || !valid_colour(&format.background)
+    {
+        return Err(Failure::Service(ServiceErrorCode::InvalidInput));
+    }
+    // Use the existing JSON bridge and canonical project shape. No float
+    // coercion or extension/document rewriting at this presentation boundary.
+    let value = serde_json::json!({
+        "id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},
+        "name":values.name.trim(),"w":format.width,"h":format.height,"fps":format.fps,
+        "dur":format.duration,"work":[0,format.duration],"bg":format.background,
+        "assets":{},"layers":[],"params":{},"markers":[],
+    });
+    pm_model::json::parse(&value.to_string())
+        .map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
+}
+
+fn valid_colour(value: &str) -> bool {
+    matches!(value.len(), 7 | 9)
+        && value.starts_with('#')
+        && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }

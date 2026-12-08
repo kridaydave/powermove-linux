@@ -9,11 +9,11 @@ use crate::{
     library_surface::{
         appkit::new_project_sheet,
         controller::{Content, HostEffect, LibraryController},
-        form::Format,
         kernel::KernelLibraryPort,
         model::*,
     },
     sheets::OpenSheet,
+    surfaces::new_project::Format,
 };
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens, motion::Preset};
@@ -505,7 +505,7 @@ impl ProjectLibrary {
         }
     }
     fn show_rename(&mut self, id: String, cx: &mut Context<Self>) {
-        use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
+        use crate::surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId};
         let (Some(draft), Some(window)) = (self.controller.rename.clone(), self.parent()) else {
             return;
         };

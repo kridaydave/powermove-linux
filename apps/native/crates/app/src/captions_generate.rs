@@ -343,7 +343,9 @@ impl Controller {
     /// recommended first; Download keeps the sheet with its progress, and the
     /// generation continues once the model is ready.
     fn model_sheet(&mut self, reason: &str, ids: Vec<String>, cx: &mut Context<Self>) {
-        use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+        use crate::surfaces::dialog_model::{
+            Button, DialogId, Field, NativePiece, Surface, WindowId,
+        };
         use pm_services::surfaces::transcription::{ModelState, Status};
         let Some(store) = transcription::store() else {
             return;

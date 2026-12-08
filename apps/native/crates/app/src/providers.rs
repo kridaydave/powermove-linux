@@ -415,7 +415,7 @@ pub fn open(window: Retained<NSWindow>, cx: &mut App) {
     present(cx);
 }
 fn present(cx: &mut App) {
-    use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+    use crate::surfaces::dialog_model::{Button, DialogId, Field, NativePiece, Surface, WindowId};
     let has_key = {
         let p = cx.global::<Provider>();
         p.saved.as_ref().is_some_and(|s| s["hasKey"] == true)

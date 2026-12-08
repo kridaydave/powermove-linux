@@ -1,9 +1,10 @@
 //! The New Project sheet's AppKit controls.
+use crate::surfaces::new_project::NewProjectForm;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_foundation::NSString;
 
 /// The aspect Link's symbol, label, tip and state for the form's current lock.
-pub fn show_link(link: &objc2_app_kit::NSButton, form: &super::form::NewProjectForm) {
+pub fn show_link(link: &objc2_app_kit::NSButton, form: &NewProjectForm) {
     use objc2_app_kit::{NSAccessibility, NSControlStateValueOff, NSControlStateValueOn, NSImage};
     let (symbol, ax, tip) = form.link_presentation();
     link.setAccessibilityLabel(Some(&NSString::from_str(ax)));
@@ -26,11 +27,12 @@ pub fn show_link(link: &objc2_app_kit::NSButton, form: &super::form::NewProjectF
 /// The caller binds the control IDs to its main-thread input queue, and uses the
 /// kit ColourPopover for the minimal native colour well's action.
 pub fn new_project_sheet(
-    form: &super::form::NewProjectForm,
+    form: &NewProjectForm,
     tokens: &pm_design::Tokens,
     mtm: MainThreadMarker,
 ) -> super::sheet_layout::native::Sheet {
-    use super::{form::*, sheet_layout::native::Sheet};
+    use super::sheet_layout::native::Sheet;
+    use crate::surfaces::new_project::{CUSTOM_PRESET, SHEET_TITLE};
     use objc2_app_kit::*;
     let errors = form.validation();
     let mut sheet = Sheet::new(SHEET_TITLE, tokens, false, mtm);

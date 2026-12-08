@@ -180,7 +180,7 @@ pub fn open(
     accounts: Arc<pm_agents::account::Accounts>,
     cx: &mut App,
 ) {
-    use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+    use crate::surfaces::dialog_model::{Button, DialogId, Field, NativePiece, Surface, WindowId};
     if cx.try_global::<KeySheet>().is_some_and(|s| s.0.is_some()) {
         return;
     }

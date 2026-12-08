@@ -3,11 +3,11 @@
 //! target instead of guessing. Other lanes add their own commands in `session.rs`.
 use crate::{
     dialogs::{
-        CompositionDraft, DialogId, WindowId,
+        CompositionDraft,
         kernel::{Context as Dialog, DialogError},
-        number_text,
     },
     project_library::{Outbound, ProjectLibrary, Sink, current_format, default_format},
+    surfaces::dialog_model::{DialogId, WindowId, number_text},
     session::Controller,
     sheets::{OpenSheet, from_surface},
 };

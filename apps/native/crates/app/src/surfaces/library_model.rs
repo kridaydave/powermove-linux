@@ -391,21 +391,7 @@ pub fn error_alert(code: ServiceErrorCode, name: &str) -> Alert<bool> {
     Alert::new(message, detail, vec![Button::new("OK", false).default()])
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Failure {
-    Service(ServiceErrorCode),
-    /// Preserve the kernel's diagnostic locally while retaining typed copy.
-    Kernel { code: ServiceErrorCode, detail: String },
-    /// Inspectable technical reason, never used as product copy.
-    Unsupported(&'static str),
-    Stale,
-    Busy,
-    /// Rename refused: the project has work a session left without saving,
-    /// which its next open offers to recover.
-    UnsavedWork,
-    /// Rename refused: the project is a file, renamed by opening it.
-    RenameByOpening,
-}
+pub use crate::surfaces::library_failure::Failure;
 
 /// The name a project still named "Untitled" ("Untitled 2", …) shows once
 /// it is kept in a file: the file's (`RC Edit.pmv` reads "RC Edit"), as a Mac

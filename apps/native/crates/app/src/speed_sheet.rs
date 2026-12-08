@@ -4,10 +4,10 @@
 //! Trailing Clips (on in the Tracks timeline, where the clip keeps its track).
 //! v1 had only the Properties Speed field and Time-Reverse Layer.
 use crate::{
-    dialogs::{DialogId, Field, NativePiece, Surface, WindowId},
     layer_commands::Plan,
     session::Controller,
     sheets::{OpenSheet, from_surface},
+    surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId},
 };
 use gpui::{prelude::*, *};
 use pm_kernel::commands::timing::{RetimeMode, TimingCommand};
@@ -253,7 +253,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{Draft, Fields, Plan, SPEED_ERROR};
-    use crate::dialogs::{DialogId, WindowId};
+    use crate::surfaces::dialog_model::{DialogId, WindowId};
     use pm_kernel::commands::timing::{RetimeMode, TimingCommand};
 
     fn draft() -> Draft {

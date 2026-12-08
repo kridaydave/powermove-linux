@@ -252,7 +252,7 @@ fn null_object_is_in_the_layer_menu_the_add_menu_and_the_palette_with_its_shortc
 /// text, and Apply writes it to every channel of the row as one Undo step.
 #[test]
 fn add_expression_applies_the_sheets_text_to_the_rows_channels() {
-    use crate::dialogs::{DialogId, WindowId};
+    use crate::surfaces::dialog_model::{DialogId, WindowId};
     use crate::expression_sheet::Target;
     let desk = Desk::new(project(vec![shape("a")]));
     desk.select(&["a"]);

@@ -3122,7 +3122,9 @@ impl StoreWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+        use crate::surfaces::dialog_model::{
+            Button, DialogId, Field, NativePiece, Surface, WindowId,
+        };
         if self.busy.is_some() || declarations.is_empty() {
             return;
         }

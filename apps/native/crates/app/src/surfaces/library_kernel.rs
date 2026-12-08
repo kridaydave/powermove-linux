@@ -1,5 +1,6 @@
 //! Worker adapter. The kernel remains the only writer; LibraryStore is read-only.
-use super::{controller::*, form::NewProject, model::*};
+use super::{controller::*, model::*};
+use crate::surfaces::new_project::{NewProject, project_value};
 use pm_kernel::{
     KernelFailure, KernelHandle,
     library::{LibraryError, LibraryStore},
@@ -424,35 +425,4 @@ fn library_failure(error: LibraryError) -> Failure {
         LibraryError::Json { .. } => ServiceErrorCode::InvalidData,
         LibraryError::InvalidKey(_) => ServiceErrorCode::InvalidInput,
     })
-}
-pub(crate) fn project_value(id: &str, values: &NewProject) -> Result<Value, Failure> {
-    let format = &values.format;
-    // Validate again at the drivable service boundary, not just in the form.
-    if values.name.trim().is_empty()
-        || !(16..=8192).contains(&format.width)
-        || !(16..=8192).contains(&format.height)
-        || !format.fps.is_finite()
-        || !(1.0..=240.0).contains(&format.fps)
-        || !format.duration.is_finite()
-        || !(0.1..=3600.0).contains(&format.duration)
-        || !valid_colour(&format.background)
-    {
-        return Err(Failure::Service(ServiceErrorCode::InvalidInput));
-    }
-    // Use the existing JSON bridge and canonical project shape. No float
-    // coercion or extension/document rewriting at this presentation boundary.
-    let value = serde_json::json!({
-        "id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},
-        "name":values.name.trim(),"w":format.width,"h":format.height,"fps":format.fps,
-        "dur":format.duration,"work":[0,format.duration],"bg":format.background,
-        "assets":{},"layers":[],"params":{},"markers":[],
-    });
-    pm_model::json::parse(&value.to_string())
-        .map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
-}
-
-fn valid_colour(value: &str) -> bool {
-    matches!(value.len(), 7 | 9)
-        && value.starts_with('#')
-        && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }

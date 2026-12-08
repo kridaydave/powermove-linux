@@ -292,7 +292,7 @@ fn sections_switch_and_an_empty_trash_says_so() {
 
 #[::core::prelude::v1::test]
 fn a_window_without_a_project_uses_the_shipped_defaults() {
-    use crate::library_surface::form::NewProjectForm;
+    use crate::surfaces::new_project::NewProjectForm;
     let form = NewProjectForm::new(
         String::new(),
         current_format(None).as_ref(),
@@ -311,9 +311,9 @@ fn a_window_without_a_project_uses_the_shipped_defaults() {
 fn create_opens_a_library_project_with_the_forms_format_and_saves_it() {
     use crate::library_surface::{
         controller::{Command, Outcome},
-        form::NewProjectForm,
         kernel::KernelLibrary,
     };
+    use crate::surfaces::new_project::NewProjectForm;
     use pm_kernel::session::ShellReply;
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().canonicalize().unwrap();

@@ -722,7 +722,7 @@ impl Controller {
     /// S093 Export Captions…: layer (with several), format and range (with a
     /// work area), then a save panel; the file is written off main.
     pub fn export_captions_sheet(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
-        use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
+        use crate::surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId};
         let Some(doc) = self.captions_doc() else {
             return;
         };

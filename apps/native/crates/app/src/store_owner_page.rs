@@ -470,7 +470,9 @@ impl StoreWindow {
     }
 
     fn edit_owner_listing(&mut self, detail: &Detail, window: &Window, cx: &mut Context<Self>) {
-        use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+        use crate::surfaces::dialog_model::{
+            Button, DialogId, Field, NativePiece, Surface, WindowId,
+        };
         if self.busy.is_some() {
             return;
         }

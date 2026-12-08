@@ -1,7 +1,8 @@
 //! Real AppKit sheets for app surfaces. Controls only enqueue their stable ids;
 //! the caller reads values and validates on its own turn, so no control callback
 //! ever does work. One presenter serves every form on the sheet_layout recipe.
-use crate::dialogs::{NativePiece, Surface, sheet_layout::native::Sheet};
+use crate::dialogs::sheet_layout::native::Sheet;
+use crate::surfaces::dialog_model::{NativePiece, Surface};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,

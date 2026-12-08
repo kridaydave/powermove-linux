@@ -20,8 +20,6 @@ pub use crate::surfaces::sheet_layout;
 pub mod appkit;
 #[path = "library_controller.rs"]
 pub mod controller;
-#[path = "library_form.rs"]
-pub mod form;
 #[path = "library_kernel.rs"]
 pub mod kernel;
 #[path = "library_model.rs"]

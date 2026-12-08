@@ -464,7 +464,10 @@ fn words_new_extension_sheet_uses_the_standard_name_and_kind_fields() {
     assert!(sheet.fields[0].description.is_none());
     assert!(sheet.result_line.is_none());
     assert_eq!(sheet.fields[1].values, ["Panel", "Effect"]);
-    assert_eq!(sheet.buttons[0], crate::dialogs::Button::cancel(false));
+    assert_eq!(
+        sheet.buttons[0],
+        crate::surfaces::dialog_model::Button::cancel(false)
+    );
     let create = &sheet.buttons[1];
     assert_eq!(create.label, "Create");
     assert_eq!(create.id, "apply");
