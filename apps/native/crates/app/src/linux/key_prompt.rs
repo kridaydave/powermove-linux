@@ -362,14 +362,13 @@ mod tests {
         let tokens = pm_shell::scale().clone();
         let window = app.add_window(|window, cx| {
             let field = cx.new(|cx| {
-                let mut field = TextInputView::with_kind(
+                TextInputView::with_kind(
                     TextInputKind::Secure,
                     "API key",
                     String::new(),
                     tokens.clone(),
                     cx,
-                );
-                field
+                )
             });
             *install.borrow_mut() = Some(field.clone());
             install_close_guard(window, cx);
