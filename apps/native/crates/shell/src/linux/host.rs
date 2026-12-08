@@ -24,6 +24,9 @@ pub struct Host {
     commands: async_channel::Sender<Command>,
     title: RefCell<Option<String>>,
     frame: [f64; 4],
+    restore_frame: [f64; 4],
+    window: Option<AnyWindowHandle>,
+    scale_factor: f32,
     mouse: Cell<(f32, f32)>,
     fullscreen: bool,
     active: bool,
@@ -103,6 +106,9 @@ impl Host {
             popup: RefCell::new(None),
             title: RefCell::new(None),
             frame: [0.; 4],
+            restore_frame: [0.; 4],
+            window: None,
+            scale_factor: 1.,
             mouse: Cell::new((0., 0.)),
             fullscreen: false,
             active: false,
@@ -120,7 +126,13 @@ impl Host {
         }
     }
 
+    pub(crate) fn attach_window(&mut self, window: &mut Window) {
+        self.window = Some(window.window_handle());
+        self.sync_window(window);
+    }
+
     pub(crate) fn sync_window(&mut self, window: &mut Window) {
+        self.scale_factor = window.scale_factor();
         let b = window.bounds();
         self.frame = [
             b.origin.x.into(),
@@ -131,6 +143,9 @@ impl Host {
         let mouse = window.mouse_position();
         self.mouse.set((mouse.x.into(), mouse.y.into()));
         self.fullscreen = window.is_fullscreen();
+        if !self.fullscreen {
+            self.restore_frame = self.frame;
+        }
         self.active = window.is_window_active();
         if let Some(title) = self.title.borrow().as_deref()
             && title != window.window_title()
@@ -141,6 +156,33 @@ impl Host {
 
     pub fn frame(&self) -> [f64; 4] {
         self.frame
+    }
+    pub fn restore_frame(&self) -> [f64; 4] {
+        self.restore_frame
+    }
+    /// The windowed frame GPUI was asked to use when opening fullscreen.
+    pub fn set_restore_frame(&mut self, frame: [f64; 4]) {
+        self.restore_frame = frame;
+    }
+    pub fn window_id(&self) -> Option<u64> {
+        self.window
+            .as_ref()
+            .map(|window| window.window_id().as_u64())
+    }
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+    pub fn activate_window(&self, cx: &mut App) {
+        if let Some(window) = &self.window {
+            let _ = window.update(cx, |_, window, _| window.activate());
+        }
+    }
+    pub fn request_close(&self) {
+        let _ = self.commands.try_send(Command {
+            name: "closeWindow".into(),
+            args: vec![],
+            token: None,
+        });
     }
     pub fn mouse_position(&self) -> (f32, f32) {
         self.mouse.get()
@@ -562,6 +604,7 @@ pub fn open_integrated(
         let tokens = crate::theme::tokens(scheme, settings());
         let (tx, rx) = async_channel::unbounded();
         let host = Rc::new(RefCell::new(Host::new(tokens.clone(), tx, cx)));
+        host.borrow_mut().attach_window(window);
         let integration = factory(host.clone(), window, cx);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(tokens, Some(host), cx);

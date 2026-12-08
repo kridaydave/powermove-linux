@@ -8,37 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// The window that owns a modal file picker.
-///
-/// This is deliberately opaque to product code. During the C04 migration the
-/// Linux implementation still lets GPUI choose the keyboard-focused window for
-/// its portal identifier; the later shell-window seam owns a richer identity.
-#[derive(Clone)]
-pub struct WindowRef {
-    #[cfg(target_os = "macos")]
-    pub(crate) ns_window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
-    #[cfg(target_os = "linux")]
-    _private: (),
-}
-
-#[cfg(target_os = "linux")]
-impl WindowRef {
-    /// Linux GPUI currently resolves the keyboard-focused window inside its
-    /// platform picker, so there is no owner object product code can supply.
-    pub(crate) fn current() -> Self {
-        Self { _private: () }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl WindowRef {
-    pub(crate) fn from_ns_window(window: &objc2_app_kit::NSWindow) -> Self {
-        use objc2::Message;
-        Self {
-            ns_window: window.retain(),
-        }
-    }
-}
+pub(crate) use crate::seams::window::WindowRef;
 
 /// A file-picker request independent of the platform's panel implementation.
 #[derive(Clone, Debug, PartialEq, Eq)]

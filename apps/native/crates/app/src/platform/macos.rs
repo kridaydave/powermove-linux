@@ -237,6 +237,13 @@ impl Drop for Busy {
 }
 
 /// Hands a web link to the default browser.
+fn open_url_handed_off(url: &str) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))
+            .is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
+    })
+}
+
 pub fn open_url(url: &str) -> bool {
     // A development or lane build never opens anything in the person's
     // browser (or another app): it says what it would have opened.
@@ -247,10 +254,7 @@ pub fn open_url(url: &str) -> bool {
     ) {
         return true;
     }
-    objc2::rc::autoreleasepool(|_| {
-        objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))
-            .is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
-    })
+    open_url_handed_off(url)
 }
 
 /// Import Media: several items at once, filtered to `extensions` when it has any.
@@ -581,6 +585,159 @@ fn content_types<'a>(extensions: &[&'a str], folders: bool) -> Vec<ContentType<'
         types.push(ContentType::Identifier("public.folder"));
     }
     types
+}
+
+/// `PlatformIo` backed by the AppKit/GPUI implementations above. This is a
+/// mechanical adapter: picker, pasteboard, URL, document and activity behavior
+/// remains in the existing macOS functions.
+pub(crate) struct MacosPlatformIo<'a> {
+    app: &'a gpui::App,
+}
+
+pub(crate) fn io(app: &gpui::App) -> MacosPlatformIo<'_> {
+    MacosPlatformIo { app }
+}
+
+fn single_pick(
+    rx: async_channel::Receiver<Option<PathBuf>>,
+) -> async_channel::Receiver<Result<Option<Vec<PathBuf>>, super::PickError>> {
+    let (tx, out) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let picked = rx.recv_blocking().unwrap_or(None);
+        let _ = tx.send_blocking(Ok(picked.map(|path| vec![path])));
+    });
+    out
+}
+
+fn many_pick(
+    rx: async_channel::Receiver<Vec<PathBuf>>,
+) -> async_channel::Receiver<Result<Option<Vec<PathBuf>>, super::PickError>> {
+    let (tx, out) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let picked = rx.recv_blocking().unwrap_or_default();
+        let _ = tx.send_blocking(Ok((!picked.is_empty()).then_some(picked)));
+    });
+    out
+}
+
+struct SendBusy(Busy);
+// NSProcessInfo activity tokens are process-wide objects; the wrapper only
+// lets the trait object cross the async boundaries GPUI already uses.
+unsafe impl Send for SendBusy {}
+impl super::ProcessActivity for SendBusy {}
+
+impl<'a> super::PlatformIo for MacosPlatformIo<'a> {
+    fn pick(
+        &mut self,
+        owner: &super::WindowRef,
+        kind: super::PickKind,
+    ) -> async_channel::Receiver<Result<Option<Vec<PathBuf>>, super::PickError>> {
+        let window = owner.ns_window();
+        match kind {
+            super::PickKind::Project {
+                save,
+                suggested_name,
+                start,
+            } => single_pick(paths_named_in(
+                window,
+                save,
+                &suggested_name,
+                start.as_deref(),
+            )),
+            super::PickKind::Files {
+                extensions,
+                multiple,
+                folders,
+            } => {
+                let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+                many_pick(choose_paths(
+                    window,
+                    folders,
+                    multiple,
+                    &extensions,
+                    "Choose",
+                ))
+            }
+            super::PickKind::Media { extensions } => {
+                let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+                many_pick(import_media_paths(window, &extensions))
+            }
+            super::PickKind::Lut => single_pick(lut_file(window)),
+            super::PickKind::Cdl => single_pick(cdl_file(window)),
+        }
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        self.app.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn write_clipboard_text(&self, text: &str) {
+        self.app
+            .write_to_clipboard(gpui::ClipboardItem::new_string(text.into()));
+    }
+
+    fn clipboard_media(&self) -> Option<super::ClipboardMedia> {
+        match pasteboard_media() {
+            Some(PastedMedia::Files(paths)) => Some(super::ClipboardMedia::Files(paths)),
+            Some(PastedMedia::Image { data, png }) => {
+                Some(super::ClipboardMedia::Image { data, png })
+            }
+            None => {
+                if let Some(svg) = pasteboard_svg() {
+                    Some(super::ClipboardMedia::Svg(svg))
+                } else {
+                    paste_board()
+                        .stringForType(unsafe { NSPasteboardTypeString })
+                        .map(|text| super::ClipboardMedia::Text(text.to_string()))
+                }
+            }
+        }
+    }
+
+    fn read_clipboard_async(
+        &self,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        self.app.read_from_clipboard_async()
+    }
+
+    fn write_clipboard_item(&self, item: gpui::ClipboardItem) {
+        self.app.write_to_clipboard(item)
+    }
+
+    fn owns_clipboard(&self) -> bool {
+        self.app.owns_clipboard()
+    }
+
+    fn open_url(&self, url: &str) -> super::OpenOutcome {
+        if crate::platform::blocked_url_open(
+            url,
+            cfg!(debug_assertions),
+            crate::platform::lane_launch(),
+        ) {
+            return super::OpenOutcome::Refused;
+        }
+        if open_url_handed_off(url) {
+            super::OpenOutcome::HandedOff
+        } else {
+            super::OpenOutcome::Refused
+        }
+    }
+
+    fn reveal(&self, path: &std::path::Path) {
+        reveal(path)
+    }
+
+    fn open_document(&self, path: &std::path::Path) -> super::OpenOutcome {
+        if open_document(path) {
+            super::OpenOutcome::HandedOff
+        } else {
+            super::OpenOutcome::Refused
+        }
+    }
+
+    fn begin_activity(&self, reason: &'static str) -> Box<dyn super::ProcessActivity> {
+        Box::new(SendBusy(Busy::begin(reason)))
+    }
 }
 
 #[cfg(test)]
@@ -1077,7 +1234,9 @@ pub fn exported_to(destination: &std::path::Path) {
 }
 fn start_in(panel: &NSSavePanel, folder: Option<&std::path::Path>) {
     if let Some(folder) = folder {
-        let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&folder.to_string_lossy()));
+        let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(
+            &folder.to_string_lossy(),
+        ));
         panel.setDirectoryURL(Some(&url));
     }
 }
@@ -1260,7 +1419,9 @@ mod paste_tests {
             change_count: shot.changeCount(),
         };
         assert_eq!(
-            std::thread::spawn(move || image.into_media()).join().unwrap(),
+            std::thread::spawn(move || image.into_media())
+                .join()
+                .unwrap(),
             Ok(PastedMedia::Image {
                 data: png.clone(),
                 png: true

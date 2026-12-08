@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn pick_kinds_map_to_portal_specs_and_extension_filters() {
         let (mut io, backend) = fake(false);
-        let owner = WindowRef::current();
+        let owner = WindowRef::new(0);
         let _ = io.pick(
             &owner,
             PickKind::Files {
@@ -736,7 +736,7 @@ mod tests {
 
     #[test]
     fn mixed_media_picks_split_only_when_the_platform_cannot_mix() {
-        let owner = WindowRef::current();
+        let owner = WindowRef::new(0);
         let (mut split_io, split_backend) = fake(false);
         let _ = split_io.pick(
             &owner,
@@ -778,7 +778,7 @@ mod tests {
         backend.queue_open_with_followup(Ok(Some(vec![file.clone()])));
         backend.queue_open(Ok(Some(vec![folder.clone()])));
         let rx = io.pick(
-            &WindowRef::current(),
+            &WindowRef::new(0),
             PickKind::Media {
                 extensions: vec!["png".into()],
             },
@@ -790,10 +790,7 @@ mod tests {
 
         backend.queue_open_with_followup(Ok(None));
         backend.queue_open(Ok(None));
-        let rx = io.pick(
-            &WindowRef::current(),
-            PickKind::Media { extensions: vec![] },
-        );
+        let rx = io.pick(&WindowRef::new(0), PickKind::Media { extensions: vec![] });
         assert_eq!(rx.recv_blocking().unwrap(), Ok(None));
     }
 
@@ -808,7 +805,7 @@ mod tests {
         backend.queue_open(Ok(Some(vec![file.clone()])));
         backend.queue_open(Ok(Some(vec![folder])));
         let rx = io.pick(
-            &WindowRef::current(),
+            &WindowRef::new(0),
             PickKind::Media {
                 extensions: vec!["png".into()],
             },
@@ -819,10 +816,7 @@ mod tests {
         let (mut io, backend) = fake(false);
         backend.queue_open(Ok(None));
         backend.queue_open(Ok(Some(vec![dir.path().join("unused")])));
-        let rx = io.pick(
-            &WindowRef::current(),
-            PickKind::Media { extensions: vec![] },
-        );
+        let rx = io.pick(&WindowRef::new(0), PickKind::Media { extensions: vec![] });
         assert_eq!(rx.recv_blocking().unwrap(), Ok(None));
         assert_eq!(backend.state().open_results.len(), 1);
     }
@@ -832,7 +826,7 @@ mod tests {
         let (mut io, backend) = fake(false);
         backend.queue_open(Ok(None));
         let rx = io.pick(
-            &WindowRef::current(),
+            &WindowRef::new(0),
             PickKind::Files {
                 extensions: vec![],
                 multiple: false,
@@ -843,7 +837,7 @@ mod tests {
 
         backend.queue_save(Ok(None));
         let rx = io.pick(
-            &WindowRef::current(),
+            &WindowRef::new(0),
             PickKind::Project {
                 save: true,
                 suggested_name: "Film.pmv".into(),
@@ -854,7 +848,7 @@ mod tests {
 
         backend.queue_open(Err(PickError::Unavailable));
         let rx = io.pick(
-            &WindowRef::current(),
+            &WindowRef::new(0),
             PickKind::Files {
                 extensions: vec![],
                 multiple: false,
@@ -885,7 +879,7 @@ mod tests {
         let (mut io, backend) = fake(false);
         backend.queue_open(Ok(Some(vec![text.clone()])));
         let rx = io.pick(
-            &WindowRef::current(),
+            &WindowRef::new(0),
             PickKind::Files {
                 extensions: vec!["png".into()],
                 multiple: false,
@@ -899,7 +893,7 @@ mod tests {
 
         backend.queue_open(Ok(Some(vec![folder.clone()])));
         let rx = io.pick(
-            &WindowRef::current(),
+            &WindowRef::new(0),
             PickKind::Files {
                 extensions: vec!["png".into()],
                 multiple: false,
