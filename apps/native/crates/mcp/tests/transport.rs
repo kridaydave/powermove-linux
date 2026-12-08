@@ -12,6 +12,55 @@ use std::{
     sync::{Arc, Barrier},
 };
 
+struct HeldRefusedPort {
+    fd: i32,
+    port: u16,
+}
+impl HeldRefusedPort {
+    fn new() -> Self {
+        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(socket >= 0);
+        let mut address = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    socket,
+                    (&address as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+        let mut length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockname(
+                    socket,
+                    (&mut address as *mut libc::sockaddr_in).cast(),
+                    &mut length,
+                )
+            },
+            0
+        );
+        Self {
+            fd: socket,
+            port: u16::from_be(address.sin_port),
+        }
+    }
+}
+impl Drop for HeldRefusedPort {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.fd) };
+    }
+}
+
 struct Connection;
 impl ToolConnection for Connection {
     fn list(&mut self) -> Result<Value> {
@@ -124,9 +173,8 @@ fn live_current_pid_and_listening_port_are_preserved() {
 #[test]
 fn refused_port_is_archived_even_when_pid_is_alive() {
     let profile = Profile::new();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let original = descriptor(std::process::id(), listener.local_addr().unwrap().port());
-    drop(listener);
+    let held = HeldRefusedPort::new();
+    let original = descriptor(std::process::id(), held.port);
     profile.write(&original);
     profile.assert_recovered(&original);
 }
@@ -135,8 +183,8 @@ fn refused_port_is_archived_even_when_pid_is_alive() {
 fn headless_startup_cleans_dead_pid_or_refused_socket_before_selecting_proxy() {
     for dead_pid in [true, false] {
         let profile = Profile::new();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let held = (!dead_pid).then(HeldRefusedPort::new);
+        let port = held.as_ref().map_or(9, |held| held.port);
         let original = descriptor(
             if dead_pid {
                 exited_pid()
@@ -145,15 +193,34 @@ fn headless_startup_cleans_dead_pid_or_refused_socket_before_selecting_proxy() {
             },
             port,
         );
-        if !dead_pid {
-            drop(listener);
-        }
         profile.write(&original);
         assert!(!pm_mcp::transport::has_running_host(&profile.0).unwrap());
         assert!(!profile.descriptor().exists());
         assert_eq!(fs::read(&profile.archives()[0]).unwrap(), original);
         profile.start().unwrap().shutdown();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_unix_socket_is_stale_even_when_its_pid_is_alive() {
+    let profile = Profile::new();
+    let original = json!({
+        "version":1,
+        "role":"mcp-headless",
+        "instanceId":"stale-instance",
+        "pid":std::process::id(),
+        "token":"00",
+        "socket":"missing-host.sock"
+    })
+    .to_string();
+    profile.write(original.as_bytes());
+    assert!(!pm_mcp::transport::has_running_host(&profile.0).unwrap());
+    assert!(!profile.descriptor().exists());
+    assert_eq!(
+        fs::read(&profile.archives()[0]).unwrap(),
+        original.as_bytes()
+    );
 }
 
 #[test]

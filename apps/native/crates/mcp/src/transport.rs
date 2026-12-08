@@ -678,7 +678,7 @@ fn pid_is_dead(pid: i32) -> bool {
     unsafe { kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(3) }
 }
 
-fn descriptor_is_stale(bytes: &[u8]) -> bool {
+fn descriptor_is_stale(directory: &DescriptorDirectory, bytes: &[u8]) -> bool {
     let Ok(descriptor) = serde_json::from_slice::<Value>(bytes) else {
         return true;
     };
@@ -700,6 +700,26 @@ fn descriptor_is_stale(bytes: &[u8]) -> bool {
         return TcpStream::connect_timeout(&address, Duration::from_millis(250))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
     }
+    if let Some(socket) = descriptor["socket"].as_str() {
+        // Unix endpoint names are descriptor-local. As with TCP, only an
+        // explicit missing/refused endpoint proves the recorded owner is gone;
+        // ambiguous errors preserve it because a reused PID may still be live.
+        if socket.is_empty() || socket.contains('/') || socket == "." || socket == ".." {
+            return true;
+        }
+        return match UnixStream::connect(directory.path(socket)) {
+            Ok(_) => false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                true
+            }
+            Err(_) => false,
+        };
+    }
     // An unusable record with neither owner nor endpoint cannot serve clients.
     // A recognizable live/unknown pid is preserved even if its port is corrupt.
     pid.is_none()
@@ -710,7 +730,7 @@ fn recover_descriptor(directory: &DescriptorDirectory) -> Result<()> {
         Some(bytes) => bytes,
         None => return Ok(()),
     };
-    if !descriptor_is_stale(&bytes) {
+    if !descriptor_is_stale(&directory, &bytes) {
         return Err(Error::invalid(
             "MCP descriptor already exists; stop its owner before starting another host",
         ));
@@ -746,7 +766,7 @@ pub fn has_running_host(profile: &Path) -> Result<bool> {
         Some(bytes) => bytes,
         None => return Ok(false),
     };
-    if !descriptor_is_stale(&bytes) {
+    if !descriptor_is_stale(&directory, &bytes) {
         return Ok(true);
     }
     recover_descriptor(&directory)?;
@@ -1527,7 +1547,7 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
             Some(bytes) => bytes,
             None => return Ok(HandoffOutcome::NoHeadlessHost),
         };
-        if descriptor_is_stale(&bytes) {
+        if descriptor_is_stale(&directory, &bytes) {
             recover_descriptor(&directory)?;
             return Ok(HandoffOutcome::NoHeadlessHost);
         }
