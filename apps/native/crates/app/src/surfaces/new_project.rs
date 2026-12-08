@@ -1,4 +1,8 @@
 //! S018 typed drafts. Invalid input stays visible and never reaches the kernel.
+use crate::seams::sheet::{
+    EditPolicy, SheetBlueprint, SheetButtonSpec, SheetNumberRow, SheetPairField, SheetPairRow,
+    SheetPopupRow, SheetRowSpec, SheetSwatchRow, SheetTextRow,
+};
 use crate::surfaces::{dialog_model::number_text, library_failure::Failure};
 use pm_builtins::RESOLUTIONS;
 use pm_model::json::Value;
@@ -64,6 +68,151 @@ pub struct NewProjectForm {
     pub owner: String,
     pub submitting: bool,
 }
+
+/// Home's defaults for a window with no project.
+pub fn default_format() -> Format {
+    Format {
+        width: 1920,
+        height: 1080,
+        fps: 30.,
+        duration: 10.,
+        background: "#09090A".into(),
+    }
+}
+
+/// S018's Current seed: the open composition's format. A key the composition
+/// doesn't author comes from the project, and a missing background from the
+/// shipped default.
+pub fn current_format(published: Option<&pm_kernel::Published>) -> Option<Format> {
+    let snapshot = &published?.snapshot;
+    let root = snapshot.root()?;
+    let open = snapshot.open_comp();
+    let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
+    let get = |key: &str| comp.get(key).or_else(|| root.get(key));
+    let number = |key: &str| get(key).and_then(crate::node_number);
+    Some(Format {
+        width: number("w")? as u32,
+        height: number("h")? as u32,
+        fps: number("fps")?,
+        duration: number("dur")?,
+        background: get("bg")
+            .and_then(crate::node_string)
+            .map_or_else(|| default_format().background, str::to_owned),
+    })
+}
+
+fn danger_note(text: Option<&'static str>) -> Option<crate::seams::sheet::SheetRowNote> {
+    text.map(|text| crate::seams::sheet::SheetRowNote {
+        text: text.into(),
+        reserve: Some(text.into()),
+        kind: crate::seams::sheet::SheetNoteKind::Danger,
+    })
+}
+
+/// The New Project row tree shared by platform presenters. The empty popup
+/// item is the separator before Custom; its index is part of the native popup
+/// numbering, exactly as on AppKit.
+pub fn blueprint(form: &NewProjectForm) -> SheetBlueprint {
+    let errors = form.validation();
+    let custom = RESOLUTIONS.len() + 1;
+    let mut resolutions = RESOLUTIONS
+        .iter()
+        .map(|(label, _, _)| (*label).to_owned())
+        .collect::<Vec<_>>();
+    resolutions.push(String::new());
+    resolutions.push(CUSTOM_PRESET.into());
+    let (create_label, create_enabled, cancel_enabled) = form.buttons();
+    let (image, accessibility, tooltip) = form.link_presentation();
+    SheetBlueprint {
+        title: SHEET_TITLE.into(),
+        wide: false,
+        rows: vec![
+            SheetRowSpec::Text(SheetTextRow {
+                id: "name".into(),
+                label: "Name".into(),
+                value: form.name.clone(),
+                secure: false,
+                enabled: !form.submitting,
+                edit: EditPolicy::CONTINUOUS,
+                note: danger_note(errors.name),
+            }),
+            SheetRowSpec::Popup(SheetPopupRow {
+                id: "resolution".into(),
+                label: "Resolution".into(),
+                items: resolutions,
+                selected: form.preset.unwrap_or(custom),
+                enabled: !form.submitting,
+                note: None,
+            }),
+            SheetRowSpec::Pair(SheetPairRow {
+                label: "Size".into(),
+                first: SheetPairField {
+                    id: "width".into(),
+                    label: "Width".into(),
+                    value: form.width.clone(),
+                },
+                second: SheetPairField {
+                    id: "height".into(),
+                    label: "Height".into(),
+                    value: form.height.clone(),
+                },
+                unit: String::new(),
+                enabled: !form.submitting,
+                edit: EditPolicy::END_EDITING,
+                trailing_button: Some(SheetButtonSpec {
+                    id: "link".into(),
+                    label: String::new(),
+                    enabled: !form.submitting,
+                    default: false,
+                    cancel: false,
+                    image: Some(image.into()),
+                    accessibility_label: Some(accessibility.into()),
+                    tooltip: Some(tooltip.into()),
+                    toggle: true,
+                    selected: form.linked == Some(true),
+                }),
+                note: danger_note(errors.size),
+            }),
+            SheetRowSpec::Number(SheetNumberRow {
+                id: "fps".into(),
+                label: "Frame Rate".into(),
+                value: form.fps.clone(),
+                unit: "fps".into(),
+                enabled: !form.submitting,
+                edit: EditPolicy::CONTINUOUS,
+                note: danger_note(errors.fps),
+            }),
+            SheetRowSpec::Number(SheetNumberRow {
+                id: "duration".into(),
+                label: "Duration".into(),
+                value: form.duration.clone(),
+                unit: "s".into(),
+                enabled: !form.submitting,
+                edit: EditPolicy::CONTINUOUS,
+                note: danger_note(errors.duration),
+            }),
+            SheetRowSpec::Swatch(SheetSwatchRow {
+                id: "background".into(),
+                label: "Background".into(),
+                value: form.background.clone(),
+                enabled: !form.submitting,
+                note: None,
+            }),
+            SheetRowSpec::Button(SheetButtonSpec {
+                enabled: cancel_enabled,
+                ..SheetButtonSpec::action("cancel", "Cancel", false, true)
+            }),
+            SheetRowSpec::Button(SheetButtonSpec {
+                enabled: create_enabled,
+                ..SheetButtonSpec::action("create", create_label, true, false)
+            }),
+        ],
+        footer: vec!["cancel".into(), "create".into()],
+        footer_leading: None,
+        sheet_keys: true,
+    }
+}
+
 impl NewProjectForm {
     /// Current format wins; default is supplied by app settings, never invented
     /// in the UI. All names (including Trash) participate in uniquing.
