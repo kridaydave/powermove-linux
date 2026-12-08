@@ -3495,8 +3495,15 @@ impl Editor {
                 let Some(runtime) = self.ensure_viewer_runtime() else {
                     return false;
                 };
+                let fps = self.timeline.index.fps.max(1.);
+                let frame = 1. / fps;
+                let end = (self.timeline.index.duration - frame).max(0.);
+                let target = (self.time + frames as f64 * frame).clamp(0., end);
                 if runtime.command(TransportCommand::Step { frames }).is_err() {
                     return false;
+                }
+                if frames > 0 && target == end {
+                    let _ = runtime.scrub(self.time_to_ticks(end));
                 }
                 let status = runtime.status();
                 self.time = self.ticks_to_time(status.time.get());
@@ -4612,7 +4619,7 @@ impl Editor {
             "color.exportCdl" => self.colour_file_command_available(true),
             "text.editSelected" => self.selected_text_editable(),
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
-            | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
+            | "redo" | "newSolid" | "newShape" | "workArea.set" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
             | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut"
             | "shuttleBackward" | "shuttleStop" | "shuttleForward" | "shuttleRelease" => {
                 self.published.is_some() && !self.busy
@@ -4681,6 +4688,12 @@ impl Editor {
             Some(crate::command_matrix::CommandRoute::ToggleAudioSkimming) => {
                 self.skimming_command("toggleAudioSkimming", cx);
                 return true;
+            }
+            Some(crate::command_matrix::CommandRoute::Shuttle(_)) => {
+                return self.shuttle_command(command, args, false, cx);
+            }
+            Some(crate::command_matrix::CommandRoute::Layer(_)) => {
+                return self.layer_command(command, args, cx);
             }
             Some(crate::command_matrix::CommandRoute::WorkAreaSet { .. }) => {
                 let Some(published) = self.published.clone().filter(|_| !self.busy) else {
@@ -5320,10 +5333,14 @@ mod tests {
         let payload = clipboard_metadata(&item).and_then(layers_clipboard_payload);
         assert_eq!(payload, Some(encoded.as_str()));
         let decoded = crate::layer_commands::decode_layers_clipboard(payload.unwrap()).unwrap();
-        assert_eq!(
-            crate::layer_commands::encode_layers_clipboard(&decoded).unwrap(),
-            encoded
-        );
+        let mut recoded: serde_json::Value = serde_json::from_str(
+            &crate::layer_commands::encode_layers_clipboard(&decoded).unwrap(),
+        )
+        .unwrap();
+        let mut original: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        original["document"] = recoded["document"].clone();
+        assert_eq!(recoded, original);
+        assert_eq!(recoded["document"], serde_json::json!(0));
         assert_eq!(layers_clipboard_payload(LAYERS_CLIPBOARD_METADATA), None);
     }
 

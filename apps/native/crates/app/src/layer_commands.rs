@@ -820,17 +820,30 @@ pub(crate) fn decode_layers_clipboard(text: &str) -> Result<CopiedLayers, String
             .iter()
             .map(|(id, media)| restore_clipboard_media(media).map(|media| (id.clone(), media)))
             .collect::<Result<Vec<_>, _>>()?;
+        let record = value_from_json(&asset.record)?;
+        let declared: std::collections::BTreeSet<_> =
+            original_ids(&record).into_iter().collect();
+        if originals
+            .iter()
+            .any(|(source, _)| !declared.contains(source))
+        {
+            return Err("clipboard original media is not declared by its asset".into());
+        }
         assets.insert(
             id,
             CopiedAsset {
-                record: value_from_json(&asset.record)?,
+                record,
                 media,
                 originals,
             },
         );
     }
+    let _source_document = payload.document;
     Ok(CopiedLayers {
-        document: payload.document,
+        // Document ids are process-local counters. A block that crossed the
+        // system clipboard is foreign even when two processes happened to
+        // assign the same id, so its assets and nested comps are imported.
+        document: 0,
         layers: values_from_json(&payload.layers)?,
         assets,
         comps: payload
@@ -869,7 +882,7 @@ mod clipboard_codec_tests {
         };
         let encoded = encode_layers_clipboard(&copied).unwrap();
         let decoded = decode_layers_clipboard(&encoded).unwrap();
-        assert_eq!(decoded.document, 42);
+        assert_eq!(decoded.document, 0);
         assert_eq!(decoded.layers, copied.layers);
         let media = decoded.assets["A1"].media.as_ref().unwrap();
         assert_eq!(media.0.revision.as_str(), Some("R1"));
