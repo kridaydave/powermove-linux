@@ -951,6 +951,58 @@ pub(crate) fn owns_text_edit(is_text_view: bool, class_name: &str) -> bool {
     is_text_view || class_name.contains("WK") || class_name.contains("Web")
 }
 
+/// The v4 surface menu rows (`serde_json` values) reduced to menu entries:
+/// the same reading the AppKit menu construction applies. Null rows and
+/// `{"separator":true}` are separators; `{"header":true}` a section title
+/// with no action; a label comes from `label` or a plain string row; a row
+/// is disabled by `"disabled":true` or `"enabled":false`; `checked` shows
+/// the mark; `children` nest. The entry's command is the row's `command`
+/// or `id` — rows that name neither carry no command, as before.
+pub fn entries_from_options(options: &[serde_json::Value]) -> Vec<MenuEntry> {
+    options.iter().map(entry_from_option).collect()
+}
+
+fn entry_from_option(option: &serde_json::Value) -> MenuEntry {
+    use serde_json::Value;
+    if option.is_null() || option.get("separator") == Some(&Value::Bool(true)) {
+        return MenuEntry::separator();
+    }
+    let label = option
+        .get("label")
+        .and_then(Value::as_str)
+        .or_else(|| option.as_str())
+        .unwrap_or("");
+    if option.get("header") == Some(&Value::Bool(true)) {
+        return MenuEntry::header(label);
+    }
+    let children = option
+        .get("children")
+        .and_then(Value::as_array)
+        .map(|rows| entries_from_options(rows))
+        .unwrap_or_default();
+    let command = option
+        .get("command")
+        .and_then(Value::as_str)
+        .or_else(|| option.get("id").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    let shortcut = if command.is_empty() {
+        None
+    } else {
+        chord_for(&command).map(|chord| accelerator(&chord).0)
+    };
+    MenuEntry {
+        label: label.to_owned(),
+        command,
+        checked: option.get("checked") == Some(&Value::Bool(true)),
+        enabled: option.get("disabled") != Some(&Value::Bool(true))
+            && option.get("enabled") != Some(&Value::Bool(false)),
+        children,
+        header: false,
+        shortcut,
+    }
+}
+
 #[cfg(test)]
 mod edit_responder_tests {
     #[test]
