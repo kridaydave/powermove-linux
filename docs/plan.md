@@ -1,664 +1,542 @@
 # Linux port plan
 
 This repository ports [Powermove](https://github.com/iterative-computer/powermove)
-from macOS to Linux. This file records what works, what is left, and how the
-remaining work splits into chunks that can be picked up independently. Build
-and run steps are in [native/linux.md](native/linux.md).
-
-## Current state
+from macOS to Linux. This file records what is true on `main` today, the
+convergence direction for the remaining port, and the chunks into which that
+work splits. Build and run steps are in [native/linux.md](native/linux.md).
 
 Validation has used x86_64 Linux in Wayland and X11/Xwayland sessions, including
 a hybrid machine with an NVIDIA laptop GPU on the proprietary driver and an AMD
 integrated GPU on Mesa RADV. Treat hardware measurements as examples from that
 validation hardware, not as guarantees.
 
-| Chunk | Status | Notes |
+## Direction: converge on the macOS architecture
+
+Linux currently runs a narrow alternate shell: `apps/native/crates/app/src/main.rs`
+enters `linux::entry::run()`, whose editor state is centred on `linux.rs` and
+`linux/*.rs`. macOS compiles `desktop_modules.rs` (about 150 feature modules)
+and runs the product through `session::Controller`. The Linux shell is useful
+working software, but continuing to clone features into it would duplicate most
+of the product logic a second time.
+
+A first-pass portability census of the production desktop modules classifies
+28 modules as portable, 86 as portable behind seams, 14 as having load-bearing
+AppKit dependencies, and 6 as not literally applicable to Linux. By direct
+production-file lines, about 90% is portable or seam-portable. The coupling is
+broad but concentrated in a small set of host contracts: window identity and
+modal ownership, sheets and alerts, platform IO, native text and controls,
+viewer presentation, file drops, accessibility, secrets and notifications.
+`NSWindow`-as-shell-identity alone appears 118 times across 31 modules in the
+census.
+
+The remaining port should therefore proceed strangler-style:
+
+1. Define Linux implementations of the shared seams rather than rewriting each
+   feature independently: `ShellWindow`/`ModalHost`, `AlertHost`, `SheetHost`,
+   `PlatformIo`, `TextInput`, `NativeControl`/`NativeMenu`, `ViewerSurface`,
+   `FileDrop`, accessibility, `SecretStore` and notifications.
+2. Compile the shared/macOS product modules on Linux through those seams,
+   replacing `session::Controller` coupling only where a genuine platform
+   difference remains.
+3. Keep the current Linux shell working until the converged path covers it;
+   much of `linux/*.rs` should become seam implementation rather than being
+   discarded.
+4. Treat extension hosting separately. It depends on a Linux webview and
+   containment decision and is the largest uncertainty outside this estimate.
+
+The convergence design doc is forthcoming at
+[docs/native/linux-convergence.md](native/linux-convergence.md); its migration
+sequence becomes the detailed Wave 1 order.
+
+## Status table
+
+### Landed
+
+| Chunk | Current truth |
+| --- | --- |
+| A1 | `pm-shell` and `pm-builtins` Linux test parity landed. |
+| A2 | Timeline, viewer-chrome and Linux-enabled engine-service targets landed. |
+| A3 | The Linux desktop driver and current pinned acceptance coverage landed; expanding the blocked inventory remains open. |
+| A4 | Shape/pen tools, canvas text/IME, rulers, grid, guides, safe areas, fixed and measured Auto preview quality, and shared colour popovers for wells/gradient stops landed. |
+| A5 | Media drops, thumbnails, shared layer-command routing, paste ownership/generation invalidation, poster publication and in-process layer/keyframe clipboard are in `main`. |
+| A6 | Properties scrolling, number scrubbing and kernel-backed workspace persistence landed. |
+| A7 | Export panel queueing, formats, overwrite archiving, progress and cancellation landed. |
+| A8 | Single-instance routing, multiwindow projects, dirty close/quit, session restore, symlink/trailing-slash handling, attachment retry and quit rechecks are in `main`. |
+| A9 | Atomic Linux saves, recovery, the journal-barrier race fix, backup-retention hardening and explicit legacy leftover recovery are in `main`. |
+| B1 | XDG locations, Secret Service credentials and runtime-owned provider sign-in landed. |
+| B2 | Desktop, MIME, AppStream and icon integration landed. |
+| B3 | Tarball/AppImage packaging landed; an initial Flatpak manifest and Native Linux CI workflow are also in `main`. |
+| B5 | Linux Settings exposes provider rows, provider-key commands route to a secure prompt, and failure rows are covered; residual secret-memory hardening is noted below. |
+| B6 | `--powermove-mcp` stdio, adaptive headless/GUI handoff, grant enforcement and Linux agent-client registration are in `main`. |
+| B7 | Managed Codex 0.169.0 and Claude 2.1.280 runtime installation landed for Linux x86_64/aarch64 with exact npm/SRI verification. |
+| C3 | Persistent Vulkan pipeline and translated-shader caches landed. |
+| C5 | Software decode by default, explicit VA-API/NVDEC decode, probed NVENC/VA-API encode and all five probe-hardening items landed. |
+| S3 | Timeline/Playback/Window command routing landed: shuttle J/K/L, skimming, loop playback, work-area commands, edge/event navigation and truthful disabled tab rows. |
+| Kernel/test-red fixes | The recent upgrade/recovery/journal, untouched-save, fixture-transform and coarse-timestamp fixes are in `main`; this does not mean every kernel target is green. |
+
+### Open or partial
+
+| Chunk | Status | Where it continues |
 | --- | --- | --- |
-| A1 | landed | `pm-shell` and `pm-builtins` Linux test parity. |
-| A2 | landed | Timeline, viewer-chrome and Linux-enabled engine-service targets pass. |
-| A3 | landed | `pm-acceptance` passes; keyboard desktop-driver coverage is in place, with a large blocked inventory still available for expansion. |
-| A4 | landed | Shape tools, canvas text/IME, rulers/grid/guides/safe areas and fixed preview quality are in main; channel modes, adaptive Auto quality and platform verification follow. |
-| A5 | landed | Main has media drops, thumbnails and in-process layer/keyframe clipboard; keyboard layer navigation, Paste state and poster publication fixes are in review. |
-| A6 | landed | Properties scrolling, number scrubbing and workspace persistence are in main; pointer-driven layout verification remains manual. |
-| A7 | landed | Export panel queue, formats, overwrite archiving and cancellation are in main. |
-| A8 | landed | Single-instance routing, multiwindow projects, dirty close/quit and session restore are in main; four correctness follow-ups are in review. |
-| A9 | landed | Atomic Linux project saves, recovery and the journal-barrier race fix are in main; retention/ownership hardening is in review. |
-| B1 | landed | XDG paths, Secret Service credentials and browser-owned provider sign-in are in main; Settings entry and agent wiring remain open. |
-| B2 | landed | Desktop, MIME, AppStream and icon integration are in main. |
-| B3 | landed | Tarball/AppImage packaging is in main; Flatpak and Linux CI remain open. |
-| B4 | open | Screen recording through the ScreenCast portal is not started. |
-| B5 | open | Provider-key entry is unreachable from Linux Settings; sign-in polish remains. |
-| B6 | open | Linux stdio MCP launch and agent-client registration are not wired. |
-| B7 | landed | Managed Codex/Claude runtime install downloads, verifies and probes pinned Linux x86_64/aarch64 binaries; musl-linux desktop validation remains future work. |
-| C1 | open | Linux audio startup does not yet meet the strict one-buffer deadline. |
-| C2 | open | The old NVIDIA driver crash is unreproduced; keep diagnostics ready if it returns. |
-| C3 | landed | Persistent Vulkan pipeline and translated-shader caches are in main. |
-| C4 | open | HDR output and scopes are not wired on Linux. |
-| C5 | landed | Software decode by default plus probed NVENC/VA-API encode are in main; probe hardening continues. |
-| C6 | open | Formatting and lint debt remain. |
-| C7 | open | Linux disk render and proxy caches are not wired. |
-| C8 | open | NVIDIA source-storage precision needs investigation. |
-| C9 | open | NVDEC random-access stalls need investigation. |
-| D | open | Simple-editor cleanup and ongoing upstream parity remain. |
+| A3 expansion | Open | Keep reducing the blocked acceptance inventory without regressing passing cases. |
+| A4 remainder | Partial | Channel modes and popout/viewer follow-ups are S5/Wave 0; 3D picking is M10. |
+| A5 remainder | Partial | Cross-process structured paste, real IME validation and pointer-driven input QA remain open. |
+| B3 remainder | Partial | Flatpak/CI are contributor lanes; publishing, update channels and updater policy are M11. |
+| B4 | Open, contributor | The capture crate exists but no application wiring calls it. |
+| C1 | Measured, still open | The relaxed Linux audio deadline stays; see the measured outcome below. |
+| C2 | Open, reproduction-dependent | The old NVIDIA driver crash remains unreproduced. |
+| C4 | Open | Split into M5 scopes and M6 HDR output. |
+| C6 | Open again in part | The bulk rustfmt PRs landed, but `main` currently fails the native fmt check in 30 files; engine fmt passes. No workspace-wide strict clippy gate exists. |
+| C7 | Open | Split into M3 proxy/optimized media and M4 disk render/background cache. |
+| C8 | Open, contributor | Test-red fixes landed, but NVIDIA source-storage precision is not root-caused. |
+| C9 | Open, contributor | Per-call measurement and a random-seek repro landed; the stall is not root-caused. |
+| D | Open | Simple-editor removal and continuing upstream parity remain. |
 
-Test facts and limits on main:
+B5/B6 core functionality is landed, but shared hardening remains:
+- X11 wire/INCR clipboard buffers still use plain bytes; the app-owned Wayland clipboard shortcut bypasses the bounded secure read; pending XIM callbacks can still reach a password window.
+- Claude registration performs its CLI exchange before checking exact launch arguments; registration ownership depends on configuration shape and Codex TOML rewriting can normalize blank lines.
+- Provider-run grant tokens remain visible in process arguments; MCP server authentication remains shared-owner rather than an OS peer-credential check.
 
-- `pm-kernel`'s `slice2` integration tests pass on Linux, including the
-  save/crash recovery matrix on tmpfs and ext4. The agents replay suite passes.
-- One timing-sensitive journal test was flaky under load. The root cause was a
-  journal-barrier registration race shared across platforms; that race fix is
-  now in main, with a loaded rerun still part of validating the kernel follow-up.
-- `pm-mcp` transport tests still have an occasional port race.
-- `cargo test --workspace --no-run` for the native workspace is not clean:
-  macOS-only spike targets and a V8 sandbox download still fail. This is
-  pre-existing and is why the documented Linux wide-test command excludes those
-  targets.
-- Mouse-driven flows were not automated on Linux because the test environment
-  had no pointer injection: file-manager drag-and-drop, clicking through
-  dialogs, cancelling quit by click and mouse text selection still need manual
-  or newly automated coverage. Keyboard flows were exercised under Wayland with
-  `wtype` and `wl-clipboard`.
-- Real fcitx/ibus input-method use was not exercised. Wayland input-method
-  preedit/commit paths have targeted coverage only.
-- macOS was not compiled in this environment because no Apple SDK was present.
-  Linux changes are cfg-gated, but macOS CI must verify them.
+## Test facts and limits on main
+
+- Native Linux CI runs `pm-shell`, `pm-builtins`, timeline/viewer chrome,
+  `pm-promedia` disk, `pm-studio3d-engine` compositor, engine-service, `pm-render`,
+  `pm-media`, `pm-export` and `pm-kernel` suites on Ubuntu with lavapipe. Kernel uses
+  `--no-fail-fast`; green CI is not proof every kernel target passed.
+- `pm-kernel` has extensive save/crash recovery coverage on Linux, including
+  tmpfs and ext4 coverage from the original port validation. Loaded journal
+  soaking across additional filesystems remains useful validation, not a reason
+  to weaken atomic-save requirements.
+- `cargo +1.96.1 fmt --manifest-path engine/Cargo.toml --all -- --check` passes
+  on current `main`; the corresponding native command fails with diffs in 30
+  files. Strict clippy is enforced by some crate-level scripts, but there is no
+  workspace-wide strict clippy gate to cite as a clean baseline.
+- `cargo test --workspace --no-run` for the native workspace is still not a
+  supported wide gate: workspace membership includes macOS-only spike targets and
+  heavyweight V8/runtime targets. Use the documented Linux target set instead.
+- Real fcitx/ibus composition, pointer-driven file-manager drag-and-drop,
+  pointer docking/layout flows and mouse text selection still need manual or
+  newly automated coverage. Do not use keyboard/pointer injection on someone's
+  live desktop; automated feature proof should use command dispatch, headless
+  GPUI, kernel assertions, fake panel runtimes or offscreen rendering.
+- macOS was not compiled in the Linux validation environment because no Apple
+  SDK was present. Linux changes are expected to be cfg-gated, but macOS CI or
+  a macOS build must verify them.
+
+## Wave 0 — finish or reconcile work already in flight
+
+Wave 0 is not new feature work. It reconciles in-flight code and this plan rewrite before Wave 1 starts.
+
+Gradient colour popovers are in `main` as part of A4.
+
+### W0-A4F — viewer channel modes follow-up
+
+- **Goal:** reconcile the viewer follow-up branch with the measured Auto quality
+  implementation already in `main`, then finish channel display modes without
+  regressing playback quality measurement.
+- **Start:** `apps/native/crates/app/src/linux/viewer.rs`,
+  `apps/native/crates/engine-service/src/linux_viewer.rs`,
+  `apps/native/crates/app/src/viewer2.rs` and `apps/native/crates/app/src/colour.rs`.
+- **Done:** RGB/R/G/B/A/alpha-overlay/range-overlay behavior is covered by fixture
+  or offscreen pixel tests where practical, and measured Auto quality still reports
+  the scale the viewer actually draws. This chunk needs GPU validation.
+
+## Wave 1 — convergence foundation and command/editing parity
+
+P1, the first-pass portability census, is complete enough to set the direction
+above. Treat it as living research input: each chunk should refresh the rows for
+the modules it touches rather than redoing the census as a separate coding lane.
+
+### F0 — convergence seams and migration design
+
+- **Goal:** write the seam contracts and migration sequence that let macOS product
+  modules compile on Linux without a second product shell.
+- **Start:** `apps/native/crates/app/src/desktop_modules.rs`,
+  `apps/native/crates/app/src/session.rs`, `apps/native/crates/app/src/linux.rs`,
+  `apps/native/crates/app/src/linux/workspace.rs`,
+  `apps/native/crates/shell/src/linux/host.rs` and the forthcoming convergence doc.
+- **Done:** the design names each seam, its Linux implementation, the first modules
+  to migrate, cfg boundaries and test strategy; at least one thin shared module
+  compiles through the new path as proof without breaking the existing shell.
+
+### S1 — Project panel action parity
+
+- **Goal:** implement high-value Project panel effects: reveal, replace/folder pick,
+  delete confirmation with undo toast, add asset, nest composition, new composition
+  from asset and composition-settings hooks.
+- **Start:** `apps/native/crates/app/src/linux/panels.rs`,
+  `apps/native/crates/app/src/linux.rs`, `apps/native/crates/app/src/linux/project.rs`
+  and shared `pm_builtins::media_import` code.
+- **Done:** synthetic publications drive the effects in tests, kernel transactions
+  and platform replies are asserted, unsupported actions fail truthfully, and no
+  pointer injection is needed.
+
+### S2 — composition and editing sheets
+
+- **Goal:** port composition settings/new composition, precompose/release,
+  speed/duration, keyframe value/velocity/scale, interpret-footage and expression
+  sheets through one GPUI `SheetHost`.
+- **Start:** `apps/native/crates/app/src/surface_routes.rs`,
+  `apps/native/crates/app/src/surfaces/dialogs.rs`,
+  `apps/native/crates/app/src/speed_sheet.rs`,
+  `apps/native/crates/app/src/keyframe_sheets.rs`,
+  `apps/native/crates/app/src/expression_sheet.rs`,
+  `apps/native/crates/app/src/interpret_sheet.rs` and Linux command routing.
+- **Done:** headless GPUI tests open, submit and cancel each sheet through command
+  dispatch and assert the exact kernel transaction or deliberate no-op.
+
+### S3 — Timeline/Playback/Window command routing
+
+Landed. Linux routes shuttle J/K/L through the shared shuttle state machine,
+persists skimming and loop playback, writes and resets the work area, navigates
+edges and selected events, and disables tab-model commands with an explicit
+unavailable-on-Linux explanation. The Linux audio path carries rate, loop, scrub
+and audio-skimming information. Remaining command-surface work belongs to S1/S2/S6
+and the convergence layers, not to reopening S3.
+
+### S4 — mount Color and Easing panels
+
+- **Goal:** mount the Color and Easing panels on Linux and implement their platform
+  requests/facts, using the landed shared colour popover.
+- **Start:** `apps/native/crates/app/src/linux/panels.rs`,
+  `apps/native/crates/app/src/linux/panel_view.rs`,
+  `apps/native/crates/app/src/colour_model.rs`,
+  `apps/native/crates/app/src/colour_picker.rs` and the built-in panel backends.
+- **Done:** real panel-runtime tests mount and publish both panels; actions write
+  kernel properties with correct undo labels; AppKit colour-panel behavior is not
+  copied literally.
+
+### S6 — Settings facts and actions
+
+- **Goal:** publish truthful Linux settings facts and implement host actions for
+  shortcut customisation, skimming, general/project rows, version/header rows and
+  notification state; hide or refuse rows that Linux cannot truthfully act on.
+- **Start:** `apps/native/crates/builtins/src/settings.rs`,
+  `apps/native/crates/app/src/linux/panels.rs`, `apps/native/crates/app/src/linux.rs`,
+  `apps/native/crates/app/src/linux/workspace.rs` and shortcut/keymap modules.
+- **Done:** Settings backend tests inspect rows and platform requests; command tests
+  show shortcut writes affecting key resolution; every visible row either works or
+  explains why it is unavailable.
+
+## Wave 2 — panels and workflows
+
+### S7 — Captions panel
+
+- **Goal:** add, split and delete captions and import/export SRT and WebVTT through
+  the Linux captions surface, including the Import Captions route.
+- **Start:** `apps/native/crates/app/src/captions_panel.rs`,
+  `apps/native/crates/app/src/linux.rs`, `apps/native/crates/app/src/linux/panels.rs`
+  and `engine/crates/pm-captions`.
+- **Done:** synthetic projects import exact SRT/WebVTT bytes, edit cues and export
+  exact files in tempdirs; command routing tests need no pointer automation.
+
+### S9 — Error Log, diagnostics and notifications
+
+- **Goal:** provide the Linux Error Log window, persistent diagnostic rows,
+  unexpected-quit marker and freedesktop notifications for Agent completion and
+  questions.
+- **Start:** `apps/native/crates/app/src/error_log.rs`,
+  `apps/native/crates/app/src/notifications.rs`,
+  `apps/native/crates/app/src/linux/entry.rs`,
+  `apps/native/crates/app/src/linux/panels.rs` and diagnostics backing in `pm-services`.
+- **Done:** service-store tests and headless window tests pass; the notification
+  backend is behind a fakeable D-Bus/portal interface.
+
+### S10 — Agent attachments, preview, region pick and consent
+
+- **Goal:** implement file attachments, attachment preview, screen-region selection,
+  full-access consent and Agent pause routing on Linux.
+- **Start:** `apps/native/crates/app/src/linux/panels.rs`,
+  `apps/native/crates/app/src/linux/viewer.rs`,
+  `apps/native/crates/app/src/agent_coedit.rs`,
+  `apps/native/crates/app/src/agent_clients.rs` and media attachment helpers.
+- **Done:** fake portal/file fixtures and command tests cover attachment lifecycle;
+  consent is explicit and security-preserving; actual screen-image capture is
+  coordinated with the B4 capture lane rather than duplicated.
+
+### S5 — viewer display modes, popout, LUT/CDL and flowchart
+
+- **Goal:** finish channel/display modes after W0-A4F, add the popout viewer,
+  LUT/CDL import/export and composition flowchart.
+- **Start:** `apps/native/crates/app/src/linux/viewer.rs`,
+  `apps/native/crates/app/src/linux/panels.rs`, `apps/native/crates/app/src/viewer2.rs`,
+  `apps/native/crates/app/src/colour.rs` and `apps/native/crates/app/src/linux/workspace.rs`.
+- **Done:** renderer tests compare fixture pixels or offscreen output where possible;
+  popout window state is tested headlessly; unsupported operations remain explicit.
+  Parts of this chunk need GPU validation.
+
+### M1 — Home and project library
+
+- **Goal:** implement Linux Home with search, recents, trash, project cards/list,
+  posters, rename/reveal and new/open flows.
+- **Start:** `apps/native/crates/app/src/project_library.rs`,
+  `apps/native/crates/app/src/linux/workspace.rs`,
+  `apps/native/crates/app/src/linux/routing.rs`,
+  `apps/native/crates/app/src/poster.rs` and library surfaces.
+- **Done:** kernel-library fixture tests and headless GPUI surface tests pass; poster
+  files are validated on disk when poster rendering is included.
+
+### S11 — remaining panels
+
+- **Goal:** mount the remaining product panels one at a time: Takes, Notes, Perf,
+  Mixer, Shader Lab and Panel Library.
+- **Start:** the corresponding macOS panel modules in `apps/native/crates/app/src/`,
+  `apps/native/crates/app/src/linux/panels.rs`,
+  `apps/native/crates/app/src/linux/panel_view.rs` and the portability census row
+  for each panel.
+- **Done:** each panel compiles through seams or has a documented rewrite, publishes
+  truthful facts/actions, and has focused tests. Shader Lab may require GPU
+  validation; split panels rather than landing one large incomplete batch.
+
+### S12 — Background Tasks and import routes
+
+- **Goal:** implement the Background Tasks window and explicit Import Image Sequence,
+  Import Folder and Import Captions menu routes.
+- **Start:** `apps/native/crates/app/src/tasks_window.rs`,
+  `apps/native/crates/app/src/render_queue.rs`,
+  `apps/native/crates/app/src/export_coordinator.rs`,
+  `apps/native/crates/app/src/linux/panels.rs` and Linux command routing.
+- **Done:** task state survives publication updates truthfully, import routes reuse
+  the shared importer, and command-dispatch tests cover enabled/disabled states.
+
+### A5x — input, clipboard and window leftovers
+
+- **Goal:** finish cross-process structured layer/keyframe paste, design bounded or
+  off-thread clipboard reads for external payloads, native tab groups and window
+  geometry restoration.
+- **Start:** `apps/native/crates/app/src/linux.rs`,
+  `apps/native/crates/app/src/linux/routing.rs`,
+  `apps/native/crates/app/src/linux/project.rs` and shell tab/menu code.
+- **Done:** paste works between separate app instances and survives unrelated clipboard
+  writes with correct invalidation; UI input does not wait on clipboard IO; tab and
+  geometry behavior has command/headless tests. Schedule this in Wave 2 when a slot
+  is free; none of it needs a product decision.
+
+## Wave 3 — engine-heavy chunks
+
+Run GPU-heavy validation deliberately; do not weaken tests to make a driver or software rasterizer pass.
+
+### M5 — Scopes
+
+- **Goal:** wire engine scope analysis into the Linux viewer and mount a Scopes dock
+  panel with waveform, parade and vectorscope controls.
+- **Start:** `apps/native/crates/engine-service/src/scopes.rs`,
+  `apps/native/crates/shell/src/scopes.rs`, `apps/native/crates/app/src/colour.rs`,
+  `apps/native/crates/app/src/linux/viewer.rs` and `apps/native/crates/app/src/linux/workspace.rs`.
+- **Done:** known fixture frames produce reference histogram/waveform values in
+  offscreen Vulkan tests, and the panel reads real viewer frames rather than a demo source.
+
+### M3 — proxy and optimized media flow
+
+- **Goal:** implement Settings › Media, rendition generation, Project panel rendition
+  actions, Always Play Original, proxy-aware playback and draft export.
+- **Start:** `apps/native/crates/app/src/pro_media.rs`, `engine/crates/pm-proxy`,
+  `apps/native/crates/app/src/linux/panels.rs`, `apps/native/crates/app/src/linux/engine.rs`,
+  `apps/native/crates/app/src/linux/viewer.rs` and export code.
+- **Done:** fixture media generation, content-identity invalidation and playback path
+  selection are tested; export uses originals unless the person explicitly chooses
+  a draft/proxy mode. Depends on S6 settings facts.
+
+### M4 — disk render cache and background rendering
+
+- **Goal:** adopt `pm-engine-service::render_cache` or a deliberately designed Linux
+  preview cache, with storage limits, retention, Render Selection, Keep/Delete Rendered
+  and background render tasks.
+- **Start:** `apps/native/crates/engine-service/src/render_cache.rs`,
+  `apps/native/crates/app/src/linux/engine.rs`, `apps/native/crates/app/src/linux/viewer.rs`,
+  `apps/native/crates/app/src/pro_media.rs` and storage settings code.
+- **Done:** restart hit/miss, invalidation, corruption and disk-pressure tests use a
+  temporary XDG cache; no stale frame can be presented as current. Depends on M3
+  storage semantics.
+
+### M10 — Studio3D bring-up
+
+- **Goal:** validate Studio3D rendering on Linux, then wire 3D menus, layer creation,
+  viewport panes, picking, transform/light tools and export estimate.
+- **Start:** `apps/native/crates/engine-service/tests/studio_flat.rs`,
+  `apps/native/crates/engine-service/src/studio*`, `apps/native/crates/app/src/gizmo3d.rs`,
+  `apps/native/crates/app/src/studio_panes.rs` and `apps/native/crates/app/src/linux/viewer.rs`.
+- **Done:** the ignored Linux Studio3D test is unignored or replaced with a truthful
+  Linux target, offscreen fixture comparisons pass, and command-dispatch tests cover
+  `studio.view` and `new3d` routes.
+
+### M6 — HDR output
+
+- **Goal:** survey GPUI Wayland/X11 and wgpu surface color-management support, then
+  implement HDR/PQ/HLG only where supported with correct SDR fallback.
+- **Start:** `apps/native/crates/app/src/viewer2.rs`, vendored GPUI Linux backends,
+  `gpui_wgpu`, `apps/native/crates/app/src/linux/engine.rs`,
+  `apps/native/crates/app/src/linux/viewer.rs` and project color settings.
+- **Done:** pixel/colorimetry tests run offscreen where possible, unsupported systems
+  prove unchanged SDR output, and the compositor capability matrix is documented.
+  Scopes in M5 are useful but are not a substitute for HDR output support.
+
+### S8 — transcription and Generate Captions
+
+- **Goal:** port the transcription model store/runtime integration, Generate Captions
+  and speech-related Agent tools to Linux.
+- **Start:** `apps/native/crates/app/src/transcription.rs`,
+  `apps/native/crates/app/src/captions_generate.rs`,
+  `apps/native/crates/app/src/agent_speech.rs`, `apps/native/crates/transcribe` and
+  packaging scripts.
+- **Done:** a fake runtime contract test plus a tiny audio fixture proves the flow;
+  model download/storage locations follow XDG rules; no real speech service or
+  credential is required in tests. Depends on S7 for the captions surface.
+
+## Wave 4 — decisions needed before code
+
+These chunks should not start as implementation work until the named product, security or privacy decision is made.
+
+### M7 — extension host
+
+- **Decision needed:** Linux webview technology and the containment/trust model.
+- **Goal:** decide and implement the host shape for v1-v4 extensions, including HTTP,
+  panels, workspace APIs, menus and containment.
+- **Start:** `apps/native/crates/app/src/extensions.rs`, `apps/native/crates/compat-runner`,
+  `apps/native/crates/compat-host`, `apps/native/crates/app/src/linux/panels.rs` and
+  the native workspace target configuration.
+- **Done after decision:** fixture extensions exercise filesystem, network, panel, menu
+  and workspace APIs through automated host tests.
+
+### M8 — Store browse/install/publish
+
+- **Decision needed:** after M7; publishing also touches release policy.
+- **Goal:** implement Linux Store browsing, verified install/update/uninstall and the
+  publishing flow.
+- **Start:** `apps/native/crates/app/src/store_window.rs`, `apps/native/crates/app/src/publish.rs`,
+  `apps/native/crates/app/src/cloud.rs` and Store/publishing services.
+- **Done after decision:** fixture transport and signed fixture releases test install;
+  publishing tests use frozen folders and a registry fake, never a real publish.
+
+### M9 — Powermove cloud account and Aero
+
+- **Decision needed:** backend/account availability and the Linux browser-return and
+  token-storage design.
+- **Goal:** implement Powermove account sign-in/session storage, billing/portal actions
+  and the Aero provider/inference path.
+- **Start:** `apps/native/crates/app/src/cloud.rs`, `apps/native/crates/app/src/providers.rs`,
+  `apps/native/crates/app/src/sign_in.rs`, `apps/native/crates/app/src/linux/agents.rs`
+  and Settings account/provider rows.
+- **Done after decision:** fake cloud HTTP and Secret Service tests pass; browser opening
+  is mocked; no real credentials appear in tests or logs.
+
+### M2 — first-run onboarding and migration
+
+- **Decision needed:** whether Linux onboarding includes account sign-in, and whether a
+  Linux v1/Electron profile migration exists in scope.
+- **Goal:** implement the first-run state machine, onboarding, applicable migration,
+  extension/settings transfer and migration report.
+- **Start:** `apps/native/crates/app/src/first_run.rs`, `apps/native/crates/app/src/first_run_stage.rs`,
+  `apps/native/crates/first-launch`, `apps/native/crates/migrate` and
+  `apps/native/crates/app/src/linux/entry.rs`.
+- **Done after decision:** synthetic profile matrix tests mirror the macOS first-run
+  coverage and launch headlessly with temporary HOME/XDG directories.
+
+### M11 — updater and What's New
+
+- **Decision needed:** distribution/update policy and explicit release authorization.
+- **Goal:** decide how Linux builds are updated, then implement Check for Updates and
+  What's New only where appropriate.
+- **Start:** `apps/native/crates/app/src/updates.rs`, `apps/native/packaging/linux`,
+  Linux command routing and release metadata services.
+- **Done after decision:** fixture-feed tests pass and development/shipping gating is
+  explicit. Release tags, publish workflows and updater enablement remain blocked on
+  explicit maintainer authorization as `AGENTS.md` requires.
+
+### T1 — telemetry, hang watchdog and crash reporting
+
+- **Decision needed:** privacy consent and data-retention policy.
+- **Goal:** decide what, if anything, Linux may collect; then implement telemetry, hang
+  watchdog or crash reporting behind that consent.
+- **Start:** `apps/native/crates/app/src/telemetry.rs`, `apps/native/crates/app/src/error_log.rs`,
+  Linux entry/exit code and Settings privacy rows.
+- **Done after decision:** default-off or consent-gated behavior is proven, payloads are
+  documented, and tests assert that no diagnostic or identifier is sent before consent.
+
+### M12 — accessibility
+
+- **Decision needed:** scope of AT-SPI support and whether GPUI upstream work is required.
+- **Goal:** establish a Linux accessibility baseline for the dock, panels, canvas controls,
+  dialogs and menus: tree, labels, focus, roles and states.
+- **Start:** `apps/native/crates/shell/src/linux/host.rs`, `apps/native/crates/app/src/linux/view.rs`,
+  `apps/native/crates/app/src/linux/panel_view.rs`, canvas/gizmo widgets and the GPUI
+  Linux accessibility layer.
+- **Done after decision:** accessibility-tree snapshots or AT-SPI introspection tests cover
+  the baseline; no keyboard/pointer injection is used.
+
+## Contributor lanes
+
+These lanes are outside the main convergence sequence. They can proceed independently, but the main sequence should consume rather than duplicate them.
+
+| Lane | Current state and next useful work |
+| --- | --- |
+| Flatpak and CI | `apps/native/packaging/linux/flatpak/` and `.github/workflows/native-linux.yml` are in `main`. Remaining work is distro validation, sandbox/portal gap resolution, CI expansion and keeping budgets honest; no release publishing is authorized. |
+| Manual pointer QA | Use `docs/native/linux-test-matrix.md`. Pointer-driven file-manager drops, docking/layout, mouse selection, real IME use and small-layout checks still need truthful results. |
+| B4 capture wiring | The capture crate probes ScreenCast/PipeWire capabilities, but no app code calls it. Next work is recorder UI/app wiring, portal negotiation, PipeWire buffer import, timestamps/color metadata and unsupported-state handling. |
+| C8 NVIDIA source storage | PR-tested red fixes landed, including correcting test inputs and precision bounds, but NVIDIA exact source-storage behavior still needs root-cause analysis. Do not loosen exactness tests to hide driver or shader errors. |
+| C9 NVDEC random access | `pm-media` now has per-call hardware instrumentation and `examples/seek_stall.rs`; use it to compare `off`, `vaapi` and `nvdec`, then root-cause flush/reset/session lifetime/synchronization stalls. |
+| Pre-existing test reds | Kernel and heavy-test fixes continue to land, but known kernel reds remain in CI's `--no-fail-fast` inventory. Fix causes rather than deleting or broadly ignoring tests. |
+
+## C1 measured outcome: audio startup deadline
+
+Linux still permits one extra buffer period in the cold 16-voice integration test,
+while strict one-buffer tests (10.667 ms at 48 kHz with a 512-frame buffer) remain
+ignored as real-time deadline checks. Two implementation attempts were measured and
+not merged: realtime-priority promotion was removed, and per-rate stretch pre-warm
+gave no reliable deadline improvement.
+
+The measurement used a heterogeneous 8-core/16-thread mobile x86_64 CPU, with
+baseline and pre-warm builds alternating process-for-process, 20 process runs of
+four trials each:
+
+- Identical-voice/shared-head strict one-buffer test: baseline 19/20 passing runs,
+  worst 12.793 ms, median per-run worst 6.873 ms; pre-warm 19/20, worst 11.478 ms,
+  median per-run worst 6.966 ms. Median trial latency moved only from 6.577 ms to
+  6.519 ms.
+- Distinct-voice strict one-buffer test: baseline 0/20 passing runs, worst 29.993 ms,
+  median per-run worst 19.145 ms, median trial 17.623 ms; pre-warm 0/20, worst
+  29.458 ms, median per-run worst 19.265 ms, median trial 17.336 ms.
+- One documented `PM_AUDIO_PLAYBACK_STRESS` contention run of the pre-warm build:
+  shared-head worst 10.918 ms, distinct-voice worst 22.882 ms.
+
+The conclusion is that coefficient pre-warming is correct but not a deadline fix:
+shared-head startup is still unreliable and every distinct-voice run misses one
+buffer, with the small median improvement inside run-to-run noise. The Linux-specific
+21.333 ms integration deadline therefore stays. Removing it needs a real reduction
+or pre-deadline elimination of deterministic pre-roll work, or a demonstrated
+scheduling breakthrough, not realtime priority or coefficient pre-warming alone.
+
+Any renewed realtime-scheduling design needs a separate bounded render thread as the
+only realtime thread, a finite `RLIMIT_RTTIME` budget that cannot cover evaluator
+calls, rebuilds or probes, `SCHED_RESET_ON_FORK`, RealtimeKit access through a
+maintained D-Bus crate with monotonic operation deadlines rather than a hand-written
+blocking wire client, no realtime priority on preparation workers, and visible
+handling of watchdog or service demotion. Lowering an app-wide RTTIME budget is
+irreversible and is not an acceptable setup step.
 
 ## How to contribute
 
 - Read [AGENTS.md](../AGENTS.md) first. The repository is public: run
-  `gitleaks git --pre-commit --staged --redact --ignore-gitleaks-allow`
-  before each commit and enable the hook with `git config core.hooksPath .githooks`.
-- Keep macOS code compiling. Put Linux code behind `#[cfg(target_os = "linux")]`
-  (or `not(target_os = "macos")`) next to the macOS implementation, and do not
-  rewrite macOS-only files you cannot build.
-- Use `--locked` builds and a separate `CARGO_TARGET_DIR` per checkout; a
-  full debug build is large (hundreds of GB across engine and native).
-- Use a throwaway profile (`--profile /tmp/...`) for manual testing.
-- For UI work, follow the concentric-radius rule (`Radii::nested`).
-- Put screenshots, logs and other evidence outside the repository.
-
-Each chunk below lists its goal, where to start, and what "done" means.
-Chunks in the same phase can run in parallel unless a dependency is noted.
-
-## Phase A: Close out the desktop port
-
-### A1. Test failures in the shell and built-ins
-
-Status: landed.
-
-Done: `pm-shell` and `pm-builtins` pass on Linux. Linux behavior bugs were
-fixed; expectations that only hold on macOS are narrowly gated or ignored with
-reasons rather than deleted. Media fixtures no longer assume the macOS FFmpeg
-cache.
-
-Regression check:
-
-```sh
-cargo test --locked --manifest-path apps/native/Cargo.toml -p pm-shell -p pm-builtins
-```
-
-### A2. Timeline and engine-service test targets
-
-Status: landed.
-
-Done: `pm-panel-timeline` and `pm-panel-viewerchrome` pass on Linux.
-`pm-engine-service` builds and passes its Linux-enabled integration targets and
-`--lib --test av`; macOS-only harnesses are empty or carry specific ignores.
-
-Regression check:
-
-```sh
-cargo test --locked --manifest-path apps/native/Cargo.toml \
-  -p pm-panel-timeline -p pm-panel-viewerchrome -p pm-engine-service
-```
-
-### A3. Acceptance suite coverage
-
-Status: landed for the current pinned coverage; expansion continues here.
-
-Done: `cargo test --locked --manifest-path apps/native/Cargo.toml -p pm-acceptance`
-passes. The recorded pinned main report is 1,701 passed, 0 failed and 2,644
-blocked. Only the effect-admission check is serialized through its compiler-admission
-mutex; full-inventory acceptance runs are not locked as a whole. The Linux desktop
-driver in `apps/native/crates/acceptance/src/desktop.rs` and
-`apps/native/crates/app/src/linux/acceptance.rs` runs normal and held-key keyboard cases
-plus the group-split end-to-end case against the real controller.
-
-Remaining work:
-
-- Extend the desktop driver context by context: timeline, viewer, text, pen,
-  shape and panels.
-- Add the workflow fixtures each context needs.
-- Update references only where upstream intentionally changed behavior.
-- Done means the blocked count falls without regressing a previously passing
-  case, and the PR includes the run report.
-
-### A4. Viewer overlays and on-canvas tools
-
-Status: landed.
-
-Done: shape variants use the shared shape/pen tool behavior; Linux canvas text
-editing uses a hidden GPUI input that owns focus only while editing and follows
-the Wayland IME preedit/commit path; finish tickets tie document undo to the
-text edit being committed; quit, window close and project replacement finish
-canvas text before dirty-state planning or routing; rulers, grid, guides and
-safe areas are available; Full/Half/Quarter preview quality choices are wired
-through viewer chrome. Colour wells and gradient stops edit through the shared
-colour popover.
-
-Follow-ups:
-
-- Viewer channel display modes.
-- Measured adaptive Auto quality instead of only fixed quality choices.
-- 3D picking/presentation parity.
-- X11 verification and verification with real fcitx/ibus input methods.
-- Manual pointer-only flows: placing a text layer, a snapping drag, and a
-  ruler-guide drag.
-
-Acceptance for the follow-ups: each overlay has a test or an explicit
-manual-matrix row, screenshots are stored outside the repository, and no
-overlay path bypasses the shared macOS tool implementation without a
-documented reason.
-
-### A5. Input polish
-
-Status: landed in main; follow-up fixes are in review.
-
-Done in main: fast typing in panel fields, Wayland input-method preedit/commit
-for panel fields, Project-to-timeline drag, Linux file-drop payload shape,
-shared importer use for multi-file/folder/image-sequence/SVG drops, generated
-Project thumbnails, and copy/paste of layers or keyframes inside the app.
-Layer/keyframe payloads are application memory tied to the exact clipboard
-write generation; plain text and typed metadata go to the system clipboard.
-
-In review, not in main: shared layer-command routing on Linux (including
-`selectNextLayer` and `selectPreviousLayer`), Paste enabled-state based on
-clipboard ownership and write generation, and poster publication while a media
-readiness probe is pending.
-
-Open:
-
-- Real fcitx/ibus composition, X11 IME, canvas text IME and mouse text
-  selection.
-- Pointer-driven file-manager drops onto Project, timeline and viewer,
-  including multi-file and SVG drops.
-- Cross-process structured layer paste. The current structured payload is
-  process-local even though the system clipboard carries typed metadata.
-- Off-thread clipboard reads. Paste currently reads synchronously in the UI
-  path.
-- A fresh comparison of the Linux native-outline timeline fallback with macOS
-  timeline rendering.
-
-Steps:
-
-1. Finish the in-review command-routing changes in
-   `apps/native/crates/app/src/linux.rs` and `layer_commands.rs`.
-2. Design a bounded, versioned serialized clipboard representation for layers
-   and keyframes, or another cross-process mechanism with explicit ownership
-   and invalidation. Test paste between separate app instances and after an
-   unrelated clipboard write replaces the payload.
-3. Move clipboard reads to a bounded/cancellable worker and publish Paste
-   availability without blocking input.
-4. Update `docs/native/linux-test-matrix.md` after real pointer and IME passes.
-
-Acceptance: keyboard navigation matches the shared layer-command planner,
-Paste is enabled exactly when a usable payload exists, structured paste works
-across processes, the UI thread does not wait on clipboard IO, and manual input
-matrix rows have results rather than "pending".
-
-### A6. Panel layout issues
-
-Status: landed; manual verification remains.
-
-Done: the Properties panel scrolls to lower rows, number scrubbing with undo
-works, panels remain reachable at 1024×640, and Linux reads/writes workspace
-arrangements through the kernel workspace store like macOS.
-
-Remaining: run a pointer-driven docking/undocking/resizing/restart restoration
-pass. The 800×600 Viewer transport crowding is viewer chrome work in A4, not a
-dock-layout regression.
-
-### A7. Export flow
-
-Status: landed.
-
-Done: the Export panel runs the render queue, PNG sequence destination,
-overwrite confirmation with archiving, progress/cancel and queued rendering.
-MP4/H.264, QuickTime/ProRes, WebM/VP9, PNG sequences, still PNGs and portable
-`.pmv` exports have Linux coverage. Cancel leaves no partial output.
-
-Regression evidence for changes: validate output with `ffprobe` or image/project
-decoding, including cancellation and overwrite-archive cases.
-
-### A8. Multi-window and project routing
-
-Status: landed in main; correctness follow-ups are in review.
-
-Done in main: one Linux instance owns a profile. Later launches forward project
-paths and `file://` URIs over a per-profile Unix socket protected by `flock`;
-requests carry deadlines and receive explicit success/error acknowledgements.
-Already-open projects focus, additional projects open one per window, menus and
-shortcuts route to their own window, dirty close/quit prompts offer Save /
-Don't Save / Cancel, recent projects persist, and relaunch restores open project
-windows.
-
-In review, not in main: Save As through a symlinked folder, preservation of
-trailing-slash path identity, retry/refusal behavior after attachment failure,
-and rechecking dirty windows during the quit race.
-
-Still open for parity: native project tab groups, window geometry restoration,
-onboarding/account services, and the rest of the macOS session command surface.
-One correctness follow-up remains: an activation-only launch can mark failed
-editors ready and clear their error while the library is unavailable.
-
-Steps:
-
-1. Finish the follow-up branch in `apps/native/crates/app/src/linux/project.rs`
-   and `linux/routing.rs`.
-2. Add regression tests for symlink aliases, trailing slashes, failed attach
-   retries and dirty-state changes while quit is being coordinated.
-3. Only then widen the session surface to tabs, geometry restoration and the
-   remaining macOS commands.
-
-Acceptance: two launches cannot write the same project window state, forwarded
-opens receive truthful errors, a failed attachment can be retried safely, and
-quit cannot close a window that became dirty after its first prompt check.
-
-### A9. Project save safety
-
-Status: landed in main; hardening is in review.
-
-Done in main: the kernel save path uses Linux `renameat2` atomic exchange and
-no-replacement rename when a per-save probe proves the volume supports them,
-with the existing link/copy fallback otherwise. File identity follows open
-descriptors through `/proc/self/fd`, retained-version and copy markers use
-Linux `user.*` xattrs, folder sync errors use Linux errno values, and save-owner
-identity uses the machine ID and `/proc` process start times. `pm-kernel`'s
-`slice2` save/crash recovery matrix passes on Linux on tmpfs and ext4. The
-journal-barrier registration race that could drop newly registered clean sync
-targets is fixed in main.
-
-In review, not in main: unconfirmed backup moves are excluded from retention,
-and hash-proven versions can be offered for explicit recovery when legacy Linux
-ownership is uncertain.
-
-Steps:
-
-1. Finish the kernel follow-up in
-   `apps/native/crates/kernel/src/project_io/durable.rs` and
-   `project_io/transaction.rs`.
-2. Run `cargo test --locked --manifest-path apps/native/Cargo.toml -p pm-kernel --test slice2`
-   plus the journal and recovery-chain tests.
-3. Soak the journal with `pm-journal-soak` on more than one filesystem before
-   calling the hardening complete.
-
-Acceptance: retention never treats an unconfirmed moved backup as the backup of
-record, uncertain ownership never triggers automatic destructive recovery, and
-loaded journal tests remain stable after the race fix.
-
-## Phase B: Platform services
-
-### B1. Config, cache and credentials
-
-Status: landed; agent-facing follow-ups remain in B5-B7.
-
-Done: Linux per-user locations are resolved by `engine/crates/pm-paths` under
-the XDG config/cache/data homes. This covers the native profile, shell state,
-cross-profile locks, engine corpora, generated media/model corpora and FFmpeg
-or tool cache lookup. Explicit profile and corpus/toolchain overrides still win.
-Powermove-managed credentials use the freedesktop Secret Service through the
-`keyring` crate's synchronous D-Bus backend, with no plain-file fallback. Codex
-credential storage and browser-owned ChatGPT/Claude sign-in paths are wired when
-a runtime binary is supplied.
-
-Remaining: Settings reachability and sign-in polish (B5), stdio MCP and client
-registration (B6), managed Linux runtimes (B7), disk render/proxy caches (C7).
-
-### B2. Desktop integration
-
-Status: landed.
-
-Done: `com.powermove.native` desktop, AppStream and shared-mime-info files and
-generated hicolor icons live under `apps/native/packaging/linux`.
-`desktop-file-validate` and `appstreamcli validate` pass. `.pmv` files are
-detected as `application/vnd.powermove.project`, and the launcher accepts a
-project path or `file://` URI. Second opens route through the single-instance
-mechanism from A8 rather than starting an independent writer.
-
-### B3. Updates and packaging
-
-Status: landed for tarball/AppImage; distribution work remains open.
-
-Done: `apps/native/packaging/linux/package.py` builds the release editor and
-GLSL compiler and writes a tarball that is byte-reproducible when its inputs are unchanged,
-plus an AppImage when appimagetool is supplied. The artifacts contain desktop/MIME/AppStream metadata,
-icons, compiler helper and host FFmpeg tools. They do not vendor system shared
-libraries, so the distribution dependencies in `docs/native/linux.md` remain
-required. There is no Linux automatic updater; Sparkle stays macOS-only.
-
-Open steps:
-
-- Add Flatpak packaging, with explicit sandbox/portal decisions for file access,
-  Secret Service, GPU devices, FFmpeg helpers and agent runtimes.
-- Add a Linux CI job on Ubuntu using lavapipe for software Vulkan so GPU tests
-  can run headless.
-- Keep release tags, publish workflows and updater enablement blocked on
-  explicit maintainer authorization, as `AGENTS.md` requires.
-
-### B4. Screen recording (optional)
-
-Status: open.
-
-Replace ScreenCaptureKit with the XDG ScreenCast portal plus PipeWire streams.
-
-Steps: enumerate portal capabilities, negotiate a restore token and stream
-parameters, import PipeWire buffers without unnecessary CPU copies, preserve
-time stamps and colour metadata, and expose failure/unavailable states in the
-recorder UI. Acceptance is a recorded clip with correct timing, size, colour
-and audio behavior on Wayland, plus a clean unsupported result where the portal
-or compositor cannot provide it.
-
-### B5. Provider keys and sign-in polish
-
-Status: open.
-
-Current main: `apps/native/crates/app/src/linux/agents.rs` wires the Linux
-agent environment and Secret Service backend. `linux/workspace.rs` routes the
-`providerKey.openai` and `providerKey.anthropic` commands, and
-`linux/key_prompt.rs` has a secure prompt whose main field uses zeroizing
-storage and wipes on cancel or successful save. The entry is still unreachable
-in practice because the Aero/provider rows are not attached to Linux Settings.
-Paste buffers, error handling and lifecycle polish remain incomplete.
-
-Steps:
-
-1. Trace `apps/native/crates/builtins/src/settings.rs` and the Linux panel
-   mounting in `apps/native/crates/app/src/linux/panels.rs`; attach the correct
-   Aero/provider rows or implement the Linux-specific equivalent so Settings
-   can emit the provider-key commands.
-2. Zeroize clipboard paste buffers after secure-field use rather than keeping
-   ordinary strings alive. Add a password/input-purpose hint to the IME path if
-   the Linux GPUI platform exposes one; otherwise document the limitation.
-3. Sanitize provider/keychain errors before display or logging. Never include
-   a pasted key, account token or backend response body.
-4. Define Cancel behavior while a save is in flight: either disable it until
-   the write finishes or implement cancellation that cannot leave a partial
-   credential write ambiguous.
-5. Handle window-spawn failure without leaking state, and complete the error
-   row so failures are visible in the correct Settings/prompt surface.
-6. Test Secret Service present/locked/absent, browser spawn failure,
-   OpenAI/Anthropic key save/remove/sign-out and browser-owned runtime sign-in.
-
-Acceptance: the key entry is reachable from Linux Settings, no secret appears
-in logs or reusable memory after paste, every failure has a sanitized visible
-error, and cancellation semantics are explicit.
-
-B5 leftovers (shared code, also affects macOS):
-
-- Claude launches still inherit `ANTHROPIC_API_KEY` in their environment; this
-  pre-existing shared behavior is unchanged on macOS and Linux.
-- X11 secure paste is text-only and avoids `ClipboardItem` copies, but the
-  upstream selection/INCR accumulator still uses plain `Vec<u8>` internally;
-  returned selection bytes are wiped after zeroizing UTF-8/Latin-1 decoding.
-- X11 wire/INCR clipboard buffers are not zeroized.
-- The app-owned Wayland clipboard shortcut bypasses the bounded secure read.
-- Pending XIM callbacks can still reach a password window.
-
-### B6. Linux MCP stdio and agent-client registration
-
-Status: open.
-
-Current main: `pm-mcp` has a `powermove-mcp` binary and stdio proxy support,
-and `pm-mcp/src/registration.rs` already knows several Linux client config
-locations. Agent launches nevertheless invoke the current app executable with
-`--powermove-mcp`; the Linux `powermove-native` entry point rejects that flag,
-and the macOS `agent_clients` desktop module is not compiled on Linux.
-
-Steps:
-
-1. Choose the Linux process shape: either teach `powermove-native` to handle
-   `--powermove-mcp` exactly like the macOS entry point, or launch a packaged
-   `powermove-mcp` helper. Keep per-run grant-token semantics identical.
-2. Compile or port the agent-client registration surface for Linux, using the
-   existing review/consent flow in `pm-mcp/src/registration.rs`.
-3. Package the chosen helper beside the editor in
-   `apps/native/packaging/linux/package.py` if the helper binary is used.
-4. Add transport, registration and launch tests with fake provider binaries.
-   Reject wrong-profile or wrong-executable ownership rather than attaching to
-   an unrelated process.
-
-Acceptance: a fake Codex/Claude run can reach Powermove tools over stdio with
-its grant token, token revocation stops access, agent clients can be inspected
-and connected/disconnected only after consent, and the packaged app contains
-the selected MCP executable path.
-
-B6 leftovers (shared code, also affects macOS):
-
-- `registration.rs` still performs the Claude CLI exchange before checking the exact resulting launch arguments.
-- `registration.rs` ownership still depends on configuration shape, and Codex TOML rewrite can normalize blank lines.
-- The agent launch grant remains visible in process argv in `launch.rs`/`claude_launch.rs`.
-- Loopback server authentication in `transport.rs` remains shared-owner rather than a stronger OS-peer credential check.
-
-### B7. Managed Codex/Claude runtime install on Linux
-
-Status: landed.
-
-Done: `pm-agents/src/runtime.rs` and `fixtures/runtime-pins.json` pin the same
-reviewed runtime versions on Linux as on macOS: Codex 0.169.0 and Claude
-2.1.280, each for x86_64 and aarch64. The SHA-512 SRIs were computed from the
-exact versioned npm tarballs and cross-checked against the registry's versioned
-`dist.integrity`; no mutable tags are used. Claude uses upstream's glibc Linux
-packages. Upstream publishes musl libc variants for Claude, but those are not
-selected because the validated Linux desktop baseline is glibc; musl systems
-remain override/future-validation work. Codex publishes one Linux artifact per
-architecture, vendored under an `unknown-linux-musl` triple as a static binary,
-so that artifact is also the glibc-system artifact.
-
-The installer now selects npm package/version and Codex vendor triple by OS and
-architecture, validates registry OS/CPU metadata, extracts the Linux layouts,
-sets the executable bit, probes `--version`, and activates the tree with the
-same atomic symlink replacement and rollback behavior as macOS. A Linux
-`noexec` mount under the managed runtime directory fails before execution with
-an error directing the person to an executable profile/XDG data location.
-Managed installs live under the profile's `runtimes` directory; the default
-Linux profile is already under `pm-paths`' XDG data directory. Runtime
-credential homes remain isolated profile data and are not installer inputs.
-`CODEX_BINARY` and `CLAUDE_BINARY` overrides retain precedence.
-
-Tests cover pin parsing/selection for every OS/architecture pair, registry
-OS/CPU/version/integrity substitution rejection, local-fixture extraction
-layouts, executable modes, failed-probe rollback, atomic candidate retention,
-and pruning without network access. An ignored network test downloads and runs
-the real Linux x64 pins. Both real x64 runtimes were also installed into an
-isolated temporary profile and reported `codex-cli 0.169.0` and
-`2.1.280 (Claude Code)` from `--version`.
-
-## Phase C: Engine follow-ups
-
-### C1. Audio startup deadline
-
-Status: open.
-
-Current: Linux permits an extra buffer period in the cold 16-voice integration
-test, while the strict one-buffer (10.667 ms at 48 kHz with a 512-frame buffer)
-tests remain ignored as real-time deadline checks. Profiling points at
-time-stretch preparation and producer-thread scheduling.
-
-Steps:
-
-1. Pre-warm or parallelize the stretch state without changing audible output.
-2. Use rtkit or another portable real-time priority mechanism when available,
-   with a safe fallback and no hard dependency on a particular session service.
-3. Measure with the ignored strict tests enabled on an otherwise unloaded
-   machine and under the documented contention harness.
-
-Acceptance: the strict cold-start tests pass repeatedly on Linux without a
-Linux-specific relaxed deadline, and scheduling failures are reported rather
-than hidden.
-
-### C2. NVIDIA driver crash
-
-Status: open, reproduction-dependent.
-
-An early renderer test run crashed inside the NVIDIA userspace driver and has
-not reproduced in serial or parallel retries. Separately, Vulkan Loader 1.4.341
-has a known `vkSetDebugUtilsObjectNameEXT` startup race on NVIDIA; Vulkan
-Loader 1.4.345 or newer is recommended.
-
-If the crash returns, capture a core dump, `VK_LAYER_KHRONOS_validation` output
-and kernel NVIDIA error lines, then reduce it to a minimal renderer repro. Do
-not add a workaround without evidence that Powermove is violating the Vulkan
-contract.
-
-### C3. Cold-start shader compile time
-
-Status: landed.
-
-Done: Vulkan pipeline caches persist under the XDG cache directory keyed by
-adapter and driver identity; translated GLSL programs use the shader-cache
-root; source/id/compositing pipelines are lazy or warmed in parallel; cache
-reads are bounded. The NVIDIA Vulkan Loader startup-race note is documented.
-The Linux viewer and export renderer both install the translated-shader cache.
-
-Remaining cache work is not part of this chunk: disk render/proxy caching is
-C7.
-
-### C4. HDR and color
-
-Status: open.
-
-Linux renders SDR previews only, and scopes are not wired in the Linux UI.
-
-Steps:
-
-1. Survey the vendored GPUI Wayland/X11 backends and wgpu surface capabilities
-   for `wp_color_management_v1` or an equivalent compositor path.
-2. Add HDR output only where the compositor and surface support it, with an
-   explicit SDR fallback and correct tone mapping.
-3. Wire the existing engine scope analysis into the Linux viewer and shared
-   Scopes panel; validate waveform/vectorscope values against known frames.
-
-Acceptance: HDR test frames keep their expected colorimetry on supporting
-compositors, unsupported systems get correct SDR output, scopes match reference
-values, and SDR behavior is unchanged.
-
-### C5. Hardware video decode and encode
-
-Status: landed in main; probe hardening is still open/in progress.
-
-Done in main: opaque 8-bit 4:2:0 H.264/HEVC decode is software in `auto`.
-Explicit `PM_HWACCEL=vaapi|nvdec` probes FFmpeg hardware decode, downloads to
-the existing planar CPU frame format while preserving cropping and colour
-metadata, and falls back to software after failure. Layered HEVC alpha stays on
-software decode. Export probes `*_nvenc` and `*_vaapi` with exact output
-settings in `auto` as well as explicit modes; the probe encodes tagged raw
-luma/asymmetric chroma, decodes it, checks sample values and colour tags, and
-caches durable results before falling back to libx264/libx265. Ten-bit HEVC,
-alpha and top-left chroma siting stay software. `PM_NVENC_GPU` selects the
-NVENC CUDA ordinal independently of the Vulkan adapter.
-
-Open hardening in `engine/crates/pm-export/src/software.rs`:
-
-- A timed-out probe child is killed and waited in the dropping caller's thread.
-  Move reaping off the export/probe caller path so a stuck child cannot block
-  unrelated work or leak a zombie.
-- The probe validates whole-frame means plus a 4×4 regional grid. Extend the
-  regional validation to the planned 8×4 grid or document why the coarser grid
-  is sufficient.
-- Bound concurrent probes per GPU when the driver leaves ffmpeg in D-state.
-- Add a per-plane mean-absolute-error check so 8-px bands at 1920 width are
-  rejected.
-- Pass the caller's absolute deadline through every probe stage.
-
-Acceptance: the hanging-probe test proves callers are not blocked and no child
-is left behind, a regional-corruption fixture is rejected, valid NVENC/VA-API
-probes still pass, and fallback output preserves the documented software-path contract.
-
-### C6. Formatting and lint debt
-
-Status: open.
-
-The old count of roughly 100 engine files failing `cargo fmt --check` is stale
-enough that it should be remeasured rather than repeated as fact. Native media
-and app crates also carry warning debt.
-
-Steps:
-
-1. Measure with `cargo fmt --manifest-path engine/Cargo.toml --all -- --check`
-   and the corresponding native workspace command.
-2. Split purely mechanical formatting into standalone PRs with no behavior
-   change.
-3. Fix warnings crate by crate and add the smallest useful clippy gates only
-   after the baseline is clean.
-
-Acceptance: formatting checks pass in both workspaces and new warnings are not
-hidden behind broad allows.
-
-### C7. Disk render and proxy caches on Linux
-
-Status: open.
-
-Current: the Linux viewer renders through `pm-render::Renderer` directly and
-installs only the translated-shader/pipeline caches. The engine-service disk
-render cache exists, but Linux preview playback does not wire it, and there is
-no Linux user flow for generated proxy/optimized media.
-
-Steps:
-
-1. Decide whether Linux should adopt `pm-engine-service::render_cache` or a
-   smaller preview cache at the direct-renderer boundary. Do not create a
-   second inconsistent cache identity.
-2. Place derived data under the XDG cache home through `pm-paths`, with explicit
-   size/retention controls and correct invalidation inputs.
-3. Wire proxy generation/storage through `pm-proxy`, keeping export on original
-   media unless the user explicitly chooses a draft/proxy mode.
-4. Add tests for restart hits, invalidation after edits/media changes, disk
-   pressure, corrupt entries and no stale-frame display.
-
-Acceptance: playback can reuse valid rendered frames across restarts, proxies
-are clearly marked and never silently used for high-quality export, and cache
-contents are derived data that can be deleted safely.
-
-### C8. NVIDIA source-storage precision
-
-Status: open.
-
-`engine/crates/pm-render/src/media/source_storage_tests.rs` contains exact
-source-storage tests, including negative/superwhite preservation and single
-rounding into RGBA8. NVIDIA-specific precision behavior still needs root-cause
-work; do not loosen the tests to hide it.
-
-Steps: reproduce the failing assertions with the NVIDIA Vulkan adapter, compare
-AMD/lavapipe, inspect the conversion/store shader path in
-`engine/crates/pm-render/src/media.rs`, and determine whether the error is in
-shader rounding, texture format conversion or readback expectations. Acceptance
-is exact passing source-storage tests on NVIDIA and at least one non-NVIDIA
-Vulkan implementation.
-
-### C9. NVDEC random-access stall
-
-Status: open.
-
-Sequential CUDA/NVDEC decode is correct but slow because frames are downloaded
-and repacked. Random-access/seek behavior still has a stall report that has not
-been root-caused.
-
-Steps: build a small repeated random-seek repro over the decode service, compare
-`PM_HWACCEL=off`, `vaapi` and `nvdec`, instrument decoder flush/reset and CUDA
-session lifetime in `engine/crates/pm-media/src/ff/decoder.rs`, and determine
-whether the stall is FFmpeg, driver, decode-session reuse or Powermove-owned
-synchronization. Acceptance is bounded random-access decode with correct frames
-or a documented external cause plus a safe fallback that avoids the stall.
-
-## Phase D: Cleanup
-
-Status: open.
-
-- When the dock workspace covers the simple editor's remaining uses, remove the
-  simple editor and its adapters (`apps/native/crates/app/src/linux/{engine,project}.rs` and the
-  `POWERMOVE_LINUX_SIMPLE_EDITOR` path). Do not remove it while it is still the
-  only practical fallback for untested input or viewer paths.
-- Keep up with upstream: merge new `iterative-computer/powermove` commits
-  regularly and resolve cfg boundaries in the platform layers.
-- Track parity in `docs/native/linux.md`, feature by feature against macOS, and
-  keep this plan synchronized whenever a chunk lands or changes state.
+  `gitleaks git --pre-commit --staged --redact --ignore-gitleaks-allow` before each
+  commit and enable the hook with `git config core.hooksPath .githooks`.
+- Never commit credentials, tokens, private keys, user-data dumps, screenshots or
+  local operational notes. Tests use obviously fake keys only.
+- Keep macOS compiling. Put Linux code behind `#[cfg(target_os = "linux")]` or
+  `not(target_os = "macos")` next to the macOS implementation, and do not rewrite
+  macOS-only files you cannot build.
+- Use Rust 1.96.1 and `--locked`; keep a separate `CARGO_TARGET_DIR` per checkout
+  because full debug builds are large.
+- Format only files you change with `rustfmt +1.96.1 --edition 2024 <files>`. Do not
+  use formatting-only edits to hide behavior changes, and do not weaken lint or
+  secret-scan gates to make a check pass.
+- Use a throwaway profile (`--profile <tempdir>`) and temporary HOME/XDG directories
+  for manual testing. Never read or write your real keyring or real Powermove profile
+  in tests.
+- Do not use keyboard/pointer injection on a live desktop. Prefer command dispatch,
+  headless GPUI, kernel/publication tests, fake panel/provider runtimes, offscreen
+  rendering and explicit manual matrix rows.
+- For UI work, follow the concentric-radius rule (`Outer R = Inner R + Padding`
+  through `Radii::nested` or the matching design tokens).
+- Put screenshots, logs and other evidence outside the repository. Update
+  `docs/native/linux.md`, `docs/native/linux-test-matrix.md` and this plan when
+  behavior or status changes.
