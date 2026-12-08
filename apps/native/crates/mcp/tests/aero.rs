@@ -2859,7 +2859,11 @@ mod routes {
             );
             self.sent.lock().unwrap().push(Sent {
                 url: request.url.into(),
-                headers: request.headers.to_vec(),
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
                 body: serde_json::from_slice(request.body).unwrap_or_default(),
             });
             Loopback.stream(

@@ -201,7 +201,7 @@ fn the_app_session_reply_says_how_to_get_a_project() {
     let instructions = started["instructions"].as_str().unwrap();
     assert!(
         instructions.contains(
-            "No project is open. Call create_project (or open_project), then you can add layers and use render_frames."
+            "No project is open. Call create_project (or open_project), then you can add layers. Use finish_session commit:true to keep edits. api/mcp-tools.json lists the tool contract."
         ),
         "{instructions}"
     );
