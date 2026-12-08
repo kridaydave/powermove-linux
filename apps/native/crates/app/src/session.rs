@@ -6126,31 +6126,27 @@ impl Controller {
                 if self.viewer.is_none() {
                     return false;
                 }
-                let command = match cmd.name.as_str() {
-                    "play" => {
-                        if self.running() {
-                            TransportCommand::Pause
-                        } else {
+                use crate::command_matrix::PlaybackRoute;
+                let command = match crate::command_matrix::playback(
+                    &cmd.name,
+                    &cmd.args,
+                    self.running(),
+                ) {
+                    Some(PlaybackRoute::Transport(command)) => {
+                        if cmd.name == "play" && !self.running() {
                             pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
-                            TransportCommand::Play {
-                                rate: PlaybackRate::NORMAL,
-                            }
                         }
+                        command
                     }
-                    "prevFrame" => TransportCommand::Step { frames: -1 },
-                    "nextFrame" => TransportCommand::Step { frames: 1 },
-                    "stepFrames" => TransportCommand::Step {
-                        frames: cmd.args.first().and_then(|v| v.as_i64()).unwrap_or(1) as i32,
-                    },
-                    "gotoStart" => {
+                    Some(PlaybackRoute::GotoStart) => {
                         self.seek(0.);
                         return true;
                     }
-                    "gotoEnd" => {
+                    Some(PlaybackRoute::GotoEnd) => {
                         self.seek((self.duration() - 1. / self.rate.to_f64()).max(0.));
                         return true;
                     }
-                    _ => return false,
+                    None => return false,
                 };
                 // A step never leaves the composition: past its first or
                 // last frame it lands on that frame.

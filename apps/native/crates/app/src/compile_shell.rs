@@ -15,7 +15,19 @@ use std::{cell::RefCell, rc::Rc};
 /// names the C09 engine contract evidence below rather than a product caller:
 /// shared caller modules still join in their own chunks.
 pub fn inventory() -> &'static [&'static str] {
-    &["frame_facts", "ghost", "rows", "runtime"]
+    &[
+        "after_open",
+        "agent_commands",
+        "command_matrix",
+        "frame_facts",
+        "ghost",
+        "play_range",
+        "rows",
+        "runtime",
+        "shuttle",
+        "skimming",
+        "timeline_surface",
+    ]
 }
 
 /// Compile evidence that the neutral C09 runtime contract is inside this
@@ -146,7 +158,22 @@ mod tests {
 
     #[test]
     fn inventory_names_only_modules_that_compile_without_controller_glue() {
-        assert_eq!(inventory(), ["frame_facts", "ghost", "rows", "runtime"]);
+        assert_eq!(
+            inventory(),
+            [
+                "after_open",
+                "agent_commands",
+                "command_matrix",
+                "frame_facts",
+                "ghost",
+                "play_range",
+                "rows",
+                "runtime",
+                "shuttle",
+                "skimming",
+                "timeline_surface",
+            ]
+        );
         assert!(runtime_contract_compiled());
     }
 

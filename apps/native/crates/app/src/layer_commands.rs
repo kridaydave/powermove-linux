@@ -605,6 +605,282 @@ impl CopiedLayers {
         Some(plan)
     }
 }
+
+/// Clipboard string metadata payload for a layer copy (Linux A5x). File-backed
+/// and embedded media travel as source references; only memory-backed bytes are
+/// carried inline. Reconstructing an embedded reference re-reads its project
+/// file as a fresh `FileVersion`; the item hash still proves the copied range.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClipboardLayersPayload {
+    document: u64,
+    layers: Vec<serde_json::Value>,
+    assets: BTreeMap<String, ClipboardAssetPayload>,
+    comps: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClipboardAssetPayload {
+    record: serde_json::Value,
+    media: Option<ClipboardMediaPayload>,
+    originals: Vec<(String, ClipboardMediaPayload)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClipboardMediaPayload {
+    media_type: String,
+    revision: String,
+    source: ClipboardMediaSource,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ClipboardMediaSource {
+    Embedded {
+        path: PathBuf,
+        offset: u64,
+        length: u64,
+        sha256: Option<String>,
+    },
+    File {
+        path: PathBuf,
+        length: u64,
+        sha256: Option<String>,
+    },
+    Memory {
+        hex: String,
+    },
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 {
+        return Err("odd-length hex media payload".into());
+    }
+    let digit = |byte: u8| -> Result<u8, String> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            _ => Err("invalid hex media payload".into()),
+        }
+    };
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    Ok(out)
+}
+
+fn value_to_json(value: &Value) -> Result<serde_json::Value, String> {
+    serde_json::from_str(&pm_model::json::to_canonical_string(value))
+        .map_err(|error| format!("project value does not encode as JSON: {error}"))
+}
+
+fn value_from_json(value: &serde_json::Value) -> Result<Value, String> {
+    pm_model::json::parse(&value.to_string())
+        .map_err(|error| format!("clipboard JSON is not a project value: {error}"))
+}
+
+fn values_to_json(values: &[Value]) -> Result<Vec<serde_json::Value>, String> {
+    values.iter().map(value_to_json).collect()
+}
+
+fn values_from_json(values: &[serde_json::Value]) -> Result<Vec<Value>, String> {
+    values.iter().map(value_from_json).collect()
+}
+
+fn clipboard_media(media: &CopiedMedia) -> ClipboardMediaPayload {
+    use pm_kernel::project_io::MediaSource;
+    let entry = &*media.0;
+    let source = match &entry.source {
+        MediaSource::Embedded {
+            file,
+            offset,
+            length,
+            sha256,
+        } => ClipboardMediaSource::Embedded {
+            path: file.path.clone(),
+            offset: *offset,
+            length: *length,
+            sha256: sha256.clone(),
+        },
+        MediaSource::File {
+            path,
+            length,
+            sha256,
+        } => ClipboardMediaSource::File {
+            path: path.clone(),
+            length: *length,
+            sha256: sha256.clone(),
+        },
+        MediaSource::Memory(bytes) => ClipboardMediaSource::Memory {
+            hex: hex_encode(bytes),
+        },
+    };
+    ClipboardMediaPayload {
+        media_type: entry.media_type.to_string(),
+        revision: entry.revision.to_string(),
+        source,
+    }
+}
+
+fn restore_clipboard_media(payload: &ClipboardMediaPayload) -> Result<CopiedMedia, String> {
+    use pm_kernel::project_io::{FileVersion, MediaEntry, MediaSource};
+    let source = match &payload.source {
+        ClipboardMediaSource::Embedded {
+            path,
+            offset,
+            length,
+            sha256,
+        } => {
+            let file = FileVersion::read(path)
+                .map_err(|error| format!("embedded media source cannot be read: {error}"))?
+                .ok_or_else(|| "embedded media source is missing".to_owned())?;
+            MediaSource::Embedded {
+                file: Arc::new(file),
+                offset: *offset,
+                length: *length,
+                sha256: sha256.clone(),
+            }
+        }
+        ClipboardMediaSource::File {
+            path,
+            length,
+            sha256,
+        } => MediaSource::File {
+            path: path.clone(),
+            length: *length,
+            sha256: sha256.clone(),
+        },
+        ClipboardMediaSource::Memory { hex } => MediaSource::Memory(hex_decode(hex)?.into()),
+    };
+    Ok(CopiedMedia(Arc::new(MediaEntry {
+        id: pm_kernel::project_io::MediaEntry::fresh_revision(),
+        media_type: payload.media_type.as_str().into(),
+        revision: payload.revision.as_str().into(),
+        source,
+    })))
+}
+
+/// Serialize a copied layer block for the clipboard item's string metadata.
+pub(crate) fn encode_layers_clipboard(copied: &CopiedLayers) -> Result<String, String> {
+    let payload = ClipboardLayersPayload {
+        document: copied.document,
+        layers: values_to_json(&copied.layers)?,
+        assets: {
+            let mut assets = BTreeMap::new();
+            for (id, asset) in &copied.assets {
+                assets.insert(
+                    id.clone(),
+                    ClipboardAssetPayload {
+                        record: value_to_json(&asset.record)?,
+                        media: asset.media.as_ref().map(clipboard_media),
+                        originals: asset
+                            .originals
+                            .iter()
+                            .map(|(id, media)| (id.clone(), clipboard_media(media)))
+                            .collect(),
+                    },
+                );
+            }
+            assets
+        },
+        comps: copied
+            .comps
+            .iter()
+            .map(|(id, comp)| value_to_json(comp).map(|comp| (id.clone(), comp)))
+            .collect::<Result<_, _>>()?,
+    };
+    serde_json::to_string(&payload).map_err(|error| error.to_string())
+}
+
+/// Restore a copied layer block from clipboard string metadata. File access in
+/// here is why callers run it off the UI thread after the async clipboard read.
+pub(crate) fn decode_layers_clipboard(text: &str) -> Result<CopiedLayers, String> {
+    let payload: ClipboardLayersPayload = serde_json::from_str(text)
+        .map_err(|error| format!("invalid layer clipboard payload: {error}"))?;
+    let mut assets = BTreeMap::new();
+    for (id, asset) in payload.assets {
+        let media = asset
+            .media
+            .as_ref()
+            .map(restore_clipboard_media)
+            .transpose()?;
+        let originals = asset
+            .originals
+            .iter()
+            .map(|(id, media)| restore_clipboard_media(media).map(|media| (id.clone(), media)))
+            .collect::<Result<Vec<_>, _>>()?;
+        assets.insert(
+            id,
+            CopiedAsset {
+                record: value_from_json(&asset.record)?,
+                media,
+                originals,
+            },
+        );
+    }
+    Ok(CopiedLayers {
+        document: payload.document,
+        layers: values_from_json(&payload.layers)?,
+        assets,
+        comps: payload
+            .comps
+            .iter()
+            .map(|(id, comp)| value_from_json(comp).map(|comp| (id.clone(), comp)))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+#[cfg(test)]
+mod clipboard_codec_tests {
+    use super::*;
+
+    #[test]
+    fn memory_media_round_trips_through_the_metadata_payload() {
+        let copied = CopiedLayers {
+            document: 42,
+            layers: vec![pm_model::json::parse(r#"{"id":"L1","name":"Layer"}"#).unwrap()],
+            assets: BTreeMap::from([(
+                "A1".to_owned(),
+                CopiedAsset {
+                    record: pm_model::json::parse(r#"{"id":"A1","name":"Asset"}"#).unwrap(),
+                    media: Some(CopiedMedia(Arc::new(pm_kernel::project_io::MediaEntry {
+                        id: "A1".into(),
+                        media_type: "application/octet-stream".into(),
+                        revision: "R1".into(),
+                        source: pm_kernel::project_io::MediaSource::Memory(
+                            vec![0, 1, 2, 250, 255].into(),
+                        ),
+                    }))),
+                    originals: Vec::new(),
+                },
+            )]),
+            comps: BTreeMap::new(),
+        };
+        let encoded = encode_layers_clipboard(&copied).unwrap();
+        let decoded = decode_layers_clipboard(&encoded).unwrap();
+        assert_eq!(decoded.document, 42);
+        assert_eq!(decoded.layers, copied.layers);
+        let media = decoded.assets["A1"].media.as_ref().unwrap();
+        assert_eq!(media.0.revision.as_str(), Some("R1"));
+        assert!(matches!(
+            &media.0.source,
+            pm_kernel::project_io::MediaSource::Memory(bytes) if bytes.as_ref() == [0, 1, 2, 250, 255]
+        ));
+        assert!(decode_layers_clipboard("not json").is_err());
+    }
+}
+
 /// Where a menu, palette or keyboard command runs. `None`: the session or
 /// the shell owns it.
 #[derive(Clone, Debug, PartialEq)]

@@ -240,14 +240,7 @@ pub fn plan(name: &str, args: &[Value], published: &Published, time: f64) -> Opt
             let at = |i: usize| args.get(i).and_then(Value::as_f64);
             Some(Plan {
                 label: "Set Work Area".into(),
-                commands: vec![
-                    CompCommand::SetWorkArea {
-                        comp: None,
-                        start: at(0),
-                        end: at(1),
-                    }
-                    .into(),
-                ],
+                commands: vec![crate::command_matrix::work_area_set_command(at(0), at(1))],
                 select: None,
                 count_keys: None,
             })
@@ -294,7 +287,7 @@ pub fn plan(name: &str, args: &[Value], published: &Published, time: f64) -> Opt
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::parity_tests::{Desk, project};

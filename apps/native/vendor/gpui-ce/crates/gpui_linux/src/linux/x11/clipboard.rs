@@ -79,6 +79,7 @@ x11rb::atom_manager! {
         // See: https://tronche.com/gui/x/icccm/sec-2.html#s-2.6.2
         TEXT,
         TEXT_MIME_UNKNOWN: b"text/plain",
+        GPUI_METADATA_MIME: b"application/x-gpui-clipboard-metadata",
 
         // HTML: b"text/html",
         // URI_LIST: b"text/uri-list",
@@ -1142,6 +1143,26 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
+    pub(crate) fn set_text_with_metadata(
+        &self,
+        message: Cow<'_, str>,
+        metadata: Option<String>,
+        selection: ClipboardKind,
+        wait: WaitConfig,
+    ) -> Result<()> {
+        let mut data = vec![ClipboardData {
+            bytes: message.into_owned().into_bytes(),
+            format: self.inner.atoms.UTF8_STRING,
+        }];
+        if let Some(metadata) = metadata {
+            data.push(ClipboardData {
+                bytes: metadata.into_bytes(),
+                format: self.inner.atoms.GPUI_METADATA_MIME,
+            });
+        }
+        self.inner.write(data, selection, wait)
+    }
+
     fn image_format_atom(&self, format: ImageFormat) -> Atom {
         match format {
             ImageFormat::Png => self.inner.atoms.PNG__MIME,
@@ -1257,7 +1278,15 @@ impl Clipboard {
         } else {
             String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
         };
-        Ok(ClipboardItem::new_string(text))
+        let metadata = self
+            .inner
+            .read::<Vec<u8>>(&[self.inner.atoms.GPUI_METADATA_MIME], selection)
+            .ok()
+            .and_then(|data| String::from_utf8(data.bytes).ok());
+        Ok(match metadata {
+            Some(metadata) => ClipboardItem::new_string_with_metadata(text, metadata),
+            None => ClipboardItem::new_string(text),
+        })
     }
 
     pub fn is_owner(&self, selection: ClipboardKind) -> bool {

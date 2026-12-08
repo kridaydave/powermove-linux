@@ -53,7 +53,7 @@ use pm_protocol::clock::TransportCommand;
 use pm_protocol::common::{PlaybackRate, Ticks};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -513,10 +513,7 @@ enum Destination {
 enum LinuxClipboard {
     #[default]
     Empty,
-    Layers {
-        document: u64,
-        layers: Vec<pm_model::Value>,
-    },
+    Layers(Arc<crate::layer_commands::CopiedLayers>),
     Keys(Vec<pm_panel_timeline::ClipboardTrack>),
 }
 
@@ -537,6 +534,23 @@ fn set_clipboard(value: LinuxClipboard, generation: u64) {
 
 fn powermove_clipboard_item(text: String, metadata: &str) -> gpui::ClipboardItem {
     gpui::ClipboardItem::new_string_with_metadata(text, metadata.into())
+}
+
+fn layers_clipboard_metadata(payload: &str) -> String {
+    format!("{LAYERS_CLIPBOARD_METADATA}\n{payload}")
+}
+
+fn layers_clipboard_payload(metadata: &str) -> Option<&str> {
+    metadata
+        .strip_prefix(LAYERS_CLIPBOARD_METADATA)?
+        .strip_prefix('\n')
+}
+
+fn clipboard_metadata(item: &gpui::ClipboardItem) -> Option<&str> {
+    item.entries.iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::String(text) => text.metadata.as_deref(),
+        _ => None,
+    })
 }
 
 fn write_powermove_clipboard(
@@ -579,12 +593,18 @@ fn paste_availability(
 
 fn paste_clipboard_available(cx: &gpui::App) -> bool {
     let (stored, generation) = clipboard();
+    let io = crate::platform::linux::io(cx);
     paste_availability(
         stored,
-        crate::platform::linux::io(cx).owns_clipboard(),
+        io.owns_clipboard(),
         generation,
         cx.clipboard_write_generation(),
-    )
+    ) || io
+        .clipboard_item()
+        .as_ref()
+        .and_then(clipboard_metadata)
+        .and_then(layers_clipboard_payload)
+        .is_some()
 }
 
 fn disabled_commands(published: &Published) -> BTreeSet<String> {
@@ -4294,13 +4314,14 @@ impl Editor {
     }
 
     /// Copy the timeline's selected keys when it has any, otherwise the
-    /// selected layers. The payload is application-wide (so another window can
-    /// paste it); the system clipboard carries only typed metadata and plain text.
+    /// selected layers. Layer copies use the shared macOS capture, including
+    /// nested compositions and media references, and the system clipboard's
+    /// string metadata carries that payload for another Powermove process.
     fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
         let Some(published) = self.published.clone().filter(|_| !self.busy) else {
             return;
         };
-        if let Some(timeline) = &self.timeline_surface {
+        if let Some(timeline) = self.timeline_surface.clone() {
             let keys = timeline.read(cx).copied_keys();
             if !keys.is_empty() {
                 write_powermove_clipboard(
@@ -4309,66 +4330,32 @@ impl Editor {
                     KEYS_CLIPBOARD_METADATA,
                     LinuxClipboard::Keys(keys),
                 );
-                self.message("Copied keyframes", cx);
+                self.message(if cut { "Cut keyframes" } else { "Copied keyframes" }, cx);
+                if cut {
+                    let time = self.time;
+                    timeline.update(cx, |timeline, cx| {
+                        timeline.command("delete", time, None, false, cx)
+                    });
+                }
                 return;
             }
         }
-        let Some(root) = published.snapshot.root() else {
-            return;
-        };
-        let layer_infos = pm_kernel::model::list_layers(root, None);
-        let expanded = crate::layer_placement::expanded_layer_selection(
-            &layer_infos,
-            published.selection.layers().iter().map(String::as_str),
-        );
-        if expanded.is_empty()
-            || cut
-                && layer_infos
-                    .iter()
-                    .any(|layer| expanded.contains(layer.id.as_str()) && layer.effectively_locked)
-        {
-            return;
-        }
-        let Some(comp) =
-            pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
+        let Some((copied, captured_ids)) =
+            crate::layer_commands::copy_layers(&published, None, cut, &BTreeMap::new())
         else {
             return;
         };
-        let layers: Vec<_> = pm_kernel::model::layers_of(comp)
-            .filter(|layer| {
-                layer
-                    .get("id")
-                    .and_then(crate::node_string)
-                    .is_some_and(|id| expanded.contains(id))
-            })
-            .map(|layer| layer.to_value())
-            .collect();
-        if layers.is_empty() {
-            return;
-        }
-        let captured_ids: Vec<String> = layers
-            .iter()
-            .filter_map(|layer| {
-                layer
-                    .get("id")
-                    .and_then(pm_model::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect();
-        let text = layers
+        let text = copied
+            .layers
             .iter()
             .filter_map(|layer| layer.get("name").and_then(pm_model::Value::as_str))
             .collect::<Vec<_>>()
             .join("\n");
-        write_powermove_clipboard(
-            cx,
-            text,
-            LAYERS_CLIPBOARD_METADATA,
-            LinuxClipboard::Layers {
-                document: published.snapshot.doc_id,
-                layers,
-            },
-        );
+        let copied = Arc::new(copied);
+        let metadata = crate::layer_commands::encode_layers_clipboard(&copied)
+            .map(|payload| layers_clipboard_metadata(&payload))
+            .unwrap_or_else(|_| LAYERS_CLIPBOARD_METADATA.to_owned());
+        write_powermove_clipboard(cx, text, &metadata, LinuxClipboard::Layers(copied));
         self.message(if cut { "Cut layers" } else { "Copied layers" }, cx);
         if cut && !captured_ids.is_empty() {
             let command = pm_kernel::LayerCommand::DeleteAt {
@@ -4379,6 +4366,27 @@ impl Editor {
         }
     }
 
+    fn paste_copied_layers(
+        &mut self,
+        copied: Arc<crate::layer_commands::CopiedLayers>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let Some(plan) = copied.paste(&published, self.time) else {
+            return;
+        };
+        let Some(request) = layer_plan_request(&plan, &published) else {
+            return;
+        };
+        self.submit(request, None, cx);
+    }
+
+    /// Paste the process-local payload only while this process still owns the
+    /// exact write that carried it. Otherwise read the system clipboard through
+    /// the async platform contract and decode a layer payload from its string
+    /// metadata off the UI thread, so another Powermove process can paste here.
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.published.is_none() {
             return;
@@ -4395,32 +4403,54 @@ impl Editor {
                     let time = self.time;
                     timeline.update(cx, |timeline, cx| timeline.paste_keys(tracks, time, cx));
                 }
+                return;
             }
-            LinuxClipboard::Layers { document, layers } => {
-                let Some(published) = self.published.clone() else {
-                    return;
-                };
-                let new_ids: Vec<String> = layers.iter().map(|_| pm_kernel::new_id("L")).collect();
-                let select = new_ids.first().cloned();
-                self.commands(
-                    "Paste",
-                    vec![
-                        pm_kernel::LayerCommand::Paste {
-                            comp: None,
-                            layers,
-                            new_ids,
-                            index: None,
-                            time: Some(self.time),
-                            foreign: document != published.snapshot.doc_id,
-                        }
-                        .into(),
-                    ],
-                    select,
-                    cx,
-                );
+            LinuxClipboard::Layers(copied) => {
+                self.paste_copied_layers(copied, cx);
+                return;
             }
             LinuxClipboard::Empty => {}
         }
+
+        let Some(published) = self.published.clone() else {
+            return;
+        };
+        let target_document = published.snapshot.doc_id;
+        let target_comp = published.snapshot.open_comp();
+        let read = crate::platform::linux::io(cx).read_clipboard_async();
+        cx.spawn(async move |this, cx| {
+            let item = read.await.ok().flatten();
+            let payload = item
+                .as_ref()
+                .and_then(clipboard_metadata)
+                .and_then(layers_clipboard_payload)
+                .map(str::to_owned);
+            let copied = if let Some(payload) = payload {
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::layer_commands::decode_layers_clipboard(&payload)
+                            .ok()
+                            .map(Arc::new)
+                    })
+                    .await
+            } else {
+                None
+            };
+            let _ = this.update(cx, |editor, cx| {
+                let current = editor
+                    .published
+                    .as_ref()
+                    .map(|published| (published.snapshot.doc_id, published.snapshot.open_comp()));
+                if current != Some((target_document, target_comp)) {
+                    editor.message(COMMAND_CANCELLED, cx);
+                    return;
+                }
+                if let Some(copied) = copied {
+                    editor.paste_copied_layers(copied, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn layer_command_available(&self, command: &str, cx: &gpui::App) -> bool {
@@ -4622,7 +4652,81 @@ impl Editor {
             );
             return true;
         }
-        let frame = 1. / self.timeline.index.fps.max(1.);
+        match crate::command_matrix::route(command, args, self.playing.is_some()) {
+            Some(crate::command_matrix::CommandRoute::Playback(route)) => {
+                use crate::command_matrix::PlaybackRoute;
+                match route {
+                    PlaybackRoute::Transport(transport) => {
+                        return self.transport_apply(transport, cx);
+                    }
+                    PlaybackRoute::GotoStart => {
+                        self.seek(0., cx);
+                        return true;
+                    }
+                    PlaybackRoute::GotoEnd => {
+                        self.seek(self.timeline.index.duration, cx);
+                        return true;
+                    }
+                }
+            }
+            Some(crate::command_matrix::CommandRoute::ToggleLoop) => {
+                self.toggle_loop(cx);
+                return true;
+            }
+            Some(crate::command_matrix::CommandRoute::ToggleSkimming) => {
+                self.skimming_command("toggleSkimming", cx);
+                self.refresh_settings_facts(cx);
+                return true;
+            }
+            Some(crate::command_matrix::CommandRoute::ToggleAudioSkimming) => {
+                self.skimming_command("toggleAudioSkimming", cx);
+                return true;
+            }
+            Some(crate::command_matrix::CommandRoute::WorkAreaSet { .. }) => {
+                let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+                    return false;
+                };
+                let Some(plan) =
+                    crate::agent_commands::plan(command, args, &published, self.time)
+                else {
+                    return false;
+                };
+                let Some(request) = layer_plan_request(&plan, &published) else {
+                    return false;
+                };
+                self.submit(request, None, cx);
+                return true;
+            }
+            Some(crate::command_matrix::CommandRoute::Window(route)) => {
+                use crate::command_matrix::WindowRoute;
+                match route {
+                    WindowRoute::NewWindow | WindowRoute::NewTab => {
+                        if self.disposition == EditorDisposition::DevelopmentHarness {
+                            return false;
+                        }
+                        if let Err(error) = routing::open_window(None, cx) {
+                            self.message(format!("Could not open a window: {error:#}"), cx);
+                        }
+                    }
+                    WindowRoute::CloseWindow => {
+                        self.request_close(CloseIntent::Window, window, cx);
+                    }
+                    WindowRoute::CloseTab => {
+                        self.request_close(CloseIntent::Project, window, cx);
+                    }
+                    WindowRoute::Miniaturize => window.minimize_window(),
+                    WindowRoute::Zoom => window.zoom_window(),
+                    WindowRoute::FullScreen => window.toggle_fullscreen(),
+                    WindowRoute::NextTab
+                    | WindowRoute::PreviousTab
+                    | WindowRoute::MoveTabToNewWindow
+                    | WindowRoute::MergeAllWindows
+                    | WindowRoute::ToggleTabOverview => return false,
+                }
+                return true;
+            }
+            _ => {}
+        }
         match command {
             "newProject" => self.show_new_project(window, cx),
             "newComposition" => self.show_composition_sheet(false, None, window, cx),
@@ -4651,21 +4755,11 @@ impl Editor {
                 }
             }
             "open" => self.pick(Pick::Project, cx),
-            "newWindow" | "newTab" => {
-                if self.disposition == EditorDisposition::DevelopmentHarness {
-                    return false;
-                }
-                if let Err(error) = routing::open_window(None, cx) {
-                    self.message(format!("Could not open a window: {error:#}"), cx);
-                }
-            }
             "quit" | pm_shell::menu::QUIT_ACTION => {
                 if !self.finish_text_before_quit(window, cx) {
                     cx.defer(routing::request_quit);
                 }
             }
-            "closeWindow" => self.request_close(CloseIntent::Window, window, cx),
-            "closeTab" => self.request_close(CloseIntent::Project, window, cx),
             "save" => {
                 let handle = window.window_handle();
                 if self.finish_colour_edits_then(cx, move |editor, settled, cx| {
@@ -4722,13 +4816,6 @@ impl Editor {
             }
             "newSolid" => self.add("solid", cx),
             "newShape" => self.add("shape", cx),
-            "play" => self.toggle_play(cx),
-            "toggleLoop" => self.toggle_loop(cx),
-            "toggleSkimming" => {
-                self.skimming_command("toggleSkimming", cx);
-                self.refresh_settings_facts(cx);
-            }
-            "toggleAudioSkimming" => self.skimming_command("toggleAudioSkimming", cx),
             "skimmingOn" | "skimmingOff" => {
                 let on = command == "skimmingOn";
                 if self.skimming.on != on {
@@ -4744,14 +4831,6 @@ impl Editor {
             name if name.starts_with("shuttle") => {
                 return self.shuttle_command(name, args, false, cx);
             }
-            "gotoStart" => self.seek(0., cx),
-            "gotoEnd" => self.seek(self.timeline.index.duration, cx),
-            "prevFrame" => self.seek(self.time - frame, cx),
-            "nextFrame" => self.seek(self.time + frame, cx),
-            "stepFrames" => return self.transport_command(command, args, false, cx),
-            "performMiniaturize:" => window.minimize_window(),
-            "performZoom:" => window.zoom_window(),
-            "toggleFullScreen:" => window.toggle_fullscreen(),
             _ => return self.layer_command(command, args, cx),
         }
         true
@@ -4946,15 +5025,20 @@ mod tests {
         );
     }
 
+    fn copied_layers_fixture() -> Arc<crate::layer_commands::CopiedLayers> {
+        let (_actor, published) = layer_selection_fixture(&["front"]);
+        let (copied, _) =
+            crate::layer_commands::copy_layers(&published, None, false, &BTreeMap::new())
+                .expect("the fixture layer copies");
+        Arc::new(copied)
+    }
+
     #[test]
     fn clipboard_ownership_and_generation_gate_the_stored_layer_payload() {
-        let stored = LinuxClipboard::Layers {
-            document: 1,
-            layers: vec![pm_model::json::parse(r#"{"id":"L1","name":"Layer"}"#).unwrap()],
-        };
+        let stored = LinuxClipboard::Layers(copied_layers_fixture());
         assert!(matches!(
             current_clipboard_payload(stored.clone(), true, 7, 7),
-            LinuxClipboard::Layers { .. }
+            LinuxClipboard::Layers(_)
         ));
         assert!(matches!(
             current_clipboard_payload(stored.clone(), false, 7, 7),
@@ -5228,11 +5312,24 @@ mod tests {
     }
 
     #[test]
+    fn layer_clipboard_metadata_round_trips_without_the_real_clipboard() {
+        let copied = copied_layers_fixture();
+        let encoded = crate::layer_commands::encode_layers_clipboard(&copied).unwrap();
+        let metadata = layers_clipboard_metadata(&encoded);
+        let item = gpui::ClipboardItem::new_string_with_metadata("Layer".into(), metadata);
+        let payload = clipboard_metadata(&item).and_then(layers_clipboard_payload);
+        assert_eq!(payload, Some(encoded.as_str()));
+        let decoded = crate::layer_commands::decode_layers_clipboard(payload.unwrap()).unwrap();
+        assert_eq!(
+            crate::layer_commands::encode_layers_clipboard(&decoded).unwrap(),
+            encoded
+        );
+        assert_eq!(layers_clipboard_payload(LAYERS_CLIPBOARD_METADATA), None);
+    }
+
+    #[test]
     fn paste_availability_follows_clipboard_ownership_and_generation() {
-        let stored = LinuxClipboard::Layers {
-            document: 1,
-            layers: vec![pm_model::json::parse(r#"{"id":"L1","name":"Layer"}"#).unwrap()],
-        };
+        let stored = LinuxClipboard::Layers(copied_layers_fixture());
         assert!(paste_availability(stored.clone(), true, 7, 7));
         assert!(!paste_availability(stored.clone(), false, 7, 7));
         assert!(!paste_availability(stored, true, 7, 8));

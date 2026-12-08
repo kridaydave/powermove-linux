@@ -1,6 +1,9 @@
 #![cfg_attr(test, recursion_limit = "256")]
 
 mod bootstrap;
+mod command_matrix;
+#[cfg(target_os = "linux")]
+mod agent_commands;
 #[cfg(target_os = "linux")]
 mod colour_model;
 #[cfg(target_os = "linux")]
@@ -45,6 +48,8 @@ fn node_string(node: &pm_model::Node) -> Option<&str> {
 mod compile_shell;
 #[cfg(target_os = "linux")]
 mod action_toast;
+#[cfg(target_os = "linux")]
+mod after_open;
 #[cfg(target_os = "linux")]
 mod diag;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]

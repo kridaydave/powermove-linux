@@ -725,6 +725,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** EngineHost/ViewerRuntime, ShellWindow, NativeMenu.
 **Tests.** Command matrix: command name + args reaches expected kernel/runtime call; stale project/document/composition commands cancel; work-area reducers; shuttle state machine; skim calls go through `ViewerRuntime::skim`; clipboard metadata round-trip and stale ownership/generation tests. **GPU.** No new GPU feature. **macOS risk.** Low-medium; guard command availability semantics.
 
+**C13 status.** Linux compiles `after_open` in the compile-shell inventory and routes playback/navigation, loop/skimming, work-area, layer-planner and window/tab command names through the shared `command_matrix` into ViewerRuntime transport commands, the shared timeline route, or truthful tab-model refusals. Layer copy uses the shared capture/paste planner; clipboard string metadata carries the serialized layer/comp/media-reference payload across processes, with async paste reads, off-thread decode, and the existing ownership/generation gate for process-local payloads. macOS session playback uses the same matrix move-only; macOS compile remains unverified on this Linux host.
+
 ### C14 — Colour and Easing panels (S4)
 
 **Goal.** Compile colour picker/easing panel paths on Linux through GPUI controls/menus. Replace the macOS-system-colour-panel dependency with the GPUI colour popover/picker path on Linux; do not port `colour_panel` literally.

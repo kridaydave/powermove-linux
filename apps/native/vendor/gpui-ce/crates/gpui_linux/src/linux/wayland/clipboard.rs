@@ -21,6 +21,9 @@ use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+/// Metadata attached to a GPUI clipboard string. It is app-internal structured
+/// data, never text a person is asked to see, so it travels in its own MIME type.
+pub(crate) const METADATA_MIME_TYPE: &str = "application/x-gpui-clipboard-metadata";
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
@@ -184,6 +187,20 @@ impl<T: ReceiveData> DataOffer<T> {
         Some(text)
     }
 
+    fn read_metadata(&self, connection: &Connection) -> Option<String> {
+        if !self.has_mime_type(METADATA_MIME_TYPE) {
+            return None;
+        }
+        let bytes = self.read_bytes(connection, METADATA_MIME_TYPE)?;
+        match String::from_utf8(bytes) {
+            Ok(metadata) => Some(metadata),
+            Err(error) => {
+                log::error!("Failed to convert clipboard metadata to UTF-8: {error}");
+                None
+            }
+        }
+    }
+
     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
         for format in ImageFormat::iter() {
             let mime_type = format.mime_type();
@@ -290,19 +307,37 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        let bytes = if mime_type == METADATA_MIME_TYPE {
+            self.contents
+                .as_ref()
+                .and_then(|contents| contents.metadata().cloned())
+                .map(String::into_bytes)
+        } else {
+            self.contents
+                .as_ref()
+                .and_then(|contents| contents.text())
+                .map(String::into_bytes)
+        };
+        if let Some(bytes) = bytes {
+            self.send_bytes(fd, bytes);
         }
     }
 
-    pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self
-            .primary_contents
-            .as_ref()
-            .and_then(|contents| contents.text())
-        {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn send_primary(&self, mime_type: String, fd: OwnedFd) {
+        let bytes = if mime_type == METADATA_MIME_TYPE {
+            self.primary_contents
+                .as_ref()
+                .and_then(|contents| contents.metadata().cloned())
+                .map(String::into_bytes)
+        } else {
+            self.primary_contents
+                .as_ref()
+                .and_then(|contents| contents.text())
+                .map(String::into_bytes)
+        };
+        if let Some(bytes) = bytes {
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -316,9 +351,15 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        let item = offer
+        let mut item = offer
             .read_text(&self.connection)
             .or_else(|| offer.read_image(&self.connection))?;
+        if let Some(metadata) = offer.read_metadata(&self.connection)
+            && item.entries.len() == 1
+            && let Some(gpui::ClipboardEntry::String(text)) = item.entries.first_mut()
+        {
+            text.metadata = Some(metadata);
+        }
 
         self.cached_read = Some(item.clone());
         Some(item)
@@ -345,9 +386,15 @@ impl Clipboard {
             return self.primary_contents.clone();
         }
 
-        let item = offer
+        let mut item = offer
             .read_text(&self.connection)
             .or_else(|| offer.read_image(&self.connection))?;
+        if let Some(metadata) = offer.read_metadata(&self.connection)
+            && item.entries.len() == 1
+            && let Some(gpui::ClipboardEntry::String(text)) = item.entries.first_mut()
+        {
+            text.metadata = Some(metadata);
+        }
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
