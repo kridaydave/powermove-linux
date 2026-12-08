@@ -195,15 +195,118 @@ struct Selection {
 }
 
 #[derive(Debug, Clone)]
-struct ClipboardData {
-    bytes: Vec<u8>,
+struct ClipboardData<B = Vec<u8>> {
+    bytes: B,
 
     /// The atom representing the format in which the data is encoded.
     format: Atom,
 }
 
-enum ReadSelNotifyResult {
-    GotData(ClipboardData),
+trait WireOutput {
+    fn as_slice(&self) -> &[u8];
+}
+
+impl WireOutput for Vec<u8> {
+    fn as_slice(&self) -> &[u8] {
+        &self[..]
+    }
+}
+
+impl WireOutput for Zeroizing<Vec<u8>> {
+    fn as_slice(&self) -> &[u8] {
+        &self[..]
+    }
+}
+
+trait WireBuffer {
+    type Output: WireOutput;
+
+    fn copy_owner_bytes(bytes: &[u8]) -> Self::Output;
+    fn direct_from_wire(wire: Vec<u8>) -> Self::Output;
+    fn new_accumulator() -> Self;
+    fn reserve(&mut self, additional: usize);
+    fn extend_from_wire(&mut self, wire: &mut Vec<u8>);
+    fn finish(self) -> Self::Output;
+    fn wipe_wire_fragment(_wire: &mut Vec<u8>) {}
+}
+
+impl WireBuffer for Vec<u8> {
+    type Output = Vec<u8>;
+
+    fn copy_owner_bytes(bytes: &[u8]) -> Self::Output {
+        bytes.to_owned()
+    }
+
+    fn direct_from_wire(wire: Vec<u8>) -> Self::Output {
+        wire
+    }
+
+    fn new_accumulator() -> Self {
+        Vec::new()
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        Vec::reserve(self, additional);
+    }
+
+    fn extend_from_wire(&mut self, wire: &mut Vec<u8>) {
+        self.extend_from_slice(wire);
+    }
+
+    fn finish(self) -> Self::Output {
+        self
+    }
+}
+
+struct SecureWireAccumulator {
+    chunks: Vec<Zeroizing<Vec<u8>>>,
+    len: usize,
+}
+
+impl WireBuffer for SecureWireAccumulator {
+    type Output = Zeroizing<Vec<u8>>;
+
+    fn copy_owner_bytes(bytes: &[u8]) -> Self::Output {
+        Zeroizing::new(bytes.to_owned())
+    }
+
+    fn direct_from_wire(wire: Vec<u8>) -> Self::Output {
+        Zeroizing::new(wire)
+    }
+
+    fn new_accumulator() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn reserve(&mut self, _additional: usize) {}
+
+    fn extend_from_wire(&mut self, wire: &mut Vec<u8>) {
+        let mut chunk = Zeroizing::new(Vec::with_capacity(wire.len()));
+        chunk.extend_from_slice(wire);
+        wire.zeroize();
+        self.len += chunk.len();
+        self.chunks.push(chunk);
+    }
+
+    fn finish(mut self) -> Self::Output {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(self.len));
+        for chunk in &mut self.chunks {
+            bytes.extend_from_slice(chunk);
+            chunk.zeroize();
+        }
+        bytes
+    }
+
+    fn wipe_wire_fragment(wire: &mut Vec<u8>) {
+        wire.zeroize();
+    }
+}
+
+enum ReadSelNotifyResult<B: WireBuffer> {
+    GotData(ClipboardData<B::Output>),
     IncrStarted,
     EventNotRecognized,
 }
@@ -283,7 +386,11 @@ impl Inner {
     /// `formats` must be a slice of atoms, where each atom represents a target format.
     /// The first format from `formats`, which the clipboard owner supports will be the
     /// format of the return value.
-    fn read(&self, formats: &[Atom], selection: ClipboardKind) -> Result<ClipboardData> {
+    fn read<B: WireBuffer>(
+        &self,
+        formats: &[Atom],
+        selection: ClipboardKind,
+    ) -> Result<ClipboardData<B::Output>> {
         // if we are the current owner, we can get the current clipboard ourselves
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
@@ -291,7 +398,10 @@ impl Inner {
                 for data in data_list {
                     for format in formats {
                         if *format == data.format {
-                            return Ok(data.clone());
+                            return Ok(ClipboardData {
+                                bytes: B::copy_owner_bytes(&data.bytes),
+                                format: data.format,
+                            });
                         }
                     }
                 }
@@ -301,14 +411,14 @@ impl Inner {
         let reader = XContext::new()?;
 
         let highest_precedence_format =
-            match self.read_single(&reader, selection, self.atoms.TARGETS) {
+            match self.read_single::<B>(&reader, selection, self.atoms.TARGETS) {
                 Err(err) => {
                     log::trace!("Clipboard TARGETS query failed with {err:?}");
                     None
                 }
                 Ok(ClipboardData { bytes, format }) => {
                     if format == self.atoms.ATOM {
-                        let available_formats = Self::parse_formats(&bytes);
+                        let available_formats = Self::parse_formats(bytes.as_slice());
                         formats
                             .iter()
                             .find(|format| available_formats.contains(format))
@@ -323,7 +433,7 @@ impl Inner {
             };
 
         if let Some(&format) = highest_precedence_format {
-            let data = self.read_single(&reader, selection, format)?;
+            let data = self.read_single::<B>(&reader, selection, format)?;
             if !formats.contains(&data.format) {
                 // This shouldn't happen since the format is from the TARGETS list.
                 log::trace!(
@@ -338,7 +448,7 @@ impl Inner {
 
         log::trace!("Falling back on attempting to convert clipboard to each format.");
         for format in formats {
-            match self.read_single(&reader, selection, *format) {
+            match self.read_single::<B>(&reader, selection, *format) {
                 Ok(data) => {
                     if formats.contains(&data.format) {
                         return Ok(data);
@@ -371,12 +481,12 @@ impl Inner {
             .collect()
     }
 
-    fn read_single(
+    fn read_single<B: WireBuffer>(
         &self,
         reader: &XContext,
         selection: ClipboardKind,
         target_format: Atom,
-    ) -> Result<ClipboardData> {
+    ) -> Result<ClipboardData<B::Output>> {
         // Delete the property so that we can detect (using property notify)
         // when the selection owner receives our request.
         reader
@@ -399,7 +509,7 @@ impl Inner {
 
         log::trace!("Finished `convert_selection`");
 
-        let mut incr_data: Vec<u8> = Vec::new();
+        let mut incr_data = B::new_accumulator();
         let mut using_incr = false;
 
         let mut timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
@@ -449,7 +559,7 @@ impl Inner {
                     )?;
                     if result {
                         return Ok(ClipboardData {
-                            bytes: incr_data,
+                            bytes: B::finish(incr_data),
                             format: target_format,
                         });
                     }
@@ -532,14 +642,14 @@ impl Inner {
         })
     }
 
-    fn handle_read_selection_notify(
+    fn handle_read_selection_notify<B: WireBuffer>(
         &self,
         reader: &XContext,
         target_format: u32,
         using_incr: &mut bool,
-        incr_data: &mut Vec<u8>,
+        incr_data: &mut B,
         event: SelectionNotifyEvent,
-    ) -> Result<ReadSelNotifyResult> {
+    ) -> Result<ReadSelNotifyResult<B>> {
         // The property being set to NONE means that the `convert_selection`
         // failed.
 
@@ -585,6 +695,7 @@ impl Inner {
             // indicating that we are ready to receive the data by deleting the
             // property, however deleting only works if the type matches the
             // property type. But the type didn't match in the previous call.
+            B::wipe_wire_fragment(&mut reply.value);
             reply = reader
                 .conn
                 .get_property(
@@ -607,22 +718,23 @@ impl Inner {
                     .unwrap_or(0);
                 incr_data.reserve(min_data_len as usize);
             }
+            B::wipe_wire_fragment(&mut reply.value);
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
             Ok(ReadSelNotifyResult::GotData(ClipboardData {
-                bytes: reply.value,
+                bytes: B::direct_from_wire(std::mem::take(&mut reply.value)),
                 format: reply.type_,
             }))
         }
     }
 
     /// Returns Ok(true) when the incr_data is ready
-    fn handle_read_property_notify(
+    fn handle_read_property_notify<B: WireBuffer>(
         &self,
         reader: &XContext,
         target_format: u32,
         using_incr: bool,
-        incr_data: &mut Vec<u8>,
+        incr_data: &mut B,
         timeout_end: &mut Instant,
         event: PropertyNotifyEvent,
     ) -> Result<bool> {
@@ -634,7 +746,7 @@ impl Inner {
             // now preparing the data
             return Ok(false);
         }
-        let reply = reader
+        let mut reply = reader
             .conn
             .get_property(
                 true,
@@ -657,7 +769,7 @@ impl Inner {
             // This indicates that all the data has been sent.
             return Ok(true);
         }
-        incr_data.extend(reply.value);
+        incr_data.extend_from_wire(&mut reply.value);
 
         // Let's reset our timeout, since we received a valid chunk.
         *timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
@@ -1045,8 +1157,7 @@ impl Clipboard {
 
     /// Text-only clipboard read for credential paste. Owned selection bytes are
     /// borrowed in place rather than cloned into a `ClipboardItem`; external
-    /// selection bytes are wiped after decoding. The X11 wire/INCR accumulator
-    /// inside `read_single` remains the upstream plain-`Vec` path.
+    /// selection bytes use zeroizing wire/INCR storage and are wiped after decoding.
     pub(crate) fn get_text_zeroizing(&self, selection: ClipboardKind) -> Result<Zeroizing<String>> {
         let formats = self.text_format_atoms();
         if self.inner.is_owner(selection)? {
@@ -1061,7 +1172,9 @@ impl Clipboard {
             return Err(Error::ContentNotAvailable);
         }
 
-        let mut result = self.inner.read(&formats, selection)?;
+        let mut result = self
+            .inner
+            .read::<SecureWireAccumulator>(&formats, selection)?;
         let text = self.decode_text_zeroizing(result.format, &result.bytes);
         result.bytes.zeroize();
         text
@@ -1081,7 +1194,7 @@ impl Clipboard {
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
         format_atoms.extend_from_slice(text_format_atoms);
 
-        let result = self.inner.read(&format_atoms, selection)?;
+        let result = self.inner.read::<Vec<u8>>(&format_atoms, selection)?;
 
         log::trace!(
             "read clipboard as format {:?}",
@@ -1293,5 +1406,57 @@ impl Error {
         Error::Unknown {
             description: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SecureWireAccumulator, WireBuffer};
+    use zeroize::Zeroize;
+
+    fn assert_zeroed_allocation(bytes: &Vec<u8>) {
+        assert_eq!(bytes.len(), 0);
+        assert!(bytes.capacity() > 0);
+        let allocation = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.capacity()) };
+        assert!(allocation.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn secure_incr_chunks_are_wiped_after_copying() {
+        let mut accumulator = SecureWireAccumulator::new_accumulator();
+        let mut first = b"fake-key-first".to_vec();
+        let mut second = b"-second".to_vec();
+
+        accumulator.extend_from_wire(&mut first);
+        accumulator.extend_from_wire(&mut second);
+
+        assert_zeroed_allocation(&first);
+        assert_zeroed_allocation(&second);
+
+        let mut finished = accumulator.finish();
+        assert_eq!(&finished[..], b"fake-key-first-second");
+        assert_eq!(finished.capacity(), b"fake-key-first-second".len());
+
+        finished.zeroize();
+        assert_zeroed_allocation(&finished);
+    }
+
+    #[test]
+    fn secure_incr_metadata_wire_fragments_are_wiped() {
+        let mut wire = b"fake-key-wire-metadata".to_vec();
+        SecureWireAccumulator::wipe_wire_fragment(&mut wire);
+        assert_zeroed_allocation(&wire);
+    }
+
+    #[test]
+    fn plain_incr_chunks_keep_the_nonsecure_behavior() {
+        let mut accumulator = Vec::new();
+        let mut wire = b"ordinary clipboard text".to_vec();
+
+        <Vec<u8> as WireBuffer>::extend_from_wire(&mut accumulator, &mut wire);
+        <Vec<u8> as WireBuffer>::wipe_wire_fragment(&mut wire);
+
+        assert_eq!(wire, b"ordinary clipboard text");
+        assert_eq!(accumulator, b"ordinary clipboard text");
     }
 }
