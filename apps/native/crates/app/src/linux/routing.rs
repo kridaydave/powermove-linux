@@ -17,11 +17,236 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Controller-facing project-window operations used by Linux routing.
+///
+/// The legacy Linux `Editor` is the only implementation today. The interface
+/// deliberately speaks in close/open/session operations rather than exposing
+/// the editor entity, so `session::Controller` can implement the same routing
+/// contract when Linux adopts the desktop session architecture.
+pub(super) trait ProjectWindow {
+    fn clone_box(&self) -> Box<dyn ProjectWindow>;
+    fn controller_id(&self) -> u64;
+    fn matches_identity(&self, identity: &project::ProjectIdentity, cx: &App) -> bool;
+    fn idle_ready(&self, cx: &App) -> bool;
+    fn attaching_idle(&self, cx: &App) -> bool;
+    fn same_colour_project(&self, project: Option<&str>, cx: &App) -> bool;
+    fn own_colour_session_open(&self, cx: &App) -> bool;
+    fn settle_colour_edits(&self, cx: &mut App);
+    fn message(&self, message: &str, cx: &mut App);
+    fn update_agent_client_facts(&self, cx: &mut App);
+    fn attachment_ready(&self, cx: &mut App);
+    fn open(&self, source: SessionSource, cx: &mut App);
+    fn adopt_mcp_session(&self, session: SessionHandle, cx: &mut App);
+    fn sessionless(&self, cx: &App) -> bool;
+    fn request_close(&self, intent: super::CloseIntent, window: &mut Window, cx: &mut App);
+    fn text_session_open(&self, cx: &App) -> bool;
+    fn alive(&self) -> bool;
+    fn finish_text_before_quit(&self, window: &mut Window, cx: &mut App) -> bool;
+    fn closing(&self, cx: &App) -> bool;
+    fn busy_or_opening(&self, cx: &App) -> bool;
+    fn quit_window_state(&self, key: u64, cx: &App) -> QuitWindowState;
+    fn ask_quit_decision(&self, key: u64, window: &mut Window, cx: &mut App) -> bool;
+    fn save_for_quit(&self, key: u64, expectation: SaveExpectation, cx: &mut App) -> bool;
+    fn close_session(
+        &self,
+        intent: super::CloseIntent,
+        discard: bool,
+        expectation: Option<CloseExpectation>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool;
+    fn clear_closing(&self, cx: &mut App);
+    fn set_recent(&self, recent: Vec<(String, String)>, cx: &mut App);
+    fn stored_project(&self, cx: &App) -> Option<session_store::StoredWindow>;
+}
+
+impl Clone for Box<dyn ProjectWindow> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct EditorProjectWindow {
+    editor: WeakEntity<Editor>,
+}
+
+impl EditorProjectWindow {
+    pub(super) fn new(editor: WeakEntity<Editor>) -> Self {
+        Self { editor }
+    }
+
+    fn read<R>(&self, cx: &App, read: impl FnOnce(&Editor) -> R) -> Option<R> {
+        self.editor.upgrade().map(|editor| read(editor.read(cx)))
+    }
+
+    fn update<R>(
+        &self,
+        cx: &mut App,
+        update: impl FnOnce(&mut Editor, &mut gpui::Context<Editor>) -> R,
+    ) -> Option<R> {
+        let editor = self.editor.upgrade()?;
+        Some(editor.update(cx, update))
+    }
+}
+
+impl ProjectWindow for EditorProjectWindow {
+    fn clone_box(&self) -> Box<dyn ProjectWindow> {
+        Box::new(self.clone())
+    }
+
+    fn controller_id(&self) -> u64 {
+        self.editor.entity_id().as_u64()
+    }
+
+    fn matches_identity(&self, identity: &project::ProjectIdentity, cx: &App) -> bool {
+        self.read(cx, |editor| editor_matches(editor, identity))
+            .unwrap_or(false)
+    }
+
+    fn idle_ready(&self, cx: &App) -> bool {
+        self.read(cx, idle_ready).unwrap_or(false)
+    }
+
+    fn attaching_idle(&self, cx: &App) -> bool {
+        self.read(cx, attaching_idle).unwrap_or(false)
+    }
+
+    fn same_colour_project(&self, project: Option<&str>, cx: &App) -> bool {
+        self.read(cx, |editor| same_colour_project(editor, project))
+            .unwrap_or(false)
+    }
+
+    fn own_colour_session_open(&self, cx: &App) -> bool {
+        self.editor
+            .upgrade()
+            .is_some_and(|editor| editor.read(cx).own_colour_session_open(cx))
+    }
+
+    fn settle_colour_edits(&self, cx: &mut App) {
+        self.update(cx, |editor, cx| editor.settle_colour_edits(cx));
+    }
+
+    fn message(&self, message: &str, cx: &mut App) {
+        self.update(cx, |editor, cx| editor.message(message, cx));
+    }
+
+    fn update_agent_client_facts(&self, cx: &mut App) {
+        self.update(cx, |editor, cx| editor.update_agent_client_facts(cx));
+    }
+
+    fn attachment_ready(&self, cx: &mut App) {
+        self.update(cx, |editor, cx| {
+            if matches!(editor.attachment, super::EditorAttachment::Failed(_)) {
+                editor.attachment_ready(cx);
+            }
+        });
+    }
+
+    fn open(&self, source: SessionSource, cx: &mut App) {
+        self.update(cx, |editor, cx| editor.open(source, cx));
+    }
+
+    fn adopt_mcp_session(&self, session: SessionHandle, cx: &mut App) {
+        self.update(cx, |editor, cx| editor.adopt_mcp_session(session, cx));
+    }
+
+    fn sessionless(&self, cx: &App) -> bool {
+        self.read(cx, |editor| editor.session.is_none())
+            .unwrap_or(true)
+    }
+
+    fn request_close(&self, intent: super::CloseIntent, window: &mut Window, cx: &mut App) {
+        self.update(cx, |editor, cx| {
+            editor.request_close(intent, window, cx);
+        });
+    }
+
+    fn text_session_open(&self, cx: &App) -> bool {
+        self.editor
+            .upgrade()
+            .is_some_and(|editor| editor.read(cx).text_session_open(cx))
+    }
+
+    fn alive(&self) -> bool {
+        self.editor.upgrade().is_some()
+    }
+
+    fn finish_text_before_quit(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |editor, cx| editor.finish_text_before_quit(window, cx))
+            .unwrap_or(false)
+    }
+
+    fn closing(&self, cx: &App) -> bool {
+        self.read(cx, |editor| editor.closing).unwrap_or(false)
+    }
+
+    fn busy_or_opening(&self, cx: &App) -> bool {
+        self.read(cx, |editor| editor.busy || editor.opening)
+            .unwrap_or(false)
+    }
+
+    fn quit_window_state(&self, key: u64, cx: &App) -> QuitWindowState {
+        self.read(cx, |editor| QuitWindowState {
+            key,
+            revision: current_revision(editor),
+            dirty: dirty_for_quit(editor),
+        })
+        .unwrap_or(QuitWindowState {
+            key,
+            revision: None,
+            dirty: false,
+        })
+    }
+
+    fn ask_quit_decision(&self, key: u64, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |editor, cx| editor.ask_quit_decision(key, window, cx))
+            .is_some()
+    }
+
+    fn save_for_quit(&self, key: u64, expectation: SaveExpectation, cx: &mut App) -> bool {
+        self.update(cx, |editor, cx| editor.save_for_quit(key, expectation, cx))
+            .is_some()
+    }
+
+    fn close_session(
+        &self,
+        intent: super::CloseIntent,
+        discard: bool,
+        expectation: Option<CloseExpectation>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.update(cx, |editor, cx| {
+            editor.close_session(intent, discard, expectation, window, cx);
+        })
+        .is_some()
+    }
+
+    fn clear_closing(&self, cx: &mut App) {
+        self.update(cx, |editor, cx| {
+            editor.closing = false;
+            cx.notify();
+        });
+    }
+
+    fn set_recent(&self, recent: Vec<(String, String)>, cx: &mut App) {
+        self.update(cx, |editor, cx| {
+            editor.recent = recent;
+            cx.notify();
+        });
+    }
+
+    fn stored_project(&self, cx: &App) -> Option<session_store::StoredWindow> {
+        self.read(cx, |editor| editor.stored_project()).flatten()
+    }
+}
+
 #[derive(Clone)]
 struct WindowEntry {
     key: u64,
     handle: AnyWindowHandle,
-    editor: WeakEntity<Editor>,
+    project: Box<dyn ProjectWindow>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +522,7 @@ pub fn open_initial(path: Option<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
         opened |= open_window(Some(SessionSource::File(path)), cx).is_ok();
     }
     for record in records {
+        let geometry = record.geometry;
         let source = match record.project {
             session_store::StoredProject::File { path } => {
                 if launch_id.as_deref() == Some(project::stable_file_id(&path).as_str()) {
@@ -309,7 +535,7 @@ pub fn open_initial(path: Option<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
                 project: id,
             },
         };
-        opened |= open_window(Some(source), cx).is_ok();
+        opened |= open_window_with_geometry(Some(source), geometry, cx).is_ok();
     }
     if !opened {
         open_window(None, cx)?;
@@ -378,9 +604,10 @@ pub fn open_from_editor(
         editor.open(source, cx);
         return;
     }
-    let entity = cx.entity().downgrade();
+    let project: Box<dyn ProjectWindow> =
+        Box::new(EditorProjectWindow::new(cx.entity().downgrade()));
     cx.defer(move |cx| {
-        let _ = route_open(Some(entity), source, None, cx);
+        let _ = route_open(Some(project), source, None, cx);
     });
 }
 
@@ -486,13 +713,13 @@ pub(super) fn colour_open_for_project_except(
 ) -> bool {
     cx.try_global::<Router>().is_some_and(|router| {
         router.windows.iter().any(|entry| {
-            entry.editor.upgrade().is_some_and(|editor| {
-                if except.is_some_and(|except| editor == *except) {
-                    return false;
-                }
-                let editor = editor.read(cx);
-                same_colour_project(editor, project) && editor.own_colour_session_open(cx)
-            })
+            if except
+                .is_some_and(|except| entry.project.controller_id() == except.entity_id().as_u64())
+            {
+                return false;
+            }
+            entry.project.same_colour_project(project, cx)
+                && entry.project.own_colour_session_open(cx)
         })
     })
 }
@@ -507,13 +734,9 @@ pub(super) fn settle_colours_for_project(project: Option<&str>, cx: &mut App) {
         .map(|router| router.windows.clone())
         .unwrap_or_default();
     for entry in entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        if !same_colour_project(editor.read(cx), project) {
-            continue;
+        if entry.project.same_colour_project(project, cx) {
+            entry.project.settle_colour_edits(cx);
         }
-        let _ = editor.update(cx, |editor, cx| editor.settle_colour_edits(cx));
     }
 }
 
@@ -523,19 +746,13 @@ fn message_colour_quit_timeout(cx: &mut App) {
         .map(|router| router.windows.clone())
         .unwrap_or_default();
     for entry in entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        if !editor.read(cx).own_colour_session_open(cx) {
-            continue;
-        }
-        let _ = editor.update(cx, |editor, cx| {
-            editor.message(
+        if entry.project.own_colour_session_open(cx) {
+            entry.project.message(
                 "The colour edit is still finishing; try quitting again in a moment",
                 cx,
             );
-        });
-        return;
+            return;
+        }
     }
 }
 
@@ -557,6 +774,15 @@ fn reject_open_if_quitting(quitting: bool) -> Result<(), String> {
 }
 
 pub fn publish_agent_client_facts(cx: &mut App) {
+    if let Some(entries) = cx
+        .try_global::<Router>()
+        .map(|router| router.windows.clone())
+    {
+        for entry in entries {
+            entry.project.update_agent_client_facts(cx);
+        }
+        return;
+    }
     for editor in super::agent_client_editors() {
         if let Some(editor) = editor.upgrade() {
             let _ = editor.update(cx, |editor, cx| editor.update_agent_client_facts(cx));
@@ -572,27 +798,20 @@ pub fn attachment_ready(cx: &mut App) {
         return;
     };
     for entry in &entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        let _ = editor.update(cx, |editor, cx| {
-            if matches!(editor.attachment, super::EditorAttachment::Failed(_)) {
-                editor.attachment_ready(cx);
-            }
-        });
+        entry.project.attachment_ready(cx);
     }
 }
 
 fn route_open(
-    invoker: Option<WeakEntity<Editor>>,
+    invoker: Option<Box<dyn ProjectWindow>>,
     source: SessionSource,
     activation_token: Option<&str>,
     cx: &mut App,
 ) -> Result<(), String> {
     reject_open_while_quitting(cx)?;
     if cx.try_global::<Router>().is_none() {
-        if let Some(invoker) = invoker.and_then(|entity| entity.upgrade()) {
-            let _ = invoker.update(cx, |editor, cx| editor.open(source, cx));
+        if let Some(invoker) = invoker {
+            invoker.open(source, cx);
         }
         return Ok(());
     }
@@ -622,10 +841,7 @@ fn route_open(
     let identity = project::source_identity(&source);
     if let Some(identity) = &identity {
         for entry in &entries {
-            let Some(editor) = entry.editor.upgrade() else {
-                continue;
-            };
-            if editor_matches(editor.read(cx), identity) {
+            if entry.project.matches_identity(identity, cx) {
                 activate_entry(entry, activation_token, cx);
                 return Ok(());
             }
@@ -633,34 +849,27 @@ fn route_open(
     }
 
     let mut chosen = invoker
-        .and_then(|entity| entity.upgrade())
-        .filter(|editor| idle_ready(editor.read(cx)))
-        .map(|editor| (None, editor));
+        .filter(|project| project.idle_ready(cx))
+        .map(|project| (None, project.clone_box()));
     if chosen.is_none() {
         for entry in &entries {
-            let Some(editor) = entry.editor.upgrade() else {
-                continue;
-            };
-            if idle_ready(editor.read(cx)) {
-                chosen = Some((Some(entry.clone()), editor));
+            if entry.project.idle_ready(cx) {
+                chosen = Some((Some(entry.clone()), entry.project.clone()));
                 break;
             }
         }
     }
     if chosen.is_none() {
         for entry in &entries {
-            let Some(editor) = entry.editor.upgrade() else {
-                continue;
-            };
-            if attaching_idle(editor.read(cx)) {
-                chosen = Some((Some(entry.clone()), editor));
+            if entry.project.attaching_idle(cx) {
+                chosen = Some((Some(entry.clone()), entry.project.clone()));
                 break;
             }
         }
     }
 
-    if let Some((entry, editor)) = chosen {
-        editor.update(cx, |editor, cx| editor.open(source, cx));
+    if let Some((entry, project)) = chosen {
+        project.open(source, cx);
         if let Some(entry) = entry {
             activate_entry(&entry, activation_token, cx);
         }
@@ -682,28 +891,49 @@ pub(super) fn add_test_window(
     cx.global_mut::<Router>().windows.push(WindowEntry {
         key,
         handle,
-        editor: editor.downgrade(),
+        project: Box::new(EditorProjectWindow::new(editor.downgrade())),
     });
 }
 
-pub fn install_close_interceptor(window: &mut Window, editor: WeakEntity<Editor>, cx: &App) {
+pub fn install_close_interceptor(window: &mut Window, project: Box<dyn ProjectWindow>, cx: &App) {
     window.on_window_should_close(cx, move |window, cx| {
-        editor
-            .update(cx, |editor, cx| {
-                if refuse_individual_close(cx) {
-                    false
-                } else if editor.session.is_none() {
-                    true
-                } else {
-                    editor.request_close(super::CloseIntent::Window, window, cx);
-                    false
-                }
-            })
-            .unwrap_or(true)
+        if refuse_individual_close(cx) {
+            false
+        } else if project.sessionless(cx) {
+            true
+        } else {
+            project.request_close(super::CloseIntent::Window, window, cx);
+            false
+        }
     });
 }
 
 pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
+    open_window_with_geometry(source, None, cx)
+}
+
+fn restored_window_bounds(
+    geometry: Option<session_store::StoredWindowGeometry>,
+    fallback: Bounds<gpui::Pixels>,
+) -> WindowBounds {
+    let frame = geometry
+        .map(|geometry| Bounds {
+            origin: gpui::point(px(geometry.x as f32), px(geometry.y as f32)),
+            size: size(px(geometry.width as f32), px(geometry.height as f32)),
+        })
+        .unwrap_or(fallback);
+    if geometry.is_some_and(|geometry| geometry.fullscreen) {
+        WindowBounds::Fullscreen(frame)
+    } else {
+        WindowBounds::Windowed(frame)
+    }
+}
+
+fn open_window_with_geometry(
+    source: Option<SessionSource>,
+    geometry: Option<session_store::StoredWindowGeometry>,
+    cx: &mut App,
+) -> anyhow::Result<AnyWindowHandle> {
     if quitting(cx) {
         return Err(anyhow::anyhow!("Powermove is quitting"));
     }
@@ -717,17 +947,30 @@ pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Resul
             router.mcp.clone(),
         )
     };
-    let bounds = Bounds::centered(None, size(px(1190.), px(770.)), cx);
+    let fallback = Bounds::centered(None, size(px(1190.), px(770.)), cx);
+    let window_bounds = restored_window_bounds(geometry, fallback);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         app_id: Some(pm_shell::linux::APP_ID.into()),
         ..Default::default()
     };
     let (window, editor) =
         workspace::open(options, kernel, profile, fonts, audio, mcp, source, cx)?;
-    let weak = editor.downgrade();
+    if let Some(geometry) = geometry.filter(|geometry| geometry.fullscreen) {
+        editor.update(cx, |editor, _| {
+            if let Some(host) = &editor.panels.host {
+                host.borrow_mut().set_restore_frame([
+                    geometry.x,
+                    geometry.y,
+                    geometry.width,
+                    geometry.height,
+                ]);
+            }
+        });
+    }
+    let project: Box<dyn ProjectWindow> = Box::new(EditorProjectWindow::new(editor.downgrade()));
     let _ = window.update(cx, |_, window, cx| {
-        install_close_interceptor(window, weak.clone(), cx)
+        install_close_interceptor(window, project.clone(), cx)
     });
     let handle: AnyWindowHandle = window.into();
     let router = cx.global_mut::<Router>();
@@ -736,7 +979,7 @@ pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Resul
     router.windows.push(WindowEntry {
         key,
         handle: handle.clone(),
-        editor: weak,
+        project,
     });
     Ok(handle)
 }
@@ -768,11 +1011,9 @@ pub fn open_mcp_session(session: SessionHandle, cx: &mut App) {
                 .find(|entry| entry.handle.window_id() == id)
                 .cloned()
         })
-        .and_then(|entry| entry.editor.upgrade())
+        .map(|entry| entry.project.clone())
     {
-        editor.update(cx, |editor, cx| {
-            editor.adopt_mcp_session(session.clone(), cx);
-        });
+        editor.adopt_mcp_session(session.clone(), cx);
         adopted = true;
     }
     if !adopted {
@@ -1017,39 +1258,28 @@ fn start_key_save_quit(cx: &mut App) {
 fn quit_collection_blocked(entries: &[WindowEntry], cx: &mut App) -> bool {
     let mut finishing_text = false;
     for entry in entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        if !editor.read(cx).text_session_open(cx) {
+        if !entry.project.text_session_open(cx) {
             continue;
         }
         finishing_text = true;
         let _ = entry.handle.update(cx, |_, window, cx| {
-            editor.update(cx, |editor, cx| {
-                editor.finish_text_before_quit(window, cx);
-            })
+            entry.project.finish_text_before_quit(window, cx);
         });
     }
     if finishing_text {
         return true;
     }
     for entry in entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        if editor.read(cx).closing {
+        if entry.project.closing(cx) {
             activate_entry(entry, None, cx);
             return true;
         }
     }
     for entry in entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        if editor.read(cx).busy || editor.read(cx).opening {
-            let _ = editor.update(cx, |editor, cx| {
-                editor.message("Finish the current operation before quitting", cx)
-            });
+        if entry.project.busy_or_opening(cx) {
+            entry
+                .project
+                .message("Finish the current operation before quitting", cx);
             activate_entry(entry, None, cx);
             return true;
         }
@@ -1060,10 +1290,7 @@ fn quit_collection_blocked(entries: &[WindowEntry], cx: &mut App) -> bool {
 fn dirty_quit_windows(entries: &[WindowEntry], cx: &App) -> Vec<u64> {
     let mut dirty = Vec::new();
     for entry in entries {
-        let Some(editor) = entry.editor.upgrade() else {
-            continue;
-        };
-        if dirty_for_quit(editor.read(cx)) {
+        if entry.project.quit_window_state(entry.key, cx).dirty {
             dirty.push(entry.key);
         }
     }
@@ -1180,15 +1407,15 @@ fn ask_next_quit_decision(cx: &mut App) {
         invalidate_quit_window(key, cx);
         return;
     };
-    let Some(editor) = entry.editor.upgrade() else {
+    if !entry.project.alive() {
         invalidate_quit_window(key, cx);
         return;
-    };
+    }
     activate_entry(&entry, None, cx);
     let asked = entry.handle.update(cx, |_, window, cx| {
-        editor.update(cx, |editor, cx| editor.ask_quit_decision(key, window, cx))
+        entry.project.ask_quit_decision(key, window, cx)
     });
-    if asked.is_err() {
+    if !matches!(asked, Ok(true)) {
         invalidate_quit_window(key, cx);
     }
 }
@@ -1291,18 +1518,18 @@ fn start_next_quit_save(cx: &mut App) {
         finish_quit_saves(cx);
         return;
     };
-    let Some(editor) = entry.editor.upgrade() else {
+    if !entry.project.alive() {
         quit_save_finished(key, QuitSaveOutcome::Failed, cx);
         return;
-    };
+    }
     let expectation = SaveExpectation {
         document: revision.document,
         revision: revision.revision,
     };
     let started = entry.handle.update(cx, |_, _window, cx| {
-        editor.update(cx, |editor, cx| editor.save_for_quit(key, expectation, cx))
+        entry.project.save_for_quit(key, expectation, cx)
     });
-    if started.is_err() {
+    if !matches!(started, Ok(true)) {
         quit_save_finished(key, QuitSaveOutcome::Failed, cx);
     }
 }
@@ -1339,11 +1566,8 @@ pub(super) fn quit_save_finished(key: u64, result: QuitSaveOutcome, cx: &mut App
                 (quit.reopen_decision(key), entry)
             };
             if required {
-                if let Some(editor) = entry.and_then(|entry| entry.editor.upgrade()) {
-                    let _ = editor.update(cx, |editor, cx| {
-                        editor.closing = false;
-                        cx.notify();
-                    });
+                if let Some(entry) = entry {
+                    entry.project.clear_closing(cx);
                 }
                 ask_next_quit_decision(cx);
             }
@@ -1355,21 +1579,7 @@ fn finish_quit_saves(cx: &mut App) {
     let entries = cx.global::<Router>().windows.clone();
     let states = entries
         .iter()
-        .map(|entry| {
-            let editor = entry.editor.upgrade();
-            let (revision, dirty) = editor
-                .as_ref()
-                .map(|editor| {
-                    let editor = editor.read(cx);
-                    (current_revision(editor), dirty_for_quit(editor))
-                })
-                .unwrap_or((None, false));
-            QuitWindowState {
-                key: entry.key,
-                revision,
-                dirty,
-            }
-        })
+        .map(|entry| entry.project.quit_window_state(entry.key, cx))
         .collect::<Vec<_>>();
     let plan = {
         let router = cx.global::<Router>();
@@ -1389,15 +1599,8 @@ fn finish_quit_saves(cx: &mut App) {
             };
             if required {
                 for key in keys {
-                    if let Some(editor) = entries
-                        .iter()
-                        .find(|entry| entry.key == key)
-                        .and_then(|entry| entry.editor.upgrade())
-                    {
-                        let _ = editor.update(cx, |editor, cx| {
-                            editor.closing = false;
-                            cx.notify();
-                        });
+                    if let Some(entry) = entries.iter().find(|entry| entry.key == key) {
+                        entry.project.clear_closing(cx);
                     }
                 }
                 ask_next_quit_decision(cx);
@@ -1424,10 +1627,10 @@ fn finish_quit_saves(cx: &mut App) {
         let Some(entry) = entries.iter().find(|entry| entry.key == close.key).cloned() else {
             continue;
         };
-        let Some(editor) = entry.editor.upgrade() else {
+        if !entry.project.alive() {
             forget(entry.handle, cx);
             continue;
-        };
+        }
         let expectation = close.revision.map(|revision| {
             if close.discard {
                 CloseExpectation::Discard {
@@ -1442,17 +1645,15 @@ fn finish_quit_saves(cx: &mut App) {
             }
         });
         let closed = entry.handle.update(cx, |_, window, cx| {
-            editor.update(cx, |editor, cx| {
-                editor.close_session(
-                    super::CloseIntent::Quit,
-                    close.discard,
-                    expectation,
-                    window,
-                    cx,
-                )
-            })
+            entry.project.close_session(
+                super::CloseIntent::Quit,
+                close.discard,
+                expectation,
+                window,
+                cx,
+            )
         });
-        if closed.is_err() {
+        if !matches!(closed, Ok(true)) {
             forget(entry.handle, cx);
         }
     }
@@ -1468,12 +1669,7 @@ fn abort_quit(cx: &mut App) {
         router.windows.clone()
     };
     for entry in entries {
-        if let Some(editor) = entry.editor.upgrade() {
-            let _ = editor.update(cx, |editor, cx| {
-                editor.closing = false;
-                cx.notify();
-            });
-        }
+        entry.project.clear_closing(cx);
     }
     cx.defer(persist_windows);
 }
@@ -1551,13 +1747,7 @@ pub fn refresh_recents(cx: &mut App) {
                 (router.windows.clone(), router.recent.clone())
             };
             for entry in entries {
-                if let Some(editor) = entry.editor.upgrade() {
-                    let recent = recent.clone();
-                    let _ = editor.update(cx, |editor, cx| {
-                        editor.recent = recent;
-                        cx.notify();
-                    });
-                }
+                entry.project.set_recent(recent.clone(), cx);
             }
         });
     })
@@ -1573,9 +1763,7 @@ fn collect_window_records(cx: &App) -> Option<(PathBuf, Vec<session_store::Store
     let router = cx.try_global::<Router>()?;
     let mut windows = Vec::new();
     for entry in &router.windows {
-        if let Some(editor) = entry.editor.upgrade()
-            && let Some(record) = editor.read(cx).stored_project()
-        {
+        if let Some(record) = entry.project.stored_project(cx) {
             windows.push(record);
         }
     }
@@ -1871,7 +2059,7 @@ mod tests {
             router.windows.push(WindowEntry {
                 key: 1,
                 handle,
-                editor: editor.downgrade(),
+                project: Box::new(EditorProjectWindow::new(editor.downgrade())),
             });
             let mut tracker = QuitDecisionTracker::start([1]);
             assert_eq!(
@@ -1963,7 +2151,7 @@ mod tests {
             router.windows.push(WindowEntry {
                 key,
                 handle: window.into(),
-                editor: editor.downgrade(),
+                project: Box::new(EditorProjectWindow::new(editor.downgrade())),
             });
         });
         window
@@ -2077,5 +2265,59 @@ mod tests {
         );
         assert_eq!(tracker.invalidate(10), Some(DecisionProgress::Ready));
         assert!(tracker.decisions.is_empty());
+    }
+
+    #[test]
+    fn routing_identity_is_behind_the_project_window_interface() {
+        let source = include_str!("routing.rs");
+        let start = source.find("struct WindowEntry").unwrap();
+        let end = source[start..]
+            .find(
+                "
+}
+",
+            )
+            .unwrap()
+            + start;
+        let declaration = &source[start..end];
+        assert!(declaration.contains("project: Box<dyn ProjectWindow>"));
+        assert!(!declaration.contains("WeakEntity<Editor>"));
+        let route_start = source.find("fn route_open").unwrap();
+        let route_signature =
+            &source[route_start..source[route_start..].find(')').unwrap() + route_start];
+        assert!(!route_signature.contains("WeakEntity<Editor>"));
+    }
+
+    #[test]
+    fn stored_geometry_maps_exactly_to_creation_bounds() {
+        let fallback = Bounds {
+            origin: gpui::point(px(1.), px(2.)),
+            size: size(px(3.), px(4.)),
+        };
+        let geometry = session_store::StoredWindowGeometry {
+            x: 120.5,
+            y: 80.25,
+            width: 900.,
+            height: 640.,
+            fullscreen: false,
+        };
+        let WindowBounds::Windowed(frame) = restored_window_bounds(Some(geometry), fallback) else {
+            panic!("windowed geometry stays windowed");
+        };
+        assert_eq!(frame.origin.x, px(120.5));
+        assert_eq!(frame.origin.y, px(80.25));
+        assert_eq!(frame.size.width, px(900.));
+        assert_eq!(frame.size.height, px(640.));
+
+        let geometry = session_store::StoredWindowGeometry {
+            fullscreen: true,
+            ..geometry
+        };
+        let WindowBounds::Fullscreen(frame) = restored_window_bounds(Some(geometry), fallback)
+        else {
+            panic!("fullscreen geometry restores fullscreen with its windowed frame");
+        };
+        assert_eq!(frame.size.width, px(900.));
+        assert_eq!(frame.size.height, px(640.));
     }
 }

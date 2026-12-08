@@ -25,7 +25,6 @@ use crate::gizmo::text::TextEditTicket;
 use crate::platform::{PickKind, PlatformIo, WindowRef};
 use crate::seams::modal::ModalHost;
 use crate::seams::sheet::{SheetEvent, SheetHost, SizeEditDecision, size_edit_decision};
-use crate::seams::window::WindowRef as ShellWindowRef;
 use crate::surfaces::new_project;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Task, Window};
@@ -229,11 +228,21 @@ struct NewProjectSheet {
     owner: u64,
 }
 
+/// The legacy editor has exactly two dispositions. The development harness is
+/// explicit rather than a second product architecture: it exists only when the
+/// shared workspace router is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorDisposition {
+    SharedWorkspace,
+    DevelopmentHarness,
+}
+
 struct Editor {
     kernel: KernelHandle,
     profile: PathBuf,
     ready: bool,
-    simple_editor: bool,
+    disposition: EditorDisposition,
+    window_key: u64,
     attachment: EditorAttachment,
     busy: bool,
     session: Option<SessionHandle>,
@@ -616,7 +625,12 @@ impl Editor {
             kernel,
             profile,
             ready: false,
-            simple_editor: cx.try_global::<routing::Router>().is_none(),
+            disposition: if cx.try_global::<routing::Router>().is_none() {
+                EditorDisposition::DevelopmentHarness
+            } else {
+                EditorDisposition::SharedWorkspace
+            },
+            window_key: 0,
             attachment: EditorAttachment::Pending,
             busy: false,
             session: None,
@@ -746,7 +760,7 @@ impl Editor {
             return;
         };
         if self.session.is_some()
-            && self.simple_editor
+            && self.disposition == EditorDisposition::DevelopmentHarness
             && let Some(placement) = host.placed(key)
         {
             // A one-window editor may replace its project only through the same
@@ -766,7 +780,7 @@ impl Editor {
                 self.defer_with_window(handle, cx, move |editor, window, cx| {
                     if window.window_handle().window_id().as_u64() == key
                         && editor.session.is_some()
-                        && editor.simple_editor
+                        && editor.disposition == EditorDisposition::DevelopmentHarness
                         && host.placed(key).as_ref() == Some(&placement)
                     {
                         editor.request_close(CloseIntent::Project, window, cx);
@@ -778,7 +792,7 @@ impl Editor {
         let Some(session) = host.claim_placed(key) else {
             return;
         };
-        if self.session.is_some() && !self.simple_editor {
+        if self.session.is_some() && self.disposition != EditorDisposition::DevelopmentHarness {
             host.bind_window(key, self.session.clone());
             cx.defer(move |cx| routing::open_mcp_session(session, cx));
             return;
@@ -1296,7 +1310,7 @@ impl Editor {
         if self.new_project_sheet.is_some() || self.opening || self.busy {
             return;
         }
-        let owner = ShellWindowRef::new(owner_key);
+        let owner = WindowRef::new(owner_key);
         if self.sheet_host.modal().active(&owner).is_some() {
             return;
         }
@@ -1471,6 +1485,14 @@ impl Editor {
             .or_else(|| self.published.clone())
     }
 
+    pub(super) fn set_window_key(&mut self, key: u64) {
+        self.window_key = key;
+    }
+
+    pub(super) fn window_ref(&self) -> WindowRef {
+        WindowRef::new(self.window_key)
+    }
+
     fn stored_project(&self) -> Option<session_store::StoredWindow> {
         let published = self.published.as_ref()?;
         let project = match &published.session.as_ref()?.destination {
@@ -1481,7 +1503,22 @@ impl Editor {
                 session_store::StoredProject::Library { id: id.clone() }
             }
         };
-        Some(session_store::StoredWindow { project })
+        let geometry = self.panels.host.as_ref().map(|host| {
+            let host = host.borrow();
+            let frame = if host.is_fullscreen() {
+                host.restore_frame()
+            } else {
+                host.frame()
+            };
+            session_store::StoredWindowGeometry {
+                x: frame[0],
+                y: frame[1],
+                width: frame[2],
+                height: frame[3],
+                fullscreen: host.is_fullscreen(),
+            }
+        });
+        Some(session_store::StoredWindow { project, geometry })
     }
 
     fn request_close(&mut self, intent: CloseIntent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1991,7 +2028,7 @@ impl Editor {
         cx.notify();
         let chosen = {
             let mut platform = crate::platform::linux::io(cx);
-            platform.pick(&WindowRef::current(), kind)
+            platform.pick(&self.window_ref(), kind)
         };
         cx.spawn(async move |this, cx| {
             let result = chosen.recv().await.unwrap_or_else(|_| {
@@ -2049,7 +2086,7 @@ impl Editor {
         let chosen = {
             let mut platform = crate::platform::linux::io(cx);
             platform.pick(
-                &WindowRef::current(),
+                &self.window_ref(),
                 PickKind::Project {
                     save: true,
                     suggested_name: name.into(),
@@ -3965,7 +4002,7 @@ impl Editor {
             // Linux opens projects in separate windows, so New Tab is New
             // Window, as macOS reads it with Separate Windows. The tab
             // model's own commands stay disabled until it exists.
-            "newWindow" | "newTab" => !self.simple_editor,
+            "newWindow" | "newTab" => self.disposition != EditorDisposition::DevelopmentHarness,
             "nextTab" | "previousTab" | "moveTabToNewWindow" | "mergeAllWindows"
             | "toggleTabOverview:" => false,
             "closeTab" => self.session.is_some(),
@@ -4031,7 +4068,7 @@ impl Editor {
             "newProject" => self.show_new_project(window, cx),
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
-                if self.simple_editor {
+                if self.disposition == EditorDisposition::DevelopmentHarness {
                     return false;
                 }
                 if let Err(error) = routing::open_window(None, cx) {
@@ -4825,7 +4862,7 @@ mod tests {
                 let open = editor
                     .sheet_host
                     .open_blueprint(
-                        &ShellWindowRef::new(23),
+                        &WindowRef::new(23),
                         new_project::blueprint(&form),
                         Some("name"),
                     )
@@ -4967,7 +5004,7 @@ mod tests {
                 let open = editor
                     .sheet_host
                     .open_blueprint(
-                        &ShellWindowRef::new(9),
+                        &WindowRef::new(9),
                         new_project::blueprint(&form),
                         Some("name"),
                     )
@@ -5012,7 +5049,7 @@ mod tests {
                 let open = editor
                     .sheet_host
                     .open_blueprint(
-                        &ShellWindowRef::new(10),
+                        &WindowRef::new(10),
                         new_project::blueprint(&form),
                         Some("name"),
                     )

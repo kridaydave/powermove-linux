@@ -16,9 +16,31 @@ pub enum StoredProject {
     Library { id: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredWindowGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub fullscreen: bool,
+}
+
+impl StoredWindowGeometry {
+    fn valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 160.
+            && self.height >= 120.
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredWindow {
     pub project: StoredProject,
+    #[serde(default)]
+    pub geometry: Option<StoredWindowGeometry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +85,12 @@ fn validate(windows: Vec<StoredWindow>) -> Vec<StoredWindow> {
     let mut seen = HashSet::new();
     windows
         .into_iter()
+        .map(|mut window| {
+            if window.geometry.is_some_and(|geometry| !geometry.valid()) {
+                window.geometry = None;
+            }
+            window
+        })
         .filter(|window| {
             let key = match &window.project {
                 StoredProject::File { path } => format!("file:{}", path.display()),
@@ -99,11 +127,19 @@ mod tests {
                 project: StoredProject::File {
                     path: PathBuf::from("/tmp/a.pmv"),
                 },
+                geometry: Some(StoredWindowGeometry {
+                    x: 24.,
+                    y: 32.,
+                    width: 900.,
+                    height: 640.,
+                    fullscreen: false,
+                }),
             },
             StoredWindow {
                 project: StoredProject::Library {
                     id: "P-library".into(),
                 },
+                geometry: None,
             },
         ];
         save(&profile, &windows).unwrap();
@@ -117,10 +153,38 @@ mod tests {
             project: StoredProject::Library {
                 id: "P-same".into(),
             },
+            geometry: None,
         };
         save(&profile, &[window.clone(), window.clone()]).unwrap();
         assert_eq!(load(&profile), vec![window]);
         std::fs::write(profile.join("windows.json"), b"not json").unwrap();
         assert!(load(&profile).is_empty());
+    }
+
+    #[test]
+    fn geometry_round_trips_and_impossible_geometry_is_dropped() {
+        let profile = tempdir("geometry");
+        let geometry = StoredWindowGeometry {
+            x: 120.5,
+            y: 80.25,
+            width: 1188.5,
+            height: 768.,
+            fullscreen: true,
+        };
+        let mut window = StoredWindow {
+            project: StoredProject::Library {
+                id: "P-geometry".into(),
+            },
+            geometry: Some(geometry),
+        };
+        save(&profile, std::slice::from_ref(&window)).unwrap();
+        assert_eq!(load(&profile)[0].geometry, Some(geometry));
+
+        window.geometry = Some(StoredWindowGeometry {
+            width: 0.,
+            ..geometry
+        });
+        save(&profile, &[window]).unwrap();
+        assert_eq!(load(&profile)[0].geometry, None);
     }
 }

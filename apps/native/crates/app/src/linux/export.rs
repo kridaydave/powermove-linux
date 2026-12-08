@@ -340,6 +340,7 @@ fn fixed_destination(mut path: PathBuf, format: Format) -> PathBuf {
 /// The export path picker. PNG sequences choose their parent folder, then
 /// use the suggested sequence folder inside it, matching the desktop export.
 fn export_destination_prompt(
+    owner: &WindowRef,
     directory: &Path,
     suggested: &str,
     folder: bool,
@@ -360,7 +361,7 @@ fn export_destination_prompt(
     };
     let picked = {
         let mut platform = crate::platform::linux::io(cx);
-        platform.pick(&WindowRef::current(), kind)
+        platform.pick(owner, kind)
     };
     let suggested = suggested.to_owned();
     let missing = if folder {
@@ -858,8 +859,13 @@ impl Editor {
         let extension = options.format.extension();
         let suggested = format!("{}.{extension}", project_name(&published));
         let directory = self.export_destination_directory(&published);
-        let prompt =
-            export_destination_prompt(&directory, &suggested, options.format == Format::Png, cx);
+        let prompt = export_destination_prompt(
+            &self.window_ref(),
+            &directory,
+            &suggested,
+            options.format == Format::Png,
+            cx,
+        );
         if !self.take_export_busy() {
             let _ = runtime.observe_export_destination(Value::Null);
             return;
@@ -958,7 +964,13 @@ impl Editor {
         let prompt = needs_picker.then(|| {
             let suggested = format!("{}.{}", request.name, format.extension());
             let directory = self.export_destination_directory(&request.publication);
-            export_destination_prompt(&directory, &suggested, format == Format::Png, cx)
+            export_destination_prompt(
+                &self.window_ref(),
+                &directory,
+                &suggested,
+                format == Format::Png,
+                cx,
+            )
         });
         self.pause();
         if !self.take_export_busy() {

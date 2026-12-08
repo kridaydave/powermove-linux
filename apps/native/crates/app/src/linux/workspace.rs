@@ -29,6 +29,7 @@ pub(super) fn open(
             let changes = mcp.attach_window(key);
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                editor.set_window_key(key);
                 editor.panels.host = Some(host);
                 editor.install_mcp(mcp.clone(), key, changes, window, cx);
                 editor.attach(source, cx);
@@ -469,10 +470,83 @@ impl Integration for Bridge {
 
 #[cfg(test)]
 mod tests {
+    use super::{Bridge, quit_command};
+    use gpui::{AppContext as _, EmptyView, TestAppContext};
+    use pm_kernel::KernelActor;
+    use pm_shell::integration::Integration;
+    use std::rc::Rc;
+
     #[test]
     fn quit_commands_are_both_routed() {
-        assert!(super::quit_command("quit"));
-        assert!(super::quit_command(pm_shell::menu::QUIT_ACTION));
-        assert!(!super::quit_command("closeWindow"));
+        assert!(quit_command("quit"));
+        assert!(quit_command(pm_shell::menu::QUIT_ACTION));
+        assert!(!quit_command("closeWindow"));
+    }
+
+    fn bridge_fixture(cx: &mut TestAppContext) -> (Bridge, KernelActor, tempfile::TempDir) {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = super::audio::Audio::new().unwrap();
+        let editor = cx.new(|cx| super::super::Editor::new(kernel, profile, fonts, audio, cx));
+        let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let welcome = cx.new(|cx| {
+            pm_shell::welcome_view::WelcomeView::new(
+                tokens,
+                pm_shell::welcome::Frame {
+                    surface: "linux-test-welcome".into(),
+                    title: "Welcome".into(),
+                    ..pm_shell::welcome::Frame::default()
+                },
+                Rc::new(|_: &str, _: &mut gpui::App| {}),
+                cx,
+            )
+        });
+        (Bridge(editor, welcome), actor, temporary)
+    }
+
+    #[gpui::test]
+    fn close_and_quit_commands_dispatch_through_the_workspace_bridge(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let window = cx.add_window(|_, _| EmptyView);
+        let close = window
+            .update(cx, |_, window, cx| {
+                bridge.command(
+                    &pm_shell::Command {
+                        name: "closeWindow".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(close, "closeWindow is a workspace close command");
+        cx.run_until_parked();
+        assert!(
+            window.update(cx, |_, _, _| ()).is_err(),
+            "a sessionless editor close removes its window"
+        );
+
+        let quit_window = cx.add_window(|_, _| EmptyView);
+        let quit = quit_window
+            .update(cx, |_, window, cx| {
+                bridge.command(
+                    &pm_shell::Command {
+                        name: "quit".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(quit, "quit is a workspace quit command");
+        actor.shutdown();
     }
 }

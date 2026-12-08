@@ -282,11 +282,16 @@ pub fn run() -> Result<()> {
             } else {
                 cx.open_window(options, |window, cx| {
                     window.set_window_title("Powermove");
+                    let key = window.window_handle().window_id().as_u64();
                     let editor = cx.new(|cx| {
                         let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                        editor.set_window_key(key);
                         window.focus(&editor.focus, cx);
-                        routing::install_close_interceptor(window, cx.entity().downgrade(), cx);
-                        let key = window.window_handle().window_id().as_u64();
+                        routing::install_close_interceptor(
+                            window,
+                            Box::new(routing::EditorProjectWindow::new(cx.entity().downgrade())),
+                            cx,
+                        );
                         let changes = mcp_host.attach_window(key);
                         editor.install_mcp(mcp_host.clone(), key, changes, window, cx);
                         editor.attach(path.map(pm_kernel::session::SessionSource::File), cx);
