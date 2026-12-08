@@ -38,6 +38,8 @@ use pm_kernel::{
 };
 use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
 use pm_panel_timeline::TimelineModel;
+use pm_protocol::clock::TransportCommand;
+use pm_protocol::common::PlaybackRate;
 use std::{
     cell::RefCell,
     collections::{BTreeSet, VecDeque},
@@ -250,7 +252,7 @@ struct Editor {
     preview_running: bool,
     preview_requested: bool,
     time: f64,
-    playing: Option<(Instant, f64)>,
+    playing: Option<PlayRun>,
     play_run: u64,
     play_task: Option<Task<()>>,
     audio: audio::Audio,
@@ -274,6 +276,20 @@ struct Editor {
     layer_command_write: Option<LayerCommandIntent>,
     layer_command_replan: Option<LayerCommandIntent>,
     mcp: Option<(Arc<crate::mcp::Host>, u64)>,
+    shuttle: crate::shuttle::Shuttle,
+    skimming: crate::skimming::Skimming,
+}
+
+/// A playback run: its start position, rate and loop, re-anchored to the
+/// audio clock while that answers and to the wall clock when it does not.
+#[derive(Clone, Copy)]
+struct PlayRun {
+    started: Instant,
+    from: f64,
+    rate: PlaybackRate,
+    repeat: Option<(f64, f64)>,
+    /// Where a run that does not repeat stops, short of the end.
+    stop: Option<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -463,7 +479,9 @@ fn take_document_undo(
     if queued.as_ref().is_none_or(|queued| queued.edit != edit) {
         return false;
     }
-    let same_document = queued.as_ref().is_some_and(|queued| queued.document == document);
+    let same_document = queued
+        .as_ref()
+        .is_some_and(|queued| queued.document == document);
     *queued = None;
     committed && same_document
 }
@@ -488,11 +506,31 @@ impl Editor {
                             .is_some_and(|editor| editor.read(cx).menu_available(item, cx))
                     }
                 },
-                move |item, window, cx| {
-                    let _ = editor.update(cx, |editor, cx| editor.menu_command(item, window, cx));
+                {
+                    let editor = editor.clone();
+                    move |item, window, cx| {
+                        let _ =
+                            editor.update(cx, |editor, cx| editor.menu_command(item, window, cx));
+                    }
                 },
             )
         });
+        {
+            let checked_editor = editor.clone();
+            menu_bar.update(cx, |bar, _| {
+                bar.set_checked(move |item, cx| {
+                    checked_editor.upgrade().is_some_and(|editor| {
+                        editor.read(cx).checked_commands(cx).contains(&item.command)
+                    })
+                });
+            });
+        }
+        let looping = crate::play_range::load(&profile).unwrap_or(true);
+        let mut skimming = crate::skimming::Skimming::default();
+        if let Some((on, audio)) = crate::skimming::load(&profile) {
+            skimming.on = on;
+            skimming.audio = audio;
+        }
         Self {
             kernel,
             profile,
@@ -514,7 +552,7 @@ impl Editor {
             gesture_snapshot: None,
             queued_undo: None,
             viewer: viewer::Viewer::default(),
-            looping: false,
+            looping,
             inspector: None,
             fonts,
             preview_gpu: None,
@@ -548,6 +586,8 @@ impl Editor {
             layer_command_write: None,
             layer_command_replan: None,
             mcp: None,
+            shuttle: crate::shuttle::Shuttle::default(),
+            skimming,
         }
     }
 
@@ -615,7 +655,10 @@ impl Editor {
         let Some((host, key)) = self.mcp.clone() else {
             return;
         };
-        if self.session.is_some() && self.simple_editor && let Some(placement) = host.placed(key) {
+        if self.session.is_some()
+            && self.simple_editor
+            && let Some(placement) = host.placed(key)
+        {
             // A one-window editor may replace its project only through the same
             // close flow as a person: clean projects close directly, dirty ones
             // ask Save / Don't Save / Cancel first. The placement stays in the
@@ -892,7 +935,10 @@ impl Editor {
             )
         });
         let Ok(answer) = answer else {
-            self.message("The text edit is still finishing; try again in a moment", cx);
+            self.message(
+                "The text edit is still finishing; try again in a moment",
+                cx,
+            );
             return;
         };
         cx.spawn(async move |this, cx| {
@@ -952,7 +998,11 @@ impl Editor {
         let handle = window.window_handle();
         self.finish_text_edits_then(cx, move |editor, outcome, cx| {
             if outcome == TextFinishOutcome::TimedOut {
-                editor.prompt_text_finish_timeout(TextLifecycleAction::Close(intent), handle.clone(), cx);
+                editor.prompt_text_finish_timeout(
+                    TextLifecycleAction::Close(intent),
+                    handle.clone(),
+                    cx,
+                );
             } else {
                 editor.continue_lifecycle_after_text(
                     TextLifecycleAction::Close(intent),
@@ -963,11 +1013,7 @@ impl Editor {
         })
     }
 
-    fn finish_text_before_quit(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn finish_text_before_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.text_session_open(cx) {
             return false;
         }
@@ -1056,14 +1102,14 @@ impl Editor {
         self.pause();
         self.closing = true;
         let published = self.current_published();
-        let dirty = published
-            .as_ref()
-            .is_some_and(|published| published.dirty);
+        let dirty = published.as_ref().is_some_and(|published| published.dirty);
         if !dirty {
-            let expectation = published.as_deref().map(|published| CloseExpectation::Clean {
-                document: published.snapshot.doc_id,
-                revision: published.revision(),
-            });
+            let expectation = published
+                .as_deref()
+                .map(|published| CloseExpectation::Clean {
+                    document: published.snapshot.doc_id,
+                    revision: published.revision(),
+                });
             self.close_session(intent, false, expectation, window, cx);
             return;
         }
@@ -1248,7 +1294,10 @@ impl Editor {
                 if outcome == TextFinishOutcome::Committed {
                     editor.open(retry, cx);
                 } else {
-                    editor.message("The text edit did not finish; the project was not opened", cx);
+                    editor.message(
+                        "The text edit did not finish; the project was not opened",
+                        cx,
+                    );
                 }
             }) {
                 return;
@@ -1449,7 +1498,10 @@ impl Editor {
                 if outcome == TextFinishOutcome::Committed {
                     editor.open_project_path(retry, cx);
                 } else {
-                    editor.message("The text edit did not finish; the project was not opened", cx);
+                    editor.message(
+                        "The text edit did not finish; the project was not opened",
+                        cx,
+                    );
                 }
             }) {
                 return;
@@ -1911,7 +1963,7 @@ impl Editor {
             quality_scale,
         );
         let table = published.media.clone();
-        let time = self.time;
+        let time = self.preview_time();
         let play_run = self.play_run;
         let media = self.media.clone().filter(|media| media.matches(&table));
         let preview = self.preview.clone();
@@ -1992,7 +2044,7 @@ impl Editor {
                             }
                             if editor.play_run == play_run
                                 && editor.playing.is_some() == playing
-                                && (playing || editor.time == time)
+                                && (playing || editor.preview_time() == time)
                             {
                                 match rendered {
                                     Ok((image, failure)) => {
@@ -2084,18 +2136,22 @@ impl Editor {
         &mut self,
         name: &str,
         args: &[serde_json::Value],
+        key_token: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if name.starts_with("shuttle") {
+            return self.shuttle_command(name, args, key_token, cx);
+        }
+        if matches!(name, "toggleSkimming" | "toggleAudioSkimming") {
+            self.skimming_command(name, cx);
+            return true;
+        }
         if self.published.is_none() || self.busy {
             return false;
         }
         match name {
             "play" => self.toggle_play(cx),
-            "toggleLoop" => {
-                self.looping = !self.looping;
-                self.publish_panels();
-                cx.notify();
-            }
+            "toggleLoop" => self.toggle_loop(cx),
             "stepFrames" => {
                 let Some(frames) = args.first().and_then(serde_json::Value::as_i64) else {
                     return false;
@@ -2146,29 +2202,88 @@ impl Editor {
         self.audio.pause(self.play_run);
     }
 
-    fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
-            return;
-        };
-        if self.playing.is_some() {
-            self.seek(self.time, cx);
-            return;
+    /// Loop Playback: the person's choice, kept in the profile; a run in
+    /// progress takes it from where it is.
+    fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        self.looping = !self.looping;
+        let (profile, looping) = (self.profile.clone(), self.looping);
+        std::thread::spawn(move || {
+            let _ = crate::play_range::save(&profile, looping);
+        });
+        if let Some(rate) = self.playing.map(|run| run.rate) {
+            self.start_play(rate, cx);
         }
-        let Some(media) = self
+        self.publish_panels();
+        cx.notify();
+    }
+
+    /// The open composition's stored work area, as macOS reads it.
+    fn work_area(&self) -> Option<[f64; 2]> {
+        crate::play_range::work_area(self.published.as_deref()?)
+    }
+
+    /// The media table for playback: the preview's copy, or one resolved
+    /// here (cheap when the composition references no media files).
+    fn playback_media(&mut self, published: &Arc<Published>) -> Option<Arc<engine::Media>> {
+        if let Some(media) = self
             .media
             .clone()
             .filter(|media| media.matches(&published.media))
-        else {
-            return;
-        };
-        let frame = 1. / self.timeline.index.fps.max(1.);
-        if self.time + frame >= self.timeline.index.duration {
-            self.time = 0.;
+        {
+            return Some(media);
         }
-        self.play_run =
-            self.audio
-                .play(published.snapshot.clone(), media, engine::ticks(self.time));
-        self.playing = Some((Instant::now(), self.time));
+        let media =
+            Arc::new(engine::Media::resolve(&published.snapshot, published.media.clone()).ok()?);
+        self.media = Some(media.clone());
+        Some(media)
+    }
+
+    /// Starts a run at `rate` (negative reverses), shaped around the work
+    /// area as macOS shapes it. False when nothing can play: the caller's
+    /// command declines, as the macOS transport's does.
+    fn start_play(&mut self, rate: PlaybackRate, cx: &mut Context<Self>) -> bool {
+        if rate.num == 0 {
+            return false;
+        }
+        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+            return false;
+        };
+        let now = self
+            .playback_time()
+            .map(|(time, _)| time)
+            .unwrap_or(self.time);
+        self.pause();
+        self.time = now;
+        let Some(media) = self.playback_media(&published) else {
+            return false;
+        };
+        let duration = self.timeline.index.duration;
+        let shaped = crate::play_range::run(self.work_area(), duration, self.time, self.looping);
+        let [start, end] = shaped.repeat.unwrap_or([0., duration]);
+        let frame = 1. / self.timeline.index.fps.max(1.);
+        if rate.num > 0 && self.time >= end - frame / 2. {
+            self.time = start;
+        }
+        if rate.num < 0 && self.time <= start + frame / 2. {
+            self.time = end;
+        }
+        let loop_range = shaped
+            .repeat
+            .map(|[start, end]| (engine::ticks(start), engine::ticks(end)));
+        self.play_run = self.audio.play(
+            published.snapshot.clone(),
+            media,
+            engine::ticks(self.time),
+            rate,
+            loop_range,
+        );
+        self.playing = Some(PlayRun {
+            started: Instant::now(),
+            from: self.time,
+            rate,
+            repeat: shaped.repeat.map(|[a, b]| (a, b)),
+            stop: shaped.stop,
+        });
         self.publish_panels();
         let executor = cx.background_executor().clone();
         self.play_task = Some(cx.spawn(async move |this, cx| {
@@ -2183,10 +2298,202 @@ impl Editor {
             }
         }));
         cx.notify();
+        true
+    }
+
+    /// The run's media time now, re-anchored to the audio clock while it
+    /// answers and to the wall clock when it does not; the bool is the
+    /// audio device's pre-roll.
+    fn playback_time(&mut self) -> Option<(f64, bool)> {
+        let run = self.playing?;
+        match self.audio.time(self.play_run) {
+            audio::AudioTime::Playing(time) => {
+                self.playing = Some(PlayRun {
+                    started: Instant::now(),
+                    from: time,
+                    ..run
+                });
+                Some((time, false))
+            }
+            audio::AudioTime::Starting => {
+                self.playing = Some(PlayRun {
+                    started: Instant::now(),
+                    ..run
+                });
+                Some((run.from, true))
+            }
+            audio::AudioTime::Unavailable => Some((
+                run.from
+                    + run.started.elapsed().as_secs_f64() * run.rate.num as f64
+                        / run.rate.den as f64,
+                false,
+            )),
+        }
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.playing.is_some() {
+            let time = self
+                .playback_time()
+                .map(|(time, _)| time)
+                .unwrap_or(self.time);
+            self.seek(time, cx);
+            return;
+        }
+        self.start_play(PlaybackRate::NORMAL, cx);
+    }
+
+    /// A transport command as macOS `play_range::transport` shapes it:
+    /// play at a rate, pause keeping the displayed frame, step by frames.
+    fn transport_apply(&mut self, command: TransportCommand, cx: &mut Context<Self>) -> bool {
+        match command {
+            TransportCommand::Play { rate } => {
+                if rate == PlaybackRate::STOPPED {
+                    if self.playing.is_some() {
+                        let time = self
+                            .playback_time()
+                            .map(|(time, _)| time)
+                            .unwrap_or(self.time);
+                        self.seek(time, cx);
+                    }
+                    return true;
+                }
+                self.start_play(rate, cx)
+            }
+            TransportCommand::Pause => {
+                if self.playing.is_some() {
+                    let time = self
+                        .playback_time()
+                        .map(|(time, _)| time)
+                        .unwrap_or(self.time);
+                    self.seek(time, cx);
+                }
+                true
+            }
+            TransportCommand::Step { frames } => {
+                if self.published.is_none() || self.busy {
+                    return false;
+                }
+                self.seek(
+                    self.time + frames as f64 / self.timeline.index.fps.max(1.),
+                    cx,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// J/K/L, as macOS `shuttle.rs` runs it: the shared speeds, K-held slow
+    /// motion and frame steps. `key_token` is a keyboard dispatch; a menu
+    /// row starts from a stop, the keyboard only when its binding says so.
+    fn shuttle_command(
+        &mut self,
+        name: &str,
+        args: &[serde_json::Value],
+        key_token: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::shuttle::Press;
+        let Some(key) = crate::shuttle::key(name, args) else {
+            return false;
+        };
+        if name == "shuttleRelease" {
+            if let Some(command) = self.shuttle.release(key) {
+                self.transport_apply(command, cx);
+            }
+            return true;
+        }
+        let from_pause = !key_token || args.first().and_then(|a| a.as_bool()) == Some(true);
+        let rate = self
+            .playing
+            .map(|run| run.rate)
+            .unwrap_or(PlaybackRate::STOPPED);
+        let handled = match self.shuttle.press(key) {
+            Press::Speeds => match pm_engine_service::transport::shuttle(key, rate, from_pause) {
+                Some(command) => self.transport_apply(command, cx),
+                None => key == pm_engine_service::transport::ShuttleKey::K && from_pause,
+            },
+            Press::Send(command) => self.transport_apply(command, cx),
+            Press::Held => true,
+        };
+        // A key's release is reported; a menu row's press never holds, as
+        // macOS gates the hold on the keyboard token.
+        if handled && key_token {
+            self.shuttle.hold(key);
+        }
+        handled
+    }
+
+    /// A shuttle key came up: slow motion ends, as its macOS release does.
+    pub(super) fn shuttle_key_up(&mut self, key: &str, cx: &mut Context<Self>) {
+        let name = match key {
+            "j" => "shuttleBackward",
+            "k" => "shuttleStop",
+            "l" => "shuttleForward",
+            _ => return,
+        };
+        let args = vec![serde_json::json!(name)];
+        let Some(key) = crate::shuttle::key("shuttleRelease", &args) else {
+            return;
+        };
+        if let Some(command) = self.shuttle.release(key) {
+            self.transport_apply(command, cx);
+        }
+    }
+
+    /// View ▸ Skimming / Audio Skimming: the person's choice, kept in the
+    /// profile, pushed to the timeline, the audio and the preview.
+    fn skimming_command(&mut self, name: &str, cx: &mut Context<Self>) {
+        match name {
+            "toggleSkimming" => self.skimming.on = !self.skimming.on,
+            "toggleAudioSkimming" => self.skimming.audio = !self.skimming.audio,
+            _ => return,
+        }
+        crate::skimming::save_now(&self.profile, self.skimming.on, self.skimming.audio);
+        if !self.skimming.on {
+            self.skim(None, cx);
+        }
+        self.audio
+            .audio_scrub(self.skimming.on && self.skimming.audio);
+        if let Some(timeline) = self.timeline_surface.clone() {
+            cx.defer(move |cx| timeline.update(cx, |timeline, cx| timeline.skimming_changed(cx)));
+        }
+        cx.notify();
+    }
+
+    /// The skimmer moved to `seconds` (`None`: it left the timeline). The
+    /// viewer shows that frame on a frame boundary; the playhead stays.
+    pub(super) fn skim(&mut self, seconds: Option<f64>, cx: &mut Context<Self>) {
+        let fps = self.timeline.index.fps.max(1.);
+        let frame = 1. / fps;
+        let end = (self.timeline.index.duration - frame).max(0.);
+        let seconds = seconds
+            .filter(|_| self.skimming.on)
+            .map(|s| ((s.clamp(0., end) * fps).floor() / fps).clamp(0., end));
+        if self.skimming.at == seconds {
+            return;
+        }
+        self.skimming.at = seconds;
+        if let Some(seconds) = seconds {
+            self.audio.scrub(engine::ticks(seconds));
+        }
+        self.request_preview(cx);
+        cx.notify();
+    }
+
+    /// The time the viewer shows: the skimmer's frame while it hovers and
+    /// nothing plays, the playhead otherwise.
+    fn preview_time(&self) -> f64 {
+        if self.playing.is_none() {
+            self.skimming.at.unwrap_or(self.time)
+        } else {
+            self.time
+        }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((started, from)) = self.playing else {
+        let Some(run) = self.playing else {
             return false;
         };
         if self.audio.owner() != Some(self.play_run) {
@@ -2196,32 +2503,39 @@ impl Editor {
             cx.notify();
             return false;
         }
-        let current = match self.audio.time(self.play_run) {
-            audio::AudioTime::Playing(time) => {
-                self.playing = Some((Instant::now(), time));
-                time
-            }
-            audio::AudioTime::Starting => {
-                self.playing = Some((Instant::now(), from));
-                return true;
-            }
-            audio::AudioTime::Unavailable => from + started.elapsed().as_secs_f64(),
+        let Some((mut current, starting)) = self.playback_time() else {
+            return false;
         };
+        if starting {
+            return true;
+        }
+        if let Some((start, end)) = run.repeat
+            && end > start
+            && (current >= end || current < start)
+        {
+            current = start + (current - start).rem_euclid(end - start);
+        }
         let fps = self.timeline.index.fps.max(1.);
         let previous = self.time;
-        self.time = ((current * fps).floor() / fps).max(previous);
+        self.time = (current * fps).floor() / fps;
         self.clamp_time();
         if previous != self.time {
             self.request_preview(cx);
             cx.notify();
         }
-        if current >= self.timeline.index.duration {
-            let resume = self.looping;
-            self.seek(if resume { 0. } else { self.time }, cx);
-            if resume {
-                self.toggle_play(cx);
+        if run.repeat.is_none() {
+            let duration = self.timeline.index.duration;
+            if run.rate.num > 0 {
+                let stop = run.stop.unwrap_or(duration);
+                if current >= stop {
+                    self.seek(stop, cx);
+                    return false;
+                }
             }
-            return false;
+            if run.rate.num < 0 && current <= 0. {
+                self.seek(0., cx);
+                return false;
+            }
         }
         true
     }
@@ -3045,6 +3359,35 @@ impl Editor {
         })
     }
 
+    /// Menu checkmarks, as macOS `checked_commands` answers them: the loop
+    /// and skimming choices, and the timeline's own toggles.
+    pub(super) fn checked_commands(&self, cx: &gpui::App) -> BTreeSet<String> {
+        let mut on = BTreeSet::new();
+        if self.looping {
+            on.insert("toggleLoop".to_owned());
+        }
+        if self.skimming.on {
+            on.insert("toggleSkimming".to_owned());
+        }
+        if self.skimming.audio {
+            on.insert("toggleAudioSkimming".to_owned());
+        }
+        if let Some(timeline) = &self.timeline_surface {
+            let timeline = timeline.read(cx);
+            if timeline.hides_shy() {
+                on.insert("timeline.toggleShy".to_owned());
+            }
+            let (tracks, snapping) = timeline.toggles();
+            if tracks {
+                on.insert("timeline.toggleMode".to_owned());
+            }
+            if snapping {
+                on.insert("timeline.toggleSnapping".to_owned());
+            }
+        }
+        on
+    }
+
     fn command_available(&self, command: &str, cx: &gpui::App) -> bool {
         if command == "addDefaultTransition" && self.transition_refusal().is_some() {
             return false;
@@ -3062,8 +3405,13 @@ impl Editor {
             | "quit"
             | pm_shell::menu::QUIT_ACTION
             | "closeWindow" => true,
-            "newWindow" | "newTab" => !self.simple_editor,
+            "newWindow" => !self.simple_editor,
+            // Tabs need the macOS tab model; until then they are disabled
+            // in the menu ("Unavailable on Linux"), never dead.
+            "newTab" | "nextTab" | "previousTab" | "moveTabToNewWindow" | "mergeAllWindows"
+            | "toggleTabOverview:" => false,
             "closeTab" => self.session.is_some(),
+            "toggleSkimming" | "toggleAudioSkimming" => true,
             "openRecent" => self.ready && !self.recent.is_empty(),
             "newProject" | "open" => self.ready && !self.busy,
             "delete" => {
@@ -3080,7 +3428,8 @@ impl Editor {
             "text.editSelected" => self.selected_text_editable(),
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
-            | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut" => {
+            | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut"
+            | "shuttleBackward" | "shuttleStop" | "shuttleForward" | "shuttleRelease" => {
                 self.published.is_some() && !self.busy
             }
             _ => self.layer_command_available(command, cx),
@@ -3164,6 +3513,12 @@ impl Editor {
             "newSolid" => self.add("solid", cx),
             "newShape" => self.add("shape", cx),
             "play" => self.toggle_play(cx),
+            "toggleLoop" => self.toggle_loop(cx),
+            "toggleSkimming" => self.skimming_command("toggleSkimming", cx),
+            "toggleAudioSkimming" => self.skimming_command("toggleAudioSkimming", cx),
+            name if name.starts_with("shuttle") => {
+                return self.shuttle_command(name, args, false, cx);
+            }
             "gotoStart" => self.seek(0., cx),
             "gotoEnd" => self.seek(self.timeline.index.duration, cx),
             "prevFrame" => self.seek(self.time - frame, cx),
@@ -3224,7 +3579,10 @@ mod view;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gizmo::{GizmoSurface, Host, Navigate, Tool, ViewFrame, text::{TextEvent, TextInput}};
+    use crate::gizmo::{
+        GizmoSurface, Host, Navigate, Tool, ViewFrame,
+        text::{TextEvent, TextInput},
+    };
     use gpui::{AppContext as _, Bounds, Pixels};
     use pm_kernel::{KernelActor, KernelConfig};
     use std::cell::{Cell, RefCell};
@@ -3742,7 +4100,15 @@ mod tests {
         .unwrap();
         let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
         let audio = audio::Audio::new().unwrap();
-        let editor = cx.new(|cx| Editor::new(kernel.clone(), profile.clone(), fonts.clone(), audio.clone(), cx));
+        let editor = cx.new(|cx| {
+            Editor::new(
+                kernel.clone(),
+                profile.clone(),
+                fonts.clone(),
+                audio.clone(),
+                cx,
+            )
+        });
         cx.update(|cx| {
             editor.update(cx, |editor, cx| {
                 editor.ready = true;
@@ -3948,7 +4314,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn quit_after_a_text_finish_is_deferred_out_of_the_editor_update(cx: &mut gpui::TestAppContext) {
+    fn quit_after_a_text_finish_is_deferred_out_of_the_editor_update(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let fixture = opened_editor(cx);
         cx.set_global(routing::Router::new(
             fixture.kernel.clone(),
@@ -4074,16 +4442,20 @@ mod tests {
         // before the kernel's finish jobs have completed.
         cx.run_until_parked();
         assert!(
-            host.commands.borrow().iter().any(|command| command == "undo"),
+            host.commands
+                .borrow()
+                .iter()
+                .any(|command| command == "undo"),
             "document undo was forwarded while the commit drained"
         );
         assert!(
-            host.commands.borrow().iter().any(|command| command == "redo"),
+            host.commands
+                .borrow()
+                .iter()
+                .any(|command| command == "redo"),
             "document redo was forwarded while the commit drained"
         );
-        let ticket = cx.update(|cx| {
-            editor.read(cx).text_edit_ticket(cx).expect("finish ticket")
-        });
+        let ticket = cx.update(|cx| editor.read(cx).text_edit_ticket(cx).expect("finish ticket"));
 
         window
             .update(cx, |_, window, cx| {
@@ -4259,5 +4631,240 @@ mod tests {
             );
             actor.shutdown();
         });
+    }
+    /// Menu shuttle (no keyboard token) starts from a stop and steps the
+    /// shared speeds; K pauses. The keyboard's plain press declines while
+    /// stopped, so the keys can fall through like macOS.
+    #[gpui::test]
+    fn shuttle_steps_the_shared_speeds_on_linux(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(
+                    !editor.transport_command("shuttleForward", &[], true, cx),
+                    "a keyboard press declines while stopped"
+                );
+                assert!(editor.playing.is_none());
+
+                assert!(editor.transport_command("shuttleForward", &[], false, cx));
+                let run = editor.playing.expect("the menu shuttle plays");
+                assert_eq!(run.rate, PlaybackRate::NORMAL);
+
+                assert!(editor.transport_command("shuttleForward", &[], false, cx));
+                let run = editor.playing.expect("still playing");
+                assert_eq!(run.rate.num, 2, "a second press doubles");
+
+                assert!(editor.transport_command("shuttleBackward", &[], false, cx));
+                let run = editor.playing.expect("still playing");
+                assert_eq!(run.rate.num, -1, "against travel turns around at once");
+
+                assert!(editor.transport_command("shuttleStop", &[], false, cx));
+                assert!(editor.playing.is_none(), "K pauses the run");
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    /// K stops a run and stays down; a held J then steps a frame and its
+    /// repeat runs in slow motion until the key comes up, as macOS plays it.
+    #[gpui::test]
+    fn shuttle_slow_motion_ends_when_either_key_comes_up(cx: &mut gpui::TestAppContext) {
+        use pm_engine_service::transport::SHUTTLE_SLOW;
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let from_stop = [serde_json::json!(true)];
+                assert!(editor.transport_command("shuttleForward", &from_stop, true, cx));
+                assert!(editor.playing.is_some(), "the binding starts from a stop");
+                editor.shuttle_key_up("l", cx);
+
+                assert!(editor.transport_command("shuttleStop", &[], true, cx));
+                assert!(editor.playing.is_none(), "K stops the run");
+
+                assert!(editor.transport_command("shuttleBackward", &[], true, cx));
+                assert!(editor.playing.is_none(), "K held: J steps a frame");
+                assert!(editor.transport_command("shuttleBackward", &[], true, cx));
+                let run = editor.playing.expect("the repeat runs in slow motion");
+                assert_eq!((run.rate.num, run.rate.den), (-1, SHUTTLE_SLOW));
+
+                editor.shuttle_key_up("j", cx);
+                assert!(editor.playing.is_none(), "the release pauses slow motion");
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    /// Loop Playback persists the person's choice in the profile, and the
+    /// default is on, as the shipped app had it.
+    #[gpui::test]
+    fn toggle_loop_persists_the_choice(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(editor.looping, "Loop is on until the person turns it off");
+                assert!(editor.transport_command("toggleLoop", &[], false, cx));
+                assert!(!editor.looping);
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while crate::play_range::load(&fixture.profile).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the choice was not saved"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(crate::play_range::load(&fixture.profile), Some(false));
+        fixture.actor.shutdown();
+    }
+
+    /// View ▸ Skimming / Audio Skimming persist, snap the skimmer to a
+    /// frame and clear it when skimming goes off.
+    #[gpui::test]
+    fn skimming_toggles_snap_and_clear_the_skimmer(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(editor.skimming.on && editor.skimming.audio);
+                let fps = editor.timeline.index.fps.max(1.);
+                editor.skim(Some(1.234567), cx);
+                let at = editor.skimming.at.expect("the skimmer shows");
+                assert_eq!(at, (1.234567 * fps).floor() / fps, "snapped to a frame");
+                assert_eq!(editor.preview_time(), at);
+                assert_eq!(editor.time, 0., "the playhead stays");
+
+                assert!(editor.transport_command("toggleSkimming", &[], false, cx));
+                assert!(!editor.skimming.on);
+                assert_eq!(editor.skimming.at, None, "the skimmer clears");
+                editor.skim(Some(2.), cx);
+                assert_eq!(editor.skimming.at, None, "no skim while it is off");
+                assert!(editor.transport_command("toggleAudioSkimming", &[], false, cx));
+                assert!(!editor.skimming.audio);
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while crate::skimming::load(&fixture.profile).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the choice was not saved"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            crate::skimming::load(&fixture.profile),
+            Some((false, false))
+        );
+        fixture.actor.shutdown();
+    }
+
+    /// Menu availability matches command availability: shuttle and the
+    /// skimming toggles are enabled with a project open, the tab commands
+    /// are disabled rather than dead, and the window roles stay enabled.
+    #[gpui::test]
+    fn menu_availability_matches_routed_commands(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                timeline::mount_test(editor, cx);
+                for command in [
+                    "shuttleBackward",
+                    "shuttleStop",
+                    "shuttleForward",
+                    "toggleLoop",
+                    "toggleSkimming",
+                    "toggleAudioSkimming",
+                    "resetWorkArea",
+                    "prevEdge",
+                    "nextEdge",
+                    "workIn",
+                    "workOut",
+                    "performMiniaturize:",
+                    "performZoom:",
+                    "toggleFullScreen:",
+                ] {
+                    assert!(
+                        editor.command_available(command, cx),
+                        "{command} must be enabled"
+                    );
+                }
+                // Selected-event navigation is availability-gated on a
+                // selection, as the shared planner answers it: disabled
+                // here, never dead.
+                for command in ["prevSelectedEvent", "nextSelectedEvent"] {
+                    assert!(
+                        !editor.command_available(command, cx),
+                        "{command} needs a selection"
+                    );
+                }
+                for command in [
+                    "newTab",
+                    "nextTab",
+                    "previousTab",
+                    "moveTabToNewWindow",
+                    "mergeAllWindows",
+                    "toggleTabOverview:",
+                ] {
+                    assert!(
+                        !editor.command_available(command, cx),
+                        "{command} must be disabled, not dead"
+                    );
+                }
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    /// Set Work Area Start/End run through the shared layer-command route
+    /// into the timeline surface and land in the composition's stored work
+    /// area, as macOS writes it.
+    #[gpui::test]
+    fn work_area_commands_write_the_compositions_work_area(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                timeline::mount_test(editor, cx);
+                editor.seek(1., cx);
+                assert!(editor.layer_command("workIn", &[], cx), "workIn routes");
+                editor.seek(3., cx);
+                assert!(editor.layer_command("workOut", &[], cx), "workOut routes");
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let work = fixture
+                .kernel
+                .published(&fixture.session.project)
+                .and_then(|p| crate::play_range::work_area(&p));
+            if work == Some([1., 3.]) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the work area never landed in the composition (last: {work:?})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fixture.actor.shutdown();
+    }
+
+    /// Playback is rate-aware: a reverse run started near the composition
+    /// start enters from the work area's end, as the shaped run requires.
+    #[gpui::test]
+    fn reverse_play_enters_from_the_work_area_end(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.seek(0., cx);
+                let reverse = PlaybackRate { num: -1, den: 1 };
+                assert!(editor.start_play(reverse, cx));
+                let run = editor.playing.expect("reverse plays");
+                let duration = editor.timeline.index.duration;
+                assert_eq!(run.from, duration, "reverse enters at the end");
+                assert!(run.repeat.is_some(), "Loop shapes the run");
+                editor.pause();
+            });
+        });
+        fixture.actor.shutdown();
     }
 }

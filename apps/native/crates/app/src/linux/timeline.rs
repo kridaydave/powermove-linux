@@ -21,6 +21,27 @@ pub(super) fn mount(editor: &mut Editor, cx: &mut Context<Editor>) {
         }));
 }
 
+/// Tests: the surface without the shell's panel host around it.
+#[cfg(test)]
+pub(super) fn mount_test(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(published) = &editor.published else {
+        return;
+    };
+    let kernel = editor.kernel.clone();
+    let project = published.project.clone();
+    let delegate = Rc::new(TimelineHost(cx.entity().downgrade()));
+    editor.timeline_surface = Some(cx.new(|cx| {
+        TimelineSurface::new(
+            kernel,
+            project,
+            pm_shell::scale().clone(),
+            delegate,
+            Default::default(),
+            cx,
+        )
+    }));
+}
+
 struct TimelineHost(WeakEntity<Editor>);
 
 impl Delegate for TimelineHost {
@@ -30,6 +51,20 @@ impl Delegate for TimelineHost {
 
     fn seek(&self, seconds: f64, cx: &mut App) {
         let _ = self.0.update(cx, |editor, cx| editor.seek(seconds, cx));
+    }
+
+    fn skim(&self, seconds: Option<f64>, cx: &mut App) {
+        let _ = self.0.update(cx, |editor, cx| editor.skim(seconds, cx));
+    }
+
+    fn skimming(&self, cx: &App) -> bool {
+        self.0.upgrade().is_some_and(|e| e.read(cx).skimming.on)
+    }
+
+    fn skimmer_shown(&self, cx: &App) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|e| e.read(cx).skimming.at.is_some())
     }
 
     fn timing_preview(&self, snapshot: Option<pm_kernel::Snapshot>, cx: &mut App) {

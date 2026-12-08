@@ -222,9 +222,20 @@ impl Integration for Bridge {
             if editor.vector_command(&command.name, &command.args, cx)
                 || editor.viewer_command(&command.name, &command.args, command.token.is_some(), cx)
                 || editor.timeline_effect(&command.name, &command.args, cx)
-                || editor.transport_command(&command.name, &command.args, cx)
+                || editor.transport_command(
+                    &command.name,
+                    &command.args,
+                    command.token.is_some(),
+                    cx,
+                )
             {
                 return true;
+            }
+            if command.name.starts_with("shuttle") {
+                // The shuttle is the transport's own: a declined press (a
+                // keyboard shuttle while stopped) falls through the keymap,
+                // never into the menu path, which starts from a stop.
+                return false;
             }
             if quit_command(&command.name) && editor.finish_text_before_quit(window, cx) {
                 return true;
@@ -288,11 +299,18 @@ impl Integration for Bridge {
     }
 
     fn key_up(&self, key: &str, cx: &mut App) {
-        let _ = self.0.update(cx, |editor, cx| editor.nudge_key_up(key, cx));
+        let _ = self.0.update(cx, |editor, cx| {
+            editor.nudge_key_up(key, cx);
+            editor.shuttle_key_up(key, cx);
+        });
     }
 
     fn window_inactive(&self, cx: &mut App) {
         let _ = self.0.update(cx, |editor, cx| editor.nudge_focus_lost(cx));
+    }
+
+    fn checked(&self, cx: &App) -> std::collections::BTreeSet<String> {
+        self.0.read(cx).checked_commands(cx)
     }
 
     fn transition_refusal(&self, cx: &App) -> Option<String> {
