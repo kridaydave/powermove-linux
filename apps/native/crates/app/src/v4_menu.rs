@@ -92,7 +92,6 @@ pub fn effect_options(state: &pm_kernel::state::StateSnapshot) -> Vec<Value> {
     result
 }
 
-
 #[cfg(test)]
 mod menu_tests {
     use super::*;

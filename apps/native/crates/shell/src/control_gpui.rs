@@ -68,7 +68,8 @@ impl ControlCore {
             Kind::Popup | Kind::PopupTrigger => {
                 if self.spec.inline {
                     let title = self.popup_title();
-                    m.hit.max(title.len() as f32 * t.typography.body * 0.6 + m.control)
+                    m.hit
+                        .max(title.len() as f32 * t.typography.body * 0.6 + m.control)
                 } else {
                     m.value_column
                 }
@@ -546,7 +547,8 @@ impl GpuiControl {
             .size_full()
             .on_click(cx.listener(|this, _, _, cx| this.press(cx)));
         let value = self.spec().value.clone();
-        let menu_rows = self.spec()
+        let menu_rows = self
+            .spec()
             .options
             .iter()
             .enumerate()
@@ -564,24 +566,20 @@ impl GpuiControl {
             })
             .collect::<Vec<_>>();
         let open = self.core.is_open();
-        div()
-            .relative()
-            .size_full()
-            .child(bezel)
-            .when(open, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top_full()
-                        .pt(px(t.space.xs))
-                        .child(deferred(
-                            anchored()
-                                .snap_to_window()
-                                .child(kit.menu().children(menu_rows)),
-                        )),
-                )
-            })
+        div().relative().size_full().child(bezel).when(open, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top_full()
+                    .pt(px(t.space.xs))
+                    .child(deferred(
+                        anchored()
+                            .snap_to_window()
+                            .child(kit.menu().children(menu_rows)),
+                    )),
+            )
+        })
     }
 
     fn check(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -607,7 +605,8 @@ impl GpuiControl {
     fn segmented(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.tokens.clone();
         let selected = self.spec().value.as_i64().unwrap_or(0);
-        let segments = self.spec()
+        let segments = self
+            .spec()
             .options
             .iter()
             .enumerate()
@@ -631,7 +630,11 @@ impl GpuiControl {
                     .role(Role::RadioButton)
                     .aria_label(label.clone())
                     .text_role(&t, Text::Label)
-                    .text_color(rgb(if on { t.colors.text } else { t.colors.secondary }))
+                    .text_color(rgb(if on {
+                        t.colors.text
+                    } else {
+                        t.colors.secondary
+                    }))
                     .when(on, |d| {
                         d.bg(rgb(t.colors.raised)).elevated(&t, Elevation::Raised)
                     })
@@ -660,12 +663,9 @@ impl GpuiControl {
         let value = self.spec().value.as_f64().unwrap_or(range.min);
         let fraction = self.core.track_fraction(range.position(value));
         let track = self.track.clone();
-        let frame = canvas(
-            |_, _, _| (),
-            move |bounds, _, _, _| track.set(Some(bounds)),
-        )
-        .absolute()
-        .inset_0();
+        let frame = canvas(|_, _, _| (), move |bounds, _, _, _| track.set(Some(bounds)))
+            .absolute()
+            .inset_0();
         kit.slider(
             format!("control.{}", self.spec().identifier),
             fraction as f32,
@@ -675,7 +675,9 @@ impl GpuiControl {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                let position = this.core.position_at(this.slider_position(event.position.x));
+                let position = this
+                    .core
+                    .position_at(this.slider_position(event.position.x));
                 this.slide_to(position, cx);
             }),
         )
@@ -695,7 +697,11 @@ impl GpuiControl {
         let t = self.tokens.clone();
         let text = self.spec().value.as_str().unwrap_or("").to_owned();
         let empty = text.is_empty();
-        let shown = if empty { self.spec().label.clone() } else { text };
+        let shown = if empty {
+            self.spec().label.clone()
+        } else {
+            text
+        };
         let focused = self.focus.is_focused(window);
         let _ = kit;
         div()
@@ -732,7 +738,8 @@ impl GpuiControl {
 
     fn well(&mut self) -> Div {
         let t = self.tokens.clone();
-        let colour = self.spec()
+        let colour = self
+            .spec()
             .value
             .as_str()
             .and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok())

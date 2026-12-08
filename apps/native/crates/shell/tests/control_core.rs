@@ -120,8 +120,14 @@ fn a_search_field_sends_text_as_it_is_typed_and_navigation_keys() {
     assert_eq!(control.insert_text("a"), vec![json!("a")]);
     assert_eq!(control.insert_text("b"), vec![json!("ab")]);
     assert_eq!(control.delete_backward(), vec![json!("a")]);
-    assert_eq!(control.key_down("enter", None), vec![json!({"key":"Enter"})]);
-    assert_eq!(control.key_down("down", None), vec![json!({"key":"ArrowDown"})]);
+    assert_eq!(
+        control.key_down("enter", None),
+        vec![json!({"key":"Enter"})]
+    );
+    assert_eq!(
+        control.key_down("down", None),
+        vec![json!({"key":"ArrowDown"})]
+    );
     assert_eq!(control.key_down("x", Some("x")), vec![json!("ax")]);
 }
 

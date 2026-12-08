@@ -74,9 +74,8 @@ impl Range {
         let sign = if up { 1. } else { -1. };
         if self.log {
             let span = (self.max.ln() - self.min.ln()) / 20.;
-            return self.value(
-                (self.position(value) + sign * span).clamp(self.min.ln(), self.max.ln()),
-            );
+            return self
+                .value((self.position(value) + sign * span).clamp(self.min.ln(), self.max.ln()));
         }
         let step = if self.step > 0. {
             self.step
@@ -276,11 +275,7 @@ mod tests {
         assert_eq!(borrowed.value, &json!("b"));
         assert_eq!(borrowed.options, vec![json!({"label":"B","v":"b"})]);
         assert!(
-            borrowed.inline
-                && borrowed.quiet
-                && borrowed.pull
-                && borrowed.glass
-                && borrowed.well
+            borrowed.inline && borrowed.quiet && borrowed.pull && borrowed.glass && borrowed.well
         );
         assert_eq!(borrowed.tint, Some(0x3366ff));
         assert_eq!(borrowed.symbol, Some("chevron.down"));

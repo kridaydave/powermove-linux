@@ -47,8 +47,8 @@ pub fn last_menu() -> Vec<(String, bool)> {
             .collect()
     })
 }
-pub use crate::v4_menu::{Place, effect_options, menu_item};
 pub(crate) use crate::v4_menu::children;
+pub use crate::v4_menu::{Place, effect_options, menu_item};
 pub fn menu(
     window: &mut Window,
     options: &[Value],
@@ -168,7 +168,8 @@ fn append_menu(
         }
         // A section's title (the keyframe menu's "Keyframe"): no action.
         if option.get("header") == Some(&Value::Bool(true)) {
-            let title = NSString::from_str(option.get("label").and_then(Value::as_str).unwrap_or(""));
+            let title =
+                NSString::from_str(option.get("label").and_then(Value::as_str).unwrap_or(""));
             let item: Retained<NSMenuItem> =
                 unsafe { msg_send![objc2::class!(NSMenuItem), sectionHeaderWithTitle: &*title] };
             menu.addItem(&item);
@@ -261,4 +262,3 @@ pub fn announce_priority(window: &objc2_app_kit::NSWindow, message: &str, high: 
         );
     }
 }
-

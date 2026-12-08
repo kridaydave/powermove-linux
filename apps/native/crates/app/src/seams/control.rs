@@ -130,7 +130,10 @@ mod tests {
     #[test]
     fn the_linux_control_reports_the_contract_events() {
         let mut data = ControlSpecData::new(Kind::Popup, "Format", "f", json!("a"));
-        data.options = vec![json!({"label":"Alpha","v":"a"}), json!({"label":"Beta","v":"b"})];
+        data.options = vec![
+            json!({"label":"Alpha","v":"a"}),
+            json!({"label":"Beta","v":"b"}),
+        ];
         let mut control = LinuxControl::new(data.as_spec(), &tokens());
         let events = control.events();
         control.press();
@@ -140,7 +143,10 @@ mod tests {
         assert_eq!(control.spec().value, json!("a"));
         control.set_enabled(false);
         control.choose(0);
-        assert!(events.try_recv().is_err(), "a disabled control sends nothing");
+        assert!(
+            events.try_recv().is_err(),
+            "a disabled control sends nothing"
+        );
         let (width, height) = control.measure();
         assert!(width > 0. && height > 0.);
     }
