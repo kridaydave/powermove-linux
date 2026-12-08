@@ -24,7 +24,6 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
-    time::Instant,
 };
 
 pub(super) struct Viewer {
@@ -39,7 +38,8 @@ pub(super) struct Viewer {
     safe_areas: bool,
     guides: bool,
     pub channels: Channels,
-    pub display_clock: Rc<RefCell<DisplayClock>>,
+    pub requested_presentation: Cell<Option<[u32; 2]>>,
+    pub presented_scale: f64,
     presentation_scale: Cell<f32>,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
@@ -61,43 +61,12 @@ impl Default for Viewer {
             safe_areas: false,
             guides: false,
             channels: Channels::default(),
-            display_clock: Rc::new(RefCell::new(DisplayClock::default())),
+            requested_presentation: Cell::new(None),
+            presented_scale: 1.,
             presentation_scale: Cell::new(1.0),
             navigation: None,
             save_navigation: None,
             quality: PlaybackQuality::new(policy::Quality::Auto),
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct DisplayClock {
-    last: Option<Instant>,
-    interval_ms: f64,
-}
-
-impl DisplayClock {
-    fn note_paint(&mut self, now: Instant) {
-        if let Some(last) = self.last {
-            let ms = now.duration_since(last).as_secs_f64() * 1000.0;
-            // Ignore hitches and duplicate paints; steady presentation is the
-            // closest public Linux measure of the display refresh interval.
-            if (4.0..=50.0).contains(&ms) {
-                self.interval_ms = if self.interval_ms == 0.0 {
-                    ms
-                } else {
-                    self.interval_ms * 0.8 + ms * 0.2
-                };
-            }
-        }
-        self.last = Some(now);
-    }
-
-    pub fn refresh_ms(&self) -> f64 {
-        if self.interval_ms > 0.0 {
-            self.interval_ms
-        } else {
-            1000.0 / 60.0
         }
     }
 }
@@ -259,25 +228,30 @@ impl Render for Canvas {
                         };
                         let view = editor.read(cx);
                         let needs_stage = view.viewer.stage != bounds;
-                        view.viewer
-                            .display_clock
-                            .borrow_mut()
-                            .note_paint(Instant::now());
+
                         let scale = window.scale_factor();
                         let scale_changed = view.viewer.presentation_scale.get() != scale;
                         view.viewer.presentation_scale.set(scale);
+                        let presentation_size = view
+                            .viewer
+                            .model
+                            .as_ref()
+                            .and_then(|model| view.viewer.presentation_size_in(model, bounds));
+                        let geometry_changed = presentation_size.is_some_and(|size| {
+                            view.viewer.requested_presentation.get() != Some(size)
+                        });
                         let picture = view.viewer.model.as_ref().and_then(|model| {
                             let frame = view.viewer.frame(model, bounds)?;
                             Some((frame, view.picture.clone(), view.preview_gpu.clone()))
                         });
-                        if needs_stage || scale_changed {
+                        if needs_stage || scale_changed || geometry_changed {
                             cx.defer(move |cx| {
                                 editor.update(cx, |editor, cx| {
                                     if editor.viewer.stage != bounds {
                                         editor.viewer.stage = bounds;
                                         editor.publish_panels();
                                     }
-                                    if scale_changed || needs_stage {
+                                    if scale_changed || needs_stage || geometry_changed {
                                         editor.request_preview(cx);
                                     }
                                 })
@@ -775,7 +749,11 @@ impl Viewer {
     }
 
     pub(super) fn presentation_size(&self, model: &ViewModel) -> Option<[u32; 2]> {
-        let frame = self.frame(model, self.stage)?;
+        self.presentation_size_in(model, self.stage)
+    }
+
+    fn presentation_size_in(&self, model: &ViewModel, bounds: Bounds<Pixels>) -> Option<[u32; 2]> {
+        let frame = self.frame(model, bounds)?;
         let scale = self.presentation_scale.get().max(0.1);
         Some([
             (frame.size[0] * frame.scale * f64::from(scale))

@@ -2193,8 +2193,11 @@ impl Editor {
             .as_ref()
             .and_then(|model| self.viewer.presentation_size(model))
             .unwrap_or([2, 2]);
+        self.viewer
+            .requested_presentation
+            .set(Some(presentation_size));
         let channels = self.viewer.channels;
-        let refresh_ms = self.viewer.display_clock.borrow().refresh_ms();
+        let refresh_ms = 1000. / 60.;
         let stamp = (
             published.snapshot.doc_id,
             published.revision(),
@@ -2279,9 +2282,24 @@ impl Editor {
                             p.snapshot.open_comp(),
                             editor.viewer.scale(playing, editor.scrubbing),
                             editor.viewer.channels,
-                            presentation_size,
+                            editor
+                                .viewer
+                                .model
+                                .as_ref()
+                                .and_then(|model| editor.viewer.presentation_size(model))
+                                .unwrap_or([2, 2]),
                         ) == stamp
                     });
+                if editor
+                    .viewer
+                    .model
+                    .as_ref()
+                    .and_then(|model| editor.viewer.presentation_size(model))
+                    .unwrap_or([2, 2])
+                    != presentation_size
+                {
+                    editor.preview_requested = true;
+                }
                 if current && Arc::ptr_eq(&editor.preview, &preview) {
                     match result {
                         Ok((rendered, media, cost)) => {
@@ -2291,40 +2309,43 @@ impl Editor {
                                 editor.update_timeline_media(cx);
                                 editor.publish_panels();
                             }
-                            if editor.play_run == play_run
-                                && editor.playing.is_some() == playing
-                                && (playing || editor.preview_time() == time)
-                            {
+                            let state_current = editor.play_run == play_run
+                                && editor.playing.is_some() == playing;
+                            let display_current = state_current
+                                && (playing || editor.preview_time() == time);
+                            let train = state_current
+                                && (playing || editor.preview_time() == time || scrubbing);
+                            if train {
+                                let content_ms = 1000. / editor.timeline.index.fps.max(1.);
+                                let changed = if playing {
+                                    editor.viewer.measure_play(
+                                        cost.total_ms,
+                                        cost.gpu_ms,
+                                        content_ms,
+                                        play_run,
+                                    )
+                                } else {
+                                    editor.viewer.measure_still(
+                                        cost.total_ms,
+                                        refresh_ms,
+                                        quality_scale,
+                                    ) && scrubbing
+                                };
+                                if changed {
+                                    editor.preview_requested = true;
+                                    editor.publish_panels();
+                                }
+                            }
+                            if display_current {
                                 match rendered {
                                     Ok((image, failure)) => {
                                         editor.picture = Some(image);
                                         editor.preview_error = failure;
-                                        // Auto's pace, as macOS measures it:
-                                        // a played frame against its content
-                                        // frame, a paused or dragged one
-                                        // against the display refresh. A
-                                        // scale change draws the next frame
-                                        // at once and is told to the chrome.
-                                        let content_ms =
-                                            1000. / editor.timeline.index.fps.max(1.);
-                                        let changed = if playing {
-                                            editor.viewer.measure_play(
-                                                cost.total_ms,
-                                                cost.gpu_ms,
-                                                content_ms,
-                                                play_run,
-                                            )
-                                        } else {
-                                            editor.viewer.measure_still(
-                                                cost.total_ms,
-                                                refresh_ms,
-                                                quality_scale,
-                                            ) && scrubbing
-                                        };
-                                        if changed {
-                                            editor.preview_requested = true;
+                                        if editor.viewer.presented_scale != quality_scale {
+                                            editor.viewer.presented_scale = quality_scale;
                                             editor.publish_panels();
                                         }
+
                                         if trace && playing {
                                             let host = pm_audio::clock::host_now_us();
                                             let audio = match editor.audio.time(play_run) {

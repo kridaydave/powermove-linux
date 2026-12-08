@@ -25,7 +25,17 @@ fn deliver(c: vec4f) -> vec4f {
     if c.a <= 0.0 {
         return c;
     }
-    return vec4f(clamp(c.rgb / c.a, vec3f(0.0), vec3f(1.0)) * c.a, c.a);
+    let may_unpremultiply = c.a >= 0.000244140625;
+    let straight_alpha = c.a <= 1.0 && may_unpremultiply;
+    var straight = c.rgb;
+    if straight_alpha {
+        straight = c.rgb / c.a;
+    }
+    straight = pm_css_gamut_srgb(straight);
+    if straight_alpha {
+        straight = straight * c.a;
+    }
+    return vec4f(straight, c.a);
 }
 
 fn texel(i: vec2i, size: vec2i) -> vec4f {

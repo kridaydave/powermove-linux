@@ -55,6 +55,16 @@ pub fn preview_size(
     )
 }
 
+fn bounded_presentation_size(presentation: [u32; 2], limit: u32) -> [u32; 2] {
+    let scale = (f64::from(limit) / f64::from(presentation[0].max(1)))
+        .min(f64::from(limit) / f64::from(presentation[1].max(1)))
+        .min(1.0);
+    [
+        (f64::from(presentation[0]) * scale).round().max(1.0) as u32,
+        (f64::from(presentation[1]) * scale).round().max(1.0) as u32,
+    ]
+}
+
 /// The measured cost of one presented preview frame.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameCost {
@@ -200,6 +210,10 @@ impl Preview {
             .sync(&mut self.renderer, &mut self.installed_fonts);
         let composition = snapshot.render_comp();
         let (width, height) = render::composition_size(&snapshot.document, &composition)?;
+        let presentation_size = bounded_presentation_size(
+            presentation_size,
+            self.renderer.device().limits().max_texture_dimension_2d,
+        );
         let size = preview_size(
             width,
             height,
@@ -279,7 +293,7 @@ impl Preview {
         if self.display.is_none() {
             self.display = Some(display::Renderer::new(self.renderer.device()));
         }
-        let display_span = GpuSpan::new(self.renderer.device(), self.renderer.queue());
+
         let Some(display) = self.display.as_mut() else {
             bail!("viewer display pass is unavailable");
         };
@@ -290,7 +304,7 @@ impl Preview {
             channels,
             presentation_size[0],
             presentation_size[1],
-            display_span.as_ref(),
+            None,
         );
         // Not a per-submission fence — wgpu has none: the callback hangs on
         // this registration's submission index and fires once every submission
@@ -303,21 +317,13 @@ impl Preview {
                 Ordering::Release,
             );
         });
-        let display_gpu_started = Instant::now();
         self.renderer.wait_idle();
-        let approximate_display_us = display_gpu_started.elapsed().as_secs_f64() * 1_000_000.;
         let engine_us = engine_span
             .as_ref()
             .and_then(|span| span.read_us(self.renderer.device(), self.renderer.queue()));
-        let display_us = display_span
-            .as_ref()
-            .and_then(|span| span.read_us(self.renderer.device(), self.renderer.queue()));
-        let gpu_us = match (engine_us, display_us) {
-            (Some(engine), Some(display)) => engine + display,
-            (Some(engine), None) => engine,
-            (None, Some(display)) => display,
-            (None, None) => approximate_engine_us + approximate_display_us,
-        };
+        // Auto's prediction scales only the resolution-dependent render pass;
+        // the display pass draws the same output size at every quality.
+        let gpu_us = engine_us.unwrap_or(approximate_engine_us);
         // A queue waited out to empty always runs this submission's callback;
         // a device that never reported it gives no measurement rather than a
         // made-up one, and Auto leaves the scale where it was.
@@ -387,7 +393,7 @@ pub mod overlay;
 
 #[cfg(test)]
 mod tests {
-    use super::{PlaybackQuality, preview_size};
+    use super::{PlaybackQuality, bounded_presentation_size, preview_size};
     use crate::policy::{self, Moment};
     use pm_protocol::common::Size;
 
@@ -591,6 +597,15 @@ mod tests {
             Size::new(240, 135)
         );
         assert_eq!(preview_size(8, 8, 8, 8, 0.01), Size::new(2, 2));
+    }
+
+    #[test]
+    fn presentation_sizes_are_bounded_to_the_device_limit() {
+        assert_eq!(
+            bounded_presentation_size([32768, 18432], 16384),
+            [16384, 9216]
+        );
+        assert_eq!(bounded_presentation_size([640, 360], 16384), [640, 360]);
     }
 
     #[test]

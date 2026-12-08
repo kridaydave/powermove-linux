@@ -27,7 +27,14 @@ impl Renderer {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Viewer channel display WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("display.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!(
+                    "{}\n{}",
+                    pm_color::wgsl::CSS_GAMUT,
+                    include_str!("display.wgsl")
+                )
+                .into(),
+            ),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Viewer channel display bindings"),
@@ -399,8 +406,8 @@ mod tests {
                     assert_eq!(px[3], 255);
                     assert_eq!(px[7], 255);
                     assert!(
-                        (px[4] as i32 - 51).abs() <= 2,
-                        "red unpremultiplies after sampling: {px:?}"
+                        (px[4] as i32 - 68).abs() <= 2,
+                        "red follows the gamut-mapped delivered colour: {px:?}"
                     );
                 }
                 Channels::Green | Channels::Blue | Channels::Alpha | Channels::AlphaOverlay => {

@@ -927,7 +927,7 @@ impl Editor {
             frame_loading: self.picture.is_none() && self.preview_error.is_none(),
             frame_failed: self.picture.is_none() && self.preview_error.is_some(),
             channels: super::viewer::channel_command_name(self.viewer.channels),
-            effective_quality: self.viewer.scale(self.playing.is_some(), self.scrubbing),
+            effective_quality: self.viewer.presented_scale,
             media: self
                 .media
                 .clone()
