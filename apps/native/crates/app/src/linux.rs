@@ -71,6 +71,42 @@ pub(super) fn agent_client_editors() -> Vec<gpui::WeakEntity<Editor>> {
     })
 }
 
+fn editor_for_window_key(window_key: u64, cx: &App) -> Option<gpui::Entity<Editor>> {
+    agent_client_editors()
+        .into_iter()
+        .filter_map(|editor| editor.upgrade())
+        .find(|editor| editor.read(cx).window_key == window_key)
+}
+
+/// Whether the editor that owns `window_key` currently presents its Agent
+/// surface. Notifications use the real panel window, not a guessed workspace state.
+pub(crate) fn agent_panel_visible(window_key: u64, cx: &App) -> bool {
+    editor_for_window_key(window_key, cx)
+        .is_some_and(|editor| editor.read(cx).panels.windows.contains_key("agent"))
+}
+
+/// Activate the editor window a notification belongs to and present Agent there.
+pub(crate) fn activate_agent_panel_window(window_key: u64, cx: &mut App) -> bool {
+    let Some(editor) = editor_for_window_key(window_key, cx) else {
+        return false;
+    };
+    let Some(handle) = cx
+        .windows()
+        .into_iter()
+        .find(|handle| handle.window_id().as_u64() == window_key)
+    else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            window.activate();
+            let _ = editor.update(cx, |editor, cx| {
+                editor.open_panel_window("agent", Some(window), cx);
+            });
+        })
+        .is_ok()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum EditorAttachment {
     Pending,
@@ -424,6 +460,8 @@ const TEXT_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 enum Pick {
     Project,
     Media,
+    Sequence,
+    Folder,
 }
 
 #[derive(Clone, Copy)]
@@ -2098,6 +2136,21 @@ impl Editor {
                     .map(str::to_owned)
                     .collect(),
             },
+            Pick::Sequence => PickKind::Files {
+                extensions: [
+                    "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "exr", "dpx", "tga", "psd",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+                multiple: true,
+                folders: false,
+            },
+            Pick::Folder => PickKind::Files {
+                extensions: vec![],
+                multiple: false,
+                folders: true,
+            },
         };
         self.busy = true;
         cx.notify();
@@ -2126,6 +2179,22 @@ impl Editor {
                             Some((editor.time, None)),
                             None,
                             false,
+                            pm_builtins::media_import::SvgPlacement::default(),
+                            cx,
+                        ),
+                        Pick::Sequence => editor.import_files(
+                            paths,
+                            Some((editor.time, None)),
+                            None,
+                            false,
+                            pm_builtins::media_import::SvgPlacement::default(),
+                            cx,
+                        ),
+                        Pick::Folder => editor.import_files(
+                            paths,
+                            None,
+                            None,
+                            true,
                             pm_builtins::media_import::SvgPlacement::default(),
                             cx,
                         ),
@@ -4333,6 +4402,8 @@ impl Editor {
             "shortcuts" => self.panels.application.is_some(),
             "openRecent" => self.ready && !self.recent.is_empty(),
             "newProject" => self.ready && !self.busy && self.new_project_sheet.is_none(),
+            "errorLog" | "backgroundTasks" => true,
+            "importSequence" | "importFolder" => self.published.is_some() && !self.busy,
             "newComposition" | "compositionSettings" => {
                 self.published.is_some() && !self.busy && self.composition_sheet.is_none()
             }
@@ -4484,6 +4555,10 @@ impl Editor {
                 }
             }
             "import" => self.pick(Pick::Media, cx),
+            "importSequence" => self.pick(Pick::Sequence, cx),
+            "importFolder" => self.pick(Pick::Folder, cx),
+            "errorLog" => crate::error_log::open(crate::error_log::shared(cx), cx),
+            "backgroundTasks" => crate::tasks_window::open_linux(&self.profile, cx),
             "export" => self.choose_destination(Destination::Export, cx),
             "contextUndo" | "undo" => self.history(false, cx),
             "contextRedo" | "redo" => self.history(true, cx),
@@ -6149,6 +6224,53 @@ mod tests {
         fixture.actor.shutdown();
     }
 
+    /// Notification activation resolves the editor by its real window key and
+    /// activates the Agent panel belonging to that window, never another one.
+    #[gpui::test]
+    fn notification_activation_routes_to_the_matching_editor_window(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let mut editors = Vec::new();
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let editor_slot = Rc::new(RefCell::new(None));
+            let editor_out = editor_slot.clone();
+            let kernel = fixture.kernel.clone();
+            let profile = fixture.profile.clone();
+            let fonts = fixture.fonts.clone();
+            let audio = fixture.audio.clone();
+            let editor_window = cx.add_window(move |window, cx| {
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                    editor.set_window_key(window.window_handle().window_id().as_u64());
+                    editor
+                });
+                *editor_out.borrow_mut() = Some(editor.clone());
+                EditorWindowRoot(editor)
+            });
+            keys.push(editor_window.window_id().as_u64());
+            editors.push(editor_slot.borrow().clone().expect("editor entity"));
+        }
+        let first_panel = cx.add_window(|_, _| gpui::EmptyView);
+        let second_panel = cx.add_window(|_, _| gpui::EmptyView);
+        cx.update(|cx| {
+            editors[0].update(cx, |editor, _| {
+                editor.panels.windows.insert("agent", first_panel.into());
+            });
+            editors[1].update(cx, |editor, _| {
+                editor.panels.windows.insert("agent", second_panel.into());
+            });
+        });
+        assert!(cx.update(|cx| agent_panel_visible(keys[0], cx)));
+        assert!(cx.update(|cx| agent_panel_visible(keys[1], cx)));
+        assert!(!cx.update(|cx| agent_panel_visible(u64::MAX, cx)));
+        assert!(cx.update(|cx| activate_agent_panel_window(keys[1], cx)));
+        assert!(!cx.update(|cx| activate_agent_panel_window(u64::MAX, cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| second_panel.is_active(cx)), Some(true));
+        assert_ne!(cx.update(|cx| first_panel.is_active(cx)), Some(true));
+        fixture.actor.shutdown();
+    }
+
     /// Menu availability matches command availability: shuttle and the
     /// skimming toggles are enabled with a project open, the tab commands
     /// are disabled rather than dead, and the window roles stay enabled.
@@ -6173,12 +6295,32 @@ mod tests {
                     "performMiniaturize:",
                     "performZoom:",
                     "toggleFullScreen:",
+                    "errorLog",
+                    "backgroundTasks",
+                    "importSequence",
+                    "importFolder",
                 ] {
                     assert!(
                         editor.command_available(command, cx),
                         "{command} must be enabled"
                     );
                 }
+                let published = editor.published.take();
+                editor.busy = true;
+                for command in ["errorLog", "backgroundTasks"] {
+                    assert!(
+                        editor.command_available(command, cx),
+                        "{command} stays available without a project"
+                    );
+                }
+                for command in ["importSequence", "importFolder"] {
+                    assert!(
+                        !editor.command_available(command, cx),
+                        "{command} is disabled while no project can accept media"
+                    );
+                }
+                editor.busy = false;
+                editor.published = published;
                 // New Tab is a separate window here, as macOS reads it with
                 // Separate Windows; the tab model's own commands stay off.
                 assert_eq!(

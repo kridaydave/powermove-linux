@@ -231,6 +231,8 @@ pub fn run() -> Result<()> {
         move |cx: &mut App| {
             cx.set_gpu_requirements(Box::new(engine::preview_device_requirements()));
             super::agent_clients::init(profile.clone(), cx);
+            crate::error_log::persist(&profile, cx);
+            crate::notifications::install(cx);
             if shared_workspace {
                 cx.set_global(routing::Router::new(
                     kernel.clone(),
@@ -296,6 +298,7 @@ pub fn run() -> Result<()> {
             }
         }
     });
+    pollster::block_on(crate::error_log::session_ended(false));
     actor.shutdown();
     launch?;
     if let Some(error) = window_error.borrow_mut().take() {

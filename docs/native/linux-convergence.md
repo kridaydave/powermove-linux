@@ -751,6 +751,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** Notifications, ShellWindow, AlertHost, PlatformIo.
 **Tests.** Notification service policy tests plus adapter fake tests; `Sent` recorded only after transport acknowledgement; activation response routes to correct window/thread; persistent diagnostics temp-profile tests; background task projection tests. **GPU.** No. **macOS risk.** Low if UNUserNotificationCenter code remains cfg-macos.
 
+**C17 status.** Linux has the persistent Error Log utility window and diagnostics bundle route, the portable notifications policy with a fakeable acknowledged freedesktop adapter and window-aware activation, the durable export-queue Background Tasks projection, and Import Image Sequence/Import Folder routes through the Linux shared importer. Background Tasks truthfully shows export-queue work only; pro-media generation rows remain absent until that service exists on Linux, and sequence imports use the shared importer's numbered-run detection rather than the macOS sequence sheet.
+
 ### C18 — Transcription runtime and Generate Captions (S8)
 
 **Goal.** Compile the transcription model store/runtime integration, Generate Captions flow and agent speech tools on Linux after the captions panel exists. Treat the Linux `transcribe` runtime as an explicit capability: if no runtime/model is installed, UI and agent calls return the existing model-missing/unavailable failure rather than pretending transcription exists. Do not bundle or download a real model in tests.

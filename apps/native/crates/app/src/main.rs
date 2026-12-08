@@ -58,7 +58,13 @@ mod media_thumbs;
 mod play_range;
 mod project_library_shared;
 #[cfg(target_os = "linux")]
+mod error_log;
+#[cfg(target_os = "linux")]
+mod notifications;
+#[cfg(target_os = "linux")]
 mod recent_work;
+#[cfg(target_os = "linux")]
+mod tasks_window;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod rows;
 #[cfg(target_os = "linux")]
