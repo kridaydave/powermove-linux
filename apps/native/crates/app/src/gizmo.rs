@@ -10,7 +10,8 @@ use gpui::{prelude::*, *};
 use pm_engine_service::OverlayLine;
 use pm_kernel::{
     Ack, Call, Caller, Command, GestureCall, KernelHandle, PropertyCommand, QueryMirror, Reply,
-    Request, SelectionCall, WriteBody, commands::properties::SetProperty,
+    Request, SelectionCall, WriteBody,
+    commands::properties::{SetGradientStop, SetProperty},
 };
 use pm_model::Value;
 use pm_panel_studio3d::viewport::Scene;
@@ -483,9 +484,11 @@ enum HoverAsk {
 }
 enum Job {
     Begin(&'static str),
+    ColourBegin(&'static str),
     /// `true`: supersedes the previous step (absolute, from-start values).
     Step(Vec<Command>, bool),
     Finish(bool),
+    ColourFinish(bool),
     Undo,
     Vector(pen::VectorWrite),
     /// A one-step edit outside any gesture, then the layer to select.
@@ -499,9 +502,9 @@ impl Job {
     /// For the main-thread trace.
     fn kind(&self) -> &'static str {
         match self {
-            Job::Begin(_) => "begin",
+            Job::Begin(_) | Job::ColourBegin(_) => "begin",
             Job::Step(..) => "step",
-            Job::Finish(_) => "finish",
+            Job::Finish(_) | Job::ColourFinish(_) => "finish",
             Job::Undo => "undo",
             Job::Vector(_) => "vector",
             Job::Transact(..) => "transact",
@@ -559,6 +562,7 @@ pub struct GizmoSurface {
         AnyWindowHandle,
     )>,
     effect_colour_target: Option<effect_handles::ColourTarget>,
+    effect_colour_kernel_open: bool,
     /// The layer a click would select under the pointer, outlined
     /// (viewer.ts hoverTargetId): its id and composition corners.
     hover_box: Option<(String, [[f64; 2]; 4])>,
@@ -1311,6 +1315,7 @@ impl GizmoSurface {
             effect_picker: None,
             effect_colour: None,
             effect_colour_target: None,
+            effect_colour_kernel_open: false,
             hover_box: None,
             hover_out: false,
             hover_next: None,
@@ -3189,6 +3194,8 @@ impl GizmoSurface {
         }
         let (kernel, project, gesture) = (self.kernel.clone(), self.project.clone(), self.gesture);
         let (started, kind) = (std::time::Instant::now(), job.kind());
+        let colour_begin = matches!(&job, Job::ColourBegin(_));
+        let colour_finish = matches!(&job, Job::ColourFinish(_));
         let camera_transact = matches!(&job, Job::Transact("Fly Camera" | "Move Camera", ..));
         crate::interaction_work::submit!(cx, async move |this, cx| {
             let (result, point_history) = cx
@@ -3238,20 +3245,24 @@ impl GizmoSurface {
                             (Job::Undo, _) => Call::History(pm_kernel::HistoryCall::EditorUndo {
                                 seal_left_open: false,
                             }),
-                            (Job::Begin(label), _) => GestureCall::Begin {
-                                label: label.into(),
+                            (Job::Begin(label), _) | (Job::ColourBegin(label), _) => {
+                                GestureCall::Begin {
+                                    label: label.into(),
+                                }
+                                .into()
                             }
-                            .into(),
                             (Job::Step(commands, replace), Some(gesture)) => GestureCall::Step {
                                 gesture,
                                 body: WriteBody::Commands(commands),
                                 replace,
                             }
                             .into(),
-                            (Job::Finish(true), Some(gesture)) => {
+                            (Job::Finish(true), Some(gesture))
+                            | (Job::ColourFinish(true), Some(gesture)) => {
                                 GestureCall::Commit { gesture }.into()
                             }
-                            (Job::Finish(false), Some(gesture)) => {
+                            (Job::Finish(false), Some(gesture))
+                            | (Job::ColourFinish(false), Some(gesture)) => {
                                 GestureCall::Cancel { gesture }.into()
                             }
                             _ => return Err::<Ack, String>("Gesture was refused".into()),
@@ -3295,6 +3306,12 @@ impl GizmoSurface {
                         false
                     }
                 };
+                if colour_finish && !s.queue.iter().any(|job| matches!(job, Job::ColourBegin(_))) {
+                    s.effect_colour_kernel_open = false;
+                }
+                if colour_begin && !begun {
+                    s.effect_colour_kernel_open = false;
+                }
                 if kind == "finish" || (kind == "begin" && !begun) {
                     s.gesture = None;
                 }

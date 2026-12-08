@@ -21,6 +21,13 @@ pub(super) struct ColourTarget {
 }
 
 impl ColourTarget {
+    fn rollback(&mut self, stops: &[Stop]) {
+        self.stops = stops.to_vec();
+        if let Some(stop) = stops.get(self.stop) {
+            self.color = stop.color;
+        }
+    }
+
     fn matches(&self, control: usize, stops: &[Stop]) -> bool {
         control == self.control
             && stops.len() == self.stops.len()
@@ -72,6 +79,20 @@ impl Control {
         set.preserve_hand_edits = false;
         set.mark_intent = true;
         Some(Command::Property(PropertyCommand::Set(set)))
+    }
+
+    fn stop_colour_command(&self, stop: usize, color: [f64; 4], time: f64) -> Option<Command> {
+        let mut set = SetGradientStop::new(
+            &self.layer,
+            format!("{}{}", self.prefix, self.stop_key()?),
+            stop,
+            self.stops.get(stop)?.position,
+            color,
+            time,
+        );
+        set.preserve_hand_edits = false;
+        set.mark_intent = true;
+        Some(Command::Property(PropertyCommand::SetGradientStop(set)))
     }
 
     fn point(&self, p: &PointBinding) -> Option<[f64; 2]> {
@@ -577,9 +598,7 @@ impl GizmoSurface {
             }
             if let Some(picker) = self.effect_colour.as_ref().map(|(p, _, _)| p.clone()) {
                 picker.update(cx, |picker, cx| picker.finish(true, cx));
-                self.effects_write_colour(cx);
             }
-            self.effects_finish_colour(true, cx);
         }
         let double = event.click_count >= 2;
         let hit = if double {
@@ -678,10 +697,22 @@ impl GizmoSurface {
                 self.effect_picker = None;
             }
         } else {
-            self.effect_controls[drag.index] = drag.original;
+            self.effect_controls[drag.index] = drag.original.clone();
+            if drag.color_channel.is_some()
+                && drag.part >= 2
+                && self.effect_picker == Some((drag.index, drag.part - 2))
+                && let Some(target) = self.effect_colour_target.as_mut()
+            {
+                target.rollback(&drag.original.stops);
+            }
         }
         if drag.active {
-            self.queue.push_back(Job::Finish(commit));
+            let colour = drag.color_channel.is_some();
+            self.queue.push_back(if colour {
+                Job::ColourFinish(commit)
+            } else {
+                Job::Finish(commit)
+            });
             self.pump(cx);
         }
         if commit {
@@ -994,11 +1025,7 @@ impl GizmoSurface {
         let color = Color(self.effect_controls[i].stops[j].color.map(|v| v as f32));
         let tokens = self.tokens.clone();
         let source = self.host.sample_color(cx);
-        let picker = cx.new(|cx| {
-            let mut picker = Picker::new(color, tokens, window, source, cx);
-            picker.host_dismisses_outside();
-            picker
-        });
+        let picker = cx.new(|cx| Picker::new(color, tokens, window, source, cx));
         let subscription = cx.subscribe(&picker, |g, _entity, event, cx| match event {
             Edit::Begin => {
                 if g.effect_colour_invalidated(cx) {
@@ -1014,7 +1041,9 @@ impl GizmoSurface {
                         removed: false,
                         color_channel: Some(0),
                     });
-                    g.queue.push_back(Job::Begin("Change gradient stop colour"));
+                    g.effect_colour_kernel_open = true;
+                    g.queue
+                        .push_back(Job::ColourBegin("Change gradient stop colour"));
                     g.pump(cx);
                 }
             }
@@ -1066,7 +1095,7 @@ impl GizmoSurface {
             if let Some(target) = self.effect_colour_target.as_mut() {
                 target.color = color;
             }
-            if let Some(command) = self.effect_controls[i].stop_command(time) {
+            if let Some(command) = self.effect_controls[i].stop_colour_command(j, color, time) {
                 self.queue.push_back(Job::Step(vec![command], true));
                 self.pump(cx);
             }
@@ -1104,9 +1133,11 @@ impl GizmoSurface {
     }
     pub fn effect_colour_lifecycle_open(&self) -> bool {
         self.effect_colour.is_some()
-            || self.effect_drag.is_some()
-            || !self.queue.is_empty()
-            || self.gesture.is_some()
+            || self
+                .effect_drag
+                .as_ref()
+                .is_some_and(|drag| drag.color_channel.is_some())
+            || self.effect_colour_kernel_open
     }
 
     pub fn settle_effect_colour(&mut self, cx: &mut Context<GizmoSurface>) -> bool {
@@ -1118,6 +1149,34 @@ impl GizmoSurface {
 
     pub fn effect_colour_entity(&self) -> Option<Entity<crate::colour_picker::Picker>> {
         self.effect_colour.as_ref().map(|(p, _, _)| p.clone())
+    }
+}
+
+#[cfg(test)]
+mod colour_target_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn rollback_restores_the_expected_colour_before_validation() {
+        let original = vec![
+            Stop {
+                position: 0.,
+                color: [1., 0., 0., 1.],
+            },
+            Stop {
+                position: 1.,
+                color: [0., 0., 1., 1.],
+            },
+        ];
+        let mut target = ColourTarget {
+            control: 0,
+            stop: 1,
+            color: [0., 1., 0., 1.],
+            stops: original.clone(),
+        };
+        assert!(!target.matches(0, &original));
+        target.rollback(&original);
+        assert!(target.matches(0, &original));
     }
 }
 
@@ -1446,6 +1505,36 @@ mod linux_picker_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn colour_lifecycle_ignores_unrelated_effect_drags() {
+        let cx = &mut TestAppContext::single();
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let (surface, vcx) = cx.add_window_view(|_, _cx| {
+            crate::gizmo::GizmoSurface::new(
+                actor.handle(),
+                "gradient-lifecycle-test".into(),
+                pm_shell::scale().clone(),
+                Rc::new(TestHost),
+            )
+        });
+        surface.update(vcx, |surface, _| {
+            assert!(!surface.effect_colour_lifecycle_open());
+            surface.effect_drag = Some(Drag {
+                index: 0,
+                part: 0,
+                original: control(),
+                time: 0.,
+                active: true,
+                removed: false,
+                color_channel: None,
+            });
+            assert!(!surface.effect_colour_lifecycle_open());
+            surface.effect_drag.as_mut().unwrap().color_channel = Some(0);
+            assert!(surface.effect_colour_lifecycle_open());
+        });
+        actor.shutdown();
+    }
+
+    #[::core::prelude::v1::test]
     fn gradient_stop_picker_closes_instead_of_writing_after_stop_list_changes() {
         for reorder in [false, true] {
             let cx = &mut TestAppContext::single();
@@ -1486,6 +1575,41 @@ mod linux_picker_tests {
             }
             actor.shutdown();
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gradient_stop_cancel_drag_restores_the_target_fingerprint_without_closing() {
+        let cx = &mut TestAppContext::single();
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let (surface, vcx) = cx.add_window_view(|_, _cx| {
+            crate::gizmo::GizmoSurface::new(
+                actor.handle(),
+                "gradient-cancel-drag-test".into(),
+                pm_shell::scale().clone(),
+                Rc::new(TestHost),
+            )
+        });
+        vcx.update(|window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.effect_controls.push(control());
+                surface.effects_open_colour(0, 1, window, cx);
+            });
+        });
+        let picker = surface
+            .read_with(vcx, |surface, _| surface.effect_colour_entity())
+            .expect("gradient stop picker");
+        picker.update(vcx, |picker, cx| {
+            picker.edit_rgba([0., 1., 0., 1.], cx);
+            picker.cancel_active_edit_for_test(cx);
+        });
+        assert!(surface.read_with(vcx, |surface, _| {
+            surface.effect_colour_entity().is_some() && surface.effect_colour_valid()
+        }));
+        assert_eq!(
+            surface.read_with(vcx, |surface, _| surface.effect_controls[0].stops[1].color),
+            [0.5, 0., 0.5, 1.]
+        );
+        actor.shutdown();
     }
 
     #[::core::prelude::v1::test]
