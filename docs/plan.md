@@ -44,9 +44,8 @@ The remaining port should therefore proceed strangler-style:
 4. Treat extension hosting separately. It depends on a Linux webview and
    containment decision and is the largest uncertainty outside this estimate.
 
-The convergence design doc is forthcoming at
-[docs/native/linux-convergence.md](native/linux-convergence.md); its migration
-sequence becomes the detailed Wave 1 order.
+The convergence design doc is forthcoming at `docs/native/linux-convergence.md`;
+its migration sequence becomes the detailed Wave 1 order.
 
 ## Status table
 
@@ -102,7 +101,8 @@ B5/B6 core functionality is landed, but shared hardening remains:
 - Native Linux CI runs `pm-shell`, `pm-builtins`, timeline/viewer chrome,
   `pm-promedia` disk, `pm-studio3d-engine` compositor, engine-service, `pm-render`,
   `pm-media`, `pm-export` and `pm-kernel` suites on Ubuntu with lavapipe. Kernel uses
-  `--no-fail-fast`; green CI is not proof every kernel target passed.
+  `--no-fail-fast`, so one failing target does not hide later target results; a green
+  job covers the configured, non-ignored tests in those suites.
 - `pm-kernel` has extensive save/crash recovery coverage on Linux, including
   tmpfs and ext4 coverage from the original port validation. Loaded journal
   soaking across additional filesystems remains useful validation, not a reason
@@ -126,8 +126,6 @@ B5/B6 core functionality is landed, but shared hardening remains:
 ## Wave 0 — finish or reconcile work already in flight
 
 Wave 0 is not new feature work. It reconciles in-flight code and this plan rewrite before Wave 1 starts.
-
-Gradient colour popovers are in `main` as part of A4.
 
 ### W0-A4F — viewer channel modes follow-up
 
@@ -155,9 +153,10 @@ the modules it touches rather than redoing the census as a separate coding lane.
   `apps/native/crates/app/src/session.rs`, `apps/native/crates/app/src/linux.rs`,
   `apps/native/crates/app/src/linux/workspace.rs`,
   `apps/native/crates/shell/src/linux/host.rs` and the forthcoming convergence doc.
-- **Done:** the design names each seam, its Linux implementation, the first modules
-  to migrate, cfg boundaries and test strategy; at least one thin shared module
-  compiles through the new path as proof without breaking the existing shell.
+- **Done:** the design names each seam, Linux implementation, first modules, cfg
+  boundaries, test strategy, the Linux engine adapter needed by `session::Controller`,
+  and the extension-capability gate; one thin shared module compiles as proof without
+  breaking the existing shell.
 
 ### S1 — Project panel action parity
 
@@ -290,8 +289,8 @@ and the convergence layers, not to reopening S3.
 
 ### S12 — Background Tasks and import routes
 
-- **Goal:** implement the Background Tasks window and explicit Import Image Sequence,
-  Import Folder and Import Captions menu routes.
+- **Goal:** implement the Background Tasks window plus explicit Import Image Sequence
+  and Import Folder menu routes; Import Captions remains owned by S7.
 - **Start:** `apps/native/crates/app/src/tasks_window.rs`,
   `apps/native/crates/app/src/render_queue.rs`,
   `apps/native/crates/app/src/export_coordinator.rs`,
@@ -307,10 +306,19 @@ and the convergence layers, not to reopening S3.
 - **Start:** `apps/native/crates/app/src/linux.rs`,
   `apps/native/crates/app/src/linux/routing.rs`,
   `apps/native/crates/app/src/linux/project.rs` and shell tab/menu code.
-- **Done:** paste works between separate app instances and survives unrelated clipboard
-  writes with correct invalidation; UI input does not wait on clipboard IO; tab and
-  geometry behavior has command/headless tests. Schedule this in Wave 2 when a slot
-  is free; none of it needs a product decision.
+- **Done:** paste works between separate app instances while the structured payload is
+  current, unrelated replacement writes invalidate it, UI input does not wait on
+  clipboard IO, and tab/geometry behavior has command/headless tests. Schedule this
+  in Wave 2 when a slot is free; none of it needs a product decision.
+
+### F1 — Controller startup cutover
+
+- **Goal:** start a Linux project through `session::Controller` on the converged path,
+  keeping the existing shell as fallback until parity is proven.
+- **Prerequisites:** F0's Linux engine adapter for the Controller `EngineService`
+  surface and an extension-capability gate while extension hosting is undecided.
+- **Done:** headless/command smoke covers open/edit/save, playback, panel publication,
+  close/quit and export routing on the same fixtures; cutover is default only after the parity gate.
 
 ## Wave 3 — engine-heavy chunks
 
@@ -434,14 +442,14 @@ These chunks should not start as implementation work until the named product, se
 
 ### M11 — updater and What's New
 
-- **Decision needed:** distribution/update policy and explicit release authorization.
+- **Decision needed:** distribution/update policy, including whether updater enablement is appropriate for Linux builds.
 - **Goal:** decide how Linux builds are updated, then implement Check for Updates and
   What's New only where appropriate.
 - **Start:** `apps/native/crates/app/src/updates.rs`, `apps/native/packaging/linux`,
   Linux command routing and release metadata services.
 - **Done after decision:** fixture-feed tests pass and development/shipping gating is
-  explicit. Release tags, publish workflows and updater enablement remain blocked on
-  explicit maintainer authorization as `AGENTS.md` requires.
+  explicit. Separately, `AGENTS.md` forbids creating release tags, publishing app
+  updates or dispatching the release workflow without explicit maintainer authorization.
 
 ### T1 — telemetry, hang watchdog and crash reporting
 
@@ -472,7 +480,7 @@ These lanes are outside the main convergence sequence. They can proceed independ
 | --- | --- |
 | Flatpak and CI | `apps/native/packaging/linux/flatpak/` and `.github/workflows/native-linux.yml` are in `main`. Remaining work is distro validation, sandbox/portal gap resolution, CI expansion and keeping budgets honest; no release publishing is authorized. |
 | Manual pointer QA | Use `docs/native/linux-test-matrix.md`. Pointer-driven file-manager drops, docking/layout, mouse selection, real IME use and small-layout checks still need truthful results. |
-| B4 capture wiring | The capture crate probes ScreenCast/PipeWire capabilities, but no app code calls it. Next work is recorder UI/app wiring, portal negotiation, PipeWire buffer import, timestamps/color metadata and unsupported-state handling. |
+| B4 capture wiring | The capture crate probes ScreenCast/PipeWire capabilities and exposes `portal::negotiate`, but no app code calls it. Next work is recorder UI/app integration with that API, live PipeWire stream consumption and buffer import, timestamps/color metadata and unsupported-state handling. |
 | C8 NVIDIA source storage | PR-tested red fixes landed, including correcting test inputs and precision bounds, but NVIDIA exact source-storage behavior still needs root-cause analysis. Do not loosen exactness tests to hide driver or shader errors. |
 | C9 NVDEC random access | `pm-media` now has per-call hardware instrumentation and `examples/seek_stall.rs`; use it to compare `off`, `vaapi` and `nvdec`, then root-cause flush/reset/session lifetime/synchronization stalls. |
 | Pre-existing test reds | Kernel and heavy-test fixes continue to land, but known kernel reds remain in CI's `--no-fail-fast` inventory. Fix causes rather than deleting or broadly ignoring tests. |
