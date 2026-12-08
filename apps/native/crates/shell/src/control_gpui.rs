@@ -27,6 +27,38 @@ pub struct ControlCore {
     highlight: Option<usize>,
 }
 
+/// Rows in the menu model's preorder: every row counts, then its children.
+/// Pop-up choices and keyboard highlight use the same indexing as
+/// `menu::entries_from_options`, so separators, headings and nested rows do
+/// not shift a row's value away from its index.
+fn preorder_rows(options: &[Value]) -> Vec<&Value> {
+    let mut rows = Vec::new();
+    fn visit<'a>(option: &'a Value, rows: &mut Vec<&'a Value>) {
+        rows.push(option);
+        if let Some(children) = option.get("children").and_then(Value::as_array) {
+            for child in children {
+                visit(child, rows);
+            }
+        }
+    }
+    for option in options {
+        visit(option, &mut rows);
+    }
+    rows
+}
+
+fn menu_inert(row: &Value) -> bool {
+    row.is_null()
+        || row.get("separator") == Some(&Value::Bool(true))
+        || row.get("header") == Some(&Value::Bool(true))
+        || row.get("disabled") == Some(&Value::Bool(true))
+        || row.get("enabled") == Some(&Value::Bool(false))
+        || row
+            .get("children")
+            .and_then(Value::as_array)
+            .is_some_and(|children| !children.is_empty())
+}
+
 impl ControlCore {
     pub fn new(spec: ControlSpec<'_>) -> Self {
         let disabled = spec.disabled;
@@ -91,10 +123,9 @@ impl ControlCore {
     }
 
     pub fn popup_title(&self) -> String {
-        self.spec
-            .options
-            .iter()
-            .find(|o| row_value(o) == &self.spec.value)
+        preorder_rows(&self.spec.options)
+            .into_iter()
+            .find(|row| row_value(row) == &self.spec.value)
             .map(row_title)
             .unwrap_or_else(|| self.spec.value.as_str().unwrap_or(""))
             .to_owned()
@@ -139,12 +170,13 @@ impl ControlCore {
         if !self.enabled {
             return Vec::new();
         }
-        let Some(row) = self.spec.options.get(index).cloned() else {
+        let Some(row) = preorder_rows(&self.spec.options)
+            .get(index)
+            .map(|row| (*row).clone())
+        else {
             return Vec::new();
         };
-        if row.get("header") == Some(&Value::Bool(true))
-            || row.get("disabled") == Some(&Value::Bool(true))
-        {
+        if menu_inert(&row) {
             return Vec::new();
         }
         let value = row_value(&row).clone();
@@ -273,29 +305,26 @@ impl ControlCore {
 
     /// A row the keyboard can sit on: not a section header, not disabled.
     fn selectable(&self, index: usize) -> bool {
-        self.spec.options.get(index).is_some_and(|row| {
-            row.get("header") != Some(&Value::Bool(true))
-                && row.get("disabled") != Some(&Value::Bool(true))
-        })
+        preorder_rows(&self.spec.options)
+            .get(index)
+            .is_some_and(|row| !menu_inert(row))
     }
 
     /// The highlight seated where a menu opens: the chosen row, or the
     /// first row a key can land on.
     fn seat_highlight(&mut self) {
-        let chosen = self
-            .spec
-            .options
+        let rows = preorder_rows(&self.spec.options);
+        let chosen = rows
             .iter()
             .position(|row| row_value(row) == &self.spec.value)
             .filter(|index| self.selectable(*index));
-        self.highlight =
-            chosen.or_else(|| (0..self.spec.options.len()).find(|i| self.selectable(*i)));
+        self.highlight = chosen.or_else(|| (0..rows.len()).find(|i| self.selectable(*i)));
     }
 
     /// The highlight stepped through the rows a key can land on, wrapping
     /// at the menu's ends as a pull-down's arrows do.
     fn step_highlight(&mut self, forward: bool) {
-        let count = self.spec.options.len();
+        let count = preorder_rows(&self.spec.options).len();
         if count == 0 {
             return;
         }
@@ -386,7 +415,13 @@ impl ControlCore {
                 "right" => self.step_segment(true),
                 _ => Vec::new(),
             },
-            Kind::Well => Vec::new(),
+            Kind::Well => {
+                if key == "space" || key == "enter" {
+                    self.press()
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -496,6 +531,9 @@ pub struct GpuiControl {
     focus: FocusHandle,
     /// The slider's frame in window coordinates, recorded at paint.
     track: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// An open pop-up's bezel in window coordinates, recorded at paint:
+    /// pressing it is not a mouse-down outside its menu.
+    popup_bezel: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl EventEmitter<Value> for GpuiControl {}
@@ -513,6 +551,7 @@ impl GpuiControl {
             receiver: handle.receiver,
             focus: cx.focus_handle().tab_stop(true),
             track: Rc::default(),
+            popup_bezel: Rc::default(),
         }
     }
 
@@ -642,7 +681,7 @@ impl Render for GpuiControl {
             Kind::Segmented => self.segmented(&kit, cx).into_any_element(),
             Kind::Slider => self.slider(&kit, cx).into_any_element(),
             Kind::Search | Kind::Text => self.field(&kit, window, cx).into_any_element(),
-            Kind::Well => self.well().into_any_element(),
+            Kind::Well => self.well(cx).into_any_element(),
         };
         div()
             .track_focus(&self.focus)
@@ -684,6 +723,7 @@ impl GpuiControl {
     fn popup(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Div {
         let t = self.tokens.clone();
         let title = self.core.popup_title();
+        let bezel_bounds = self.popup_bezel.clone();
         let bezel = kit
             .button(
                 format!("control.{}", self.spec().identifier),
@@ -701,40 +741,33 @@ impl GpuiControl {
                 Some("chevron.up.chevron.down"),
             )
             .size_full()
+            .on_prepaint(move |prepaint, _, _| bezel_bounds.set(Some(prepaint.bounds)))
             .on_click(cx.listener(|this, _, _, cx| this.press(cx)));
         let value = self.spec().value.clone();
-        let menu_rows = self
-            .spec()
-            .options
+        let selected = preorder_rows(&self.spec().options)
             .iter()
-            .enumerate()
-            .filter(|(_, row)| row.get("header") != Some(&json!(true)))
-            .map(|(index, row)| {
-                let checked = row_value(row) == &value;
-                let highlighted = self.core.highlight() == Some(index);
-                let disabled = row.get("disabled") == Some(&json!(true));
-                kit.menu_row(
-                    format!("control.{}.row{index}", self.spec().identifier),
-                    row_title(row).to_owned(),
-                    Some(checked),
-                    None,
-                )
-                .when(highlighted, |row| {
-                    row.bg(kit::ink(t.colors.text, t.translucency.hover))
-                })
-                .when(disabled, |row| row.opacity(0.4))
-                .on_click(cx.listener(move |this, _, _, cx| this.choose(index, cx)))
-                .into_any_element()
-            })
-            .collect::<Vec<_>>();
+            .position(|row| row_value(row) == &value);
+        let entries = crate::menu::entries_from_options(&self.spec().options);
+        let mut preorder = 0;
+        let menu_rows = self.popup_entries(kit, &entries, selected, &mut preorder, cx);
         let open = self.core.is_open();
+        let bezel_bounds = self.popup_bezel.clone();
         div().relative().size_full().child(bezel).when(open, |d| {
             d.child(
                 div()
+                    .id(format!("control.{}.menu", self.spec().identifier))
                     .absolute()
                     .left(px(0.))
                     .top_full()
                     .pt(px(t.space.xs))
+                    .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if bezel_bounds
+                            .get()
+                            .is_none_or(|bounds| !bounds.contains(&event.position))
+                        {
+                            this.dismiss(cx);
+                        }
+                    }))
                     .child(deferred(
                         anchored()
                             .snap_to_window()
@@ -908,7 +941,64 @@ impl GpuiControl {
             )
     }
 
-    fn well(&mut self) -> Div {
+    /// Rows of the pop-up's menu in the shared menu model. The model owns
+    /// separators, headings, enabling, checks and nested ordering; the index
+    /// counted beside it is the option preorder index `choose` reports.
+    fn popup_entries(
+        &self,
+        kit: &Kit,
+        entries: &[crate::menu::MenuEntry],
+        selected: Option<usize>,
+        preorder: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = self.tokens.clone();
+        let mut rows = Vec::new();
+        for entry in entries {
+            let index = *preorder;
+            *preorder += 1;
+            if entry.children.is_empty() && entry.label.is_empty() {
+                rows.push(
+                    div()
+                        .h(px(t.metrics.border.max(1.)))
+                        .mx(px(t.space.sm))
+                        .my(px(t.space.xs))
+                        .bg(kit::ink(t.colors.text, t.translucency.hover))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            if entry.header {
+                rows.push(kit.menu_heading(entry.label.clone()).into_any_element());
+            } else if !entry.children.is_empty() || !entry.label.is_empty() {
+                let checked = entry.checked || selected == Some(index);
+                let highlighted = self.core.highlight() == Some(index);
+                let row = kit
+                    .menu_row(
+                        format!("control.{}.row{index}", self.spec().identifier),
+                        entry.label.clone(),
+                        Some(checked),
+                        entry.shortcut.as_deref(),
+                    )
+                    .when(highlighted, |row| {
+                        row.bg(kit::ink(t.colors.text, t.translucency.hover))
+                    })
+                    .when(!entry.enabled, |row| row.opacity(0.4));
+                if entry.enabled && entry.children.is_empty() {
+                    rows.push(
+                        row.on_click(cx.listener(move |this, _, _, cx| this.choose(index, cx)))
+                            .into_any_element(),
+                    );
+                } else {
+                    rows.push(row.into_any_element());
+                }
+            }
+            rows.extend(self.popup_entries(kit, &entry.children, selected, preorder, cx));
+        }
+        rows
+    }
+
+    fn well(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.tokens.clone();
         let colour = self
             .spec()
@@ -917,6 +1007,7 @@ impl GpuiControl {
             .and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok())
             .unwrap_or(0);
         div()
+            .id(format!("control.{}", self.spec().identifier))
             .flex_none()
             .size_full()
             .rounded(px(t.radius.xs))
@@ -928,5 +1019,7 @@ impl GpuiControl {
                 spread_radius: px(0.5),
                 inset: true,
             }])
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.press(cx)))
     }
 }

@@ -9,7 +9,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
 use pm_design::Tokens;
-use pm_shell::{ease, grade};
+use pm_shell::{control_gpui::GpuiControl, ease, grade};
 use pm_surface::{
     Id,
     events::{DragData, DragEffect, EventDetail},
@@ -28,9 +28,10 @@ pub(super) struct PanelView {
     table: TokenTable,
     prepared: Prepared,
     scrolls: HashMap<Id, ScrollHandle>,
-    menu: Option<Id>,
+    controls: HashMap<Id, ControlSlot>,
     colour: Option<(Id, ColourSlot)>,
     colour_anchors: std::rc::Rc<std::cell::RefCell<HashMap<Id, Bounds<Pixels>>>>,
+    window: Option<AnyWindowHandle>,
     scrub_ops: VecDeque<ScrubOp>,
     scrub_gesture: Option<u64>,
     scrub_owner: Option<ScrubOwner>,
@@ -52,6 +53,14 @@ pub(super) struct PanelView {
     )>,
     #[cfg(test)]
     events: Vec<(Id, SharedString, Value)>,
+}
+
+struct ControlSlot {
+    control: Entity<GpuiControl>,
+    kind: pm_shell::control::Kind,
+    binding: Option<SharedString>,
+    semantic: Option<SharedString>,
+    _events: Subscription,
 }
 
 struct FieldSlot {
@@ -288,9 +297,10 @@ impl PanelView {
             table,
             prepared,
             scrolls: HashMap::new(),
-            menu: None,
+            controls: HashMap::new(),
             colour: None,
             colour_anchors: Default::default(),
+            window: None,
             scrub_ops: VecDeque::new(),
             scrub_gesture: None,
             scrub_owner: None,
@@ -315,7 +325,7 @@ impl PanelView {
     pub fn install(&mut self, publication: Publication, cx: &mut Context<Self>) {
         if self.publication.generation != publication.generation {
             self.scrolls.clear();
-            self.menu = None;
+            self.controls.clear();
             if let Some((_, slot)) = &self.colour {
                 slot.picker
                     .update(cx, |picker, cx| picker.finish_invalidated(true, cx));
@@ -328,6 +338,8 @@ impl PanelView {
         self.fields
             .retain(|id, _| self.prepared.node(*id).is_some());
         self.scrolls
+            .retain(|id, _| self.prepared.node(*id).is_some());
+        self.controls
             .retain(|id, _| self.prepared.node(*id).is_some());
         self.colour_anchors
             .borrow_mut()
@@ -366,6 +378,119 @@ impl PanelView {
         let id = self.prepared.header?;
         let title = tabbed.then(|| self.header_title(id)).flatten();
         Some(self.element(id, title, window, cx))
+    }
+
+    /// The v4 control change contract: a listener receives `change`; a
+    /// bound control without one writes its value to the model lease.
+    fn change(&mut self, id: Id, value: Value, cx: &mut Context<Self>) {
+        let Some(raw) = self.publication.surface.node(id) else {
+            return;
+        };
+        if raw.listeners.contains_key("change") {
+            self.send(
+                id,
+                "change",
+                EventDetail {
+                    value: Some(value),
+                    ..Default::default()
+                },
+                cx,
+            );
+        } else if let Some(binding) = self
+            .prepared
+            .node(id)
+            .and_then(|node| node.binding.clone().filter(|_| !node.local_change))
+        {
+            let ticket = self.runtime.write(&self.publication.panel, &binding, value);
+            if let Ok(ticket) = ticket {
+                cx.spawn(async move |_, _| {
+                    let _ = ticket.await;
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// A v4 pop-up, toggle or colour well hosted by the shared GPUI control
+    /// vocabulary. The handle/entity owns control behavior; this view owns
+    /// only translation back into surface events and model leases.
+    fn hosted_control(
+        &mut self,
+        node: &crate::v4_compile::NodeView,
+        raw: &pm_surface::Node,
+        kind: pm_shell::control::Kind,
+        cx: &mut Context<Self>,
+    ) -> Entity<GpuiControl> {
+        let id = node.id;
+        if self.controls.get(&id).is_some_and(|slot| {
+            slot.kind != kind || slot.binding != node.binding || slot.semantic != node.semantic
+        }) {
+            self.controls.remove(&id);
+        }
+        let value = raw.props.get("value").cloned().unwrap_or(Value::Null);
+        let options = crate::v4_control::control_options(kind, raw);
+        if let Some(slot) = self.controls.get(&id) {
+            let control = slot.control.clone();
+            control.update(cx, |control, cx| {
+                control.set_value(value, options, cx);
+                control.set_enabled(!node.disabled, cx);
+            });
+            return control;
+        }
+
+        let label = raw.props.get("label").and_then(Value::as_str).unwrap_or("");
+        let identifier = format!(
+            "v4.{}.{}",
+            self.publication.panel,
+            raw.props.get("id").and_then(Value::as_str).unwrap_or(label)
+        );
+        let tokens = self.table.tokens.clone();
+        let control = cx.new(|cx| {
+            let spec = pm_shell::control::ControlSpec {
+                kind,
+                label,
+                identifier: &identifier,
+                value: &value,
+                options,
+                disabled: node.disabled,
+                default: false,
+                destructive: false,
+                inline: matches!(
+                    crate::v4_compile::variant(raw),
+                    Some("inline" | "quiet" | "pulldown")
+                ) && matches!(kind, pm_shell::control::Kind::Popup),
+                quiet: crate::v4_compile::variant(raw) == Some("quiet"),
+                pull: crate::v4_compile::variant(raw) == Some("pulldown"),
+                tint: None,
+                symbol: None,
+                glass: false,
+                well: node.well,
+            };
+            GpuiControl::new(
+                crate::seams::control::LinuxControl::new(spec, &tokens).into_handle(),
+                cx,
+            )
+        });
+        let events = cx.subscribe(&control, move |view, _, value, cx| {
+            if matches!(kind, pm_shell::control::Kind::Well) {
+                if view.colour.is_none() {
+                    view.open_colour_deferred(id, cx);
+                }
+            } else {
+                view.change(id, value.clone(), cx);
+            }
+        });
+        self.controls.insert(
+            id,
+            ControlSlot {
+                control: control.clone(),
+                kind,
+                binding: node.binding.clone(),
+                semantic: node.semantic.clone(),
+                _events: events,
+            },
+        );
+        control
     }
 
     fn editable(
@@ -881,6 +1006,25 @@ impl PanelView {
             })
             .detach();
         }
+    }
+
+    /// Control events carry no mutable window. Defer through the window
+    /// handle remembered from the panel's render, then open the editor there.
+    fn open_colour_deferred(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(window) = self.window else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| view.open_colour_in_window(id, window, cx));
+            });
+        });
+    }
+
+    fn open_colour_in_window(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.window = Some(window.window_handle());
+        self.open_colour(id, window, cx);
     }
 
     fn open_colour(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
@@ -1878,8 +2022,28 @@ impl PanelView {
         else {
             return div().into_any_element();
         };
+        let raw = self
+            .publication
+            .surface
+            .node(id)
+            .cloned()
+            .expect("compiled node");
+        let hosted_kind = (if node.component == Some(Component::ColourWell) {
+            Some(pm_shell::control::Kind::Well)
+        } else {
+            crate::v4_control::control_kind(&self.publication.panel, &raw)
+        })
+        .filter(|kind| {
+            matches!(
+                kind,
+                pm_shell::control::Kind::Popup
+                    | pm_shell::control::Kind::Checkbox
+                    | pm_shell::control::Kind::Switch
+                    | pm_shell::control::Kind::Well
+            )
+        });
+        let hosted = hosted_kind.map(|kind| self.hosted_control(&node, &raw, kind, cx));
         let field = self.editable(&node, window, cx);
-        let raw = self.publication.surface.node(id).expect("compiled node");
         let tokens = &self.table.tokens;
         let mut element = div().id(("v4-linux", id));
         *element.style() = node.style.clone();
@@ -1943,24 +2107,29 @@ impl PanelView {
             picture.style().corner_radii = node.style.corner_radii.clone();
             element = element.child(picture);
         }
+        if let Some(control) = hosted.clone() {
+            element = element.child(control);
+        }
         if let Kit::Swatch { color, keyline } = &node.kit {
-            let side = px(tokens.metrics.field - 2. * tokens.space.xs);
-            let mut chip = div()
-                .size(side)
-                .rounded(px(tokens
-                    .radius
-                    .nested(tokens.metrics.inner_radius, tokens.space.xs)))
-                .shadow(vec![BoxShadow {
-                    color: pm_shell::kit::ink(*keyline, 1.).into(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(tokens.metrics.border),
-                    inset: true,
-                }]);
-            if let Some(color) = color {
-                chip = chip.bg(rgb(*color));
+            if hosted_kind != Some(pm_shell::control::Kind::Well) {
+                let side = px(tokens.metrics.field - 2. * tokens.space.xs);
+                let mut chip = div()
+                    .size(side)
+                    .rounded(px(tokens
+                        .radius
+                        .nested(tokens.metrics.inner_radius, tokens.space.xs)))
+                    .shadow(vec![BoxShadow {
+                        color: pm_shell::kit::ink(*keyline, 1.).into(),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(tokens.metrics.border),
+                        inset: true,
+                    }]);
+                if let Some(color) = color {
+                    chip = chip.bg(rgb(*color));
+                }
+                element = element.child(chip);
             }
-            element = element.child(chip);
             let anchors = self.colour_anchors.clone();
             element = element.relative().child(
                 canvas(
@@ -2015,38 +2184,33 @@ impl PanelView {
             }
         }
 
-        let options = raw.props.get("options").and_then(Value::as_array);
-        let popup = node.component == Some(Component::PopUpButton) && options.is_some();
-        let label = if popup {
-            let selected = raw.props.get("value");
-            options
-                .into_iter()
-                .flatten()
-                .find(|option| option.get("v") == selected)
-                .and_then(|option| option["label"].as_str())
-                .or_else(|| raw.props.get("label").and_then(Value::as_str))
-                .map(SharedString::from)
-        } else {
-            node.text
-                .or_else(|| node.rich.map(|rich| rich.text))
-                .or_else(|| node.number.map(|number| number.text(number.value).into()))
-                .or_else(|| {
-                    (node.children.is_empty() && node.symbol.is_none())
-                        .then(|| {
-                            raw.props
-                                .get("label")
-                                .and_then(Value::as_str)
-                                .map(SharedString::from)
-                        })
-                        .flatten()
-                })
-        };
+        let label = (hosted_kind != Some(pm_shell::control::Kind::Popup))
+            .then(|| {
+                node.text
+                    .or_else(|| node.rich.map(|rich| rich.text))
+                    .or_else(|| node.number.map(|number| number.text(number.value).into()))
+                    .or_else(|| {
+                        (node.children.is_empty() && node.symbol.is_none())
+                            .then(|| {
+                                raw.props
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .map(SharedString::from)
+                            })
+                            .flatten()
+                    })
+            })
+            .flatten();
         let toggle = matches!(
             node.component,
             Some(Component::Checkbox | Component::Switch | Component::Toggle)
         ) && raw.listeners.contains_key("change");
+        let hosted_toggle = matches!(
+            hosted_kind,
+            Some(pm_shell::control::Kind::Checkbox | pm_shell::control::Kind::Switch)
+        );
         let checked = raw.props.get("value") == Some(&Value::Bool(true));
-        if matches!(node.kit, Kit::Check(_)) || toggle {
+        if !hosted_toggle && (matches!(node.kit, Kit::Check(_)) || toggle) {
             let on = match node.kit {
                 Kit::Check(on) => on,
                 _ => checked,
@@ -2059,12 +2223,9 @@ impl PanelView {
         if let Some(label) = label {
             element = element.child(label);
         }
-        if popup {
-            element = element.child("▾");
-        }
-        let colour_well = node.component == Some(Component::ColourWell);
         if !node.disabled
-            && (popup || toggle || colour_well || node.events.click || node.events.double_click)
+            && hosted_kind.is_none()
+            && (toggle || node.events.click || node.events.double_click)
         {
             let wash = tokens.colors.hover;
             element = element
@@ -2072,29 +2233,22 @@ impl PanelView {
                 .focusable()
                 .tab_stop(node.tab_index.unwrap_or(0) >= 0)
                 .hover_style(move |style| style.bg(rgb(wash)))
-                .on_click(cx.listener(move |view, click: &ClickEvent, window, cx| {
+                .on_click(cx.listener(move |view, click: &ClickEvent, _window, cx| {
                     cx.stop_propagation();
-                    if popup {
-                        view.menu = (view.menu != Some(id)).then_some(id);
-                        cx.notify();
-                    } else if colour_well {
-                        view.open_colour(id, window, cx);
+                    let count = click.click_count();
+                    let event = if toggle {
+                        "change"
+                    } else if node.events.double_click && count >= 2 {
+                        "doubleclick"
+                    } else if node.events.click {
+                        "click"
                     } else {
-                        let count = click.click_count();
-                        let event = if toggle {
-                            "change"
-                        } else if node.events.double_click && count >= 2 {
-                            "doubleclick"
-                        } else if node.events.click {
-                            "click"
-                        } else {
-                            return;
-                        };
-                        let mut detail = pointer(click.position(), click.modifiers());
-                        detail.click_count = Some(count as u64);
-                        detail.value = toggle.then_some(json!(!checked));
-                        view.send(id, event, detail, cx);
-                    }
+                        return;
+                    };
+                    let mut detail = pointer(click.position(), click.modifiers());
+                    detail.click_count = Some(count as u64);
+                    detail.value = toggle.then_some(json!(!checked));
+                    view.send(id, event, detail, cx);
                 }));
         }
         if !node.disabled && node.events.drag_start {
@@ -2144,18 +2298,6 @@ impl PanelView {
                     detail.button = Some(2);
                     view.send(id, "contextmenu", detail, cx);
                 }),
-            );
-        }
-        if popup && self.menu == Some(id) {
-            element = element.relative().child(
-                div().absolute().top(relative(1.)).right_0().child(
-                    deferred(anchored().snap_to_window().child(self.options(
-                        id,
-                        options.into_iter().flatten(),
-                        cx,
-                    )))
-                    .priority(2),
-                ),
             );
         }
         if !node.disabled && node.events.hover {
@@ -2212,80 +2354,18 @@ impl PanelView {
             .children(
                 node.children
                     .into_iter()
-                    .filter(|child| !popup && Some(*child) != skip)
+                    .filter(|child| {
+                        hosted_kind != Some(pm_shell::control::Kind::Popup) && Some(*child) != skip
+                    })
                     .map(|child| self.element(child, skip, window, cx)),
             )
             .into_any_element()
-    }
-
-    fn options<'a>(
-        &self,
-        id: Id,
-        options: impl Iterator<Item = &'a Value>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let tokens = &self.table.tokens;
-        let inset = tokens.space.xs;
-        let radius = tokens.radius.lg;
-        div()
-            .id("v4-linux-options")
-            .role(Role::Menu)
-            .p(px(inset))
-            .rounded(px(radius))
-            .bg(rgb(tokens.colors.floating))
-            .shadow(pm_shell::kit::shadows(tokens, pm_design::Elevation::Menu))
-            .max_h(px(320.))
-            .min_w(px(155.))
-            .overflow_y_scroll()
-            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
-                view.menu = None;
-                cx.notify();
-            }))
-            .children(options.enumerate().filter_map(|(index, option)| {
-                let label = option["label"].as_str()?.to_owned();
-                let value = option.get("v")?.clone();
-                let enabled = option["disabled"] != true;
-                Some(
-                    div()
-                        .id(index)
-                        .role(Role::MenuItem)
-                        .aria_disabled(!enabled)
-                        .px(px(tokens.space.sm))
-                        .h(px(tokens.metrics.menu_row))
-                        .flex()
-                        .items_center()
-                        .rounded(px(tokens.radius.nested(radius, inset)))
-                        .text_color(rgb(if enabled {
-                            tokens.colors.text
-                        } else {
-                            tokens.colors.muted
-                        }))
-                        .child(label)
-                        .when(enabled, |row| {
-                            row.cursor_pointer()
-                                .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    cx.stop_propagation();
-                                    view.menu = None;
-                                    view.send(
-                                        id,
-                                        "change",
-                                        EventDetail {
-                                            value: Some(value.clone()),
-                                            ..Default::default()
-                                        },
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }))
-                        }),
-                )
-            }))
     }
 }
 
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window = Some(window.window_handle());
         let skip = self.prepared.header.filter(|_| self.split_header);
         let ids = self
             .publication
@@ -2494,11 +2574,13 @@ mod tests {
             )
         });
         vcx.run_until_parked();
-        let at = view
-            .read_with(vcx, |view, _| view.colour_anchors.borrow().get(&1).copied())
-            .expect("colour well anchor")
-            .center();
-        vcx.simulate_click(at, Modifiers::none());
+        let control = view
+            .read_with(vcx, |view, _| {
+                view.controls.get(&1).map(|slot| slot.control.clone())
+            })
+            .expect("hosted colour well");
+        control.update(vcx, |control, cx| control.press(cx));
+        vcx.run_until_parked();
         let picker = view
             .read_with(vcx, |view, _| {
                 view.colour.as_ref().map(|(_, slot)| slot.picker.clone())
@@ -2538,7 +2620,7 @@ mod tests {
             )
         });
         vcx.update(|window, cx| {
-            view.update(cx, |view, cx| view.open_colour(1, window, cx));
+            view.update(cx, |view, cx| view.open_colour_in_window(1, window, cx));
         });
         assert!(view.read_with(vcx, |view, _| view.colour.is_some()));
 
@@ -2607,7 +2689,7 @@ mod tests {
             )
         });
         vcx.update(|window, cx| {
-            view.update(cx, |view, cx| view.open_colour(1, window, cx));
+            view.update(cx, |view, cx| view.open_colour_in_window(1, window, cx));
         });
         let picker = view
             .read_with(vcx, |view, _| {
@@ -2853,8 +2935,8 @@ mod tests {
                 .find(|node| node.props.get("id").and_then(Value::as_str) == Some(semantic))
                 .unwrap_or_else(|| panic!("{semantic}"));
             assert!(
-                prepared.node(node.id).is_some_and(|node| node.disabled),
-                "{semantic} must present LUT/CDL file actions as unavailable on Linux"
+                prepared.node(node.id).is_some_and(|node| !node.disabled),
+                "{semantic} must present LUT/CDL file actions as available on Linux"
             );
         }
         let add = publication
@@ -2889,7 +2971,7 @@ mod tests {
                 .iter()
                 .find(|row| row["id"] == id)
                 .unwrap_or_else(|| panic!("{id} menu row"));
-            assert_eq!(row["disabled"], json!(true), "{row}");
+            assert_ne!(row["disabled"], json!(true), "{row}");
         }
         let before = kernel
             .published("colour-integration")
@@ -3331,7 +3413,7 @@ mod tests {
             )
         });
         vcx.update(|window, cx| {
-            view.update(cx, |view, cx| view.open_colour(well, window, cx));
+            view.update(cx, |view, cx| view.open_colour_in_window(well, window, cx));
         });
         let picker = view
             .read_with(vcx, |view, _| {
@@ -3375,7 +3457,7 @@ mod tests {
             .to_value();
 
         vcx.update(|window, cx| {
-            view.update(cx, |view, cx| view.open_colour(well, window, cx));
+            view.update(cx, |view, cx| view.open_colour_in_window(well, window, cx));
         });
         let picker = view
             .read_with(vcx, |view, _| {
@@ -3419,7 +3501,7 @@ mod tests {
             )
         });
         vcx.update(|window, cx| {
-            view.update(cx, |view, cx| view.open_colour(well, window, cx));
+            view.update(cx, |view, cx| view.open_colour_in_window(well, window, cx));
         });
         let picker = view
             .read_with(vcx, |view, _| {

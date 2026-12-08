@@ -256,3 +256,100 @@ fn a_disabled_popup_row_sends_nothing() {
     assert!(control.choose(1).is_empty());
     assert_eq!(control.spec().value, json!("a"));
 }
+
+fn rows(text: &str) -> Vec<Value> {
+    serde_json::from_str(text).unwrap()
+}
+
+fn popup(options: Vec<Value>) -> ControlCore {
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.options = options;
+    core(data)
+}
+
+#[test]
+fn popup_choice_uses_menu_preorder_through_headers_and_nested_rows() {
+    let mut control = popup(rows(
+        r#"[
+            {"header": true, "label": "Formats"},
+            null,
+            {"label": "A", "v": "a"},
+            {"label": "More", "children": [
+                {"label": "B", "v": "b"},
+                {"separator": true},
+                {"label": "C", "v": "c"}
+            ]}
+        ]"#,
+    ));
+    assert_eq!(control.choose(3), Vec::<Value>::new());
+    assert_eq!(control.choose(4), vec![json!("b")]);
+    assert_eq!(control.popup_title(), "B");
+    assert_eq!(control.choose(6), vec![json!("c")]);
+    assert_eq!(control.choose(1), Vec::<Value>::new());
+}
+
+#[test]
+fn popup_keyboard_highlight_follows_the_same_preorder_rows() {
+    let mut control = popup(rows(
+        r#"[
+            {"header": true, "label": "Formats"},
+            {"label": "A", "v": "a"},
+            {"label": "More", "children": [
+                {"label": "B", "v": "b"},
+                {"label": "C", "v": "c", "disabled": true},
+                {"label": "D", "v": "d"}
+            ]}
+        ]"#,
+    ));
+    control.press();
+    assert_eq!(control.highlight(), Some(1));
+    assert_eq!(control.key_down("down", None), Vec::<Value>::new());
+    assert_eq!(control.highlight(), Some(3));
+    assert_eq!(control.key_down("down", None), Vec::<Value>::new());
+    assert_eq!(control.highlight(), Some(5));
+    assert_eq!(control.key_down("enter", None), vec![json!("d")]);
+}
+
+#[test]
+fn menu_entries_keep_the_same_preorder_receipts() {
+    let options = rows(
+        r#"[
+            {"header": true, "label": "Formats"},
+            {"label": "A"},
+            {"label": "More", "children": [
+                {"label": "B"},
+                {"separator": true},
+                {"label": "C", "command": "see"}
+            ]}
+        ]"#,
+    );
+    let entries = pm_shell::menu::entries_from_options(&options);
+    assert_eq!(entries[1].command, "#1");
+    assert_eq!(entries[2].children[0].command, "#3");
+    assert_eq!(entries[2].children[2].command, "see");
+}
+
+#[test]
+fn popup_rows_enabled_false_are_inert_like_the_menu_model() {
+    let mut control = popup(rows(
+        r#"[
+            {"label": "A", "v": "a"},
+            {"label": "B", "v": "b", "enabled": false}
+        ]"#,
+    ));
+    assert_eq!(control.choose(1), Vec::<Value>::new());
+    control.press();
+    assert_eq!(control.highlight(), Some(0));
+    assert_eq!(control.key_down("down", None), Vec::<Value>::new());
+    assert_eq!(control.highlight(), Some(0));
+}
+
+#[test]
+fn colour_well_press_and_keyboard_emit_the_same_activation() {
+    let mut data = spec(Kind::Well, json!("#336699"));
+    data.well = true;
+    let mut control = core(data);
+    assert_eq!(control.press(), vec![Value::Null]);
+    assert_eq!(control.key_down("enter", None), vec![Value::Null]);
+    assert_eq!(control.key_down("x", Some("x")), Vec::<Value>::new());
+}
