@@ -81,7 +81,7 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::{org_kde_kwin_blur, org_kde_kwin_blur_manager};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb::ffi::XKB_KEYMAP_FORMAT_TEXT_V1;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
@@ -144,6 +144,23 @@ fn ime_content_type(password_input: bool) -> (ContentHint, ContentPurpose) {
     }
 }
 
+fn entering_password_input(was_password: bool, is_password: bool) -> bool {
+    !was_password && is_password
+}
+
+fn ime_batch_is_stale(serial: u32, reset_started_after: u32) -> bool {
+    serial <= reset_started_after
+}
+
+fn ime_preedit_allowed_for_password_input(password_input: bool) -> bool {
+    !password_input
+}
+
+fn commit_text_input(text_input: &zwp_text_input_v3::ZwpTextInputV3, state: &mut WaylandClientState) {
+    text_input.commit();
+    state.ime_commit_count = state.ime_commit_count.wrapping_add(1);
+}
+
 impl From<Bounds<Pixels>> for ImeCursorRectangle {
     fn from(bounds: Bounds<Pixels>) -> Self {
         Self {
@@ -186,15 +203,16 @@ fn update_ime_cursor_rectangle(
     text_input: &impl ImeCursorRectangleSink,
     last_ime_cursor_rectangle: &mut Option<ImeCursorRectangle>,
     bounds: Bounds<Pixels>,
-) {
+) -> bool {
     let cursor_rectangle = ImeCursorRectangle::from(bounds);
     if *last_ime_cursor_rectangle == Some(cursor_rectangle) {
-        return;
+        return false;
     }
 
     *last_ime_cursor_rectangle = Some(cursor_rectangle);
     set_ime_cursor_rectangle(text_input, cursor_rectangle);
     text_input.commit_ime_state();
+    true
 }
 
 fn set_ime_cursor_rectangle_after_done(
@@ -202,11 +220,12 @@ fn set_ime_cursor_rectangle_after_done(
     last_ime_cursor_rectangle: &mut Option<ImeCursorRectangle>,
     bounds: Bounds<Pixels>,
     should_commit: bool,
-) {
+) -> bool {
     if should_commit {
-        update_ime_cursor_rectangle(text_input, last_ime_cursor_rectangle, bounds);
+        update_ime_cursor_rectangle(text_input, last_ime_cursor_rectangle, bounds)
     } else {
         set_ime_cursor_rectangle(text_input, ImeCursorRectangle::from(bounds));
+        false
     }
 }
 
@@ -222,6 +241,30 @@ where
         return None;
     }
     windows.get(departing)
+}
+
+fn handle_text_input_commit(window: WaylandWindowStatePtr, commit_text: Zeroizing<String>) {
+    let password = window.text_input_password();
+    if password {
+        // Password input goes straight to the input handler. Never
+        // clone a key character into a synthesized key event.
+        window.handle_ime(ImeInput::InsertText(commit_text));
+    // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
+    // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
+    } else if commit_text.len() == 1 {
+        let key = commit_text.to_string();
+        window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.clone(),
+                key_char: Some(key),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }));
+    } else {
+        window.handle_ime(ImeInput::InsertText(commit_text));
+    }
 }
 
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
@@ -409,6 +452,9 @@ pub(crate) struct WaylandClientState {
     pub common: LinuxCommon,
     ime_enabled: Option<bool>,
     ime_password: bool,
+    ime_commit_count: u32,
+    ime_stale_batch_before: Option<u32>,
+    ime_pending_commit: Option<Zeroizing<String>>,
     pub(crate) icon_sizes: BTreeSet<i32>,
 }
 
@@ -640,7 +686,7 @@ impl WaylandClientStatePtr {
             }
             state = client.borrow_mut();
         }
-        text_input.commit();
+        commit_text_input(&text_input, &mut state);
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
     }
@@ -655,13 +701,25 @@ impl WaylandClientStatePtr {
         if state.text_input_surface.as_ref() != Some(&surface) {
             return;
         }
+        let entering_password = entering_password_input(state.ime_password, configuration.password);
+        if state.ime_password != configuration.password {
+            state.ime_stale_batch_before = Some(state.ime_commit_count);
+            state.composing = false;
+            state.ime_pre_edit = None;
+            state.ime_pending_commit = None;
+        }
         state.ime_password = configuration.password;
         if state.ime_enabled == Some(true)
             && let Some(text_input) = state.text_input.clone()
         {
+            if entering_password {
+                text_input.disable();
+                commit_text_input(&text_input, &mut state);
+                text_input.enable();
+            }
             let (hint, purpose) = ime_content_type(configuration.password);
             text_input.set_content_type(hint, purpose);
-            text_input.commit();
+            commit_text_input(&text_input, &mut state);
         }
     }
 
@@ -671,9 +729,11 @@ impl WaylandClientStatePtr {
         state.ime_enabled = Some(false);
         state.composing = false;
         state.ime_pre_edit = None;
-        if let Some(text_input) = &state.text_input {
+        state.ime_pending_commit = None;
+        state.ime_stale_batch_before = None;
+        if let Some(text_input) = state.text_input.clone() {
             text_input.disable();
-            text_input.commit();
+            commit_text_input(&text_input, &mut state);
         }
     }
 
@@ -687,9 +747,11 @@ impl WaylandClientStatePtr {
         state.ime_enabled = Some(false);
         state.composing = false;
         state.ime_pre_edit = None;
-        if let Some(text_input) = &state.text_input {
+        state.ime_pending_commit = None;
+        state.ime_stale_batch_before = None;
+        if let Some(text_input) = state.text_input.clone() {
             text_input.disable();
-            text_input.commit();
+            commit_text_input(&text_input, &mut state);
         }
     }
 
@@ -707,7 +769,9 @@ impl WaylandClientStatePtr {
         let Some(text_input) = state.text_input.clone() else {
             return;
         };
-        update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds);
+        if update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds) {
+            state.ime_commit_count = state.ime_commit_count.wrapping_add(1);
+        }
     }
 
     pub fn handle_keyboard_layout_change(&self) {
@@ -1101,6 +1165,9 @@ impl WaylandClient {
             event_loop: Some(event_loop),
             ime_enabled: None,
             ime_password: false,
+            ime_commit_count: 0,
+            ime_stale_batch_before: None,
+            ime_pending_commit: None,
             icon_sizes: BTreeSet::default(),
         }));
 
@@ -1849,6 +1916,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 if let Some(text_input) = state.text_input.take() {
                     text_input.destroy();
                     state.ime_pre_edit = None;
+                    state.ime_pending_commit = None;
+                    state.ime_stale_batch_before = None;
+                    state.ime_commit_count = 0;
                     state.composing = false;
                 }
 
@@ -2181,6 +2251,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.composing = false;
+                if state.ime_stale_batch_before.is_some() {
+                    state.ime_pending_commit = text.map(Zeroizing::new);
+                    return;
+                }
                 let Some(window) = state
                     .text_input_surface
                     .as_ref()
@@ -2191,37 +2265,34 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
 
                 if let Some(commit_text) = text {
                     let commit_text = Zeroizing::new(commit_text);
-                    let password = window.text_input_password();
                     drop(state);
-                    if password {
-                        // Password input goes straight to the input handler. Never
-                        // clone a key character into a synthesized key event.
-                        window.handle_ime(ImeInput::InsertText(commit_text));
-                    // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
-                    // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
-                    } else if commit_text.len() == 1 {
-                        let key = commit_text.to_string();
-                        window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: Keystroke {
-                                modifiers: Modifiers::default(),
-                                key: key.clone(),
-                                key_char: Some(key),
-                            },
-                            is_held: false,
-                            prefer_character_input: false,
-                        }));
-                    } else {
-                        window.handle_ime(ImeInput::InsertText(commit_text));
-                    }
+                    handle_text_input_commit(window, commit_text);
                 }
             }
             zwp_text_input_v3::Event::PreeditString { text, .. } => {
+                if !ime_preedit_allowed_for_password_input(state.ime_password) {
+                    state.composing = false;
+                    state.ime_pre_edit = None;
+                    if let Some(mut text) = text {
+                        text.zeroize();
+                    }
+                    return;
+                }
                 state.composing = true;
                 state.ime_pre_edit = text.map(Zeroizing::new);
             }
             zwp_text_input_v3::Event::Done { serial } => {
                 let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
                 state.serial_tracker.update(SerialKind::InputMethod, serial);
+                if let Some(reset_started_after) = state.ime_stale_batch_before {
+                    if ime_batch_is_stale(serial, reset_started_after) {
+                        state.ime_pending_commit = None;
+                        state.ime_pre_edit = None;
+                        state.composing = false;
+                        return;
+                    }
+                    state.ime_stale_batch_before = None;
+                }
                 let Some(window) = state
                     .text_input_surface
                     .as_ref()
@@ -2229,22 +2300,31 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 else {
                     return;
                 };
+                let pending_commit = state.ime_pending_commit.take();
 
                 if let Some(text) = state.ime_pre_edit.take() {
                     drop(state);
+                    if let Some(commit_text) = pending_commit {
+                        handle_text_input_commit(window.clone(), commit_text);
+                    }
                     window.handle_ime(ImeInput::SetMarkedText(text));
                     if let Some(area) = window.get_ime_area() {
                         let mut state = client.borrow_mut();
-                        set_ime_cursor_rectangle_after_done(
+                        if set_ime_cursor_rectangle_after_done(
                             text_input,
                             &mut state.last_ime_cursor_rectangle,
                             area,
                             last_serial.as_raw() == serial,
-                        );
+                        ) {
+                            state.ime_commit_count = state.ime_commit_count.wrapping_add(1);
+                        }
                     }
                 } else {
                     state.composing = false;
                     drop(state);
+                    if let Some(commit_text) = pending_commit {
+                        handle_text_input_commit(window.clone(), commit_text);
+                    }
                     window.handle_ime(ImeInput::DeleteText);
                 }
             }
@@ -3352,5 +3432,20 @@ mod tests {
         let (hint, purpose) = ime_content_type(false);
         assert_eq!(purpose, ContentPurpose::Normal);
         assert_eq!(hint, ContentHint::None);
+    }
+
+    #[test]
+    fn password_reset_serial_separates_stale_and_new_ime_batches() {
+        assert!(entering_password_input(false, true));
+        assert!(!entering_password_input(true, true));
+        assert!(ime_batch_is_stale(4, 4));
+        assert!(ime_batch_is_stale(3, 4));
+        assert!(!ime_batch_is_stale(5, 4));
+    }
+
+    #[test]
+    fn password_input_drops_preedit() {
+        assert!(!ime_preedit_allowed_for_password_input(true));
+        assert!(ime_preedit_allowed_for_password_input(false));
     }
 }
