@@ -384,12 +384,11 @@ impl super::Editor {
                             .media
                             .clone()
                             .filter(|media| {
-                                editor
-                                    .published
-                                    .as_ref()
-                                    .is_some_and(|p| media.matches(&p.media))
+                                editor.published.as_ref().is_some_and(|p| {
+                                    super::panels::viewer_media_matches(media, &p.media)
+                                })
                             })
-                            .map(|media| media.paths.paths.clone())
+                            .map(|media| media.paths().paths.clone())
                             .unwrap_or_default();
                         editor.run_import_requests(
                             vec![ImportRequest {
@@ -599,11 +598,11 @@ impl super::Editor {
                         .media
                         .clone()
                         .filter(|media| {
-                            self.published
-                                .as_ref()
-                                .is_some_and(|p| media.matches(&p.media))
+                            self.published.as_ref().is_some_and(|p| {
+                                super::panels::viewer_media_matches(media, &p.media)
+                            })
                         })
-                        .map(|media| media.paths.paths.clone())
+                        .map(|media| media.paths().paths.clone())
                         .unwrap_or_default();
                     request.originals = originals;
                     self.run_import_requests(vec![request], cx);
@@ -677,9 +676,9 @@ impl super::Editor {
             .filter(|media| {
                 self.published
                     .as_ref()
-                    .is_some_and(|p| media.matches(&p.media))
+                    .is_some_and(|p| super::panels::viewer_media_matches(media, &p.media))
             })
-            .map(|media| media.paths.paths.clone())
+            .map(|media| media.paths().paths.clone())
             .unwrap_or_default();
         let selection = runtime.project_selection();
         let files = crate::project_actions::preview_files(&selection, &pressed, &originals);
@@ -717,7 +716,7 @@ impl super::Editor {
         let originals = self
             .media
             .as_ref()
-            .map(|media| media.paths.paths.clone())
+            .map(|media| media.paths().paths.clone())
             .unwrap_or_default();
         let source = originals.get(id).cloned().unwrap_or_else(|| file.clone());
         let Some(item) = crate::media_thumbs::item_of(id, &record, source) else {

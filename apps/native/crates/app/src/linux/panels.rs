@@ -19,6 +19,18 @@ use std::{
     },
 };
 
+/// Whether resolved viewer media still belongs to `table`. A runtime owner that
+/// is not Linux viewer media was generation-checked by the runtime before install.
+pub(super) fn viewer_media_matches(
+    media: &ViewerMedia,
+    table: &pm_kernel::project_io::MediaTable,
+) -> bool {
+    media
+        .owner()
+        .downcast::<pm_engine_service::linux_viewer::Media>()
+        .map_or(true, |viewer| viewer.matches(table))
+}
+
 pub(super) const PROJECT_PANELS: &[&str] = &[
     "assets",
     "inspector",
@@ -1510,15 +1522,9 @@ impl Editor {
             .media
             .clone()
             .filter(|media| {
-                // Only reuse resolved paths that belong to the published media
-                // table; a runtime owner that is not the Linux viewer media was
-                // already generation-checked by the runtime before install.
-                self.published.as_ref().is_some_and(|p| {
-                    media
-                        .owner()
-                        .downcast::<pm_engine_service::linux_viewer::Media>()
-                        .map_or(true, |viewer| viewer.matches(&p.media))
-                })
+                self.published
+                    .as_ref()
+                    .is_some_and(|p| viewer_media_matches(media, &p.media))
             })
             .map(|media| media.paths().paths.clone())
             .unwrap_or_default();
