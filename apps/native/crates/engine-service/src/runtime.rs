@@ -9,7 +9,7 @@
 //! the predecessor, so no publication or feed attachment is dropped.
 
 use crate::{Snapshot, policy};
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use pm_protocol::common::{PlaybackRate, Ticks};
 use std::{
     any::Any,
@@ -304,7 +304,7 @@ pub struct ViewerDraw {
 /// A caller-driven frame request, used only by the legacy Linux adapter while
 /// its presentation loop still lives in the shell. `scrubbing` selects the
 /// interactive quality moment; it is presentation input, not a playback clock.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ViewerDrawRequest {
     /// A gesture-time immutable document view. It does not replace the
     /// runtime's published state; it only pins this compatibility frame.
@@ -501,6 +501,7 @@ pub(crate) fn unsupported(what: &str) -> anyhow::Error {
 #[cfg(target_os = "macos")]
 pub mod macos_adapter {
     use super::*;
+    use anyhow::Context as _;
     use crate::{EngineService, Viewer, ViewerConfig};
     use std::sync::Mutex;
 
@@ -790,6 +791,7 @@ mod tests {
 #[cfg(all(target_os = "linux", feature = "kernel"))]
 pub mod linux_adapter {
     use super::*;
+    use anyhow::Context as _;
     use crate::{linux_audio, linux_viewer};
     use pm_protocol::clock::SeekMode;
     use pm_render::text::host::RenderFonts;
