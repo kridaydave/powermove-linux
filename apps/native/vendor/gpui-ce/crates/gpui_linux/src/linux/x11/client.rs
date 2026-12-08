@@ -1,4 +1,4 @@
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -302,6 +302,14 @@ impl X11ClientStatePtr {
         state.ximc = Some(ximc);
         state.xim_handler = Some(xim_handler);
     }
+}
+
+fn xim_text_callback_allowed(password_input: bool, text: &mut String) -> bool {
+    if password_input {
+        text.zeroize();
+        return false;
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -1487,11 +1495,14 @@ impl X11Client {
         Some(())
     }
 
-    fn xim_handle_commit(&self, window: xproto::Window, text: String) -> Option<()> {
+    fn xim_handle_commit(&self, window: xproto::Window, mut text: String) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM commit");
             return None;
         };
+        if !xim_text_callback_allowed(window.text_input_password(), &mut text) {
+            return None;
+        }
         let mut state = self.0.borrow_mut();
         state.composing = false;
         drop(state);
@@ -1499,11 +1510,14 @@ impl X11Client {
         Some(())
     }
 
-    fn xim_handle_preedit(&self, window: xproto::Window, text: String) -> Option<()> {
+    fn xim_handle_preedit(&self, window: xproto::Window, mut text: String) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM preedit");
             return None;
         };
+        if !xim_text_callback_allowed(window.text_input_password(), &mut text) {
+            return None;
+        }
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
@@ -3159,5 +3173,16 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn xim_text_callbacks_are_dropped_and_cleared_for_password_input() {
+        let mut late_secret = "fake-xim-secret".to_owned();
+        assert!(!xim_text_callback_allowed(true, &mut late_secret));
+        assert!(late_secret.is_empty());
+
+        let mut ordinary = "composed text".to_owned();
+        assert!(xim_text_callback_allowed(false, &mut ordinary));
+        assert_eq!(ordinary, "composed text");
     }
 }

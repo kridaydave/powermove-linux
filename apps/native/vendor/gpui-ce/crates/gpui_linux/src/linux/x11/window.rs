@@ -1993,7 +1993,14 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
-        self.0.state.borrow_mut().text_input_password = configuration.password;
+        let client = {
+            let mut state = self.0.state.borrow_mut();
+            state.text_input_password = configuration.password;
+            state.client.clone()
+        };
+        if configuration.password && let Some(client) = client.get_client() {
+            client.reset_ime();
+        }
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
