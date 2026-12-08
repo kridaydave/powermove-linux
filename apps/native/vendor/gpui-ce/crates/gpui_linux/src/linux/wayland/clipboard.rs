@@ -31,6 +31,10 @@ const CLIPBOARD_READ_LIMIT: usize = 16 * 1024 * 1024;
 /// Secure paste is for credentials, not arbitrary large clipboard documents.
 const SECURE_CLIPBOARD_READ_LIMIT: usize = 4 * 1024;
 
+fn refuse_owned_secure_clipboard_read(owns_clipboard: bool, self_mime_offered: bool) -> bool {
+    owns_clipboard && self_mime_offered
+}
+
 pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
@@ -322,12 +326,11 @@ impl Clipboard {
 
     pub fn read_text_uncached_zeroizing(&mut self) -> Option<Zeroizing<String>> {
         let offer = self.current_offer.as_ref()?;
-        if self.owns_clipboard() && offer.has_mime_type(&self.self_mime) {
-            return self
-                .contents
-                .as_ref()
-                .and_then(|contents| contents.text())
-                .map(Zeroizing::new);
+        if refuse_owned_secure_clipboard_read(
+            self.owns_clipboard(),
+            offer.has_mime_type(&self.self_mime),
+        ) {
+            return None;
         }
         offer.read_text_zeroizing(&self.connection)
     }
@@ -377,5 +380,22 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refuse_owned_secure_clipboard_read;
+
+    #[test]
+    fn app_owned_clipboard_is_refused_on_the_secure_read_path() {
+        assert!(refuse_owned_secure_clipboard_read(true, true));
+    }
+
+    #[test]
+    fn external_clipboard_uses_the_bounded_secure_offer_read() {
+        assert!(!refuse_owned_secure_clipboard_read(false, false));
+        assert!(!refuse_owned_secure_clipboard_read(false, true));
+        assert!(!refuse_owned_secure_clipboard_read(true, false));
     }
 }
