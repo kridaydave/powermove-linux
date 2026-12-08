@@ -1510,6 +1510,14 @@ impl Editor {
         if window.has_active_prompt() {
             return false;
         }
+        if event.keystroke.key == "escape"
+            && self
+                .integration
+                .as_ref()
+                .is_some_and(|integration| integration.cancel_gesture(cx))
+        {
+            return true;
+        }
         if event.keystroke.key == "escape" && self.gesture.is_some() {
             self.cancel_gesture(cx);
             return true;

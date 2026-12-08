@@ -4,7 +4,7 @@ import { ColorModel } from "./model";
 import { ColorPanel } from "./panel";
 
 export async function mount(env: BuiltinEnv): Promise<Mounted> {
-  const { platform, host, transport, rootOptions, report } = env;
+  const { native, platform, host, transport, rootOptions, report } = env;
   const model = new ColorModel(host, {
     contextMenu: (items) => platform("contextMenu", items),
     report,
@@ -15,7 +15,16 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
   };
   try {
     await model.start("color");
-    await root.render(<ColorPanel controller={model} command={command} />);
+    const capabilities = native("color.capabilities") as
+      | { fileGrades?: boolean }
+      | undefined;
+    await root.render(
+      <ColorPanel
+        controller={model}
+        command={command}
+        fileGrades={capabilities?.fileGrades !== false}
+      />,
+    );
   } catch (error) {
     await root.dispose();
     await model.dispose();

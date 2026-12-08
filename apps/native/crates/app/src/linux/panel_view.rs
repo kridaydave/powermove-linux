@@ -337,9 +337,35 @@ impl PanelView {
         cx.notify();
     }
 
-    pub fn header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn header_title(&self, header: Id) -> Option<Id> {
+        let words = |node: &crate::v4_compile::NodeView| {
+            node.text.is_some()
+                || (!node.children.is_empty()
+                    && node
+                        .children
+                        .iter()
+                        .all(|child| self.prepared.node(*child).is_some_and(|n| n.is_plain_text)))
+        };
+        let node = self.prepared.node(header)?;
+        if node.component.is_none() && words(node) {
+            return Some(header);
+        }
+        node.children.iter().copied().find(|child| {
+            self.prepared
+                .node(*child)
+                .is_some_and(|n| n.component.is_none() && words(n))
+        })
+    }
+
+    pub fn header(
+        &mut self,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let id = self.prepared.header?;
-        Some(self.element(id, None, window, cx))
+        let title = tabbed.then(|| self.header_title(id)).flatten();
+        Some(self.element(id, title, window, cx))
     }
 
     fn editable(
@@ -735,6 +761,7 @@ impl PanelView {
                 }
                 if view.scrub_ops.is_empty()
                     && view.scrub_gesture.is_some()
+                    && view.grade_drag.is_none()
                     && !view.fields.values().any(|slot| slot.gesture_open)
                     && !view.colour_kernel_open
                 {
@@ -1471,7 +1498,7 @@ impl PanelView {
         cx.notify();
     }
 
-    fn cancel_grade(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn cancel_grade(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(drag) = self.grade_drag.take() else {
             return false;
         };
@@ -2095,6 +2122,19 @@ impl PanelView {
                 cx.new(|_| drag.clone())
             });
         }
+        if !node.disabled && node.events.pointer_down {
+            element = element.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let mut detail = pointer(event.position, event.modifiers);
+                    detail.button = Some(2);
+                    detail.buttons = Some(2);
+                    detail.click_count = Some(event.click_count as u64);
+                    view.send(id, "pointerdown", detail, cx);
+                }),
+            );
+        }
         if !node.disabled && node.events.context_menu {
             element = element.on_mouse_down(
                 MouseButton::Right,
@@ -2117,6 +2157,16 @@ impl PanelView {
                     .priority(2),
                 ),
             );
+        }
+        if !node.disabled && node.events.hover {
+            element = element.on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                let event = if *hovered {
+                    "pointerenter"
+                } else {
+                    "pointerleave"
+                };
+                view.send(id, event, EventDetail::default(), cx);
+            }));
         }
         // File-manager drops reach targets that take files; the window's own
         // drop handler imports anything landing elsewhere. The panel's own
@@ -2283,7 +2333,7 @@ impl Render for PanelView {
             .flex_col()
             .min_h_0()
             .when_else(
-                self.publication.panel == "inspector",
+                matches!(self.publication.panel.as_str(), "inspector" | "easing"),
                 |element| {
                     element
                         .track_scroll(&self.inspector_scroll)
@@ -2295,7 +2345,7 @@ impl Render for PanelView {
             .text_color(rgb(tokens.colors.text))
             .children(ids.into_iter().map(|id| {
                 let content = self.element(id, skip, window, cx);
-                if self.publication.panel == "inspector" {
+                if matches!(self.publication.panel.as_str(), "inspector" | "easing") {
                     div().flex_shrink_0().child(content).into_any_element()
                 } else {
                     content
@@ -2795,6 +2845,52 @@ mod tests {
             prepared.node(wheel).map(|n| &n.kit),
             Some(Kit::Wheel { .. })
         ));
+        for semantic in ["color:add:lut", "color:add:import-cdl", "color:cdl"] {
+            let node = publication
+                .surface
+                .nodes()
+                .values()
+                .find(|node| node.props.get("id").and_then(Value::as_str) == Some(semantic))
+                .unwrap_or_else(|| panic!("{semantic}"));
+            assert!(
+                prepared.node(node.id).is_some_and(|node| node.disabled),
+                "{semantic} must present LUT/CDL file actions as unavailable on Linux"
+            );
+        }
+        let add = publication
+            .surface
+            .nodes()
+            .values()
+            .find(|node| node.props.get("id").and_then(Value::as_str) == Some("color:add"))
+            .expect("Add Grade button")
+            .id;
+        finish_v8(
+            runtime
+                .event(
+                    "color",
+                    publication.generation,
+                    publication.surface.revision(),
+                    add,
+                    "click",
+                    EventDetail::default(),
+                )
+                .unwrap(),
+        );
+        let menu = runtime
+            .take_platform_requests()
+            .into_iter()
+            .find(|request| request.operation == "contextMenu")
+            .expect("Add Grade menu request");
+        for id in ["lut", "import-cdl"] {
+            let row = menu
+                .input
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("{id} menu row"));
+            assert_eq!(row["disabled"], json!(true), "{row}");
+        }
         let before = kernel
             .published("colour-integration")
             .unwrap()
@@ -2841,6 +2937,17 @@ mod tests {
                 );
             });
         }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            vcx.run_until_parked();
+            let drained =
+                view.read_with(vcx, |view, _| !view.scrub_busy && view.scrub_ops.is_empty());
+            if drained {
+                break;
+            }
+            assert!(Instant::now() < deadline, "wheel scrub queue did not drain");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(
             kernel
                 .published("colour-integration")
@@ -2848,7 +2955,11 @@ mod tests {
                 .history
                 .entries,
             before,
-            "the drag must not commit before release"
+            "the drag must not commit before release, even after its queue drains"
+        );
+        assert!(
+            view.read_with(vcx, |view, _| view.grade_drag.is_some()),
+            "the wheel gesture closed while its drag was still active"
         );
         view.update(vcx, |view, cx| view.grade_release(cx));
         let deadline = Instant::now() + Duration::from_secs(10);

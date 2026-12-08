@@ -38,6 +38,8 @@ export interface ColorProps {
   controller: ColorModel;
   /** Runs an app command (Load LUT…). */
   command: (name: string) => void;
+  /** Whether LUT and CDL file import/export are available on this host. */
+  fileGrades?: boolean;
 }
 
 /** What the panel's Add menu offers, in the order a colourist reaches for
@@ -55,7 +57,11 @@ const ADD_ITEMS: MenuItem[] = [
  * other grading effect (an extension's included). One family with
  * Properties: its header's actions, its layer heading, a disclosure section
  * per grade with the same rows; the wheels and curves are the instruments. */
-export function ColorPanel({ controller: c, command }: ColorProps) {
+export function ColorPanel({
+  controller: c,
+  command,
+  fileGrades = true,
+}: ColorProps) {
   const [p, update] = useState(c.snapshot());
   useLayoutEffect(() => c.subscribe(() => update(c.snapshot())), [c]);
   // Every grading row projected: the whole list, each tool disclosed. A
@@ -81,8 +87,14 @@ export function ColorPanel({ controller: c, command }: ColorProps) {
     );
   // Another grade goes after the last one, in one Undo step; a curve starts
   // on Master (its Channel pop-up chooses another).
+  const fileItem = (item: MenuItem): MenuItem =>
+    item && (item.id === "lut" || item.id === "import-cdl")
+      ? { ...item, disabled: item.disabled || !fileGrades }
+      : item;
+  const addItems = ADD_ITEMS.map(fileItem);
   const add = (choice: string | null) => {
     if (!editable || !choice) return;
+    if ((choice === "lut" || choice === "import-cdl") && !fileGrades) return;
     if (choice === "lut") command(LOAD_LUT);
     else if (choice === "import-cdl") command(IMPORT_CDL);
     else
@@ -173,16 +185,22 @@ export function ColorPanel({ controller: c, command }: ColorProps) {
       <Header
         canAdd={editable}
         canExport={p.target === "Layer" && !!firstWheels}
-        onAdd={() => void menu(ADD_ITEMS).then(add)}
+        fileGrades={fileGrades}
+        onAdd={() => void menu(addItems).then(add)}
         onMore={() =>
           void menu([
-            { id: "import", label: "Import CDL…", disabled: !editable },
+            {
+              id: "import",
+              label: "Import CDL…",
+              disabled: !editable || !fileGrades,
+            },
             {
               id: "export",
               label: "Export CDL…",
-              disabled: !(p.target === "Layer" && firstWheels),
+              disabled: !fileGrades || !(p.target === "Layer" && firstWheels),
             },
           ]).then((choice) => {
+            if (!fileGrades) return;
             if (choice === "import" && editable) command(IMPORT_CDL);
             if (choice === "export" && firstWheels) command(EXPORT_CDL);
           })
@@ -292,6 +310,7 @@ export function ColorPanel({ controller: c, command }: ColorProps) {
           <AddGrade
             editable={editable}
             empty={tools.length === 0}
+            fileGrades={fileGrades}
             onAdd={add}
           />
         </scroll>
@@ -306,14 +325,17 @@ export function ColorPanel({ controller: c, command }: ColorProps) {
 function Header({
   canAdd,
   canExport,
+  fileGrades,
   onAdd,
   onMore,
 }: {
   canAdd: boolean;
   canExport: boolean;
+  fileGrades: boolean;
   onAdd: () => void;
   onMore: () => void;
 }) {
+  const cdlEnabled = fileGrades && (canAdd || canExport);
   return (
     <div
       id={`${PANEL_ID}:header`}
@@ -354,14 +376,18 @@ function Header({
         <UI.ToolbarItem
           id={`${PANEL_ID}:cdl`}
           label="CDL"
-          title="Import or Export CDL"
+          title={
+            fileGrades
+              ? "Import or Export CDL"
+              : "CDL import/export is not available in the Linux workspace yet"
+          }
           aria-haspopup="menu"
-          disabled={!canAdd && !canExport}
+          disabled={!cdlEnabled}
           metadata={{ symbol: "ellipsis.circle" }}
           onKeyDown={stop}
           onClick={(e) => {
             stop(e);
-            if (canAdd || canExport) onMore();
+            if (cdlEnabled) onMore();
           }}
         />
       </div>
@@ -373,10 +399,12 @@ function Header({
 function AddGrade({
   editable,
   empty,
+  fileGrades,
   onAdd,
 }: {
   editable: boolean;
   empty: boolean;
+  fileGrades: boolean;
   onAdd: (choice: string) => void;
 }) {
   return (
@@ -428,12 +456,22 @@ function AddGrade({
               }
               short={i.label}
               symbol={file ? "folder" : "plus"}
-              disabled={!editable}
+              disabled={!editable || (file && !fileGrades)}
               onActivate={() => onAdd(i.id)}
             />,
           ];
         })}
       </div>
+      {!fileGrades ? (
+        <text
+          style={{
+            color: t("colors.muted"),
+            fontSize: t("typography.minimum"),
+          }}
+        >
+          {"LUT and CDL file import/export are not available in the Linux workspace yet."}
+        </text>
+      ) : null}
     </div>
   );
 }

@@ -15,7 +15,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 pub(super) const PROJECT_PANELS: &[&str] = &[
@@ -74,6 +73,14 @@ impl QueueRuntime {
 }
 
 impl Panels {
+    pub(super) fn grade_views(&self) -> Vec<Entity<PanelView>> {
+        [self.application.as_ref(), self.project.as_ref()]
+            .into_iter()
+            .flatten()
+            .flat_map(|mounted| mounted.views.values().cloned())
+            .collect()
+    }
+
     pub(super) fn settle_colours(&mut self, cx: &mut App) {
         for mounted in [self.application.as_mut(), self.project.as_mut()]
             .into_iter()
@@ -1329,9 +1336,8 @@ impl Editor {
             if shown == parked {
                 let mut parking = self.panels.parking.lock().unwrap();
                 if parking.insert(id.to_owned()) {
-                    let parking_state = self.panels.parking.clone();
                     let runtime = runtime.clone();
-                    cx.background_spawn(async move {
+                    let operation = cx.background_executor().spawn(async move {
                         if shown {
                             if let Some(Ok(ticket)) = runtime.unpark(id)
                                 && let Err(error) = ticket.await
@@ -1341,7 +1347,21 @@ impl Editor {
                         } else {
                             runtime.park(id);
                         }
-                        parking_state.lock().unwrap().remove(id);
+                        id
+                    });
+                    cx.spawn(async move |editor, cx| {
+                        let id = operation.await;
+                        let _ = editor.update(cx, |editor, cx| {
+                            editor.panels.parking.lock().unwrap().remove(id);
+                            // Reconcile only a reopen/close that raced this operation;
+                            // retrying an unchanged but failed park here would loop forever.
+                            if editor.panels.open.contains(id) != shown {
+                                let open: Vec<String> =
+                                    editor.panels.open.iter().cloned().collect();
+                                let open: Vec<&str> = open.iter().map(String::as_str).collect();
+                                editor.sync_panel_parking(&open, cx);
+                            }
+                        });
                     })
                     .detach();
                 }

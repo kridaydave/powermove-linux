@@ -320,6 +320,13 @@ impl Integration for Bridge {
         });
     }
 
+    fn cancel_gesture(&self, cx: &mut App) -> bool {
+        let views = self.0.read(cx).panels.grade_views();
+        views
+            .into_iter()
+            .any(|view| view.update(cx, |view, cx| view.cancel_grade(cx)))
+    }
+
     fn window_inactive(&self, cx: &mut App) {
         let _ = self.0.update(cx, |editor, cx| editor.nudge_focus_lost(cx));
     }
@@ -391,11 +398,8 @@ impl Integration for Bridge {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        if tabbed {
-            return None;
-        }
         let panel = self.0.read(cx).panel_view(id)?;
-        panel.update(cx, |view, cx| view.header(window, cx))
+        panel.update(cx, |view, cx| view.header(tabbed, window, cx))
     }
 
     fn home(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
@@ -435,7 +439,8 @@ impl Integration for Bridge {
     }
 
     fn open_panels(&self, open: &[&str], cx: &mut App) {
-        self.0.update(cx, |editor, cx| editor.sync_panel_parking(open, cx));
+        self.0
+            .update(cx, |editor, cx| editor.sync_panel_parking(open, cx));
     }
 
     fn project_id(&self, cx: &App) -> Option<String> {

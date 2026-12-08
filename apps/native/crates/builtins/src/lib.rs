@@ -4025,6 +4025,9 @@ impl EngineProxy for Broker {
                 Ok(registry)
             }
             "effects.target" => entry.backend.shared().target().map_err(Error::Host),
+            "color.capabilities" => Ok(json!({
+                "fileGrades": !cfg!(target_os = "linux"),
+            })),
             "report" => {
                 self.report(format!("{panel}: {input}"));
                 Ok(Value::Null)
