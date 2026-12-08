@@ -4825,7 +4825,7 @@ mod tests {
                 let open = editor
                     .sheet_host
                     .open_blueprint(
-                        &WindowRef::new(23),
+                        &ShellWindowRef::new(23),
                         new_project::blueprint(&form),
                         Some("name"),
                     )
