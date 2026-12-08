@@ -1,4 +1,5 @@
 //! Single-line GPUI input for authored panel fields on Wayland and X11.
+use crate::platform::PlatformIo;
 use crate::v4_compile::NumberFacts;
 use gpui::{prelude::*, *};
 use pm_surface::kit::NumericMotion;
@@ -229,9 +230,8 @@ impl Field {
                     if !self.secure {
                         let selected = self.selection();
                         if !selected.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.text[selected.clone()].to_owned(),
-                            ));
+                            crate::platform::linux::io(cx)
+                                .write_clipboard_text(&self.text[selected.clone()]);
                             if stroke.key == "x" {
                                 self.replace(selected, "");
                                 self.edited(cx);
@@ -243,8 +243,8 @@ impl Field {
                     let text = if self.secure {
                         cx.read_secure_text_from_clipboard()
                     } else {
-                        cx.read_from_clipboard()
-                            .and_then(|item| item.text())
+                        crate::platform::linux::io(cx)
+                            .clipboard_text()
                             .map(Zeroizing::new)
                     };
                     if let Some(text) = text {

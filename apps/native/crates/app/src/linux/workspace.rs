@@ -1,5 +1,6 @@
 //! Shared dock workspace on the GPUI Linux window host.
 use super::{Editor, Published, audio};
+use crate::platform::PlatformIo;
 use gpui::{
     AnyElement, App, AppContext, Entity, IntoElement, ParentElement, Styled, Window, WindowOptions,
     div, px,
@@ -270,7 +271,7 @@ impl Integration for Bridge {
                 }
                 "copyText" => {
                     if let Some(text) = command.args.first().and_then(|value| value.as_str()) {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+                        crate::platform::linux::io(cx).write_clipboard_text(text);
                     }
                     return true;
                 }

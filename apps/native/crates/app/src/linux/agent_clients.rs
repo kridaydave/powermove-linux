@@ -1,6 +1,7 @@
 //! Linux Settings › Agents › Other Agent Apps. Registration itself stays in
 //! `pm-mcp`; this module supplies inspection facts, explicit consent, and the
 //! clipboard setup action for the Linux shell.
+use crate::platform::PlatformIo;
 use gpui::{App, AsyncApp, Context, Global, Window};
 use pm_mcp::registration::{Action, Consent, Prepared, Registration, RegistrationConsent, Review};
 use pm_services::surfaces::client_consent::{Answer, ConsentStore, RecordWork, Recorded};
@@ -487,7 +488,7 @@ pub(crate) fn copy_setup(cx: &mut App) {
         "args": args
     }}}))
     .unwrap_or_default();
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    crate::platform::linux::io(cx).write_clipboard_text(&text);
     if cx.has_global::<Clients>() {
         cx.global_mut::<Clients>()
             .notes

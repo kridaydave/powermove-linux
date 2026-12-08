@@ -4,6 +4,7 @@
 //! input owns the keyboard focus, IME composition, selection and clipboard,
 //! while `text_edit` translates its events into the layer's kernel gesture.
 use crate::gizmo::text::{TextEvent, TextInput};
+use crate::platform::PlatformIo;
 use gpui::{prelude::*, *};
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Instant};
 
@@ -349,9 +350,8 @@ impl CanvasText {
                 }
                 "c" | "x" if !modifiers.shift => {
                     if !selection.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            state.text[selection.clone()].to_owned(),
-                        ));
+                        crate::platform::linux::io(cx)
+                            .write_clipboard_text(&state.text[selection.clone()]);
                         if stroke.key == "x" {
                             record_edit_undo(&mut state, "", true);
                             replace(&mut state, selection, "");
@@ -360,7 +360,7 @@ impl CanvasText {
                     }
                 }
                 "v" if !modifiers.shift => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    if let Some(text) = crate::platform::linux::io(cx).clipboard_text() {
                         record_edit_undo(&mut state, &text, true);
                         replace(&mut state, selection, &text);
                         emit_text = true;

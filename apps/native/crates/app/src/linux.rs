@@ -21,11 +21,9 @@ mod viewer;
 mod workspace;
 
 use crate::gizmo::text::TextEditTicket;
+use crate::platform::{PickKind, PlatformIo, WindowRef};
 use anyhow::{Context as _, Result, bail, ensure};
-use gpui::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Task,
-    Window,
-};
+use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Task, Window};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::linux_audio as audio;
 use pm_kernel::{
@@ -384,7 +382,7 @@ fn write_powermove_clipboard(
     metadata: &str,
     payload: LinuxClipboard,
 ) {
-    cx.write_to_clipboard(powermove_clipboard_item(text, metadata));
+    crate::platform::linux::io(cx).write_clipboard_item(powermove_clipboard_item(text, metadata));
     set_clipboard(payload, cx.clipboard_write_generation());
 }
 
@@ -420,7 +418,7 @@ fn paste_clipboard_available(cx: &gpui::App) -> bool {
     let (stored, generation) = clipboard();
     paste_availability(
         stored,
-        cx.owns_clipboard(),
+        crate::platform::linux::io(cx).owns_clipboard(),
         generation,
         cx.clipboard_write_generation(),
     )
@@ -1749,20 +1747,31 @@ impl Editor {
         if !self.ready || self.busy {
             return;
         }
-        let prompt = match pick {
-            Pick::Project => "Open Project",
-            Pick::Media => "Import Media",
+        let kind = match pick {
+            Pick::Project => PickKind::Project {
+                save: false,
+                suggested_name: "Project.pmv".into(),
+                start: None,
+            },
+            Pick::Media => PickKind::Media {
+                extensions: pm_builtins::media_import::extensions()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            },
         };
         self.busy = true;
         cx.notify();
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: matches!(pick, Pick::Media),
-            prompt: Some(prompt.into()),
-        });
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            platform.pick(&WindowRef::current(), kind)
+        };
         cx.spawn(async move |this, cx| {
-            let result = async { Ok::<_, anyhow::Error>(chosen.await??) }.await;
+            let result = chosen.recv().await.unwrap_or_else(|_| {
+                Err(crate::platform::PickError::Failed(
+                    "The file picker closed".into(),
+                ))
+            });
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
                 cx.notify();
@@ -1810,10 +1819,24 @@ impl Editor {
         };
         self.busy = true;
         cx.notify();
-        let chosen = cx.prompt_for_new_path(&directory, Some(name));
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            platform.pick(
+                &WindowRef::current(),
+                PickKind::Project {
+                    save: true,
+                    suggested_name: name.into(),
+                    start: Some(directory),
+                },
+            )
+        };
         let session = self.session.clone();
         cx.spawn(async move |this, cx| {
-            let result = async { Ok::<_, anyhow::Error>(chosen.await??) }.await;
+            let result = chosen.recv().await.unwrap_or_else(|_| {
+                Err(crate::platform::PickError::Failed(
+                    "The save dialog closed".into(),
+                ))
+            });
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
                 cx.notify();
@@ -1821,20 +1844,24 @@ impl Editor {
                     return;
                 }
                 match result {
-                    Ok(Some(mut path)) => match destination {
-                        Destination::Project | Destination::ProjectCopy => {
-                            if path.extension().is_none() {
-                                path.set_extension("pmv");
+                    Ok(Some(paths)) => {
+                        if let Some(mut path) = paths.into_iter().next() {
+                            match destination {
+                                Destination::Project | Destination::ProjectCopy => {
+                                    if path.extension().is_none() {
+                                        path.set_extension("pmv");
+                                    }
+                                    editor.save(Some(path), cx);
+                                }
+                                Destination::Export => {
+                                    if path.extension().is_none() {
+                                        path.set_extension("mp4");
+                                    }
+                                    editor.export(path, cx);
+                                }
                             }
-                            editor.save(Some(path), cx);
                         }
-                        Destination::Export => {
-                            if path.extension().is_none() {
-                                path.set_extension("mp4");
-                            }
-                            editor.export(path, cx);
-                        }
-                    },
+                    }
                     Ok(None) => {}
                     Err(error) => editor.message(error.to_string(), cx),
                 }
@@ -3576,7 +3603,7 @@ impl Editor {
         let (stored, generation) = clipboard();
         match current_clipboard_payload(
             stored,
-            cx.owns_clipboard(),
+            crate::platform::linux::io(cx).owns_clipboard(),
             generation,
             cx.clipboard_write_generation(),
         ) {

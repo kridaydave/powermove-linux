@@ -1,6 +1,7 @@
 //! Linux export delivery: destinations, the render queue and frozen retries.
 use super::{Editor, engine};
-use gpui::{AppContext as _, Context, PathPromptOptions, PromptButton, PromptLevel};
+use crate::platform::{PickKind, PlatformIo, WindowRef};
+use gpui::{Context, PromptButton, PromptLevel};
 use pm_builtins::Builtins;
 use pm_export::{Overwrite, atomic::AtomicOutput};
 use pm_kernel::{
@@ -344,34 +345,46 @@ fn export_destination_prompt(
     folder: bool,
     cx: &mut Context<Editor>,
 ) -> Pin<Box<dyn Future<Output = Result<Option<PathBuf>, String>>>> {
-    if folder {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
+    let kind = if folder {
+        PickKind::Files {
+            extensions: vec![],
             multiple: false,
-            prompt: Some("Choose PNG Sequence Folder".into()),
-        });
-        let suggested = suggested.to_owned();
-        Box::pin(async move {
-            let picked = match picked.await {
-                Ok(picked) => picked.map_err(|error| error.to_string()),
-                Err(_) => Err("The folder picker closed".into()),
-            };
-            picked.map(|paths| {
-                paths
-                    .and_then(|paths| paths.into_iter().next())
-                    .map(|parent| parent.join(suggested))
-            })
-        })
+            folders: true,
+        }
     } else {
-        let picked = cx.prompt_for_new_path(directory, Some(suggested));
-        Box::pin(async move {
-            match picked.await {
-                Ok(picked) => picked.map_err(|error| error.to_string()),
-                Err(_) => Err("The save dialog closed".into()),
-            }
-        })
-    }
+        PickKind::Project {
+            save: true,
+            suggested_name: suggested.into(),
+            start: Some(directory.to_path_buf()),
+        }
+    };
+    let picked = {
+        let mut platform = crate::platform::linux::io(cx);
+        platform.pick(&WindowRef::current(), kind)
+    };
+    let suggested = suggested.to_owned();
+    let missing = if folder {
+        "The folder picker closed"
+    } else {
+        "The save dialog closed"
+    };
+    Box::pin(async move {
+        let picked = picked
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(crate::platform::PickError::Failed(missing.into())));
+        picked
+            .map(|paths| {
+                paths.and_then(|paths| {
+                    paths.into_iter().next().map(
+                        |path| {
+                            if folder { path.join(suggested) } else { path }
+                        },
+                    )
+                })
+            })
+            .map_err(|error| error.to_string())
+    })
 }
 
 /// The destination itself, whether file or PNG-sequence folder. Linux does
@@ -1373,7 +1386,7 @@ impl Editor {
         let store = crate::render_queue::store(&self.profile);
         cx.spawn(async move |editor, cx| {
             if let Ok(Some(path)) = store.run(move |queue| Ok(queue.completed_path(id))).await {
-                let _ = editor.update(cx, |_, cx| cx.reveal_path(&path));
+                let _ = editor.update(cx, |_, cx| crate::platform::linux::io(cx).reveal(&path));
             }
         })
         .detach();
