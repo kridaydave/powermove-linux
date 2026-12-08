@@ -412,7 +412,9 @@ fn linux_detail(row: &LinuxTaskRow) -> String {
 pub struct LinuxTasksWindow {
     motion: Motion<u64>,
     store: crate::render_queue::Store,
+    publish: Arc<dyn Fn(&crate::render_queue::Queue) + Send + Sync>,
     rows: Vec<LinuxTaskRow>,
+    _watch: Option<gpui::Task<()>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -422,14 +424,24 @@ impl LinuxTasksWindow {
     }
 
     fn cancel(&self, id: u64, cx: &mut Context<Self>) {
+        crate::linux::cancel_running_export(id);
         let store = self.store.clone();
+        let publish = self.publish.clone();
         cx.spawn(async move |_, _| {
-            let _ = store.run(move |queue| queue.action(id, "cancel")).await;
+            let _ = store
+                .run(move |queue| {
+                    let result = queue.action(id, "cancel");
+                    if result.is_ok() {
+                        publish(queue);
+                    }
+                    result
+                })
+                .await;
         })
         .detach();
     }
 
-    fn watch(store: crate::render_queue::Store, cx: &mut Context<Self>) {
+    fn watch(store: crate::render_queue::Store, cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |this, cx| {
             let mut shown = None;
             loop {
@@ -455,7 +467,6 @@ impl LinuxTasksWindow {
                     .await;
             }
         })
-        .detach();
     }
 }
 
@@ -545,7 +556,11 @@ impl Render for LinuxTasksWindow {
 
 /// Window ▸ Background Tasks on Linux.
 #[cfg(target_os = "linux")]
-pub(crate) fn open_linux(profile: &std::path::Path, cx: &mut App) {
+pub(crate) fn open_linux(
+    profile: &std::path::Path,
+    cx: &mut App,
+    publish: Arc<dyn Fn(&crate::render_queue::Queue) + Send + Sync>,
+) {
     if let Some(window) = cx
         .windows()
         .into_iter()
@@ -568,11 +583,13 @@ pub(crate) fn open_linux(profile: &std::path::Path, cx: &mut App) {
             )))),
         move |_, cx| {
             cx.new(|cx| {
-                LinuxTasksWindow::watch(store.clone(), cx);
+                let watch = LinuxTasksWindow::watch(store.clone(), cx);
                 LinuxTasksWindow {
                     motion: Motion::default(),
                     store,
+                    publish,
                     rows: vec![],
+                    _watch: Some(watch),
                 }
             })
         },
@@ -654,7 +671,9 @@ mod tests {
         let (_view, vcx) = cx.add_window_view(|_, _| super::LinuxTasksWindow {
             motion: Default::default(),
             store,
+            publish: Arc::new(|_| {}),
             rows,
+            _watch: None,
         });
         let mut vcx = vcx.clone();
         vcx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(420.)));

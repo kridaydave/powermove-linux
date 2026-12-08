@@ -374,7 +374,29 @@ impl ErrorLogWindow {
             )
         };
         cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(paths))) = chosen.recv().await else {
+            let paths = match chosen.recv().await {
+                Ok(Ok(paths)) => paths,
+                Ok(Err(error)) => {
+                    let _ = cx.update(|cx| {
+                        shared(cx).borrow_mut().push(
+                            "Diagnostics",
+                            &format!("The save dialog could not be shown: {error}"),
+                        );
+                        cx.refresh_windows();
+                    });
+                    return;
+                }
+                Err(_) => {
+                    let _ = cx.update(|cx| {
+                        shared(cx)
+                            .borrow_mut()
+                            .push("Diagnostics", "The save dialog is unavailable.");
+                        cx.refresh_windows();
+                    });
+                    return;
+                }
+            };
+            let Some(paths) = paths else {
                 return;
             };
             let Some(path) = paths.into_iter().next() else {

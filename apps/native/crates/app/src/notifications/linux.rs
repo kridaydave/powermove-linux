@@ -248,7 +248,7 @@ pub(super) fn activate_notice_window(notice: &CompletionNotice, cx: &mut App) {
     let Ok(window) = notice.window_id.parse::<u64>() else {
         return;
     };
-    crate::linux::activate_agent_panel_window(window, cx);
+    crate::linux::activate_agent_panel_window(window, &notice.thread_id, cx);
 }
 
 #[cfg(test)]

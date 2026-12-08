@@ -81,12 +81,18 @@ fn editor_for_window_key(window_key: u64, cx: &App) -> Option<gpui::Entity<Edito
 /// Whether the editor that owns `window_key` currently presents its Agent
 /// surface. Notifications use the real panel window, not a guessed workspace state.
 pub(crate) fn agent_panel_visible(window_key: u64, cx: &App) -> bool {
-    editor_for_window_key(window_key, cx)
-        .is_some_and(|editor| editor.read(cx).panels.windows.contains_key("agent"))
+    editor_for_window_key(window_key, cx).is_some_and(|editor| {
+        let editor = editor.read(cx);
+        editor.panels.windows.get("agent").is_some_and(|panel| {
+            cx.windows()
+                .into_iter()
+                .any(|window| window.window_id() == panel.window_id())
+        })
+    })
 }
 
 /// Activate the editor window a notification belongs to and present Agent there.
-pub(crate) fn activate_agent_panel_window(window_key: u64, cx: &mut App) -> bool {
+pub(crate) fn activate_agent_panel_window(window_key: u64, thread_id: &str, cx: &mut App) -> bool {
     let Some(editor) = editor_for_window_key(window_key, cx) else {
         return false;
     };
@@ -101,10 +107,24 @@ pub(crate) fn activate_agent_panel_window(window_key: u64, cx: &mut App) -> bool
         .update(cx, |_, window, cx| {
             window.activate();
             let _ = editor.update(cx, |editor, cx| {
+                if let Some(runtime) = editor
+                    .panels
+                    .application
+                    .as_ref()
+                    .map(|mounted| mounted.runtime.clone())
+                    && let Err(error) = runtime.agent_launcher_try_switch(thread_id)
+                {
+                    eprintln!("Notification thread could not be selected: {error}");
+                }
                 editor.open_panel_window("agent", Some(window), cx);
             });
         })
         .is_ok()
+}
+
+/// Cancel the live export whose queue id a Linux utility surface shows.
+pub(crate) fn cancel_running_export(id: u64) -> bool {
+    export::cancel_running_export(id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1393,6 +1413,17 @@ impl Editor {
         cx.notify();
     }
 
+    /// A failure the person already sees in the status line also belongs in
+    /// the persistent Error Log. Progress and success stay status-only.
+    fn failure(&mut self, source: &str, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message = message.into();
+        crate::error_log::shared(cx)
+            .borrow_mut()
+            .push(source, &message);
+        cx.refresh_windows();
+        self.message(message, cx);
+    }
+
     /// Present the portable New Project form as this window's sheet. Linux
     /// keeps the GPUI controls in `linux::sheet`; this reducer sees only the
     /// same typed row events as macOS.
@@ -2180,6 +2211,7 @@ impl Editor {
                             None,
                             false,
                             pm_builtins::media_import::SvgPlacement::default(),
+                            false,
                             cx,
                         ),
                         Pick::Sequence => editor.import_files(
@@ -2188,6 +2220,7 @@ impl Editor {
                             None,
                             false,
                             pm_builtins::media_import::SvgPlacement::default(),
+                            true,
                             cx,
                         ),
                         Pick::Folder => editor.import_files(
@@ -2196,11 +2229,12 @@ impl Editor {
                             None,
                             true,
                             pm_builtins::media_import::SvgPlacement::default(),
+                            false,
                             cx,
                         ),
                     },
                     Ok(None) => {}
-                    Err(error) => editor.message(error.to_string(), cx),
+                    Err(error) => editor.failure("File Picker", error.to_string(), cx),
                 }
             });
         })
@@ -2576,7 +2610,7 @@ impl Editor {
                             editor.closing = false;
                             routing::close_aborted(intent, cx);
                         }
-                        editor.message(error.to_string(), cx);
+                        editor.failure("Project Save", error.to_string(), cx);
                     }
                 }
             });
@@ -2669,11 +2703,10 @@ impl Editor {
             let result = work.await;
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
-                let status = match result {
-                    Ok(path) => format!("Exported {}", path.display()),
-                    Err(error) => format!("Export failed: {error:#}"),
-                };
-                editor.message(status, cx);
+                match result {
+                    Ok(path) => editor.message(format!("Exported {}", path.display()), cx),
+                    Err(error) => editor.failure("Export", format!("Export failed: {error:#}"), cx),
+                }
             });
         })
         .detach();
@@ -2707,6 +2740,7 @@ impl Editor {
                 None,
                 false,
                 pm_builtins::media_import::SvgPlacement::default(),
+                false,
                 cx,
             );
         }
@@ -3544,10 +3578,10 @@ impl Editor {
                     } else if stale_kernel_throw(&error) {
                         self.retry_layer_command(intent, cx);
                     } else {
-                        self.message(error.to_string(), cx);
+                        self.failure("Project Edit", error.to_string(), cx);
                     }
                 } else {
-                    self.message(error.to_string(), cx);
+                    self.failure("Project Edit", error.to_string(), cx);
                 }
             }
         }
@@ -4558,7 +4592,14 @@ impl Editor {
             "importSequence" => self.pick(Pick::Sequence, cx),
             "importFolder" => self.pick(Pick::Folder, cx),
             "errorLog" => crate::error_log::open(crate::error_log::shared(cx), cx),
-            "backgroundTasks" => crate::tasks_window::open_linux(&self.profile, cx),
+            "backgroundTasks" => {
+                let queue_runtime = self.panels.queue_runtime.clone();
+                crate::tasks_window::open_linux(
+                    &self.profile,
+                    cx,
+                    std::sync::Arc::new(move |queue| queue_runtime.publish(queue)),
+                )
+            }
             "export" => self.choose_destination(Destination::Export, cx),
             "contextUndo" | "undo" => self.history(false, cx),
             "contextRedo" | "redo" => self.history(true, cx),
@@ -6263,8 +6304,8 @@ mod tests {
         assert!(cx.update(|cx| agent_panel_visible(keys[0], cx)));
         assert!(cx.update(|cx| agent_panel_visible(keys[1], cx)));
         assert!(!cx.update(|cx| agent_panel_visible(u64::MAX, cx)));
-        assert!(cx.update(|cx| activate_agent_panel_window(keys[1], cx)));
-        assert!(!cx.update(|cx| activate_agent_panel_window(u64::MAX, cx)));
+        assert!(cx.update(|cx| activate_agent_panel_window(keys[1], "thread-b", cx)));
+        assert!(!cx.update(|cx| activate_agent_panel_window(u64::MAX, "thread-b", cx)));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| second_panel.is_active(cx)), Some(true));
         assert_ne!(cx.update(|cx| first_panel.is_active(cx)), Some(true));

@@ -36,6 +36,41 @@ impl ActiveExport {
             queue: Arc::new(OnceLock::new()),
         }
     }
+
+    fn set_queue(&self, id: u64) {
+        if self.queue.set(id).is_ok() {
+            register_active_export(id, &self.cancel);
+        }
+    }
+}
+
+static ACTIVE_EXPORTS: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>> =
+    OnceLock::new();
+
+fn active_exports() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>> {
+    ACTIVE_EXPORTS.get_or_init(Default::default)
+}
+
+fn register_active_export(id: u64, cancel: &Arc<AtomicBool>) {
+    active_exports().lock().unwrap().insert(id, cancel.clone());
+}
+
+fn forget_active_export(id: u64) {
+    active_exports().lock().unwrap().remove(&id);
+}
+
+/// Cancellation for the rendering job a freestanding tasks surface can see.
+/// The queue row alone is only a persistent request; this is the renderer's
+/// ID-checked live cancellation flag.
+pub(crate) fn cancel_running_export(id: u64) -> bool {
+    active_exports()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .is_some_and(|cancel| {
+            cancel.store(true, Ordering::Release);
+            true
+        })
 }
 
 fn cancel_active_queue_job(active: &ActiveExport, id: u64) -> bool {
@@ -1139,7 +1174,7 @@ impl Editor {
             return;
         }
         if let Some(id) = frozen.queue {
-            let _ = active.queue.set(id);
+            active.set_queue(id);
         }
         let mut retry_export = frozen.clone();
         retry_export.queue = None;
@@ -1172,7 +1207,7 @@ impl Editor {
                     Err(error) => Err(error),
                 };
                 if let Ok(id) = added {
-                    let _ = active.queue.set(id);
+                    active.set_queue(id);
                     queue_id = Some(id);
                 }
             }
@@ -1226,6 +1261,9 @@ impl Editor {
                 })
             });
             let result = work.await;
+            if let Some(id) = queue_id {
+                forget_active_export(id);
+            }
             let cancelled = active.cancel.load(Ordering::Acquire) && result.is_err();
             let queued = frozen.queue.is_some();
             let completed_path = result.as_ref().ok().cloned();
@@ -1325,7 +1363,7 @@ impl Editor {
                 }
                 match taken {
                     Ok(Some((id, frozen))) if !reservation.cancel.load(Ordering::Acquire) => {
-                        let _ = reservation.queue.set(id);
+                        reservation.set_queue(id);
                         editor.start_frozen_export(runtime.clone(), frozen, cx, reservation);
                     }
                     Ok(Some((id, _))) => {

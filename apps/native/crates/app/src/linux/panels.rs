@@ -203,6 +203,33 @@ fn valid_sequence(paths: &[PathBuf]) -> Option<pm_media::image::sequence::ImageS
         .then_some(sequence)
 }
 
+/// File ▸ Import Image Sequence is explicit: unlike a media drop, choosing
+/// files that are not one readable sequence imports nothing.
+fn explicit_sequence_frames(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    use pm_media::image::sequence::{ImageSequence, Manifest};
+    if paths.len() < 2 {
+        return Err("Choose at least two frames for an image sequence".into());
+    }
+    let parent = paths
+        .first()
+        .and_then(|path| path.parent())
+        .ok_or_else(|| "The chosen frames have no folder".to_owned())?;
+    if !paths.iter().all(|path| path.parent() == Some(parent)) {
+        return Err("Choose every frame of an image sequence from one folder".into());
+    }
+    let sequence = ImageSequence::from_paths(paths)
+        .map_err(|error| format!("The chosen files are not a numbered image sequence: {error}"))?;
+    let rate = pm_time::Rate::new(30, 1).map_err(|error| error.to_string())?;
+    Manifest::of(&sequence, rate)
+        .map_err(|error| format!("The image sequence could not be read: {error}"))?;
+    let cancel = AtomicBool::new(false);
+    match pm_builtins::media_import::validate_image_sequence(&sequence, &cancel) {
+        Ok(true) => Ok(sequence_frames(&sequence)),
+        Ok(false) => Err("Image sequence validation was interrupted".into()),
+        Err(error) => Err(error),
+    }
+}
+
 fn sequence_candidates(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
         .iter()
@@ -1576,6 +1603,7 @@ impl Editor {
         folder: Option<String>,
         alt: bool,
         svg: pm_builtins::media_import::SvgPlacement,
+        sequence_only: bool,
         cx: &mut Context<Self>,
     ) {
         let (Some(mounted), Some(published)) = (&self.panels.project, self.published.clone())
@@ -1610,8 +1638,40 @@ impl Editor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let plan = plan_dropped_import(paths, alt);
                     let mut requests = Vec::new();
+                    let plan = if sequence_only {
+                        let frames = explicit_sequence_frames(&paths)?;
+                        requests.push(pm_builtins::media_import::ImportRequest {
+                            paths: frames,
+                            folder: folder.clone(),
+                            place_at: place.map(|(at, _)| at),
+                            place_index: place.and_then(|(_, index)| index),
+                            sequence: Some(pm_builtins::media_import::SequenceImport {
+                                fps,
+                                ..Default::default()
+                            }),
+                            originals: originals.clone(),
+                            svg,
+                            ..Default::default()
+                        });
+                        None
+                    } else {
+                        Some(plan_dropped_import(paths, alt))
+                    };
+                    let Some(plan) = plan else {
+                        let mut summaries = Vec::new();
+                        for request in requests {
+                            match runtime.import_media(document, &profile, request, &cancel) {
+                                Ok(outcome) => {
+                                    if !outcome.summary().is_empty() {
+                                        summaries.push(outcome.summary());
+                                    }
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        return Ok(summaries.join(" · "));
+                    };
                     if !plan.kept.is_empty() {
                         requests.push(pm_builtins::media_import::ImportRequest {
                             paths: plan.kept,
@@ -1665,7 +1725,7 @@ impl Editor {
                 editor.busy = false;
                 match result {
                     Ok(summary) => editor.message(summary, cx),
-                    Err(error) => editor.message(error, cx),
+                    Err(error) => editor.failure("Media Import", error, cx),
                 }
                 editor.refresh(cx);
             });
@@ -1702,6 +1762,7 @@ impl Editor {
                         folder,
                         as_folder,
                         pm_builtins::media_import::SvgPlacement::default(),
+                        false,
                         cx,
                     )
                 }
