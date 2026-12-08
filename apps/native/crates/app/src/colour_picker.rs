@@ -15,20 +15,20 @@ use pm_shell::text::{TextEvent, TextField as PickerField, TextKind};
 
 pub struct SampleRequest {
     receiver: async_channel::Receiver<Result<[f32; 4], String>>,
-    cancel: Box<dyn FnOnce() + Send>,
+    cancel: Box<dyn FnOnce() -> Option<async_channel::Receiver<()>> + Send>,
 }
 
 impl SampleRequest {
     pub fn uncancellable(receiver: async_channel::Receiver<Result<[f32; 4], String>>) -> Self {
         Self {
             receiver,
-            cancel: Box::new(|| {}),
+            cancel: Box::new(|| None),
         }
     }
 
     fn cancellable(
         receiver: async_channel::Receiver<Result<[f32; 4], String>>,
-        cancel: impl FnOnce() + Send + 'static,
+        cancel: impl FnOnce() -> Option<async_channel::Receiver<()>> + Send + 'static,
     ) -> Self {
         Self {
             receiver,
@@ -47,14 +47,17 @@ pub fn portal_sample_source() -> Option<SampleSource> {
     Some(std::rc::Rc::new(|_, _| {
         let (send, receive) = async_channel::bounded(1);
         let (cancel_send, cancel) = async_channel::bounded(1);
+        let (done_send, done) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let result = pollster::block_on(portal_pick_colour(cancel));
             if let Some(result) = result {
                 let _ = send.try_send(result);
             }
+            let _ = done_send.try_send(());
         });
         Ok(SampleRequest::cancellable(receive, move || {
             let _ = cancel_send.try_send(());
+            Some(done)
         }))
     }))
 }
@@ -67,10 +70,18 @@ async fn portal_pick_colour(
         desktop::{Color, Response},
         zbus::{self, export::futures_core::Stream, zvariant},
     };
-    use std::{collections::HashMap, future::poll_fn, pin::Pin, task::Poll};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        future::poll_fn,
+        pin::Pin,
+        rc::Rc,
+        task::Poll,
+    };
 
     async fn run(
-        cancel: async_channel::Receiver<()>,
+        close_target: Rc<RefCell<Option<(zbus::Connection, String)>>>,
+        requested: Rc<Cell<bool>>,
     ) -> Result<Option<Result<[f32; 4], String>>, String> {
         let connection = zbus::Connection::session()
             .await
@@ -87,6 +98,7 @@ async fn portal_pick_colour(
             .trim_start_matches(':')
             .replace('.', "_");
         let request_path = format!("/org/freedesktop/portal/desktop/request/{unique}/{token}");
+        *close_target.borrow_mut() = Some((connection.clone(), request_path.clone()));
         let request = zbus::Proxy::new(
             &connection,
             "org.freedesktop.portal.Desktop",
@@ -112,27 +124,11 @@ async fn portal_pick_colour(
             .call_method("PickColor", &("", options))
             .await
             .map_err(|error| error.to_string())?;
-        let response =
-            Box::pin(async move { poll_fn(|cx| Pin::new(&mut responses).poll_next(cx)).await });
-        let mut response = response;
-        let mut cancelled = Box::pin(async move { cancel.recv().await });
-        let picked = poll_fn(|cx| {
-            if let Poll::Ready(message) = response.as_mut().poll(cx) {
-                return Poll::Ready(Ok(message));
-            }
-            if let Poll::Ready(_) = cancelled.as_mut().poll(cx) {
-                return Poll::Ready(Err(()));
-            }
-            Poll::Pending
-        })
-        .await;
-        match picked {
-            Err(()) => {
-                let _ = request.call_method("Close", &()).await;
-                Ok(None)
-            }
-            Ok(None) => Err("The portal closed without a colour".to_owned()),
-            Ok(Some(message)) => {
+        requested.set(true);
+        let message = poll_fn(|cx| Pin::new(&mut responses).poll_next(cx)).await;
+        match message {
+            None => Err("The portal closed without a colour".to_owned()),
+            Some(message) => {
                 let response = message
                     .body()
                     .deserialize::<Response<Color>>()
@@ -150,9 +146,84 @@ async fn portal_pick_colour(
         }
     }
 
-    match run(cancel).await {
-        Ok(result) => result,
-        Err(error) => Some(Err(error)),
+    let close_target = Rc::new(RefCell::new(None));
+    let requested = Rc::new(Cell::new(false));
+    let mut operation = Box::pin(run(close_target.clone(), requested.clone()));
+    let mut cancelled = Box::pin(cancel.recv());
+    let outcome = poll_fn(|cx| {
+        if let Poll::Ready(result) = operation.as_mut().poll(cx) {
+            return Poll::Ready(Ok(result));
+        }
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        Poll::Pending
+    })
+    .await;
+    match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Some(Err(error)),
+        Err(()) => {
+            if !requested.get() {
+                let (send, receive) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let _ = send.try_send(());
+                });
+                let mut startup_timeout = Box::pin(async move {
+                    let _ = receive.recv().await;
+                });
+                poll_fn(|cx| {
+                    if requested.get() {
+                        return Poll::Ready(());
+                    }
+                    if operation.as_mut().poll(cx).is_ready()
+                        || startup_timeout.as_mut().poll(cx).is_ready()
+                    {
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending
+                })
+                .await;
+            }
+            drop(operation);
+            let target = close_target.borrow().clone();
+            if requested.get()
+                && let Some((connection, request_path)) = target
+            {
+                let close = Box::pin(async move {
+                    if let Ok(request) = zbus::Proxy::new(
+                        &connection,
+                        "org.freedesktop.portal.Desktop",
+                        request_path.as_str(),
+                        "org.freedesktop.portal.Request",
+                    )
+                    .await
+                    {
+                        let _: Result<zbus::Message, _> = request.call_method("Close", &()).await;
+                    }
+                });
+                let (send, receive) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = send.try_send(());
+                });
+                let timeout = Box::pin(async move {
+                    let _ = receive.recv().await;
+                });
+                let mut close = close;
+                let mut timeout = timeout;
+                poll_fn(|cx| {
+                    if close.as_mut().poll(cx).is_ready() || timeout.as_mut().poll(cx).is_ready() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            None
+        }
     }
 }
 
@@ -187,7 +258,7 @@ pub struct Picker {
     hue: f32,
     pub sampling: bool,
     sample_source: Option<SampleSource>,
-    sample_cancel: Option<Box<dyn FnOnce() + Send>>,
+    sample_cancel: Option<Box<dyn FnOnce() -> Option<async_channel::Receiver<()>> + Send>>,
     generation: u64,
     status: String,
     stops: Vec<FocusHandle>,
@@ -197,13 +268,13 @@ pub struct Picker {
     menu: Option<bool>,
     menu_index: usize,
     menu_anchors: std::rc::Rc<std::cell::RefCell<[Option<Bounds<Pixels>>; 2]>>,
+    bounds: std::rc::Rc<std::cell::RefCell<Bounds<Pixels>>>,
     active: bool,
     p3: bool,
     notation: &'static str,
     hue_mode: u8,
     drag: Option<Drag>,
     cancelled_press: bool,
-    host_dismisses: bool,
     focus: FocusHandle,
     fields: Vec<Entity<PickerField>>,
     subscriptions: Vec<Subscription>,
@@ -245,13 +316,13 @@ impl Picker {
             menu: None,
             menu_index: 0,
             menu_anchors: Default::default(),
+            bounds: Default::default(),
             active: false,
             p3,
             notation,
             hue_mode,
             drag: None,
             cancelled_press: false,
-            host_dismisses: false,
             focus,
             fields: vec![],
             subscriptions: vec![],
@@ -507,13 +578,28 @@ impl Picker {
     }
 
     fn cancel_sample(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.sample_cancel.take() {
-            cancel();
-        }
-        self.sampling = false;
-        self.status.clear();
+        let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
         self.generation += 1;
-        self.focus_value(cx);
+        let generation = self.generation;
+        if let Some(cleanup) = cleanup {
+            self.status = "Closing the colour sampler".into();
+            cx.spawn(async move |this, cx| {
+                let _ = cleanup.recv().await;
+                let _ = this.update(cx, |p, cx| {
+                    if p.generation == generation {
+                        p.sampling = false;
+                        p.status.clear();
+                        p.focus_value(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.sampling = false;
+            self.status.clear();
+            self.focus_value(cx);
+        }
         cx.notify();
     }
     fn request_sample(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
@@ -958,6 +1044,10 @@ impl Picker {
         cx.notify();
     }
     #[cfg(test)]
+    pub(crate) fn set_draft_for_test(&mut self, index: usize, text: &str) {
+        self.draft = Some((index, text.into()));
+    }
+    #[cfg(test)]
     pub(crate) fn cancel_active_edit_for_test(&mut self, cx: &mut Context<Self>) {
         if self.drag.is_none() {
             self.drag = Some(Drag {
@@ -974,7 +1064,7 @@ impl Picker {
     /// Invalidate pending sampling before a host removes this view.
     pub fn cancel_pending(&mut self) {
         if let Some(cancel) = self.sample_cancel.take() {
-            cancel();
+            let _ = cancel();
         }
         self.draft = None;
         self.drag = None;
@@ -991,9 +1081,6 @@ impl Picker {
         #[cfg(target_os = "linux")]
         let _ = (window, cx);
     }
-    pub fn host_dismisses_outside(&mut self) {
-        self.host_dismisses = true;
-    }
     /// Close the transaction. True commits; false cancels all live preview.
     pub fn finish(&mut self, commit: bool, cx: &mut Context<Self>) {
         if commit {
@@ -1001,6 +1088,12 @@ impl Picker {
         }
         self.cancel_pending();
         cx.emit(Edit::Finish(commit));
+    }
+    /// Close because the host target changed: edits already emitted as previews
+    /// settle normally, but an unsubmitted typed draft must not reach the old target.
+    pub fn finish_invalidated(&mut self, commit: bool, cx: &mut Context<Self>) {
+        self.draft = None;
+        self.finish(commit, cx);
     }
     fn cancel_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else {
@@ -1355,8 +1448,11 @@ impl Render for Picker {
             .size_full()
         };
         let weak = cx.entity().downgrade();
+        let picker_bounds = self.bounds.clone();
         let tracking = canvas(
-            |_, _, _| {},
+            move |bounds, _, _| {
+                *picker_bounds.borrow_mut() = bounds;
+            },
             move |_, _, window, _| {
                 let sample = weak.clone();
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
@@ -1371,6 +1467,10 @@ impl Render for Picker {
                         }
                         MouseButton::Left => {
                             p.cancelled_press = false;
+                            if !p.sampling && !p.bounds.borrow().contains(&e.position) {
+                                p.finish(true, cx);
+                                return;
+                            }
                             #[cfg(target_os = "macos")]
                             if p.sampling {
                                 cx.stop_propagation();
@@ -1417,7 +1517,8 @@ impl Render for Picker {
             },
         )
         .absolute()
-        .inset_0();
+        .inset_0()
+        .size_full();
         let mut details = div().flex().flex_col().gap(px(t.space.sm)).flex_1();
         let swatch = |c: Color| {
             let ink = Rgba::new(c.0[0], c.0[1], c.0[2], c.0[3]);
@@ -1722,16 +1823,6 @@ impl Render for Picker {
                     cx.stop_propagation();
                 }
             }))
-            .when(!self.host_dismisses, |d| {
-                d.on_mouse_down_out(cx.listener(|p, e: &MouseDownEvent, _, cx| {
-                    if e.button == MouseButton::Right && (p.drag.is_some() || p.cancelled_press) {
-                        return;
-                    }
-                    if !p.sampling {
-                        p.finish(true, cx);
-                    }
-                }))
-            })
             .child(native_backdrop())
             .child(
                 div()
@@ -1981,6 +2072,130 @@ mod tests {
             })
         });
     }
+    #[::core::prelude::v1::test]
+    fn sample_cancel_holds_the_slot_until_cleanup_completes() {
+        let cx = &mut TestAppContext::single();
+        let (picker, vcx) = cx.add_window_view(|w, cx| {
+            Picker::new(
+                Color::parse("#FF6B1A").unwrap(),
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                w,
+                None,
+                cx,
+            )
+        });
+        let (done, cleanup) = async_channel::bounded(1);
+        picker.update(vcx, |p, cx| {
+            p.sampling = true;
+            p.sample_cancel = Some(Box::new(move || Some(cleanup)));
+            p.cancel_sample(cx);
+            assert!(p.sampling, "cleanup keeps the sampling slot occupied");
+            assert_eq!(p.status, "Closing the colour sampler");
+        });
+        vcx.run_until_parked();
+        assert!(picker.read_with(vcx, |p, _| p.sampling));
+        done.try_send(()).unwrap();
+        vcx.run_until_parked();
+        assert!(!picker.read_with(vcx, |p, _| p.sampling));
+        assert!(picker.read_with(vcx, |p, _| p.status.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn invalidated_finish_discards_an_unsubmitted_typed_draft() {
+        let cx = &mut TestAppContext::single();
+        let (picker, vcx) = cx.add_window_view(|w, cx| {
+            Picker::new(
+                Color::parse("#FF0000").unwrap(),
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                w,
+                None,
+                cx,
+            )
+        });
+        picker.update(vcx, |p, cx| {
+            p.draft = Some((9, "#34C759 / 50%".into()));
+            p.finish_invalidated(true, cx);
+            assert_eq!(p.color.hex(), "#FF0000");
+            assert!(p.draft.is_none());
+        });
+    }
+
+    struct PickerHost {
+        picker: Entity<Picker>,
+    }
+
+    impl PickerHost {
+        fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let picker = cx.new(|cx| {
+                Picker::new(
+                    Color::parse("#FF0000").unwrap(),
+                    pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                    window,
+                    None,
+                    cx,
+                )
+            });
+            Self { picker }
+        }
+    }
+
+    impl Render for PickerHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .size(px(100.))
+                    .flex()
+                    .flex_col()
+                    .child(self.picker.clone()),
+            )
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_level_outside_click_commits_and_closes() {
+        let cx = &mut TestAppContext::single();
+        let (host, vcx) = cx.add_window_view(|w, cx| PickerHost::new(w, cx));
+        let picker = host.update(vcx, |host, _| host.picker.clone());
+        vcx.simulate_resize(size(px(600.), px(400.)));
+        let events = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let saved = events.clone();
+        let _subscription = vcx.update(|_, cx| {
+            cx.subscribe(&picker, move |_, event, _| {
+                saved.borrow_mut().push(event.clone())
+            })
+        });
+        vcx.run_until_parked();
+        let tracked = picker.update(vcx, |p, _| *p.bounds.borrow());
+        let inside = point(tracked.origin.x + px(10.), tracked.origin.y + px(10.));
+        let outside = point(
+            tracked.origin.x + tracked.size.width + px(10.),
+            tracked.origin.y + tracked.size.height + px(10.),
+        );
+        vcx.simulate_click(inside, Modifiers::none());
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, Edit::Finish(_))),
+            "a click inside the picker bounds must not dismiss it"
+        );
+        picker.update(vcx, |p, _| {
+            p.set_draft_for_test(9, "#00FF00");
+        });
+        vcx.simulate_click(outside, Modifiers::none());
+        let events = events.borrow();
+        let value = events
+            .iter()
+            .position(|event| matches!(event, Edit::Value(hex) if hex == "#00FF00"));
+        let finish = events
+            .iter()
+            .position(|event| matches!(event, Edit::Finish(true)));
+        assert!(
+            value.is_some_and(|value| finish.is_some_and(|finish| value < finish)),
+            "a window-level click outside the picker bounds commits its typed draft before closing: {events:?}"
+        );
+    }
+
     #[::core::prelude::v1::test]
     fn colour_close_applies_typed_draft_after_focus_moves() {
         let cx = &mut TestAppContext::single();
