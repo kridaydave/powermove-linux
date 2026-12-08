@@ -550,7 +550,7 @@ impl Editor {
             skimming.on = on;
             skimming.audio = audio;
         }
-        Self {
+        let editor = Self {
             kernel,
             profile,
             ready: false,
@@ -607,7 +607,13 @@ impl Editor {
             mcp: None,
             shuttle: crate::shuttle::Shuttle::default(),
             skimming,
-        }
+        };
+        // The transport keeps grains behind its own flag: prime it once,
+        // before any output exists, so a hover's grain needs no first toggle.
+        editor
+            .audio
+            .audio_scrub(editor.skimming.on && editor.skimming.audio);
+        editor
     }
 
     /// Bind this editor window to the GUI MCP host. Project placement and
@@ -2288,6 +2294,12 @@ impl Editor {
         if rate.num < 0 && self.time <= frame / 2. {
             self.time = duration;
         }
+        // A run that starts outside its loop enters it the way the picture
+        // wraps: one position for the audio and the picture, never a run
+        // whose clocks disagree about where it began.
+        if let Some([start, end]) = shaped.repeat {
+            self.time = wrap_loop(self.time, start, end, rate.num > 0);
+        }
         let loop_range = shaped
             .repeat
             .map(|[start, end]| (engine::ticks(start), engine::ticks(end)));
@@ -2327,6 +2339,13 @@ impl Editor {
     /// audio device's pre-roll.
     fn playback_time(&mut self) -> Option<(f64, bool)> {
         let run = self.playing?;
+        // The loop's wrap is the position's, for every caller: pausing or
+        // turning the shuttle around lands on the displayed frame, not the
+        // unwrapped line the clock runs on.
+        let wrapped = |time: f64| match run.repeat {
+            Some((start, end)) => wrap_loop(time, start, end, run.rate.num > 0),
+            None => time,
+        };
         match self.audio.time(self.play_run) {
             audio::AudioTime::Playing(time) => {
                 self.playing = Some(PlayRun {
@@ -2334,7 +2353,7 @@ impl Editor {
                     from: time,
                     ..run
                 });
-                Some((time, false))
+                Some((wrapped(time), false))
             }
             audio::AudioTime::Starting => {
                 self.playing = Some(PlayRun {
@@ -2344,9 +2363,11 @@ impl Editor {
                 Some((run.from, true))
             }
             audio::AudioTime::Unavailable => Some((
-                run.from
-                    + run.started.elapsed().as_secs_f64() * run.rate.num as f64
-                        / run.rate.den as f64,
+                wrapped(
+                    run.from
+                        + run.started.elapsed().as_secs_f64() * run.rate.num as f64
+                            / run.rate.den as f64,
+                ),
                 false,
             )),
         }
@@ -2496,8 +2517,17 @@ impl Editor {
             return;
         }
         self.skimming.at = seconds;
-        if let Some(seconds) = seconds {
-            self.audio.scrub(engine::ticks(seconds));
+        // A grain is the hover's own: never while a run plays (a scrub seek
+        // would move it), never when Audio Skimming is off, and only of the
+        // composition under the pointer.
+        if let Some(seconds) = seconds
+            && self.playing.is_none()
+            && self.skimming.audio
+            && let Some(published) = self.published.clone()
+            && let Some(media) = self.playback_media(&published)
+        {
+            self.audio
+                .scrub(published.snapshot.clone(), media, engine::ticks(seconds));
         }
         self.request_preview(cx);
         cx.notify();
@@ -3423,10 +3453,11 @@ impl Editor {
             | "quit"
             | pm_shell::menu::QUIT_ACTION
             | "closeWindow" => true,
-            "newWindow" => !self.simple_editor,
-            // Tabs need the macOS tab model; until then they are disabled
-            // in the menu ("Unavailable on Linux"), never dead.
-            "newTab" | "nextTab" | "previousTab" | "moveTabToNewWindow" | "mergeAllWindows"
+            // Linux opens projects in separate windows, so New Tab is New
+            // Window, as macOS reads it with Separate Windows. The tab
+            // model's own commands stay disabled until it exists.
+            "newWindow" | "newTab" => !self.simple_editor,
+            "nextTab" | "previousTab" | "moveTabToNewWindow" | "mergeAllWindows"
             | "toggleTabOverview:" => false,
             "closeTab" => self.session.is_some(),
             "toggleSkimming" | "toggleAudioSkimming" => true,
@@ -3541,6 +3572,7 @@ impl Editor {
             "gotoEnd" => self.seek(self.timeline.index.duration, cx),
             "prevFrame" => self.seek(self.time - frame, cx),
             "nextFrame" => self.seek(self.time + frame, cx),
+            "stepFrames" => return self.transport_command(command, args, false, cx),
             "performMiniaturize:" => window.minimize_window(),
             "performZoom:" => window.zoom_window(),
             "toggleFullScreen:" => window.toggle_fullscreen(),
@@ -4805,6 +4837,13 @@ mod tests {
                         "{command} must be enabled"
                     );
                 }
+                // New Tab is a separate window here, as macOS reads it with
+                // Separate Windows; the tab model's own commands stay off.
+                assert_eq!(
+                    editor.command_available("newTab", cx),
+                    editor.command_available("newWindow", cx),
+                    "newTab follows newWindow"
+                );
                 // Selected-event navigation is availability-gated on a
                 // selection, as the shared planner answers it: disabled
                 // here, never dead.
@@ -4815,7 +4854,6 @@ mod tests {
                     );
                 }
                 for command in [
-                    "newTab",
                     "nextTab",
                     "previousTab",
                     "moveTabToNewWindow",
@@ -4893,6 +4931,114 @@ mod tests {
                 assert_eq!(run.from, duration, "reverse enters at the end");
                 assert!(run.repeat.is_some(), "Loop shapes the run");
                 editor.pause();
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn a_loop_wrap_reads_wrapped_for_every_caller(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.seek(2., cx);
+                assert!(editor.start_play(PlaybackRate::NORMAL, cx));
+                // The wall clock runs past the loop's end unwrapped; the
+                // position every caller reads is the displayed, wrapped one.
+                if let Some(run) = &mut editor.playing {
+                    run.from = 5.;
+                    run.started = Instant::now();
+                }
+                let (time, _) = editor.playback_time().expect("a run reads its time");
+                let Some((start, end)) = editor.playing.and_then(|run| run.repeat) else {
+                    panic!("Loop shapes the run");
+                };
+                assert!(
+                    (start..end).contains(&time),
+                    "wrapped {time} inside [{start}, {end})"
+                );
+                editor.pause();
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn forward_play_beyond_the_work_area_enters_its_loop(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                timeline::mount_test(editor, cx);
+                editor.seek(1., cx);
+                assert!(editor.layer_command("workIn", &[], cx), "workIn routes");
+                editor.seek(3., cx);
+                assert!(editor.layer_command("workOut", &[], cx), "workOut routes");
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let work = fixture
+                .kernel
+                .published(&fixture.session.project)
+                .and_then(|p| crate::play_range::work_area(&p));
+            if work == Some([1., 3.]) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the work area never landed (last: {work:?})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                // Past the work area's end with Loop on, forward play enters
+                // the loop: one position for the audio and the picture.
+                editor.seek(4., cx);
+                assert!(editor.start_play(PlaybackRate::NORMAL, cx));
+                let run = editor.playing.expect("forward plays");
+                let Some((start, end)) = run.repeat else {
+                    panic!("Loop shapes the run");
+                };
+                assert!(
+                    (start..end).contains(&run.from),
+                    "entered {} inside [{start}, {end})",
+                    run.from
+                );
+                editor.pause();
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    /// Back/Forward 10 Frames step the playhead through the transport
+    /// handler the menu now routes to; no argument is not a command.
+    #[gpui::test]
+    fn step_frames_moves_the_playhead_through_the_transport(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                timeline::mount_test(editor, cx);
+                let frame = 1. / editor.timeline.index.fps.max(1.);
+                let ten = [serde_json::json!(10)];
+                assert!(editor.transport_command("stepFrames", &ten, false, cx));
+                assert!(
+                    (editor.time - 10. * frame).abs() < 1e-9,
+                    "forward ten frames: {}",
+                    editor.time
+                );
+                let back = [serde_json::json!(-10)];
+                assert!(editor.transport_command("stepFrames", &back, false, cx));
+                assert!(
+                    editor.time.abs() < 1e-9,
+                    "back ten returns to the start: {}",
+                    editor.time
+                );
+                assert!(
+                    !editor.transport_command("stepFrames", &[], false, cx),
+                    "no argument is not a command"
+                );
             });
         });
         fixture.actor.shutdown();

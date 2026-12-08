@@ -55,6 +55,8 @@ enum Control {
         run: u64,
     },
     Scrub {
+        snapshot: Snapshot,
+        media: Arc<Media>,
         time: Ticks,
     },
     AudioScrub(bool),
@@ -72,6 +74,8 @@ impl Audio {
                 let mut output = None;
                 let mut playing_media = None;
                 let mut transport_run = None;
+                let mut scrub_enabled = false;
+                let mut scrub_bound: Option<(u64, u64)> = None;
                 while let Ok(control) = pending.recv() {
                     match control {
                         Control::Play {
@@ -83,6 +87,7 @@ impl Audio {
                             loop_range,
                         } => {
                             transport_run = Some(run);
+                            scrub_bound = None;
                             let result =
                                 start(&mut output, &snapshot, &media, time, rate, loop_range);
                             let mut published = published.lock().unwrap();
@@ -114,15 +119,37 @@ impl Audio {
                                 }
                             }
                         }
-                        Control::Scrub { time } => {
-                            if let Some(output) = &output {
-                                let _ = output.command(TransportCommand::Seek {
-                                    time,
-                                    mode: SeekMode::Scrub,
-                                });
+                        Control::Scrub {
+                            snapshot,
+                            media,
+                            time,
+                        } => {
+                            // A grain never moves a run: while the transport
+                            // plays, hovers are the picture's alone.
+                            if transport_run.is_none() && scrub_enabled {
+                                // Binding builds the mix graph: once per
+                                // publication, not once per hover frame.
+                                let stamp = (snapshot.doc_id, snapshot.revision);
+                                let bound = scrub_bound == Some(stamp);
+                                if !bound {
+                                    scrub_bound =
+                                        bind(&mut output, &snapshot, &media).ok().map(|_| stamp);
+                                }
+                                let playback = if bound || scrub_bound == Some(stamp) {
+                                    output.as_ref()
+                                } else {
+                                    None
+                                };
+                                if let Some(playback) = playback {
+                                    let _ = playback.command(TransportCommand::Seek {
+                                        time,
+                                        mode: SeekMode::Scrub,
+                                    });
+                                }
                             }
                         }
                         Control::AudioScrub(enabled) => {
+                            scrub_enabled = enabled;
                             if let Some(output) = &output {
                                 let _ = output.command(TransportCommand::AudioScrub { enabled });
                             }
@@ -187,9 +214,15 @@ impl Audio {
         }
     }
 
-    /// A skim grain at `time` (no-op until an output exists).
-    pub fn scrub(&self, time: Ticks) {
-        let _ = self.commands.send(Control::Scrub { time });
+    /// A skim grain of the hovered composition at `time`. The output binds
+    /// it on first use; while a run plays the grain is the run's, so this
+    /// is the hover's alone.
+    pub fn scrub(&self, snapshot: Snapshot, media: Arc<Media>, time: Ticks) {
+        let _ = self.commands.send(Control::Scrub {
+            snapshot,
+            media,
+            time,
+        });
     }
 
     pub fn audio_scrub(&self, enabled: bool) {
@@ -231,13 +264,12 @@ impl Audio {
     }
 }
 
-fn start<'a>(
+/// The output device bound to a composition: created on first use (a skim
+/// before the first Play counts), rebound whenever the project changes.
+fn bind<'a>(
     output: &'a mut Option<Playback>,
     snapshot: &Snapshot,
     media: &Media,
-    time: Ticks,
-    rate: PlaybackRate,
-    loop_range: Option<(Ticks, Ticks)>,
 ) -> pm_audio::Result<&'a Playback> {
     let sample_rate = pm_audio::mixer::project_sample_rate(&snapshot.document);
     if output.as_ref().is_some_and(|playback| {
@@ -262,6 +294,18 @@ fn start<'a>(
     for (layer, asset, problem) in problems {
         eprintln!("Audio source {asset:?} on layer {layer:?}: {problem}");
     }
+    Ok(playback)
+}
+
+fn start<'a>(
+    output: &'a mut Option<Playback>,
+    snapshot: &Snapshot,
+    media: &Media,
+    time: Ticks,
+    rate: PlaybackRate,
+    loop_range: Option<(Ticks, Ticks)>,
+) -> pm_audio::Result<&'a Playback> {
+    let playback = bind(output, snapshot, media)?;
     let loop_range = loop_range
         .map(|(start, end)| pm_protocol::common::TickRange { start, end })
         .filter(|range| range.is_valid());

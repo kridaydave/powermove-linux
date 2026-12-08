@@ -203,8 +203,7 @@ impl MenuBar {
                     || (!enabled
                         && matches!(
                             item.command.as_str(),
-                            "newTab"
-                                | "nextTab"
+                            "nextTab"
                                 | "previousTab"
                                 | "moveTabToNewWindow"
                                 | "mergeAllWindows"
