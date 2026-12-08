@@ -677,20 +677,17 @@ impl<'a> super::PlatformIo for MacosPlatformIo<'a> {
     }
 
     fn clipboard_media(&self) -> Option<super::ClipboardMedia> {
+        if let Some(svg) = pasteboard_svg() {
+            return Some(super::ClipboardMedia::Svg(svg));
+        }
         match pasteboard_media() {
             Some(PastedMedia::Files(paths)) => Some(super::ClipboardMedia::Files(paths)),
             Some(PastedMedia::Image { data, png }) => {
                 Some(super::ClipboardMedia::Image { data, png })
             }
-            None => {
-                if let Some(svg) = pasteboard_svg() {
-                    Some(super::ClipboardMedia::Svg(svg))
-                } else {
-                    paste_board()
-                        .stringForType(unsafe { NSPasteboardTypeString })
-                        .map(|text| super::ClipboardMedia::Text(text.to_string()))
-                }
-            }
+            None => paste_board()
+                .stringForType(unsafe { NSPasteboardTypeString })
+                .map(|text| super::ClipboardMedia::Text(text.to_string())),
         }
     }
 

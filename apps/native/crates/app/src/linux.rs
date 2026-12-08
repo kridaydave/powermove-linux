@@ -1510,9 +1510,12 @@ impl Editor {
             } else {
                 host.frame()
             };
+            let (x, y) = host
+                .position()
+                .map_or((None, None), |(x, y)| (Some(x), Some(y)));
             session_store::StoredWindowGeometry {
-                x: frame[0],
-                y: frame[1],
+                x,
+                y,
                 width: frame[2],
                 height: frame[3],
                 fullscreen: host.is_fullscreen(),

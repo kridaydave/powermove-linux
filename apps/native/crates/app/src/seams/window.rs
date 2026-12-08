@@ -217,16 +217,31 @@ impl ShellWindow for pm_shell::Host {
     }
 
     fn tab_group(&self) -> Option<TabGroupState> {
-        let count = self
+        let windows = self
             .window
             .tabbedWindows()
-            .map(|windows| windows.len())
-            .unwrap_or(1);
+            .map(|windows| windows.to_vec())
+            .filter(|windows| !windows.is_empty())
+            .unwrap_or_else(|| vec![self.window.clone()]);
+        let group = self.window.tabGroup();
+        let selected_number = group
+            .as_ref()
+            .and_then(|group| group.selectedWindow())
+            .map(|window| window.windowNumber())
+            .unwrap_or_else(|| self.window.windowNumber());
+        let selected_index = windows
+            .iter()
+            .position(|window| window.windowNumber() == selected_number)
+            .unwrap_or(0);
+        let leader = windows.first().and_then(|first| {
+            (first.windowNumber() != self.window.windowNumber())
+                .then(|| objc2::rc::Retained::as_ptr(first) as usize as u64)
+        });
         Some(TabGroupState {
-            window_count: count,
-            selected_index: self.tab_index(),
-            bar_visible: count > 1,
-            leader: self.tab_leader(),
+            window_count: windows.len(),
+            selected_index,
+            bar_visible: group.as_ref().is_some_and(|group| group.isTabBarVisible()),
+            leader,
         })
     }
 
@@ -279,7 +294,7 @@ impl ShellWindow for pm_shell::Host {
     }
 
     fn is_visible(&self) -> bool {
-        true
+        self.window_id().is_some()
     }
 
     fn scale_factor(&self) -> f32 {

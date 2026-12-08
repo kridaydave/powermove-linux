@@ -18,8 +18,12 @@ pub enum StoredProject {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredWindowGeometry {
-    pub x: f64,
-    pub y: f64,
+    /// Screen position when the compositor exposes one. Wayland does not, so
+    /// truthful records there carry size/fullscreen without a fake position.
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
     pub width: f64,
     pub height: f64,
     pub fullscreen: bool,
@@ -27,8 +31,12 @@ pub struct StoredWindowGeometry {
 
 impl StoredWindowGeometry {
     fn valid(self) -> bool {
-        self.x.is_finite()
-            && self.y.is_finite()
+        let position_valid = match (self.x, self.y) {
+            (Some(x), Some(y)) => x.is_finite() && y.is_finite(),
+            (None, None) => true,
+            _ => false,
+        };
+        position_valid
             && self.width.is_finite()
             && self.height.is_finite()
             && self.width >= 160.
@@ -128,8 +136,8 @@ mod tests {
                     path: PathBuf::from("/tmp/a.pmv"),
                 },
                 geometry: Some(StoredWindowGeometry {
-                    x: 24.,
-                    y: 32.,
+                    x: Some(24.),
+                    y: Some(32.),
                     width: 900.,
                     height: 640.,
                     fullscreen: false,
@@ -165,8 +173,8 @@ mod tests {
     fn geometry_round_trips_and_impossible_geometry_is_dropped() {
         let profile = tempdir("geometry");
         let geometry = StoredWindowGeometry {
-            x: 120.5,
-            y: 80.25,
+            x: Some(120.5),
+            y: Some(80.25),
             width: 1188.5,
             height: 768.,
             fullscreen: true,

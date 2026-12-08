@@ -157,6 +157,11 @@ impl Host {
     pub fn frame(&self) -> [f64; 4] {
         self.frame
     }
+    /// Wayland does not expose or honor client-controlled window positions.
+    /// Only X11/headless GPUI bounds carry a meaningful origin.
+    pub fn position(&self) -> Option<(f64, f64)> {
+        (gpui::guess_compositor() != "Wayland").then_some((self.frame[0], self.frame[1]))
+    }
     pub fn restore_frame(&self) -> [f64; 4] {
         self.restore_frame
     }
@@ -616,6 +621,12 @@ pub fn open_integrated(
             editor.focus_canvas(window, cx);
             cx.observe_window_appearance(window, |editor, window, cx| {
                 editor.follow_appearance(window, cx)
+            })
+            .detach();
+            cx.observe_window_bounds(window, |editor, window, _cx| {
+                if let Some(host) = &editor.host {
+                    host.borrow_mut().sync_window(window);
+                }
             })
             .detach();
             cx.observe_window_activation(window, |editor, window, cx| {

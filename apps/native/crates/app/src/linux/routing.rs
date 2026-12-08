@@ -517,9 +517,21 @@ pub fn open_initial(path: Option<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
         session_store::load(&router.profile)
     };
     let launch_id = path.as_deref().map(project::stable_file_id);
+    let launch_geometry = path.as_ref().and_then(|path| {
+        let launch_id = project::stable_file_id(path);
+        records.iter().find_map(|record| match &record.project {
+            session_store::StoredProject::File { path: stored }
+                if project::stable_file_id(stored) == launch_id =>
+            {
+                record.geometry
+            }
+            _ => None,
+        })
+    });
     let mut opened = false;
     if let Some(path) = path {
-        opened |= open_window(Some(SessionSource::File(path)), cx).is_ok();
+        opened |=
+            open_window_with_geometry(Some(SessionSource::File(path)), launch_geometry, cx).is_ok();
     }
     for record in records {
         let geometry = record.geometry;
@@ -917,9 +929,15 @@ fn restored_window_bounds(
     fallback: Bounds<gpui::Pixels>,
 ) -> WindowBounds {
     let frame = geometry
-        .map(|geometry| Bounds {
-            origin: gpui::point(px(geometry.x as f32), px(geometry.y as f32)),
-            size: size(px(geometry.width as f32), px(geometry.height as f32)),
+        .map(|geometry| {
+            let origin = match (geometry.x, geometry.y) {
+                (Some(x), Some(y)) => gpui::point(px(x as f32), px(y as f32)),
+                _ => fallback.origin,
+            };
+            Bounds {
+                origin,
+                size: size(px(geometry.width as f32), px(geometry.height as f32)),
+            }
         })
         .unwrap_or(fallback);
     if geometry.is_some_and(|geometry| geometry.fullscreen) {
@@ -960,8 +978,8 @@ fn open_window_with_geometry(
         editor.update(cx, |editor, _| {
             if let Some(host) = &editor.panels.host {
                 host.borrow_mut().set_restore_frame([
-                    geometry.x,
-                    geometry.y,
+                    geometry.x.unwrap_or_else(|| fallback.origin.x.into()),
+                    geometry.y.unwrap_or_else(|| fallback.origin.y.into()),
                     geometry.width,
                     geometry.height,
                 ]);
@@ -2295,8 +2313,8 @@ mod tests {
             size: size(px(3.), px(4.)),
         };
         let geometry = session_store::StoredWindowGeometry {
-            x: 120.5,
-            y: 80.25,
+            x: Some(120.5),
+            y: Some(80.25),
             width: 900.,
             height: 640.,
             fullscreen: false,
@@ -2317,6 +2335,19 @@ mod tests {
         else {
             panic!("fullscreen geometry restores fullscreen with its windowed frame");
         };
+        assert_eq!(frame.size.width, px(900.));
+        assert_eq!(frame.size.height, px(640.));
+
+        let positionless = session_store::StoredWindowGeometry {
+            x: None,
+            y: None,
+            ..geometry
+        };
+        let WindowBounds::Fullscreen(frame) = restored_window_bounds(Some(positionless), fallback)
+        else {
+            panic!("positionless fullscreen geometry still restores size and mode");
+        };
+        assert_eq!(frame.origin, fallback.origin);
         assert_eq!(frame.size.width, px(900.));
         assert_eq!(frame.size.height, px(640.));
     }
