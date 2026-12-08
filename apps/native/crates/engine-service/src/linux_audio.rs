@@ -48,10 +48,16 @@ enum Control {
         snapshot: Snapshot,
         media: Arc<Media>,
         time: Ticks,
+        rate: PlaybackRate,
+        loop_range: Option<(Ticks, Ticks)>,
     },
     Pause {
         run: u64,
     },
+    Scrub {
+        time: Ticks,
+    },
+    AudioScrub(bool),
 }
 
 impl Audio {
@@ -73,9 +79,12 @@ impl Audio {
                             snapshot,
                             media,
                             time,
+                            rate,
+                            loop_range,
                         } => {
                             transport_run = Some(run);
-                            let result = start(&mut output, &snapshot, &media, time);
+                            let result =
+                                start(&mut output, &snapshot, &media, time, rate, loop_range);
                             let mut published = published.lock().unwrap();
                             if let Ok(device) = result.as_ref() {
                                 playing_media = Some(media);
@@ -105,6 +114,19 @@ impl Audio {
                                 }
                             }
                         }
+                        Control::Scrub { time } => {
+                            if let Some(output) = &output {
+                                let _ = output.command(TransportCommand::Seek {
+                                    time,
+                                    mode: SeekMode::Scrub,
+                                });
+                            }
+                        }
+                        Control::AudioScrub(enabled) => {
+                            if let Some(output) = &output {
+                                let _ = output.command(TransportCommand::AudioScrub { enabled });
+                            }
+                        }
                     }
                 }
                 drop(output);
@@ -117,7 +139,14 @@ impl Audio {
         })
     }
 
-    pub fn play(&self, snapshot: Snapshot, media: Arc<Media>, time: Ticks) -> u64 {
+    pub fn play(
+        &self,
+        snapshot: Snapshot,
+        media: Arc<Media>,
+        time: Ticks,
+        rate: PlaybackRate,
+        loop_range: Option<(Ticks, Ticks)>,
+    ) -> u64 {
         let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         let previous = self.owner.swap(run, Ordering::AcqRel);
         if previous != 0 {
@@ -133,6 +162,8 @@ impl Audio {
                     snapshot,
                     media,
                     time,
+                    rate,
+                    loop_range,
                 })
                 .is_err()
             {
@@ -154,6 +185,15 @@ impl Audio {
             *self.clock.lock().unwrap() = OutputClock::Unavailable;
             let _ = self.commands.send(Control::Pause { run });
         }
+    }
+
+    /// A skim grain at `time` (no-op until an output exists).
+    pub fn scrub(&self, time: Ticks) {
+        let _ = self.commands.send(Control::Scrub { time });
+    }
+
+    pub fn audio_scrub(&self, enabled: bool) {
+        let _ = self.commands.send(Control::AudioScrub(enabled));
     }
 
     pub fn owner(&self) -> Option<u64> {
@@ -196,17 +236,19 @@ fn start<'a>(
     snapshot: &Snapshot,
     media: &Media,
     time: Ticks,
+    rate: PlaybackRate,
+    loop_range: Option<(Ticks, Ticks)>,
 ) -> pm_audio::Result<&'a Playback> {
-    let rate = pm_audio::mixer::project_sample_rate(&snapshot.document);
+    let sample_rate = pm_audio::mixer::project_sample_rate(&snapshot.document);
     if output.as_ref().is_some_and(|playback| {
-        playback.format().sample_rate != rate
+        playback.format().sample_rate != sample_rate
             || playback.stream().is_some_and(|stream| stream.failed())
     }) {
         *output = None;
     }
     if output.is_none() {
         *output = Some(Playback::start(
-            MixFormat::stereo(rate),
+            MixFormat::stereo(sample_rate),
             SourceCache::new(64 << 20, 2),
             PlaybackConfig::default(),
         )?);
@@ -220,14 +262,16 @@ fn start<'a>(
     for (layer, asset, problem) in problems {
         eprintln!("Audio source {asset:?} on layer {layer:?}: {problem}");
     }
+    let loop_range = loop_range
+        .map(|(start, end)| pm_protocol::common::TickRange { start, end })
+        .filter(|range| range.is_valid());
     playback.commands([
+        TransportCommand::SetLoop { range: loop_range },
         TransportCommand::Seek {
             time,
             mode: SeekMode::Exact,
         },
-        TransportCommand::Play {
-            rate: PlaybackRate::NORMAL,
-        },
+        TransportCommand::Play { rate },
     ])?;
     Ok(playback)
 }
