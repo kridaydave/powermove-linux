@@ -3570,7 +3570,7 @@ impl Controller {
                                         };
                                         let _ = this.update(cx, |v, _| {
                                             let names = v.asset_names();
-                                            let files = quick_look_files(
+                                            let files = crate::project_actions::preview_files(
                                                 &selection,
                                                 &id,
                                                 &v.media_base.originals,
@@ -6413,81 +6413,15 @@ mod project_view_tests {
 impl Controller {
     /// The open project's asset names, by id (what the Project shows).
     pub(crate) fn asset_names(&self) -> std::collections::HashMap<String, String> {
-        let Some(published) = &self.published else {
-            return Default::default();
-        };
-        let Some(pm_model::doc::NodeKind::Object(assets)) = published
-            .snapshot
-            .root()
-            .and_then(|r| r.get("assets"))
-            .map(|a| a.kind())
-        else {
-            return Default::default();
-        };
-        assets
-            .iter()
-            .filter_map(|(id, record)| {
-                let name = record.get("name")?.to_value().as_str()?.to_owned();
-                Some((id.as_str()?.to_owned(), name))
-            })
-            .collect()
+        self.published
+            .as_ref()
+            .map(|published| crate::project_actions::asset_names(published))
+            .unwrap_or_default()
     }
-}
-
-/// The files Quick Look shows for Space on `pressed`: the whole selection
-/// when it holds that item (the arrow keys then move through it), else that
-/// item; each asset's original, an image sequence as its first frame.
-fn quick_look_files(
-    selection: &[String],
-    pressed: &str,
-    originals: &std::collections::BTreeMap<String, std::path::PathBuf>,
-) -> Vec<(String, std::path::PathBuf)> {
-    let ids: Vec<&str> = if selection.iter().any(|s| s == pressed) {
-        selection.iter().map(String::as_str).collect()
-    } else {
-        vec![pressed]
-    };
-    ids.into_iter()
-        .filter_map(|id| Some((id, originals.get(id)?)))
-        .map(|(id, path)| {
-            let file = match pm_media::image::sequence::Manifest::read(path) {
-                Ok(Some(sequence)) => (sequence.first..=sequence.last)
-                    .map(|n| sequence.file(n))
-                    .find(|f| f.is_file())
-                    .unwrap_or_else(|| path.clone()),
-                _ => path.clone(),
-            };
-            (id.to_owned(), file)
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod quick_look_tests {
-    /// Space on a selected item shows the selection's originals in order;
-    /// on an item outside the selection, that item alone; items without an
-    /// original (compositions) are left out.
-    #[test]
-    fn quick_look_shows_the_selections_originals() {
-        let originals: std::collections::BTreeMap<String, std::path::PathBuf> = [
-            ("a".to_owned(), "/m/a.mov".into()),
-            ("b".to_owned(), "/m/b.png".into()),
-        ]
-        .into();
-        let selection = ["b".to_owned(), "c".to_owned(), "a".to_owned()];
-        assert_eq!(
-            super::quick_look_files(&selection, "a", &originals),
-            [
-                ("b".to_owned(), std::path::PathBuf::from("/m/b.png")),
-                ("a".to_owned(), "/m/a.mov".into())
-            ]
-        );
-        assert_eq!(
-            super::quick_look_files(&["b".to_owned()], "a", &originals),
-            [("a".to_owned(), std::path::PathBuf::from("/m/a.mov"))]
-        );
-    }
-
     #[test]
     fn studio_add_choices_includes_blender_lights_null_meshes_and_camera() {
         let choices = super::studio_add_choices();

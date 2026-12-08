@@ -16,7 +16,7 @@ use std::{collections::VecDeque, path::PathBuf};
 pub enum Pending {
     File(PathBuf),
     /// A received project keeps its underlying file through the window change.
-    ReceivedFile(PathBuf, gpui_macos::ReceivedDrop),
+    ReceivedFile(PathBuf, std::sync::Arc<dyn crate::seams::file_drop::DropLease>),
     /// A project in the library, by id (a copy offered from its file's window).
     Library(String),
     /// A project an agent opened while its window showed another: already

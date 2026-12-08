@@ -3,6 +3,7 @@ pub mod announcer;
 pub mod control;
 pub mod datetime;
 pub mod extensions;
+pub mod file_drop;
 pub mod menu;
 pub mod modal;
 pub mod settings;

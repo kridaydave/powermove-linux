@@ -1,6 +1,7 @@
 //! GPUI host for accepted pm-surface trees. Publications compile on a worker;
 //! render reads compiled facts only and never waits on JS, the kernel or disk.
 //! Ordinary controls deliver events to JS; native surfaces own their own input.
+use crate::seams::file_drop::FileDrops;
 use crate::v4_compile::{Kit, NodeView, Prepared, TokenTable};
 use crate::v4_control::{control_kind, control_options};
 use gpui::{prelude::*, *};
@@ -2853,7 +2854,7 @@ impl SurfaceView {
         id: Id,
         event: &str,
         mut detail: EventDetail,
-        received: Option<gpui_macos::ReceivedDrop>,
+        received: Option<std::sync::Arc<dyn crate::seams::file_drop::DropLease>>,
         cx: &mut Context<Self>,
     ) {
         if detail.value.as_ref().is_some_and(Value::is_string)
@@ -6174,7 +6175,7 @@ impl SurfaceView {
                     .on_drop(cx.listener(move |v, paths: &ExternalPaths, window, cx| {
                         cx.stop_propagation();
                         let detail = file_drop(paths.paths(), window.modifiers().alt);
-                        let received = gpui_macos::ReceivedDrop::for_paths(paths.paths());
+                        let received = crate::seams::file_drop::system_file_drops().lease_for_paths(paths.paths());
                         v.send_with_drop(id, "drop", detail, received, cx);
                     }));
             }

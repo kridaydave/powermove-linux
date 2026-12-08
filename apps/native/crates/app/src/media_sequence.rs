@@ -1,10 +1,16 @@
 //! File ▸ Import Image Sequence… and numbered stills picked or dropped as
 //! media: today's `chooseSequence` sheet, then an import that reads the
 //! frames into one clip on the import worker (`pm_builtins::media_import`).
+#[cfg(target_os = "macos")]
+use crate::seams::file_drop::FileDrops;
+#[cfg(target_os = "macos")]
 use crate::{platform, session::Controller, sheets::OpenSheet};
+#[cfg(target_os = "macos")]
 use gpui::Context;
 use pm_builtins::media_import::{ImportRequest, SequenceImport, order_sequence};
-use std::{path::PathBuf, rc::Rc};
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::rc::Rc;
 
 /// The picker's filter: `IMAGE_SEQUENCE_ACCEPT`, and the film scan and
 /// design formats renders come in.
@@ -187,7 +193,7 @@ impl Choice {
 
 /// The import an answer asks for, its layers landing at `place` (a time and
 /// a place in the stack); `None` for Reimport….
-fn request(
+pub(crate) fn request(
     answer: Answer,
     place: Option<(f64, Option<usize>)>,
     folder: Option<String>,
@@ -215,11 +221,12 @@ fn request(
 }
 
 /// `fps` as the field shows it: `30`, `29.97`.
-fn rate_text(fps: f64) -> String {
+pub(crate) fn rate_text(fps: f64) -> String {
     let text = format!("{fps:.3}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     /// File ▸ Import Image Sequence…: choose the frames, then the sheet.
     pub(crate) fn pick_sequence(&mut self, cx: &mut Context<Self>) {
@@ -255,7 +262,7 @@ impl Controller {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let received = gpui_macos::ReceivedDrop::for_paths(&paths);
+        let received = crate::seams::file_drop::system_file_drops().lease_for_paths(&paths);
         let mut choice = Choice::new(paths, required);
         if let Some(picked) = picked {
             choice = choice.picked(picked);
@@ -343,6 +350,7 @@ impl Controller {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// The sheet on the shared Settings-sheet recipe, and its duration label.
 fn sheet(
     choice: &Choice,

@@ -1,3 +1,4 @@
+use crate::seams::file_drop::FileDrops;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
 use pm_engine_service::{EngineService, MediaCatalog, Viewer, ViewerConfig};
@@ -3042,7 +3043,7 @@ impl Controller {
         crate::telemetry::note_source(&mut self.telemetry_open, &source);
         let received = match &source {
             SessionSource::File(path) => {
-                gpui_macos::ReceivedDrop::for_paths(std::slice::from_ref(path))
+                crate::seams::file_drop::system_file_drops().lease_for_paths(std::slice::from_ref(path))
             }
             _ => None,
         };
@@ -3269,7 +3270,7 @@ impl Controller {
         saved: bool,
         created: bool,
         pending: impl std::future::Future<Output = Option<Result<ShellReply, KernelFailure>>> + 'static,
-        received: Option<gpui_macos::ReceivedDrop>,
+        received: Option<Arc<dyn crate::seams::file_drop::DropLease>>,
         cx: &mut Context<Self>,
     ) {
         // Only a window without a project opens one (`open_named`,
@@ -6628,7 +6629,7 @@ fn delete_media_alert(
             "Remove",
         )
     } else {
-        let (title, detail) = delete_media_question(name, count, references);
+        let (title, detail) = crate::project_actions::delete_media_question(name, count, references);
         (title, detail, "Delete")
     };
     Alert::new(
@@ -6639,24 +6640,6 @@ fn delete_media_alert(
             Button::new("Cancel", false).cancel(),
         ],
     )
-}
-
-/// v1's Delete Media question: one item by name, several by count, and how
-/// many layers go with them.
-fn delete_media_question(name: Option<&str>, count: usize, references: usize) -> (String, String) {
-    match name {
-        Some(name) => (
-            format!("Delete “{name}”?"),
-            format!(
-                "This also removes {references} {} this media. You can undo this.",
-                if references == 1 { "layer that uses" } else { "layers that use" }
-            ),
-        ),
-        None => (
-            format!("Delete {count} media files?"),
-            "This also removes layers that use the selected media. You can undo this.".into(),
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -6674,23 +6657,6 @@ mod delete_media_question_tests {
             assert!(alert.buttons[0].destructive);
             assert_eq!(alert.buttons[1].key, crate::alert::Key::Escape);
         }
-    }
-    /// v1's question: one item by name with its layer count, several by
-    /// count.
-    #[test]
-    fn delete_media_asks_as_v1_did() {
-        assert_eq!(
-            super::delete_media_question(Some("Sky.png"), 1, 1),
-            (
-                "Delete “Sky.png”?".to_owned(),
-                "This also removes 1 layer that uses this media. You can undo this.".to_owned()
-            )
-        );
-        assert_eq!(
-            super::delete_media_question(Some("Sky.png"), 1, 3).1,
-            "This also removes 3 layers that use this media. You can undo this."
-        );
-        assert_eq!(super::delete_media_question(None, 4, 2).0, "Delete 4 media files?");
     }
 }
 

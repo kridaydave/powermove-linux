@@ -9,6 +9,7 @@
 //! (`pm_first_launch::later` holds the rule); newer work there comes in only
 //! when the person asks, with its progress in this window.
 use crate::extension_transfer::Update;
+use crate::seams::file_drop::FileDrops;
 use anyhow::Result;
 use pm_first_launch::{
     Config, DeltaPrepared, Event, KeychainDenied, Launch, LowDisk, Outcome, ProfileRefused, Step,
@@ -2355,8 +2356,8 @@ impl Library {
         }
         if !self.attached.load(Ordering::Acquire) {
             attach_with_handoff(&self.kernel, &self.plan.profile)?;
-            if let Err(error) =
-                gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
+            if let Err(error) = crate::seams::file_drop::system_file_drops()
+                .clear_incoming(&self.plan.profile.join("media/received"))
             {
                 eprintln!("Could not clear unfinished media drops: {error}");
             }

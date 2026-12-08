@@ -4,6 +4,7 @@
 //! first), search, select-and-seek, inline edit, Add at Playhead, Split,
 //! Delete, Import (SRT/WebVTT picker or drop) and Export Captions….
 //! Every edit is one kernel transaction with today's Undo names.
+use crate::seams::file_drop::FileDrops;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_captions::{CaptionCue, CaptionFormat};
@@ -669,7 +670,8 @@ impl Controller {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let received = gpui_macos::ReceivedDrop::for_paths(std::slice::from_ref(&path));
+        let received = crate::seams::file_drop::system_file_drops()
+            .lease_for_paths(std::slice::from_ref(&path));
         let task = cx.background_executor().spawn(async move {
             let _received = received;
             let text = decode_text(std::fs::read(&path).ok()?);

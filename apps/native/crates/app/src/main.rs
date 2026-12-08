@@ -13,6 +13,11 @@ mod gizmo_layer;
 #[allow(dead_code, unused_imports)]
 mod layer_commands;
 mod layer_placement;
+#[cfg(target_os = "linux")]
+mod media_import;
+#[cfg(target_os = "linux")]
+mod media_sequence;
+mod project_actions;
 mod seams;
 #[cfg(target_os = "linux")]
 mod shape_tool;

@@ -1,41 +1,33 @@
 //! Import Media from the UI. Pickers and drops land here on the main thread;
 //! probing, byte retention and the kernel's reply all wait on a worker.
+use crate::seams::file_drop::{FileDrops, lease_as_media, system_file_drops};
+#[cfg(target_os = "macos")]
 use crate::{platform, session::Controller};
+#[cfg(target_os = "macos")]
 use gpui::{App, Context};
-use pm_builtins::media_import::{ImportProgress, ImportRequest, Outcome, SvgPlacement, extensions};
+use pm_builtins::media_import::{ImportRequest, SvgPlacement};
+#[cfg(target_os = "macos")]
+use pm_builtins::media_import::{ImportProgress, Outcome, extensions};
+#[cfg(target_os = "macos")]
 use serde_json::json;
-use std::{
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
-};
-
-#[derive(Debug)]
-struct ReceivedMedia(gpui_macos::ReceivedDrop);
-
-impl pm_builtins::media_import::ReceivedMedia for ReceivedMedia {
-    fn owns(&self, path: &std::path::Path) -> bool {
-        self.0.owns(path)
-    }
-
-    fn keep(&self, paths: &[PathBuf]) {
-        self.0.keep(paths);
-    }
-}
+use std::{path::PathBuf, sync::Arc};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 
 pub(crate) fn lookup_received_drop(
     paths: &[PathBuf],
 ) -> Option<Arc<dyn pm_builtins::media_import::ReceivedMedia>> {
-    Some(Arc::new(ReceivedMedia(
-        gpui_macos::ReceivedDrop::for_paths(paths)?,
-    )))
+    system_file_drops().lease_for_paths(paths).map(lease_as_media)
 }
 
+#[cfg(target_os = "macos")]
 /// An extension's `assets.import`: the realm promise to answer and the held file.
 pub(crate) struct ExtensionImport {
     pub answer: u64,
     pub file: u64,
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     /// File ▸ Import…, Project panel Import and Replace. `place` adds a layer
     /// per file at the playhead, as `PM.pickFiles` does. Import takes files
@@ -1277,6 +1269,7 @@ pub(crate) fn svg_drop_placement(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn stage_pasted_svg(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
     let dir = tempfile::Builder::new()
         .prefix("powermove-paste-")
@@ -1291,11 +1284,13 @@ fn stage_pasted_svg(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> 
     Ok((dir, path))
 }
 
+#[cfg(target_os = "macos")]
 /// How long the pill says "Done" after the last import ends (v1's 3.4 s).
 const TASK_DONE_SHOWN: std::time::Duration = std::time::Duration::from_millis(3400);
 /// The pill for an import: files read of `total` (`done`, the file being
 /// read), or the encode's line for an image sequence; imports waiting
 /// behind it are counted in the title.
+#[cfg(target_os = "macos")]
 pub(crate) fn import_task(
     (done, total, file): (usize, usize, String),
     sequence: Option<String>,
@@ -1319,7 +1314,7 @@ pub(crate) fn import_task(
         cancel: Some(("Cancel Import".into(), "cancelImport".into())),
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod task_tests {
     use super::import_task;
     #[test]
@@ -1352,6 +1347,7 @@ pub(crate) fn pasted_files_hold_media(paths: &[PathBuf]) -> bool {
         .any(|p| pm_builtins::media_import::classify(p).is_some() || p.is_dir())
 }
 /// A copied picture as a PNG file in scratch that lasts until its import is done.
+#[cfg(target_os = "macos")]
 pub(crate) fn stage_pasted_image(data: Vec<u8>, png: bool) -> Option<(tempfile::TempDir, PathBuf)> {
     let png = if png {
         data
