@@ -259,6 +259,9 @@ pub struct Picker {
     pub sampling: bool,
     sample_source: Option<SampleSource>,
     sample_cancel: Option<Box<dyn FnOnce() -> Option<async_channel::Receiver<()>> + Send>>,
+    sample_cleanup: Option<async_channel::Receiver<()>>,
+    sample_closing: bool,
+    finish_closing: bool,
     generation: u64,
     status: String,
     stops: Vec<FocusHandle>,
@@ -305,6 +308,9 @@ impl Picker {
             sampling: false,
             sample_source,
             sample_cancel: None,
+            sample_cleanup: None,
+            sample_closing: false,
+            finish_closing: false,
             generation: 0,
             status: String::new(),
             stops: (0..STOP_COUNT)
@@ -505,11 +511,6 @@ impl Picker {
                             if p.draft.as_ref().is_some_and(|(index, _)| *index == i) =>
                         {
                             p.input(i, s, cx);
-                            if !p.status.is_empty() {
-                                p.status.clear();
-                                p.draft = None;
-                                p.sync_fields(cx);
-                            }
                         }
                         _ => {}
                     }));
@@ -561,7 +562,7 @@ impl Picker {
         });
     }
     fn begin_sample(&mut self, cx: &mut Context<Self>) {
-        if self.sampling {
+        if self.sampling || self.sample_closing {
             return;
         }
         self.sampling = true;
@@ -578,20 +579,24 @@ impl Picker {
     }
 
     fn cancel_sample(&mut self, cx: &mut Context<Self>) {
+        if self.sample_closing {
+            return;
+        }
         let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
         self.generation += 1;
-        let generation = self.generation;
         if let Some(cleanup) = cleanup {
+            self.sample_closing = true;
+            self.sample_cleanup = Some(cleanup.clone());
             self.status = "Closing the colour sampler".into();
             cx.spawn(async move |this, cx| {
                 let _ = cleanup.recv().await;
                 let _ = this.update(cx, |p, cx| {
-                    if p.generation == generation {
-                        p.sampling = false;
-                        p.status.clear();
-                        p.focus_value(cx);
-                        cx.notify();
-                    }
+                    p.sampling = false;
+                    p.sample_closing = false;
+                    p.sample_cleanup = None;
+                    p.status.clear();
+                    p.focus_value(cx);
+                    cx.notify();
                 });
             })
             .detach();
@@ -1061,15 +1066,29 @@ impl Picker {
         self.cancel_drag(cx);
     }
 
-    /// Invalidate pending sampling before a host removes this view.
-    pub fn cancel_pending(&mut self) {
-        if let Some(cancel) = self.sample_cancel.take() {
-            let _ = cancel();
-        }
+    /// Invalidate pending sampling before a host removes this view. The
+    /// returned receiver completes after the platform sampler has been asked
+    /// to close and that close has finished or timed out.
+    pub fn cancel_pending(&mut self) -> Option<async_channel::Receiver<()>> {
+        let cleanup = if self.sample_closing {
+            self.sample_cleanup.clone()
+        } else {
+            let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
+            if let Some(receiver) = &cleanup {
+                self.sample_cleanup = Some(receiver.clone());
+                self.sample_closing = true;
+            }
+            cleanup
+        };
         self.draft = None;
         self.drag = None;
         self.generation += 1;
-        self.sampling = false;
+        if cleanup.is_none() {
+            self.sampling = false;
+            self.sample_closing = false;
+            self.sample_cleanup = None;
+        }
+        cleanup
     }
     /// Re-stage this picker's native text fields on frames where the enclosing
     /// cached panel view replayed without repainting the picker.
@@ -1083,11 +1102,47 @@ impl Picker {
     }
     /// Close the transaction. True commits; false cancels all live preview.
     pub fn finish(&mut self, commit: bool, cx: &mut Context<Self>) {
+        if self.finish_closing {
+            return;
+        }
         if commit {
             self.apply_active(cx);
         }
-        self.cancel_pending();
-        cx.emit(Edit::Finish(commit));
+        let cleanup_already_running = self.sample_closing;
+        let cleanup = self.cancel_pending();
+        if cleanup_already_running {
+            self.finish_closing = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(10))
+                        .await;
+                    if this.update(cx, |p, _| !p.sample_closing).unwrap_or(true) {
+                        let _ = this.update(cx, |p, cx| {
+                            p.finish_closing = false;
+                            cx.emit(Edit::Finish(commit));
+                        });
+                        break;
+                    }
+                }
+            })
+            .detach();
+        } else if let Some(cleanup) = cleanup {
+            self.finish_closing = true;
+            cx.spawn(async move |this, cx| {
+                let _ = cleanup.recv().await;
+                let _ = this.update(cx, |p, cx| {
+                    p.sampling = false;
+                    p.sample_closing = false;
+                    p.sample_cleanup = None;
+                    p.finish_closing = false;
+                    cx.emit(Edit::Finish(commit));
+                });
+            })
+            .detach();
+        } else {
+            cx.emit(Edit::Finish(commit));
+        }
     }
     /// Close because the host target changed: edits already emitted as previews
     /// settle normally, but an unsubmitted typed draft must not reach the old target.
@@ -2098,6 +2153,125 @@ mod tests {
         vcx.run_until_parked();
         assert!(!picker.read_with(vcx, |p, _| p.sampling));
         assert!(picker.read_with(vcx, |p, _| p.status.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn finish_waits_for_sample_cleanup_before_closing() {
+        let cx = &mut TestAppContext::single();
+        let (picker, vcx) = cx.add_window_view(|w, cx| {
+            Picker::new(
+                Color::parse("#FF6B1A").unwrap(),
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                w,
+                None,
+                cx,
+            )
+        });
+        let finishes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = finishes.clone();
+        let _subscription = vcx.update(|_, cx| {
+            cx.subscribe(&picker, move |_, event, _| {
+                if matches!(event, Edit::Finish(true)) {
+                    counted.set(counted.get() + 1);
+                }
+            })
+        });
+        let (done, cleanup) = async_channel::bounded(1);
+        picker.update(vcx, |p, cx| {
+            p.sampling = true;
+            p.sample_cancel = Some(Box::new(move || Some(cleanup)));
+            p.finish(true, cx);
+            p.finish(true, cx);
+            assert!(p.sampling, "finish holds the sampler slot through cleanup");
+        });
+        vcx.run_until_parked();
+        assert_eq!(finishes.get(), 0, "Finish must wait for portal cleanup");
+        done.try_send(()).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(finishes.get(), 1, "duplicate dismissal must not emit twice");
+        assert!(!picker.read_with(vcx, |p, _| p.sampling));
+    }
+
+    #[::core::prelude::v1::test]
+    fn finish_after_sample_cancel_waits_for_the_same_cleanup() {
+        let cx = &mut TestAppContext::single();
+        let (picker, vcx) = cx.add_window_view(|w, cx| {
+            Picker::new(
+                Color::parse("#FF6B1A").unwrap(),
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                w,
+                None,
+                cx,
+            )
+        });
+        let finishes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = finishes.clone();
+        let _subscription = vcx.update(|_, cx| {
+            cx.subscribe(&picker, move |_, event, _| {
+                if matches!(event, Edit::Finish(true)) {
+                    counted.set(counted.get() + 1);
+                }
+            })
+        });
+        let (done, cleanup) = async_channel::bounded(1);
+        picker.update(vcx, |p, cx| {
+            p.sampling = true;
+            p.sample_cancel = Some(Box::new(move || Some(cleanup)));
+            p.cancel_sample(cx);
+            p.cancel_sample(cx);
+            p.finish(true, cx);
+            assert!(
+                p.sample_closing,
+                "a repeated Escape leaves cleanup in progress"
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(finishes.get(), 0);
+        done.try_send(()).unwrap();
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(20));
+        vcx.run_until_parked();
+        assert_eq!(finishes.get(), 1);
+        assert!(!picker.read_with(vcx, |p, _| p.sampling || p.sample_closing));
+    }
+
+    #[::core::prelude::v1::test]
+    fn invalid_hex_enter_keeps_the_draft_and_picker_open() {
+        let cx = &mut TestAppContext::single();
+        let (picker, vcx) = cx.add_window_view(|w, cx| {
+            Picker::new(
+                Color::parse("#FF0000").unwrap(),
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                w,
+                None,
+                cx,
+            )
+        });
+        let finishes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = finishes.clone();
+        let _subscription = vcx.update(|_, cx| {
+            cx.subscribe(&picker, move |_, event, _| {
+                if matches!(event, Edit::Finish(_)) {
+                    counted.set(counted.get() + 1);
+                }
+            })
+        });
+        let field = picker.update(vcx, |p, _| p.fields[9].clone());
+        field.update(vcx, |field, cx| {
+            field.set_value("#not-a-colour", cx);
+            cx.emit(FieldEdit::Input("#not-a-colour".into()));
+        });
+        field.update(vcx, |_, cx| {
+            cx.emit(FieldEdit::Commit("#not-a-colour".into()));
+            cx.emit(FieldEdit::Enter);
+        });
+        vcx.run_until_parked();
+        assert_eq!(finishes.get(), 0, "invalid Enter must not close the picker");
+        picker.update(vcx, |p, _| {
+            assert_eq!(p.status, "Enter a valid color");
+            assert_eq!(p.draft, Some((9, "#not-a-colour".into())));
+        });
     }
 
     #[::core::prelude::v1::test]
