@@ -12,6 +12,7 @@ use crate::{
         kernel::KernelLibraryPort,
         model::*,
     },
+    seams::sheet::{SheetEvent, SizeEditDecision, size_edit_decision},
     sheets::OpenSheet,
     surfaces::new_project::Format,
 };
@@ -420,11 +421,11 @@ impl ProjectLibrary {
         let mtm = objc2::MainThreadMarker::new().unwrap();
         let sheet = new_project_sheet(&form, &self.tokens, mtm);
         let open = OpenSheet::present((sheet, Default::default()), &window, Some("name"));
-        let actions = open.actions.clone();
+        let events = open.events.clone();
         *self.sheet.borrow_mut() = Some(open);
         cx.spawn(async move |this, cx| {
-            while let Ok(action) = actions.recv().await {
-                let done = this.update(cx, |v, cx| v.new_project_action(&action, cx));
+            while let Ok(event) = events.recv().await {
+                let done = this.update(cx, |v, cx| v.new_project_action(&event, cx));
                 if !matches!(done, Ok(false)) {
                     break;
                 }
@@ -433,7 +434,7 @@ impl ProjectLibrary {
         .detach();
     }
     /// Reads the sheet back into the form. Returns true once the sheet has ended.
-    fn new_project_action(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+    fn new_project_action(&mut self, event: &SheetEvent, cx: &mut Context<Self>) -> bool {
         let sheet = self.sheet.clone();
         let sheet = sheet.borrow();
         let Some(open) = sheet.as_ref() else {
@@ -447,25 +448,31 @@ impl ProjectLibrary {
                 form.background = colour;
             }
             let (width, height) = (open.text("width"), open.text("height"));
-            match action {
+            let decision = size_edit_decision(
+                event,
+                form.linked == Some(true),
+                &width,
+                &height,
+                &form.width,
+                &form.height,
+                "create",
+            );
+            match event {
                 // The end of a size edit: a locked aspect moves the other side.
-                "width" | "height" => {
-                    let is_width = action == "width";
-                    let draft = if is_width { width } else { height };
-                    let current = if is_width { &form.width } else { &form.height };
-                    if draft != *current {
-                        let _ = form.edit_dimension(is_width, draft);
+                SheetEvent::Committed { id, .. } if id == "width" || id == "height" => {
+                    if let SizeEditDecision::Rebalance { width, draft } = decision {
+                        let _ = form.edit_dimension(width, draft);
                     }
                     open.set_text("width", &form.width);
                     open.set_text("height", &form.height);
                 }
-                "link" => {
+                SheetEvent::Action(id) if id == "link" => {
                     form.linked = form.linked.map(|linked| !linked);
                     if let Some(link) = open.sheet.buttons.get("link") {
                         crate::library_surface::appkit::show_link(link, form);
                     }
                 }
-                "resolution" => {
+                SheetEvent::Action(id) if id == "resolution" => {
                     let _ =
                         form.choose_preset(open.popup("resolution").filter(|i| *i < PRESET_COUNT));
                     open.set_text("width", &form.width);
@@ -474,34 +481,33 @@ impl ProjectLibrary {
                 // Mid-edit, a locked size waits for the edit to end; an unlocked
                 // one is taken as typed so Create tracks it. Create takes what
                 // the fields show, even if Return beat the end of an edit.
-                _ if (form.linked != Some(true) || action == "create")
-                    && (width != form.width || height != form.height) =>
-                {
-                    let _ = form.edit_size(width, height);
+                _ => {
+                    if let SizeEditDecision::AcceptPair { width, height } = decision {
+                        let _ = form.edit_size(width, height);
+                    }
                 }
-                _ => {}
             }
             open.enable("create", form.can_create());
         }
-        match action {
-            "cancel" => {
-                drop(sheet);
-                self.controller.escape();
-                if let Some(open) = self.sheet.borrow_mut().take() {
-                    open.close();
-                }
-                self.pump(cx);
-                true
+        if matches!(event, SheetEvent::Cancelled)
+            || matches!(event, SheetEvent::Action(id) if id == "cancel")
+        {
+            drop(sheet);
+            self.controller.escape();
+            if let Some(open) = self.sheet.borrow_mut().take() {
+                open.close();
             }
-            "create" => {
-                drop(sheet);
-                if self.controller.create().is_err() {
-                    self.notice = Some("The project couldn’t be created.".into());
-                }
-                self.pump(cx);
-                false
+            self.pump(cx);
+            true
+        } else if matches!(event, SheetEvent::Action(id) if id == "create") {
+            drop(sheet);
+            if self.controller.create().is_err() {
+                self.notice = Some("The project couldn’t be created.".into());
             }
-            _ => false,
+            self.pump(cx);
+            false
+        } else {
+            false
         }
     }
     fn show_rename(&mut self, id: String, cx: &mut Context<Self>) {
