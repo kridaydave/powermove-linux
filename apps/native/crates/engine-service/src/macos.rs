@@ -8,7 +8,7 @@ use pm_protocol::{
 };
 pub use policy::{Crop, Moment, Output, Quality, Stamp};
 pub use render::{FrameSpec, Scene, metal_device};
-pub use crate::runtime::{LockedOverlayProvider, MediaCatalog, MediaMode, OverlayGeometry, OverlayLine};
+pub use crate::runtime::LockedOverlayProvider;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
@@ -204,6 +204,10 @@ pub struct ViewerStatus {
     /// How many settled pictures were copied (`settled_picture`).
     pub settled_copies: u64,
     pub clock: Option<ClockSample>,
+    /// Transport commands accepted by the viewer and applied by its worker.
+    /// The pair is read under the same state lock as `clock`.
+    pub command_sequence: u64,
+    pub applied_sequence: u64,
     pub levels: Option<AudioLevels>,
     pub error: Option<String>,
     pub stale_rejections: u64,
@@ -343,6 +347,8 @@ struct View {
     overlay_time: Option<Ticks>,
     locked_provider: Option<LockedOverlayProvider>,
     commands: VecDeque<TransportCommand>,
+    commands_accepted: u64,
+    commands_applied: u64,
     last_scrub: Option<Ticks>,
     /// When the oldest pending command was sent (host s), for the
     /// diagnostic trace's command-to-frame latency.
@@ -521,9 +527,11 @@ impl View {
         self.enqueue(TransportCommand::Pause)?;
         // A start still in this queue has never reached audio. Cancel it
         // instead of sending Play ahead of the worker's copy of Pause.
+        let queued = self.commands.len();
         self.commands.retain(|cmd| !matches!(cmd,
             TransportCommand::Play { .. } | TransportCommand::PlayAround { .. }
         ));
+        self.commands_applied += (queued - self.commands.len()) as u64;
         self.pause_requested_at.get_or_insert(at);
         // Keep the link alive until the caller releases the viewer lock.
         *audio = self.audio_control.upgrade();
@@ -542,6 +550,7 @@ impl View {
             && matches!(self.commands.back(), Some(TransportCommand::Seek { .. }))
         {
             self.commands.pop_back();
+            self.commands_applied += 1;
         }
         // Leave a slot for Pause even when edits filled the normal queue.
         let limit = if cmd == TransportCommand::Pause { 64 } else { 63 };
@@ -577,6 +586,7 @@ impl View {
         );
         self.last_scrub = None;
         self.commands.push_back(cmd);
+        self.commands_accepted += 1;
         self.commands_sent.get_or_insert_with(trace::now);
         self.stamp.sequence += 1;
         bump_site(line!(), command_kind(self.commands.back()));
@@ -1547,6 +1557,8 @@ impl Viewer {
             self.shared.wake.try_send(()).ok();
         }
         let mut status = v.status.clone();
+        status.command_sequence = v.commands_accepted;
+        status.applied_sequence = v.commands_applied;
         if v.refine_progress_stamp != Some(v.stamp) {
             status.refine_progress = None;
         }
@@ -1564,6 +1576,8 @@ impl Viewer {
             .get(&self.id)
             .map(|v| {
                 let mut status = v.status.clone();
+                status.command_sequence = v.commands_accepted;
+                status.applied_sequence = v.commands_applied;
                 if v.refine_progress_stamp != Some(v.stamp) { status.refine_progress = None; }
                 if v.export_estimate_stamp != Some(v.stamp) {
                     status.export_estimate = ExportEstimateState::Idle;
@@ -1915,6 +1929,8 @@ impl EngineService {
                 overlay_time: None,
                 locked_provider: None,
                 commands: VecDeque::new(),
+                commands_accepted: 0,
+                commands_applied: 0,
                 last_scrub: None,
                 commands_sent: None,
                 surface_queries: VecDeque::new(),
@@ -3500,6 +3516,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 } else {
                     r.transport.command(cmd, now);
                 }
+                v.commands_applied += 1;
             }
             // The exact frame of a stop: clear scrub only when stopping
             // playback without an accompanying scrub seek (and do this before

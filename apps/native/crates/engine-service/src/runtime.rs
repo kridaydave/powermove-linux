@@ -292,12 +292,46 @@ pub struct ViewerFrame {
     pub failure: Option<String>,
 }
 
+/// Resolved media returned with a frame. The type-erased owner keeps any
+/// extracted temporary files alive for asynchronous poster, waveform and
+/// export-adjacent consumers after the runtime moves to another publication.
+pub struct ViewerMedia {
+    paths: Arc<pm_export::render::MediaPaths>,
+    _owner: Arc<dyn Any + Send + Sync>,
+}
+
+impl ViewerMedia {
+    pub fn owned(
+        owner: Arc<dyn Any + Send + Sync>,
+        paths: Arc<pm_export::render::MediaPaths>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            paths,
+            _owner: owner,
+        })
+    }
+
+    pub fn paths(&self) -> Arc<pm_export::render::MediaPaths> {
+        self.paths.clone()
+    }
+
+    pub fn owner(&self) -> Arc<dyn Any + Send + Sync> {
+        self._owner.clone()
+    }
+}
+
+impl std::fmt::Debug for ViewerMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ViewerMedia(..)")
+    }
+}
+
 /// The result of one caller-driven legacy frame request. Runtimes whose
 /// engine owns its presentation loop do not use this compatibility operation.
 #[derive(Debug)]
 pub struct ViewerDraw {
     pub frame: ViewerFrame,
-    pub media: Option<Arc<pm_export::render::MediaPaths>>,
+    pub media: Option<Arc<ViewerMedia>>,
     pub quality_changed: bool,
 }
 
@@ -473,10 +507,6 @@ pub trait ViewerRuntime: Send + Sync {
 pub(crate) fn validate_request(request: &ViewerRequest) -> Result<()> {
     request.output.validate()?;
     ensure!(
-        request.rate.exact_frame_ticks().is_some(),
-        "frame rate must divide engine ticks exactly"
-    );
-    ensure!(
         request.snapshot.revision == request.snapshot.document.revision(),
         "snapshot revision mismatch"
     );
@@ -501,8 +531,8 @@ pub(crate) fn unsupported(what: &str) -> anyhow::Error {
 #[cfg(target_os = "macos")]
 pub mod macos_adapter {
     use super::*;
-    use anyhow::Context as _;
     use crate::{EngineService, Viewer, ViewerConfig};
+    use anyhow::Context as _;
     use std::sync::Mutex;
 
     /// Direct Metal presentation token. The existing macOS engine presents
@@ -687,6 +717,8 @@ pub mod macos_adapter {
                 |clock| (clock.media_time_at(now), clock.rate, clock.rate.num != 0),
             );
             ViewerStatus {
+                command_sequence: status.command_sequence,
+                applied_sequence: status.applied_sequence,
                 time,
                 rate,
                 playing: playing || self.viewer.desired_playing(),
@@ -791,8 +823,8 @@ mod tests {
 #[cfg(all(target_os = "linux", feature = "kernel"))]
 pub mod linux_adapter {
     use super::*;
-    use anyhow::Context as _;
     use crate::{linux_audio, linux_viewer};
+    use anyhow::Context as _;
     use pm_protocol::clock::SeekMode;
     use pm_render::text::host::RenderFonts;
     use std::sync::{
@@ -804,7 +836,7 @@ pub mod linux_adapter {
     const TICKS: f64 = pm_protocol::common::TICKS_PER_SECOND as f64;
 
     pub struct LinuxEngineHost {
-        gpu: Arc<Mutex<Option<(wgpu::Device, wgpu::Queue)>>>,
+        gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
         fonts: RenderFonts,
         audio: linux_audio::Audio,
         notifications_send: async_channel::Sender<()>,
@@ -839,9 +871,9 @@ pub mod linux_adapter {
             fonts: RenderFonts,
             audio: linux_audio::Audio,
         ) -> Result<Self> {
-            let (notifications_send, notifications) = async_channel::unbounded();
+            let (notifications_send, notifications) = async_channel::bounded(1);
             Ok(Self {
-                gpu: Arc::new(Mutex::new(gpu)),
+                gpu: Arc::new(Mutex::new((0, gpu))),
                 fonts,
                 audio,
                 notifications_send,
@@ -853,7 +885,9 @@ pub mod linux_adapter {
         }
 
         pub fn attach_gpu(&self, device: wgpu::Device, queue: wgpu::Queue) {
-            *self.gpu.lock().unwrap() = Some((device, queue));
+            let mut gpu = self.gpu.lock().unwrap();
+            gpu.0 += 1;
+            gpu.1 = Some((device, queue));
         }
 
         pub(crate) fn open(
@@ -941,7 +975,13 @@ pub mod linux_adapter {
 
     struct Consumer {
         live: AtomicBool,
-        snapshots: Mutex<Vec<Arc<crate::resources::ResourceSnapshot>>>,
+        latest: Mutex<Arc<crate::resources::ResourceSnapshot>>,
+    }
+
+    impl Consumer {
+        fn latest(&self) -> Arc<crate::resources::ResourceSnapshot> {
+            self.latest.lock().unwrap().clone()
+        }
     }
 
     impl crate::resources::ResourceConsumer for Consumer {
@@ -950,7 +990,13 @@ pub mod linux_adapter {
                 self.live.load(Ordering::Acquire),
                 "viewer runtime is retired"
             );
-            self.snapshots.lock().unwrap().push(snapshot);
+            snapshot.validate()?;
+            let mut latest = self.latest.lock().unwrap();
+            ensure!(
+                snapshot.generation >= latest.generation,
+                "stale resource generation"
+            );
+            *latest = snapshot;
             Ok(())
         }
         fn live(&self) -> bool {
@@ -963,7 +1009,9 @@ pub mod linux_adapter {
         run: u64,
         rate: PlaybackRate,
         started_ticks: i64,
-        started: Instant,
+        /// Wall-clock fallback anchor: the last position the audio clock
+        /// reported (or the held pre-roll position) and when silence began.
+        fallback: Option<(i64, Instant)>,
     }
 
     struct State {
@@ -994,14 +1042,16 @@ pub mod linux_adapter {
         viewer: Option<Arc<linux_viewer::Media>>,
         paths: Arc<pm_export::render::MediaPaths>,
         audio: linux_audio::AudioMedia,
+        owner: Arc<dyn Any + Send + Sync>,
+        stamp: (u64, u64),
     }
 
     struct Inner {
         id: ViewerId,
         state: Mutex<State>,
-        preview: Mutex<Option<linux_viewer::Preview>>,
+        preview: Mutex<Option<(u64, linux_viewer::Preview)>>,
         quality_measure: Mutex<linux_viewer::PlaybackQuality>,
-        gpu: Arc<Mutex<Option<(wgpu::Device, wgpu::Queue)>>>,
+        gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
         fonts: RenderFonts,
         audio: linux_audio::Audio,
         notifications: async_channel::Sender<()>,
@@ -1028,10 +1078,6 @@ pub mod linux_adapter {
             state.applied_sequence = state.command_sequence;
         }
 
-        fn frame_ticks(state: &State) -> i64 {
-            state.rate.exact_frame_ticks().unwrap_or(1)
-        }
-
         fn quantize(state: &State, ticks: i64) -> i64 {
             let frame = state.rate.frame_of(ticks);
             let mut ticks = state.rate.frame_start(frame).unwrap_or(ticks);
@@ -1041,11 +1087,17 @@ pub mod linux_adapter {
             ticks.max(0)
         }
 
-        fn wrap(mut ticks: i64, range: Option<pm_protocol::common::TickRange>) -> i64 {
+        fn wrap(
+            mut ticks: i64,
+            range: Option<pm_protocol::common::TickRange>,
+            forward: bool,
+        ) -> i64 {
             if let Some(range) = range {
                 let start = range.start.get();
-                let length = range.end.get() - start;
-                if length > 0 {
+                let end = range.end.get();
+                let length = end - start;
+                let past = if forward { ticks >= end } else { ticks < start };
+                if length > 0 && past {
                     ticks = start + (ticks - start).rem_euclid(length);
                 }
             }
@@ -1053,21 +1105,35 @@ pub mod linux_adapter {
         }
 
         fn refresh_time(state: &mut State, audio: &linux_audio::Audio) {
-            let Some(play) = state.playback.clone() else {
+            let Some(mut play) = state.playback.clone() else {
                 return;
             };
+            if audio.owner() != Some(play.run) {
+                // Another editor owns the shared output now. That is not a
+                // device failure: this run is superseded and stops rather
+                // than continuing silently on a wall clock.
+                state.playback = None;
+                return;
+            }
             let raw = match audio.time(play.run) {
-                linux_audio::AudioTime::Playing(seconds) => (seconds * TICKS) as i64,
+                linux_audio::AudioTime::Playing(seconds) => {
+                    play.fallback = None;
+                    (seconds * TICKS) as i64
+                }
                 linux_audio::AudioTime::Starting => play.started_ticks,
                 linux_audio::AudioTime::Unavailable => {
-                    let elapsed = play.started.elapsed().as_secs_f64();
-                    play.started_ticks
-                        + (elapsed * TICKS * f64::from(play.rate.num) / f64::from(play.rate.den))
-                            as i64
+                    let (from, since) = *play
+                        .fallback
+                        .get_or_insert((state.time_ticks, Instant::now()));
+                    let elapsed = since.elapsed().as_secs_f64();
+                    from + (elapsed * TICKS * f64::from(play.rate.num) / f64::from(play.rate.den))
+                        as i64
                 }
             };
-            let wrapped = Self::wrap(raw, state.loop_range);
-            state.time_ticks = Self::quantize(state, wrapped);
+            let wrapped = Self::wrap(raw, state.loop_range, play.rate.num > 0);
+            // Playing time is continuous; only seeks and steps quantize to a frame.
+            state.time_ticks = wrapped;
+            state.playback = Some(play);
         }
 
         fn catalog_paths(catalog: &MediaCatalog) -> Arc<pm_export::render::MediaPaths> {
@@ -1079,36 +1145,84 @@ pub mod linux_adapter {
             })
         }
 
-        fn resolve_media(state: &mut State) -> Result<ResolvedMedia> {
-            if let Some(media) = &state.media {
-                let table_matches = media
-                    .viewer
-                    .as_ref()
-                    .is_some_and(|viewer| viewer.matches(&state.table));
-                if table_matches || (state.table.is_empty() && media.viewer.is_none()) {
-                    return Ok(media.clone());
+        fn cached_media(state: &State) -> Option<ResolvedMedia> {
+            state
+                .media
+                .as_ref()
+                .filter(|media| {
+                    media.stamp == (state.snapshot.doc_id, state.snapshot.revision)
+                        && media
+                            .viewer
+                            .as_ref()
+                            .is_some_and(|viewer| viewer.matches(&state.table))
+                })
+                .cloned()
+        }
+
+        fn resolve_media(&self) -> Result<ResolvedMedia> {
+            loop {
+                let (snapshot, table, catalog, cached) = {
+                    let state = self.state.lock().unwrap();
+                    (
+                        state.snapshot.clone(),
+                        state.table.clone(),
+                        state.catalog.clone(),
+                        Self::cached_media(&state),
+                    )
+                };
+                if let Some(media) = cached {
+                    return Ok(media);
+                }
+
+                // Extraction and relinking can copy large embedded media. Do it
+                // outside the state lock so status, seeks and replacement stay
+                // responsive, then install the result only for the publication
+                // it was resolved from.
+                let viewer = Arc::new(linux_viewer::Media::resolve(&snapshot, table)?);
+                // Kernel project media is authoritative where both seams name
+                // an asset; the legacy catalog still supplies standalone and
+                // relinked paths, and the Linux resolver supplies retained LUTs
+                // even when the kernel table itself is empty.
+                let catalog_paths = Self::catalog_paths(&catalog);
+                let mut merged = (*catalog_paths).clone();
+                merged
+                    .resolving
+                    .extend(viewer.paths.resolving.iter().cloned());
+                merged.originals.extend(
+                    viewer
+                        .paths
+                        .originals
+                        .iter()
+                        .map(|(asset, path)| (asset.clone(), path.clone())),
+                );
+                merged.paths.extend(
+                    viewer
+                        .paths
+                        .paths
+                        .iter()
+                        .map(|(asset, path)| (asset.clone(), path.clone())),
+                );
+                let paths = Arc::new(merged);
+                let resolved = ResolvedMedia {
+                    audio: linux_audio::AudioMedia::owned(viewer.clone(), paths.clone()),
+                    owner: viewer.clone(),
+                    paths,
+                    viewer: Some(viewer),
+                    stamp: (snapshot.doc_id, snapshot.revision),
+                };
+                let mut state = self.state.lock().unwrap();
+                if state.snapshot.doc_id == snapshot.doc_id
+                    && state.snapshot.revision == snapshot.revision
+                    && state.catalog == catalog
+                    && resolved
+                        .viewer
+                        .as_ref()
+                        .is_some_and(|viewer| viewer.matches(&state.table))
+                {
+                    state.media = Some(resolved.clone());
+                    return Ok(resolved);
                 }
             }
-            let resolved = if state.table.is_empty() {
-                let paths = Self::catalog_paths(&state.catalog);
-                ResolvedMedia {
-                    viewer: None,
-                    audio: linux_audio::AudioMedia::paths(paths.clone()),
-                    paths,
-                }
-            } else {
-                let viewer = Arc::new(linux_viewer::Media::resolve(
-                    &state.snapshot,
-                    state.table.clone(),
-                )?);
-                ResolvedMedia {
-                    audio: linux_audio::AudioMedia::owned(viewer.clone(), viewer.paths.clone()),
-                    paths: viewer.paths.clone(),
-                    viewer: Some(viewer),
-                }
-            };
-            state.media = Some(resolved.clone());
-            Ok(resolved)
         }
 
         fn pause_locked(&self, state: &mut State) {
@@ -1130,63 +1244,91 @@ pub mod linux_adapter {
         }
 
         fn command(&self, command: TransportCommand) -> Result<()> {
-            let mut state = self.state.lock().unwrap();
-            ensure!(!state.retired, "viewer runtime is retired");
-            Self::refresh_time(&mut state, &self.audio);
-            match command {
-                TransportCommand::Play { rate } => {
-                    ensure!(rate.is_valid(), "invalid playback rate");
-                    ensure!(rate.num != 0, "a zero-rate Play is Pause");
-                    self.pause_locked(&mut state);
-                    let media = Self::resolve_media(&mut state)?;
-                    let time = Ticks::new(state.time_ticks).unwrap_or(Ticks::ZERO);
-                    let run = self.audio.play(
-                        state.snapshot.clone(),
-                        media.audio,
-                        time,
-                        rate,
-                        state.loop_range.map(|range| (range.start, range.end)),
-                    );
-                    state.playback = Some(Playback {
-                        run,
-                        rate,
-                        started_ticks: state.time_ticks,
-                        started: Instant::now(),
-                    });
+            // Media extraction never happens under the state lock. When a
+            // transport command needs media and the cache is cold, retry the
+            // command after resolving it; a publication in between is simply
+            // observed on the next pass.
+            for _ in 0..8 {
+                let mut state = self.state.lock().unwrap();
+                ensure!(!state.retired, "viewer runtime is retired");
+                Self::refresh_time(&mut state, &self.audio);
+                let needs_media = matches!(
+                    command,
+                    TransportCommand::Play { .. } | TransportCommand::Grain { .. }
+                );
+                if needs_media && Self::cached_media(&state).is_none() {
+                    drop(state);
+                    self.resolve_media()?;
+                    continue;
                 }
-                TransportCommand::Pause => self.pause_locked(&mut state),
-                TransportCommand::Seek { time, .. } => {
-                    self.pause_locked(&mut state);
-                    state.time_ticks = Self::quantize(&state, time.get());
-                }
-                TransportCommand::Step { frames } => {
-                    self.pause_locked(&mut state);
-                    let step = Self::frame_ticks(&state)
-                        .checked_mul(i64::from(frames))
-                        .unwrap_or(0);
-                    state.time_ticks = Self::quantize(&state, state.time_ticks + step);
-                }
-                TransportCommand::SetLoop { range } => {
-                    state.loop_range = range.filter(|range| range.is_valid());
-                }
-                TransportCommand::AudioScrub { enabled } => {
-                    state.audio_scrub = enabled;
-                    self.audio.audio_scrub(enabled);
-                }
-                TransportCommand::Grain { time, .. } => {
-                    if state.playback.is_none() && state.audio_scrub {
-                        let media = Self::resolve_media(&mut state)?;
-                        self.audio.scrub(state.snapshot.clone(), media.audio, time);
+                match command {
+                    TransportCommand::Play { rate } => {
+                        ensure!(rate.is_valid(), "invalid playback rate");
+                        ensure!(rate.num != 0, "a zero-rate Play is Pause");
+                        self.pause_locked(&mut state);
+                        let media =
+                            Self::cached_media(&state).context("viewer media is unavailable")?;
+                        let time = Ticks::new(state.time_ticks).unwrap_or(Ticks::ZERO);
+                        let run = self.audio.play(
+                            state.snapshot.clone(),
+                            media.audio,
+                            time,
+                            rate,
+                            state.loop_range.map(|range| (range.start, range.end)),
+                        );
+                        state.playback = Some(Playback {
+                            run,
+                            rate,
+                            started_ticks: state.time_ticks,
+                            fallback: None,
+                        });
+                    }
+                    TransportCommand::Pause => self.pause_locked(&mut state),
+                    TransportCommand::Seek { time, .. } => {
+                        self.pause_locked(&mut state);
+                        state.time_ticks = Self::quantize(&state, time.get());
+                    }
+                    TransportCommand::Step { frames } => {
+                        self.pause_locked(&mut state);
+                        let frame = state
+                            .rate
+                            .frame_of(state.time_ticks)
+                            .saturating_add(i64::from(frames));
+                        state.time_ticks = Self::quantize(
+                            &state,
+                            state.rate.frame_start(frame).unwrap_or(state.time_ticks),
+                        );
+                    }
+                    TransportCommand::SetLoop { range } => {
+                        state.loop_range = range.filter(|range| range.is_valid());
+                        if let Some(play) = &state.playback {
+                            self.audio.set_loop(
+                                play.run,
+                                state.loop_range.map(|range| (range.start, range.end)),
+                            );
+                        }
+                    }
+                    TransportCommand::AudioScrub { enabled } => {
+                        state.audio_scrub = enabled;
+                        self.audio.audio_scrub(enabled);
+                    }
+                    TransportCommand::Grain { time, .. } => {
+                        if state.playback.is_none() && state.audio_scrub {
+                            let media = Self::cached_media(&state)
+                                .context("viewer media is unavailable")?;
+                            self.audio.scrub(state.snapshot.clone(), media.audio, time);
+                        }
+                    }
+                    TransportCommand::PlayAround { .. } => {
+                        bail!("PlayAround is unsupported by the Linux runtime adapter")
                     }
                 }
-                TransportCommand::PlayAround { .. } => {
-                    bail!("PlayAround is unsupported by the Linux runtime adapter")
-                }
+                Self::bump(&mut state);
+                drop(state);
+                self.notify();
+                return Ok(());
             }
-            Self::bump(&mut state);
-            drop(state);
-            self.notify();
-            Ok(())
+            bail!("viewer media changed while applying a transport command")
         }
 
         fn status(&self) -> ViewerStatus {
@@ -1232,7 +1374,7 @@ pub mod linux_adapter {
         fn new(
             id: ViewerId,
             request: ViewerRequest,
-            gpu: Arc<Mutex<Option<(wgpu::Device, wgpu::Queue)>>>,
+            gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
             fonts: RenderFonts,
             audio: linux_audio::Audio,
             notifications: async_channel::Sender<()>,
@@ -1272,15 +1414,20 @@ pub mod linux_adapter {
                 notifications,
                 consumer: Arc::new(Consumer {
                     live: AtomicBool::new(true),
-                    snapshots: Mutex::new(Vec::new()),
+                    latest: Mutex::new(Arc::new(crate::resources::ResourceSnapshot::default())),
                 }),
             });
             Ok(Self { inner })
         }
 
         #[cfg(test)]
-        pub(crate) fn consumer_snapshots(&self) -> usize {
-            self.inner.consumer.snapshots.lock().unwrap().len()
+        pub(crate) fn consumer_resource_generation(&self) -> u64 {
+            self.inner.consumer.latest().generation
+        }
+
+        #[cfg(test)]
+        pub(crate) fn consumer_resource_definitions(&self) -> usize {
+            self.inner.consumer.latest().definitions.len()
         }
     }
 
@@ -1336,22 +1483,33 @@ pub mod linux_adapter {
         }
 
         fn skim(&self, time: Option<Ticks>, _input: f64) -> Result<()> {
-            let mut state = self.inner.state.lock().unwrap();
-            ensure!(!state.retired, "viewer runtime is retired");
-            state.skim = time
-                .map(|time| Ticks::new(Inner::quantize(&state, time.get())).unwrap_or(Ticks::ZERO));
-            if state.playback.is_none() && state.audio_scrub {
-                if let Some(time) = state.skim {
-                    let media = Inner::resolve_media(&mut state)?;
-                    self.inner
-                        .audio
-                        .scrub(state.snapshot.clone(), media.audio, time);
+            for _ in 0..8 {
+                let mut state = self.inner.state.lock().unwrap();
+                ensure!(!state.retired, "viewer runtime is retired");
+                let needs_media = state.playback.is_none() && state.audio_scrub && time.is_some();
+                if needs_media && Inner::cached_media(&state).is_none() {
+                    drop(state);
+                    self.inner.resolve_media()?;
+                    continue;
                 }
+                state.skim = time.map(|time| {
+                    Ticks::new(Inner::quantize(&state, time.get())).unwrap_or(Ticks::ZERO)
+                });
+                if needs_media {
+                    if let Some(time) = state.skim {
+                        let media =
+                            Inner::cached_media(&state).context("viewer media is unavailable")?;
+                        self.inner
+                            .audio
+                            .scrub(state.snapshot.clone(), media.audio, time);
+                    }
+                }
+                Inner::bump(&mut state);
+                drop(state);
+                self.inner.notify();
+                return Ok(());
             }
-            Inner::bump(&mut state);
-            drop(state);
-            self.inner.notify();
-            Ok(())
+            bail!("viewer media changed while applying a skim")
         }
 
         fn scrub(&self, time: Ticks) -> Result<()> {
@@ -1406,10 +1564,23 @@ pub mod linux_adapter {
 
         fn draw(&self, request: ViewerDrawRequest) -> Result<ViewerDraw> {
             self.inner.live()?;
-            let (snapshot, media, time, playing, quality_scale, run) = {
+            let mut media = None;
+            let (snapshot, media, time, playing, quality_scale, run) = loop {
+                if media.is_none() {
+                    media = Some(self.inner.resolve_media()?);
+                }
                 let mut state = self.inner.state.lock().unwrap();
                 Inner::refresh_time(&mut state, &self.inner.audio);
-                let media = Inner::resolve_media(&mut state)?;
+                let current = Inner::cached_media(&state);
+                if current.as_ref().is_none_or(|cached| {
+                    cached.stamp != media.as_ref().unwrap().stamp
+                        || !Arc::ptr_eq(&cached.paths, &media.as_ref().unwrap().paths)
+                }) {
+                    media = None;
+                    drop(state);
+                    continue;
+                }
+                let media = media.clone().unwrap();
                 let playing = state.playback.is_some();
                 let moment = if playing {
                     policy::Moment::Playing
@@ -1424,7 +1595,7 @@ pub mod linux_adapter {
                 } else {
                     state.skim.map_or(state.time_ticks, |time| time.get())
                 };
-                (
+                break (
                     request
                         .snapshot
                         .clone()
@@ -1434,33 +1605,40 @@ pub mod linux_adapter {
                     playing,
                     quality_scale,
                     state.playback.as_ref().map(|play| play.run),
-                )
+                );
             };
-            let frame_ticks = {
+            let frame_ms = {
                 let state = self.inner.state.lock().unwrap();
-                Inner::frame_ticks(&state)
+                state.rate.den() as f64 * 1000. / state.rate.num() as f64
             };
-            let (device, queue) = self
-                .inner
-                .gpu
-                .lock()
-                .unwrap()
-                .clone()
-                .context("viewer runtime has no GPU surface device")?;
+            let (generation, device, queue) = {
+                let gpu = self.inner.gpu.lock().unwrap();
+                let (device, queue) = gpu
+                    .1
+                    .clone()
+                    .context("viewer runtime has no GPU surface device")?;
+                (gpu.0, device, queue)
+            };
             let mut preview = self.inner.preview.lock().unwrap();
-            let preview = preview.get_or_insert_with(|| {
-                linux_viewer::Preview::new(device, queue, self.inner.fonts.sibling())
-            });
+            if preview.as_ref().is_none_or(|(used, _)| *used != generation) {
+                *preview = Some((
+                    generation,
+                    linux_viewer::Preview::new(device, queue, self.inner.fonts.sibling()),
+                ));
+            }
+            let preview = &mut preview.as_mut().unwrap().1;
+            let resources = self.inner.consumer.latest();
             let (texture, failure, cost) = preview.frame(
                 &snapshot,
                 &media.paths,
+                &resources,
                 Ticks::new(time).unwrap_or(Ticks::ZERO),
                 playing,
                 quality_scale,
                 request.channels,
                 request.presentation_size,
             )?;
-            let content_ms = frame_ticks as f64 * 1000. / TICKS;
+            let content_ms = frame_ms;
             let refresh_ms = 1000. / 60.;
             let quality_changed = {
                 let mut measure = self.inner.quality_measure.lock().unwrap();
@@ -1490,7 +1668,7 @@ pub mod linux_adapter {
             }
             Ok(ViewerDraw {
                 frame,
-                media: Some(media.paths),
+                media: Some(ViewerMedia::owned(media.owner, media.paths)),
                 quality_changed,
             })
         }
@@ -1608,25 +1786,65 @@ pub mod linux_adapter {
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (old_id, old) = host.open(request(snapshot()), &feed).unwrap();
-            assert_eq!(old.consumer_snapshots(), 1);
+            assert_eq!(old.consumer_resource_generation(), 0);
+            let definition = pm_render::all_builtin_definitions()
+                .definitions
+                .into_iter()
+                .find(|definition| definition.id.as_str() == "invert")
+                .unwrap();
             feed.publish(Arc::new(ResourceSnapshot {
                 generation: 1,
+                definitions: vec![definition],
                 ..ResourceSnapshot::default()
             }))
             .unwrap();
-            assert_eq!(old.consumer_snapshots(), 2);
+            assert_eq!(old.consumer_resource_generation(), 1);
+            assert_eq!(old.consumer_resource_definitions(), 1);
 
             let (_new_id, new) = host.replace(old_id, request(snapshot()), &feed).unwrap();
-            // Attachment itself delivers the feed's current generation; the old
-            // consumer remains in the feed until the successor is registered.
-            assert_eq!(new.consumer_snapshots(), 1);
+            // Attachment itself delivers the feed's current pins to the
+            // successor before the predecessor retires.
+            assert_eq!(new.consumer_resource_generation(), 1);
+            assert_eq!(new.consumer_resource_definitions(), 1);
             feed.publish(Arc::new(ResourceSnapshot {
                 generation: 2,
                 ..ResourceSnapshot::default()
             }))
             .unwrap();
-            assert_eq!(new.consumer_snapshots(), 2);
+            assert_eq!(new.consumer_resource_generation(), 2);
+            assert_eq!(new.consumer_resource_definitions(), 0);
+            assert_eq!(old.consumer_resource_generation(), 1);
             assert!(!old.inner.consumer.live.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn fractional_rates_open_and_step_on_exact_frame_boundaries() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let mut request = request(snapshot());
+            request.rate = pm_time::Rate::FPS_29_97;
+            let (_id, runtime) = host.open(request, &feed).unwrap();
+            runtime
+                .command(TransportCommand::Step { frames: 1 })
+                .unwrap();
+            assert_eq!(
+                runtime.status().time.get(),
+                pm_time::Rate::FPS_29_97.frame_start(1).unwrap()
+            );
+        }
+
+        #[test]
+        fn loops_wrap_only_after_crossing_their_boundary() {
+            let tick =
+                |seconds: f64| (seconds * pm_protocol::common::TICKS_PER_SECOND as f64) as i64;
+            let range = pm_protocol::common::TickRange {
+                start: Ticks::new(tick(1.)).unwrap(),
+                end: Ticks::new(tick(3.)).unwrap(),
+            };
+            assert_eq!(Inner::wrap(tick(0.5), Some(range), true), tick(0.5));
+            assert_eq!(Inner::wrap(tick(3.5), Some(range), true), tick(1.5));
+            assert_eq!(Inner::wrap(tick(3.5), Some(range), false), tick(3.5));
+            assert_eq!(Inner::wrap(tick(0.5), Some(range), false), tick(2.5));
         }
     }
 }

@@ -1,6 +1,6 @@
 //! SDR preview on the window renderer's wgpu device and queue; Auto's
 //! measured playback quality ([`PlaybackQuality`]).
-use crate::{Channels, Snapshot, policy};
+use crate::{Channels, Snapshot, policy, resources::ResourceSnapshot};
 use anyhow::{Context as _, Result, bail};
 use pm_export::gpu_time::GpuSpan;
 use pm_export::render::{self, MediaPaths};
@@ -25,7 +25,7 @@ pub struct Preview {
     renderer: Renderer,
     fonts: RenderFonts,
     installed_fonts: Option<u64>,
-    prewarmed: Option<(u64, u64)>,
+    prewarmed: Option<(u64, u64, Arc<ResourceSnapshot>)>,
     targets: Vec<PreviewTarget>,
     display: Option<display::Renderer>,
 }
@@ -180,18 +180,39 @@ impl Preview {
         }
     }
 
-    pub fn prewarm(&mut self, snapshot: &Snapshot) -> Result<()> {
-        let stamp = (snapshot.doc_id, snapshot.revision);
-        if self.prewarmed == Some(stamp) {
+    pub fn prewarm(
+        &mut self,
+        snapshot: &Snapshot,
+        resources: &Arc<ResourceSnapshot>,
+    ) -> Result<()> {
+        let warmed = self
+            .prewarmed
+            .as_ref()
+            .is_some_and(|(doc, revision, pins)| {
+                *doc == snapshot.doc_id
+                    && *revision == snapshot.revision
+                    && crate::resources::ResourceSnapshot::same_pins(pins, resources)
+            });
+        if warmed {
             return Ok(());
         }
         self.renderer
-            .set_main_effects_for_document(&snapshot.document)
+            .set_document_effects(&snapshot.document, &resources.definitions)
             .map_err(anyhow::Error::msg)
             .context("Load the composition's effects")?;
+        if resources.pending && !self.renderer.missing_effects().is_empty() {
+            let waiting = self
+                .renderer
+                .missing_effects()
+                .iter()
+                .map(|missing| missing.effect.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!("extensions still loading for effects: {waiting}");
+        }
         self.renderer
             .prewarm_programs_for(&snapshot.document, &snapshot.render_comp());
-        self.prewarmed = Some(stamp);
+        self.prewarmed = Some((snapshot.doc_id, snapshot.revision, resources.clone()));
         Ok(())
     }
 
@@ -199,13 +220,14 @@ impl Preview {
         &mut self,
         snapshot: &Snapshot,
         media: &MediaPaths,
+        resources: &Arc<ResourceSnapshot>,
         time: Ticks,
         playing: bool,
         quality_scale: f64,
         channels: Channels,
         presentation_size: [u32; 2],
     ) -> Result<(Arc<wgpu::Texture>, Option<String>, FrameCost)> {
-        self.prewarm(snapshot)?;
+        self.prewarm(snapshot, resources)?;
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
         let composition = snapshot.render_comp();

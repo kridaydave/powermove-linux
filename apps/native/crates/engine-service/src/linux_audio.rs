@@ -82,6 +82,10 @@ enum Control {
     Pause {
         run: u64,
     },
+    SetLoop {
+        run: u64,
+        range: Option<(Ticks, Ticks)>,
+    },
     Scrub {
         snapshot: Snapshot,
         media: AudioMedia,
@@ -145,6 +149,19 @@ impl Audio {
                                 if let Some(output) = &output {
                                     let _ = output.command(TransportCommand::Pause);
                                 }
+                            }
+                        }
+                        Control::SetLoop { run, range } => {
+                            if transport_run == Some(run)
+                                && let Some(output) = &output
+                            {
+                                let range = range
+                                    .map(|(start, end)| pm_protocol::common::TickRange {
+                                        start,
+                                        end,
+                                    })
+                                    .filter(|range| range.is_valid());
+                                let _ = output.command(TransportCommand::SetLoop { range });
                             }
                         }
                         Control::Scrub {
@@ -228,6 +245,12 @@ impl Audio {
             *self.clock.lock().unwrap() = OutputClock::Unavailable;
         }
         run
+    }
+
+    pub fn set_loop(&self, run: u64, range: Option<(Ticks, Ticks)>) {
+        if self.owner() == Some(run) {
+            let _ = self.commands.send(Control::SetLoop { run, range });
+        }
     }
 
     pub fn pause(&self, run: u64) {

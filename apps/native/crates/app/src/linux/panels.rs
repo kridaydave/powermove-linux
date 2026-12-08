@@ -7,6 +7,7 @@ use super::{
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, PlatformRequest};
 use pm_design::Tokens;
+use pm_engine_service::runtime::ViewerMedia;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -135,7 +136,7 @@ struct PanelUpdate {
     /// Auto's measured scale: the picture the viewer drew, which the chrome
     /// shows rather than claiming the choice is exact.
     effective_quality: f64,
-    media: Option<Arc<pm_export::render::MediaPaths>>,
+    media: Option<Arc<ViewerMedia>>,
     profile: PathBuf,
     settings_facts: Value,
 }
@@ -580,7 +581,7 @@ fn queue_poster_item(
 fn queue_posters(
     jobs: &async_channel::Sender<PosterJob>,
     update: &PanelUpdate,
-    media: &Arc<pm_export::render::MediaPaths>,
+    media: &Arc<ViewerMedia>,
     originals: &BTreeMap<String, PathBuf>,
     generation: u64,
     posters: &mut BTreeMap<String, Poster>,
@@ -718,7 +719,7 @@ async fn publish(
     let mut document = None;
     let mut generation = 0u64;
     let mut probe_serial = 0u64;
-    let mut latest_media: Option<Arc<pm_export::render::MediaPaths>> = None;
+    let mut latest_media: Option<Arc<ViewerMedia>> = None;
     let mut latest_revision = None;
     let mut poster_completions = 0usize;
     loop {
@@ -765,7 +766,7 @@ async fn publish(
                         latest_media = None;
                         latest_revision = None;
                     }
-                    let originals = &media.paths;
+                    let originals = &media.paths().paths;
                     let posters_changed = queue_posters(
                         &poster_jobs,
                         &update,
@@ -1620,7 +1621,7 @@ impl Editor {
         let originals = self
             .media
             .clone()
-            .map(|media| media.paths.clone())
+            .map(|media| media.paths().paths.clone())
             .unwrap_or_default();
         let fps = published
             .snapshot

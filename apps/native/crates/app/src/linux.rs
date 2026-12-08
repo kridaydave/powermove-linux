@@ -35,7 +35,7 @@ use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, 
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::linux_audio as audio;
 use pm_engine_service::runtime::{
-    EngineHost, LinuxEngineHost, ViewerDrawRequest, ViewerRequest, ViewerRuntime,
+    EngineHost, LinuxEngineHost, ViewerDrawRequest, ViewerMedia, ViewerRequest, ViewerRuntime,
 };
 use pm_engine_service::{policy, resources::ResourceFeed};
 use pm_kernel::{
@@ -49,7 +49,7 @@ use pm_kernel::{
 use pm_panel_inspector::{Binding, Inspector, PropertyAction, PropertyId};
 use pm_panel_timeline::TimelineModel;
 use pm_protocol::clock::TransportCommand;
-use pm_protocol::common::PlaybackRate;
+use pm_protocol::common::{PlaybackRate, Ticks};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, VecDeque},
@@ -330,10 +330,11 @@ struct Editor {
     preview_gpu: Option<WgpuContextHandle>,
     runtime_host: Option<Arc<LinuxEngineHost>>,
     viewer_runtime: Option<Arc<dyn ViewerRuntime>>,
-    viewer_runtime_key: Option<(u64, String, u64, u64)>,
+    viewer_runtime_key: Option<(u64, String, u64, i64, i64, u64)>,
+    resource_feed: ResourceFeed,
     picture: Option<Arc<wgpu::Texture>>,
     preview_error: Option<String>,
-    media: Option<Arc<pm_export::render::MediaPaths>>,
+    media: Option<Arc<ViewerMedia>>,
     preview_running: bool,
     preview_requested: bool,
     time: f64,
@@ -787,6 +788,7 @@ impl Editor {
             runtime_host: None,
             viewer_runtime: None,
             viewer_runtime_key: None,
+            resource_feed: ResourceFeed::default(),
             picture: None,
             preview_error: None,
             media: None,
@@ -2891,16 +2893,63 @@ impl Editor {
         cx.notify();
     }
 
+    fn published_ingest_rate(published: &Published) -> pm_model::ingest::IngestRate {
+        published
+            .snapshot
+            .root()
+            .and_then(|root| {
+                pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
+            })
+            .and_then(|composition| {
+                let rational = composition.get("fpsRational").map(|node| node.to_value());
+                pm_model::ingest::IngestRate::from_document(
+                    pm_model::ingest::fps_rational_of(rational.as_ref()),
+                    composition.get("fps").and_then(crate::node_number),
+                )
+                .ok()
+            })
+            .unwrap_or(pm_model::ingest::IngestRate {
+                rate: pm_time::Rate::FPS_30,
+                source: pm_time::RateSource::Integer,
+                fps: 30.,
+            })
+    }
+
+    fn ingest_rate(&self) -> pm_model::ingest::IngestRate {
+        self.published
+            .as_deref()
+            .map(Self::published_ingest_rate)
+            .unwrap_or(pm_model::ingest::IngestRate {
+                rate: pm_time::Rate::FPS_30,
+                source: pm_time::RateSource::Integer,
+                fps: 30.,
+            })
+    }
+
+    fn time_to_ticks(&self, seconds: f64) -> Ticks {
+        self.ingest_rate()
+            .time(seconds)
+            .map(|time| Ticks::saturating_from_i128(time.ticks as i128))
+            .unwrap_or_else(|_| engine::ticks(seconds))
+    }
+
+    fn ticks_to_time(&self, ticks: i64) -> f64 {
+        self.ingest_rate().seconds_of(ticks)
+    }
+
     /// The editor's one viewer runtime. It is opened lazily because the wgpu
     /// device belongs to the window; once open, the runtime owns playback
     /// timing, audio runs, media resolution and measured preview quality.
     fn ensure_viewer_runtime(&mut self) -> Option<Arc<dyn ViewerRuntime>> {
         let published = self.published.clone()?;
+        let ingest = Self::published_ingest_rate(&published);
         let key = (
             published.snapshot.doc_id,
             published.snapshot.render_comp(),
-            self.timeline.index.fps.to_bits(),
             self.timeline.index.duration.to_bits(),
+            ingest.rate.num(),
+            ingest.rate.den(),
+            ingest.fps.to_bits(),
         );
         if self.viewer_runtime_key.as_ref() == Some(&key)
             && let Some(runtime) = &self.viewer_runtime
@@ -2927,10 +2976,7 @@ impl Editor {
             host.attach_gpu(gpu.device().clone(), gpu.queue().clone());
         }
         let host = self.runtime_host.clone()?;
-        let fps = self.timeline.index.fps.max(1.);
-        let rate = pm_time::snap_float_rate(fps)
-            .map(|rate| rate.rate)
-            .unwrap_or(pm_time::Rate::FPS_30);
+        let rate = ingest.rate;
         let request = ViewerRequest {
             snapshot: published.snapshot.clone(),
             composition: published.snapshot.render_comp(),
@@ -2944,13 +2990,15 @@ impl Editor {
             },
             surface: None,
             rate,
-            end: Some(engine::ticks(self.timeline.index.duration).get()),
+            end: Some(self.time_to_ticks(self.timeline.index.duration).get()),
             audio: true,
         };
         let old = self.viewer_runtime.take();
+        let replacing = old.is_some();
+        let feed = self.resource_feed.clone();
         let (id, runtime) = match old {
-            Some(old) => host.replace_viewer_fed(old.id(), request, ResourceFeed::default()),
-            None => host.open_viewer_fed(request, ResourceFeed::default()),
+            Some(old) => host.replace_viewer_fed(old.id(), request, feed.clone()),
+            None => host.open_viewer_fed(request, feed),
         }
         .ok()?;
         debug_assert_eq!(runtime.id(), id);
@@ -2959,6 +3007,11 @@ impl Editor {
             enabled: self.skimming.on && self.skimming.audio,
         });
         let _ = runtime.publish(&published);
+        let clamped = self.time.clamp(0., self.timeline.index.duration.max(0.));
+        let _ = runtime.scrub(self.time_to_ticks(clamped));
+        if replacing && let Some(run) = self.playing {
+            let _ = runtime.command(TransportCommand::Play { rate: run.rate });
+        }
         self.viewer_runtime = Some(runtime.clone());
         self.viewer_runtime_key = Some(key);
         Some(runtime)
@@ -3141,12 +3194,10 @@ impl Editor {
                 adapter.name, adapter.backend, adapter.device
             );
         }
-        self.preview_gpu = Some(gpu);
-        if let Some(runtime) = self.viewer_runtime.take() {
-            let _ = runtime.retire();
+        self.preview_gpu = Some(gpu.clone());
+        if let Some(host) = &self.runtime_host {
+            host.attach_gpu(gpu.device().clone(), gpu.queue().clone());
         }
-        self.viewer_runtime_key = None;
-        self.runtime_host = None;
         self.request_preview(cx);
     }
 
@@ -3154,9 +3205,12 @@ impl Editor {
         let (Some(timeline), Some(media)) = (self.timeline_surface.clone(), &self.media) else {
             return;
         };
-        let sources = media.paths.clone();
+        let sources = media.paths().paths.clone();
+        let owner = media.owner();
         cx.defer(move |cx| {
-            timeline.update(cx, |timeline, cx| timeline.set_audio_sources(sources, cx))
+            timeline.update(cx, |timeline, cx| {
+                timeline.set_audio_sources_owned(sources, Some(owner), cx)
+            })
         });
     }
 
@@ -3185,10 +3239,10 @@ impl Editor {
                 let Some(frames) = args.first().and_then(serde_json::Value::as_i64) else {
                     return false;
                 };
-                self.seek(
-                    self.time + frames as f64 / self.timeline.index.fps.max(1.),
-                    cx,
-                );
+                let Ok(frames) = i32::try_from(frames) else {
+                    return false;
+                };
+                return self.transport_apply(TransportCommand::Step { frames }, cx);
             }
             "gotoWorkIn" | "gotoWorkOut" => {
                 let Some(model) = &self.viewer.model else {
@@ -3220,7 +3274,7 @@ impl Editor {
         self.time = (time * fps).round() / fps;
         self.clamp_time();
         if let Some(runtime) = &self.viewer_runtime {
-            let _ = runtime.scrub(engine::ticks(self.time));
+            let _ = runtime.scrub(self.time_to_ticks(self.time));
         }
         self.refresh_gizmo(cx);
         self.request_preview(cx);
@@ -3296,14 +3350,14 @@ impl Editor {
         let loop_range = shaped
             .repeat
             .map(|[start, end]| pm_protocol::common::TickRange {
-                start: engine::ticks(start),
-                end: engine::ticks(end),
+                start: self.time_to_ticks(start),
+                end: self.time_to_ticks(end),
             });
         if runtime
             .command(TransportCommand::SetLoop { range: loop_range })
             .and_then(|_| {
                 runtime.command(TransportCommand::Seek {
-                    time: engine::ticks(self.time),
+                    time: self.time_to_ticks(self.time),
                     mode: pm_protocol::clock::SeekMode::Exact,
                 })
             })
@@ -3340,16 +3394,18 @@ impl Editor {
     /// The run's media time now, re-anchored to the audio clock while it
     /// answers and to the wall clock when it does not; the bool is the
     /// audio device's pre-roll.
-    fn playback_time(&mut self) -> Option<(f64, bool)> {
+    fn playback_status(&self) -> Option<(i64, bool)> {
         let runtime = self.viewer_runtime.as_ref()?;
         let status = runtime.status();
         if !status.playing {
             return None;
         }
-        Some((
-            status.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64,
-            status.starting,
-        ))
+        Some((status.time.get(), status.starting))
+    }
+
+    fn playback_time(&mut self) -> Option<(f64, bool)> {
+        let (ticks, starting) = self.playback_status()?;
+        Some((self.ticks_to_time(ticks), starting))
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -3402,7 +3458,7 @@ impl Editor {
                     return false;
                 }
                 let status = runtime.status();
-                self.time = status.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
+                self.time = self.ticks_to_time(status.time.get());
                 self.clamp_time();
                 self.pause();
                 self.refresh_gizmo(cx);
@@ -3511,7 +3567,7 @@ impl Editor {
         self.skimming.at = seconds;
         if let Some(runtime) = &self.viewer_runtime {
             let input = pm_audio::clock::host_now_us() as f64 / 1_000_000.;
-            let _ = runtime.skim(seconds.map(engine::ticks), input);
+            let _ = runtime.skim(seconds.map(|time| self.time_to_ticks(time)), input);
         }
         self.request_preview(cx);
         cx.notify();
@@ -3531,7 +3587,7 @@ impl Editor {
         let Some(run) = self.playing else {
             return false;
         };
-        let Some((current, starting)) = self.playback_time() else {
+        let Some((current_ticks, starting)) = self.playback_status() else {
             self.playing = None;
             self.play_task = None;
             self.publish_panels();
@@ -3541,9 +3597,13 @@ impl Editor {
         if starting {
             return true;
         }
-        let fps = self.timeline.index.fps.max(1.);
+        let ingest = self.ingest_rate();
+        let current = self.ticks_to_time(current_ticks);
         let previous = self.time;
-        self.time = (current * fps).floor() / fps;
+        // The timeline shows the frame containing the exact runtime tick.
+        // Deriving that frame through a float multiplication can land one ulp
+        // below an integer at NTSC rates and display the previous frame.
+        self.time = ingest.rate.frame_of(current_ticks) as f64 / ingest.fps;
         self.clamp_time();
         if previous != self.time {
             self.request_preview(cx);
@@ -3553,7 +3613,12 @@ impl Editor {
             let duration = self.timeline.index.duration;
             if run.rate.num > 0 {
                 let stop = run.stop.unwrap_or(duration);
-                if current >= stop {
+                let current_ticks = self
+                    .viewer_runtime
+                    .as_ref()
+                    .map(|runtime| runtime.status().time.get())
+                    .unwrap_or_else(|| self.time_to_ticks(current).get());
+                if current_ticks >= self.time_to_ticks(stop).get() {
                     self.seek(stop, cx);
                     return false;
                 }

@@ -524,6 +524,9 @@ pub struct TimelineSurface {
     /// Offline (docs/native/design/media-offline.md).
     offline: Arc<BTreeSet<String>>,
     sources: Sources,
+    /// Owner of extracted media behind `sources`, retained independently by
+    /// every waveform decode already queued.
+    sources_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Waveform files being read for this timeline.
     reading: BTreeSet<crate::waveforms::Key>,
     audio: audio::AudioState,
@@ -729,6 +732,7 @@ impl TimelineSurface {
             gain_picture: None,
             offline: Arc::new(offline),
             sources: Default::default(),
+            sources_owner: None,
             reading: Default::default(),
             audio: Default::default(),
             model: Default::default(),
@@ -1040,6 +1044,17 @@ impl TimelineSurface {
         sources: BTreeMap<String, PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.set_audio_sources_owned(sources, None, cx);
+    }
+
+    /// Readable audio originals plus the owner keeping extracted files alive.
+    pub fn set_audio_sources_owned(
+        &mut self,
+        sources: BTreeMap<String, PathBuf>,
+        owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sources_owner = owner;
         if *self.sources != sources {
             self.sources = Arc::new(sources);
             self.rebuild_presentation(cx);
@@ -2312,7 +2327,11 @@ impl TimelineSurface {
         for key in built.wanted {
             if self.reading.insert(key.clone()) {
                 // Peaks are a full decode: a background task, then one rebuild.
+                // The owner travels with the task: replacing the viewer's
+                // media table must not delete extracted files mid-decode.
+                let owner = self.sources_owner.clone();
                 cx.spawn(async move |this, cx| {
+                    let _owner = owner;
                     let read = key.clone();
                     let wait = cx
                         .background_executor()
