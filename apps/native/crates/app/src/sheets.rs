@@ -692,7 +692,11 @@ fn blueprint_parts(
             if let SheetRowSpec::Editor(row) = row
                 && let Some(help) = &row.help
             {
-                sheet.note(&help.text, &help.text, note_rgb(&help.kind, tokens));
+                sheet.line(
+                    &help.text,
+                    tokens.typography.minimum.into(),
+                    note_rgb(&help.kind, tokens),
+                );
             }
         }
     }
@@ -703,6 +707,10 @@ fn blueprint_parts(
             tokens.colors.warning,
         );
     }
+    let multiline = blueprint
+        .rows
+        .iter()
+        .any(|row| matches!(row, SheetRowSpec::Editor(_)));
     for row in &blueprint.rows {
         if let SheetRowSpec::Button(button) = row {
             sheet.button(
@@ -713,6 +721,13 @@ fn blueprint_parts(
                 button.cancel,
             );
             configure_blueprint_button(button, &sheet.buttons[&button.id]);
+            // Return is a newline in a multiline editor: its sheet applies on ⌘Return.
+            if multiline
+                && button.default
+                && let Some(control) = sheet.buttons.get(&button.id)
+            {
+                control.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+            }
         }
     }
     let footer: Vec<&str> = blueprint.footer.iter().map(String::as_str).collect();
