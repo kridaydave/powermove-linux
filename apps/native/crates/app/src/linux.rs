@@ -4469,6 +4469,15 @@ impl Editor {
                     && !self.interpret_opening
                     && !self.disabled_commands.contains(command)
             }
+            "speedDuration" => {
+                self.published.is_some()
+                    && !self.busy
+                    && self.speed_sheet.is_none()
+                    && !self.disabled_commands.contains(command)
+            }
+            "properties.expression" => {
+                self.published.is_some() && !self.busy && self.expression_sheet.is_none()
+            }
             "open" => self.ready && !self.busy,
             "delete" => {
                 !self.busy
@@ -6483,6 +6492,52 @@ mod tests {
         fixture.actor.shutdown();
     }
 
+    /// Speed/Duration follows the shared clip eligibility facts, and the
+    /// Properties panel's expression action passes the same command gate.
+    #[gpui::test]
+    fn c12b_sheet_commands_pass_the_availability_gate(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let project_id = fixture.session.project.clone();
+        let published = fixture.kernel.published(&project_id).unwrap();
+        let (layer, add) = project::add_layer("video", None, 0., None, Default::default());
+        let ack = fixture
+            .kernel
+            .call(
+                &project_id,
+                project::transaction(&published, "Add Layer", vec![add]),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, Reply::Throw(_)), "{:?}", ack.reply);
+        let document = published.snapshot.doc_id;
+        fixture
+            .kernel
+            .call(
+                &project_id,
+                Request::new(
+                    Caller::native(),
+                    SelectionCall::Layers {
+                        ids: vec![layer],
+                        add: false,
+                    },
+                )
+                .with_document(document),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let published = fixture.kernel.published(&project_id).unwrap();
+                editor.adopt(published, cx);
+                assert!(editor.command_available("speedDuration", cx));
+                assert!(editor.command_available("properties.expression", cx));
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
     /// Set Work Area Start/End run through the shared layer-command route
     /// into the timeline surface and land in the composition's stored work
     /// area, as macOS writes it.
@@ -6882,6 +6937,62 @@ mod tests {
                     revision,
                     "cancel writes no speed edit"
                 );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn stale_speed_apply_reports_that_the_project_changed(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let project = fixture.session.project.clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let source = PlanSource::capture(editor.published.as_ref().unwrap());
+                let published = fixture.kernel.published(&project).unwrap();
+                let (_, add) = project::add_layer("solid", None, 0., None, Default::default());
+                let ack = fixture
+                    .kernel
+                    .call(
+                        &project,
+                        project::transaction(&published, "Add Layer", vec![add]),
+                    )
+                    .wait()
+                    .unwrap()
+                    .unwrap();
+                assert!(!matches!(ack.reply, Reply::Throw(_)), "{:?}", ack.reply);
+                let latest = fixture.kernel.published(&project).unwrap();
+                editor.adopt(latest, cx);
+
+                let draft = crate::surfaces::speed_sheet_model::Draft {
+                    layer_id: "missing".into(),
+                    name: "Clip".into(),
+                    speed: Some(1.0),
+                    duration: 4.0,
+                    keep_pitch: true,
+                    ripple: false,
+                };
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(&WindowRef::new(37), draft.blueprint(), Some("speed"))
+                    .unwrap();
+                let sheet = open.id;
+                editor.sheet_host.set_text(sheet, "speed", "200");
+                editor.speed_sheet = Some(c12b::SpeedSheet {
+                    draft,
+                    seeded: crate::surfaces::speed_sheet_model::Fields {
+                        speed: "100".into(),
+                        duration: "4".into(),
+                        reverse: false,
+                        keep_pitch: true,
+                        ripple: false,
+                    },
+                    time: 0.,
+                    source,
+                    sheet,
+                });
+                assert!(editor.speed_action(&SheetEvent::Action("apply".into()), cx));
+                assert_eq!(editor.status, COMMAND_CANCELLED);
             });
         });
         fixture.actor.shutdown();

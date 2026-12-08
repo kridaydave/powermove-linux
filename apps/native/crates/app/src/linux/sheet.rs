@@ -123,6 +123,13 @@ impl SheetState {
         let _ = self.events.try_send(event);
     }
 
+    fn cancel_button(&self) -> Option<String> {
+        self.blueprint.rows.iter().find_map(|row| match row {
+            SheetRowSpec::Button(button) if button.cancel => Some(button.id.clone()),
+            _ => None,
+        })
+    }
+
     fn key_actions(&self) -> Option<(String, String)> {
         if !self.blueprint.sheet_keys {
             return None;
@@ -660,11 +667,21 @@ impl SheetPresenter {
                 }
                 FieldEdit::Enter => (None, Some(SheetKeyCommand::Submit)),
                 FieldEdit::Cancel => (None, Some(SheetKeyCommand::Cancel)),
+                FieldEdit::Revert(value) => {
+                    state.text.insert(id.clone(), value.clone());
+                    (None, None)
+                }
                 FieldEdit::Key(_) | FieldEdit::Scrub(_) | FieldEdit::FinishScrub(_) => (None, None),
             }
             .pipe(|(event, key)| {
                 let key_action = key.and_then(|command| {
-                    sheet_key_action(state.key_actions().as_ref(), command).map(str::to_owned)
+                    sheet_key_action(state.key_actions().as_ref(), command)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            (command == SheetKeyCommand::Cancel)
+                                .then(|| state.cancel_button())
+                                .flatten()
+                        })
                 });
                 (event, key_action)
             })
@@ -1668,6 +1685,7 @@ impl Render for SheetPresenter {
             .find_map(|id| state.descriptions.get(id))
             .cloned();
         let key_actions = state.key_actions();
+        let cancel_action = state.cancel_button();
         let registry = self.registry.clone();
         let max_height = (f32::from(window.viewport_size().height) - tokens.space.xl * 4.)
             .max(tokens.space.xl * 8.);
@@ -1708,9 +1726,14 @@ impl Render for SheetPresenter {
                             "escape" => Some(SheetKeyCommand::Cancel),
                             _ => None,
                         };
-                        if let Some(command) = command
-                            && let Some(action) = sheet_key_action(key_actions.as_ref(), command)
-                        {
+                        let action = command.and_then(|command| {
+                            sheet_key_action(key_actions.as_ref(), command).or_else(|| {
+                                (command == SheetKeyCommand::Cancel)
+                                    .then_some(cancel_action.as_deref())
+                                    .flatten()
+                            })
+                        });
+                        if let Some(action) = action {
                             cx.stop_propagation();
                             Self::send_key_action(&registry, sheet, action);
                         }
@@ -1779,7 +1802,7 @@ impl Render for SheetPresenter {
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddedModalHost, LinuxSheetHost, SheetPresenter};
+    use super::{EmbeddedModalHost, FieldEdit, LinuxSheetHost, SheetPresenter};
     use crate::seams::modal::{ModalHost, ModalPlacement};
     use crate::seams::sheet::{SheetError, SheetHost, SheetKeyCommand, sheet_key_action};
     use crate::seams::window::WindowRef;
@@ -2001,6 +2024,33 @@ mod tests {
             events.try_recv(),
             Ok(crate::seams::sheet::SheetEvent::Committed { id, value })
                 if id == "expression" && value == "line one\nline two"
+        ));
+
+        // A reverted numeric edit refreshes the hosted draft without closing
+        // the sheet; only Escape is cancellation.
+        vcx.update(|_, cx| {
+            probe.update(cx, |presenter, cx| {
+                presenter.field_event(
+                    sheet,
+                    "expression".into(),
+                    &FieldEdit::Revert("restored".into()),
+                    cx,
+                );
+            });
+        });
+        assert_eq!(host.text(sheet, "expression"), "restored");
+        assert!(events.try_recv().is_err());
+
+        // Escape is the sheet cancel button even when Enter is not a sheet
+        // submit key (the multiline editor uses Enter for a newline).
+        vcx.update(|_, cx| {
+            probe.update(cx, |presenter, cx| {
+                presenter.field_event(sheet, "expression".into(), &FieldEdit::Cancel, cx);
+            });
+        });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(crate::seams::sheet::SheetEvent::Action(action)) if action == "cancel"
         ));
         host.close(sheet);
     }

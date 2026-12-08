@@ -193,6 +193,8 @@ pub enum Edit {
     Key(String),
     Enter,
     Cancel,
+    /// A numeric commit was invalid and the field restored its last value.
+    Revert(String),
     Scrub(f64),
     FinishScrub(f64),
 }
@@ -384,6 +386,27 @@ impl TextInputView {
             self.diagnostic = mark;
             cx.notify();
         }
+    }
+
+    fn diagnostic_bytes(&self) -> Option<(Range<usize>, u32)> {
+        if self.secure {
+            return None;
+        }
+        let (at, rgb) = self.diagnostic?;
+        let units = utf8_to_utf16_offset(&self.text, self.text.len());
+        if units == 0 {
+            return None;
+        }
+        let at = at.min(units - 1);
+        let start = utf16_to_utf8_offset(&self.text, at);
+        let mut end = utf16_to_utf8_offset(&self.text, at + 1);
+        if end <= start {
+            end = self.text[start..]
+                .chars()
+                .next()
+                .map_or(self.text.len(), |ch| start + ch.len_utf8());
+        }
+        Some((start..end, rgb))
     }
 
     /// UTF-8 byte selection, the representation the editing model stores.
@@ -595,7 +618,7 @@ impl TextInputView {
             let valid_number = self.text.trim().parse::<f64>().is_ok_and(f64::is_finite);
             if (self.kind.number() || self.number.is_some()) && !valid_number {
                 self.set_zeroizing(self.saved.clone());
-                cx.emit(Edit::Cancel);
+                cx.emit(Edit::Revert(self.public_text()));
                 self.emit_portable(TextEvent::Cancelled, cx);
                 cx.notify();
                 return;
@@ -1155,11 +1178,7 @@ impl Render for TextInputView {
         let cursor = self.cursor;
         let accent = tokens.colors.focus;
         let selection = tokens.colors.selected_fill;
-        let diagnostic_source = self.text.as_str().to_owned();
-        let diagnostic = self.diagnostic.and_then(|(at, rgb)| {
-            let units = utf8_to_utf16_offset(&self.text, self.text.len());
-            (units > 0).then(|| (at.min(units - 1), rgb))
-        });
+        let diagnostic = self.diagnostic_bytes();
         let layout = self.layout.clone();
         let measured_width = self.measured_width.clone();
         let focus = self.focus.clone();
@@ -1323,17 +1342,9 @@ impl Render for TextInputView {
                                 }
                             }
                         }
-                        if let Some((at, mark_rgb)) = diagnostic {
-                            let start = utf16_to_utf8_offset(&diagnostic_source, at);
-                            let mut end = utf16_to_utf8_offset(&diagnostic_source, at + 1);
-                            if end <= start {
-                                end = diagnostic_source[start..]
-                                    .chars()
-                                    .next()
-                                    .map_or(diagnostic_source.len(), |ch| start + ch.len_utf8());
-                            }
-                            if let Some(a) = position(start) {
-                                let right = position(end)
+                        if let Some((bytes, mark_rgb)) = diagnostic {
+                            if let Some(a) = position(bytes.start) {
+                                let right = position(bytes.end)
                                     .filter(|b| b.y <= a.y + px(1.))
                                     .map_or(a.x + px(4.), |b| b.x.max(a.x + px(3.)));
                                 let underline = Bounds::new(
@@ -1646,6 +1657,26 @@ two", window, cx,
                 assert!(field.undo_edit(cx));
                 assert_eq!(field.text.as_str(), "A😺Z");
                 assert!(!field.undo_edit(cx));
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn diagnostic_marks_never_copy_or_measure_secure_text() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            TextInputView::with_kind(
+                TextInputKind::Secure,
+                "Key",
+                "secret".to_owned(),
+                pm_shell::scale().clone(),
+                cx,
+            )
+        });
+        field
+            .update(&mut app, |field, _, _| {
+                field.diagnostic = Some((0, 0xff0000));
+                assert_eq!(field.diagnostic_bytes(), None);
             })
             .unwrap();
     }

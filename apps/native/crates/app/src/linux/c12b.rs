@@ -113,7 +113,9 @@ impl super::Editor {
             self.close_speed_sheet(cx);
             match planned {
                 Ok(Some(plan)) => {
-                    self.run_layer_plan(plan, &source, None, cx);
+                    if !self.run_layer_plan(plan, &source, None, cx) {
+                        self.message(super::COMMAND_CANCELLED, cx);
+                    }
                 }
                 Ok(None) => {}
                 Err(message) => self.message(message, cx),
