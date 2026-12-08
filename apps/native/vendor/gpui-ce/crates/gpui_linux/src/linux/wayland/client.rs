@@ -133,6 +133,17 @@ struct ImeCursorRectangle {
     height: i32,
 }
 
+fn ime_content_type(password_input: bool) -> (ContentHint, ContentPurpose) {
+    if password_input {
+        (
+            ContentHint::HiddenText.union(ContentHint::SensitiveData),
+            ContentPurpose::Password,
+        )
+    } else {
+        (ContentHint::None, ContentPurpose::Normal)
+    }
+}
+
 impl From<Bounds<Pixels>> for ImeCursorRectangle {
     fn from(bounds: Bounds<Pixels>) -> Self {
         Self {
@@ -617,14 +628,7 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        let (hint, purpose) = if state.ime_password {
-            (
-                ContentHint::HiddenText.union(ContentHint::SensitiveData),
-                ContentPurpose::Password,
-            )
-        } else {
-            (ContentHint::None, ContentPurpose::Normal)
-        };
+        let (hint, purpose) = ime_content_type(state.ime_password);
         text_input.set_content_type(hint, purpose);
         let mut cursor_rectangle = None;
         if let Some(window) = window {
@@ -655,14 +659,7 @@ impl WaylandClientStatePtr {
         if state.ime_enabled == Some(true)
             && let Some(text_input) = state.text_input.clone()
         {
-            let (hint, purpose) = if configuration.password {
-                (
-                    ContentHint::HiddenText.union(ContentHint::SensitiveData),
-                    ContentPurpose::Password,
-                )
-            } else {
-                (ContentHint::None, ContentPurpose::Normal)
-            };
+            let (hint, purpose) = ime_content_type(configuration.password);
             text_input.set_content_type(hint, purpose);
             text_input.commit();
         }
@@ -3343,5 +3340,17 @@ mod tests {
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
         );
+    }
+
+    #[test]
+    fn password_fields_request_sensitive_password_content_type() {
+        let (hint, purpose) = ime_content_type(true);
+        assert_eq!(purpose, ContentPurpose::Password);
+        assert!(hint.contains(ContentHint::HiddenText));
+        assert!(hint.contains(ContentHint::SensitiveData));
+
+        let (hint, purpose) = ime_content_type(false);
+        assert_eq!(purpose, ContentPurpose::Normal);
+        assert_eq!(hint, ContentHint::None);
     }
 }
