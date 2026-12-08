@@ -5,6 +5,7 @@ use pm_design::Tokens;
 use std::{rc::Rc, time::Duration};
 
 type Available = dyn Fn(&menu::Item, &App) -> bool;
+type Checked = dyn Fn(&menu::Item, &App) -> bool;
 type Dispatch = dyn Fn(&menu::Item, &mut Window, &mut App);
 type Recent = dyn Fn(&App) -> Vec<(String, String)>;
 
@@ -12,6 +13,7 @@ pub struct MenuBar {
     menus: Vec<(&'static str, Vec<menu::Item>)>,
     open: Option<usize>,
     available: Rc<Available>,
+    checked: Option<Rc<Checked>>,
     dispatch: Rc<Dispatch>,
     recent: Rc<Recent>,
     clipboard_state: Option<(bool, u64)>,
@@ -70,11 +72,17 @@ impl MenuBar {
             menus: menu::menus(),
             open: None,
             available: Rc::new(available),
+            checked: None,
             dispatch: Rc::new(dispatch),
             recent: Rc::new(recent),
             clipboard_state: None,
             clipboard_watch: 0,
         }
+    }
+
+    /// Menu checkmarks (Loop Playback, Skimming): the host answers them.
+    pub fn set_checked(&mut self, checked: impl Fn(&menu::Item, &App) -> bool + 'static) {
+        self.checked = Some(Rc::new(checked));
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
@@ -186,6 +194,10 @@ impl MenuBar {
                         .into_any_element();
                 }
                 let enabled = self.item_enabled(item, cx);
+                let checked = self
+                    .checked
+                    .as_ref()
+                    .is_some_and(|checked| checked(item, cx));
                 let key = linux_chord(&item.chord).map_or_else(String::new, shortcut_label);
                 let hint = if item.command == "checkForUpdates" {
                     "Unavailable on Linux".into()
@@ -209,7 +221,11 @@ impl MenuBar {
                     } else {
                         t.colors.muted
                     }))
-                    .child(item.label.clone())
+                    .child(if checked {
+                        format!("\u{2713} {}", item.label)
+                    } else {
+                        item.label.clone()
+                    })
                     .child(div().text_color(rgb(t.colors.secondary)).child(hint))
                     .when(enabled, |row| {
                         row.cursor_pointer()

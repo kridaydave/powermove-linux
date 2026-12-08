@@ -51,7 +51,7 @@ impl Host {
             let state = menu_state.clone();
             let sender = commands.clone();
             move |_| {
-                crate::linux::MenuBar::with_recent(
+                let mut bar = crate::linux::MenuBar::with_recent(
                     {
                         let state = state.clone();
                         move |item, _| {
@@ -70,7 +70,12 @@ impl Host {
                         let state = state.clone();
                         move |_| state.borrow().recent.clone()
                     },
-                )
+                );
+                bar.set_checked({
+                    let state = state.clone();
+                    move |item, _| state.borrow().checked.contains(&item.command)
+                });
+                bar
             }
         });
         let mut bindings = crate::keymap::current();
