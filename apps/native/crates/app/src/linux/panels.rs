@@ -908,6 +908,7 @@ impl Editor {
         runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
         let (environment, open) = super::agents::environment(self.profile.clone());
         runtime.set_agent_environment(environment, open);
+        runtime.set_agent_notices(crate::notifications::sink(self.window_key));
         for id in ids {
             match runtime.mount(id) {
                 Ok(ticket) => cx

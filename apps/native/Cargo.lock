@@ -7066,6 +7066,7 @@ dependencies = [
  "image",
  "libc",
  "metal",
+ "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",

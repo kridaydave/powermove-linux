@@ -1,23 +1,20 @@
 //! S114 agent notifications and their authorization outcome (N007), over
 //! pm-services `surface_backing::authorization`. The agent panel's run loop
-//! tells us a run was sent, finished or asked a question; the policy decides,
-//! `UNUserNotificationCenter` presents. Authorization is asked the first time
-//! a run is sent, never at launch, and a denial changes nothing in the app.
-use crate::session::Controller;
-use block2::RcBlock;
+//! tells us a run was sent, finished or asked a question; the portable policy
+//! decides, and the platform presenter delivers. `Sent` is recorded only when
+//! the platform transport accepts the notification.
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "linux")]
+use linux as platform_impl;
+#[cfg(target_os = "macos")]
+use macos as platform_impl;
+
 use gpui::*;
-use objc2::{
-    AnyThread, define_class, msg_send,
-    rc::Retained,
-    runtime::{Bool, ProtocolObject},
-};
-use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString};
-use objc2_user_notifications::{
-    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
-    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-    UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
-    UNUserNotificationCenterDelegate,
-};
 use pm_panel_agentpanel::runtime::Notice;
 use pm_services::{
     Result as ServiceResult,
@@ -28,38 +25,11 @@ use pm_services::{
 };
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
-/// The bundled sound, played by the notification itself so Focus applies.
-const SOUND: &str = "little-victory-deep.wav";
-
 static NOTICES: OnceLock<async_channel::Sender<(u64, Notice)>> = OnceLock::new();
-/// Last known authorization, written from the center's callbacks.
-static STATUS: AtomicU8 = AtomicU8::new(0);
 static CLICKS: OnceLock<async_channel::Sender<String>> = OnceLock::new();
-
-fn encode(a: Authorization) -> u8 {
-    match a {
-        Authorization::NotDetermined => 0,
-        Authorization::Authorized => 1,
-        Authorization::Provisional => 2,
-        Authorization::Denied => 3,
-        _ => 4,
-    }
-}
-pub fn status() -> Authorization {
-    match STATUS.load(Ordering::Acquire) {
-        0 => Authorization::NotDetermined,
-        1 => Authorization::Authorized,
-        2 => Authorization::Provisional,
-        3 => Authorization::Denied,
-        _ => Authorization::Unavailable,
-    }
-}
 
 /// The sink one window's agent runtime reports to.
 pub fn sink(window_key: u64) -> Arc<pm_builtins::NoticeSink> {
@@ -70,9 +40,15 @@ pub fn sink(window_key: u64) -> Arc<pm_builtins::NoticeSink> {
     })
 }
 
+pub(super) fn click(thread: String) {
+    if let Some(tx) = CLICKS.get() {
+        let _ = tx.try_send(thread);
+    }
+}
+
 struct State {
     policy: Notifications,
-    center: Option<Center>,
+    center: Option<platform_impl::Center>,
     /// Delivered notices by identifier (thread), for a click.
     delivered: HashMap<String, CompletionNotice>,
 }
@@ -89,7 +65,7 @@ pub fn install(cx: &mut App) {
     let _ = CLICKS.set(clicks_tx);
     cx.set_global(State {
         policy: Notifications::default(),
-        center: Center::new(),
+        center: platform_impl::Center::new(),
         delivered: HashMap::new(),
     });
     if let Some(center) = &cx.global::<State>().center {
@@ -141,30 +117,30 @@ fn handle(window: u64, notice: Notice, cx: &mut App) {
     };
     let context = NotificationContext {
         enabled: true,
-        frontmost: frontmost(),
-        agent_visible: agent_visible(window, cx),
+        frontmost: platform_impl::frontmost(cx),
+        agent_visible: platform_impl::agent_visible(window, cx),
         stopped_by_user: stopped,
     };
     let state = cx.global_mut::<State>();
     let Some(center) = state.center.as_ref() else {
         return;
     };
-    if let Ok(Delivery::Sent) = state.policy.complete(&mut Host(center), &notice, context) {
-        state
-            .delivered
-            .insert(notice.identifier().to_owned(), notice);
+    match state.policy.complete(&mut Host(center), &notice, context) {
+        Ok(Delivery::Sent) => {
+            state
+                .delivered
+                .insert(notice.identifier().to_owned(), notice);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("Notification was not delivered: {error}");
+            #[cfg(target_os = "linux")]
+            crate::error_log::shared(cx).borrow_mut().push(
+                "Notifications",
+                "A notification could not be delivered by the desktop notification service.",
+            );
+        }
     }
-}
-
-fn frontmost() -> bool {
-    objc2::MainThreadMarker::new()
-        .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isActive())
-}
-fn controller(window: u64, cx: &App) -> Option<Entity<Controller>> {
-    crate::entry::editor(window, cx)
-}
-fn agent_visible(window: u64, cx: &App) -> bool {
-    controller(window, cx).is_some_and(|c| c.read(cx).builtins.windows.contains_key("agent"))
 }
 
 /// A click brings the thread's window forward with the Agent open.
@@ -177,33 +153,14 @@ fn clicked(thread: &str, cx: &mut App) {
         return;
     };
     let _ = state.policy.activate(&mut Host(center), &notice);
-    let Some(window) = notice.window_id.parse::<u64>().ok() else {
-        return;
-    };
-    let Some(editor) = controller(window, cx) else {
-        return;
-    };
-    if let Some(handle) = cx
-        .windows()
-        .into_iter()
-        .find(|w| w.window_id().as_u64() == window)
-    {
-        let _ = handle.update(cx, |_, w, cx| {
-            w.activate();
-            editor.update(cx, |v, cx| {
-                if !v.builtins.windows.contains_key("agent") {
-                    v.show_builtin("agent", w, cx);
-                }
-            });
-        });
-    }
+    platform_impl::activate_notice_window(&notice, cx);
 }
 
-struct Host<'a>(&'a Center);
+struct Host<'a>(&'a platform_impl::Center);
 impl AuthorizationHost for Host<'_> {
     fn status(&mut self, capability: Capability, _: &str) -> ServiceResult<Authorization> {
         Ok(match capability {
-            Capability::Notifications => status(),
+            Capability::Notifications => self.0.status(),
             _ => Authorization::Unavailable,
         })
     }
@@ -211,13 +168,12 @@ impl AuthorizationHost for Host<'_> {
         if request.capability == Capability::Notifications {
             self.0.request();
         }
-        Ok(status())
+        Ok(self.0.status())
     }
 }
 impl NotificationHost for Host<'_> {
     fn deliver(&mut self, notice: &CompletionNotice) -> ServiceResult<()> {
-        self.0.deliver(notice);
-        Ok(())
+        self.0.deliver(notice)
     }
     /// The click itself is handled in `clicked`, which has the App.
     fn activate_thread(&mut self, _: &str, _: &str) -> ServiceResult<()> {
@@ -225,122 +181,126 @@ impl NotificationHost for Host<'_> {
     }
 }
 
-struct Center {
-    center: Retained<UNUserNotificationCenter>,
-    _delegate: Retained<Delegate>,
-}
-impl Center {
-    /// None outside an app bundle, where the center aborts the process.
-    fn new() -> Option<Self> {
-        objc2_foundation::NSBundle::mainBundle().bundleIdentifier()?;
-        let center = UNUserNotificationCenter::currentNotificationCenter();
-        let delegate = Delegate::new();
-        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        Some(Self {
-            center,
-            _delegate: delegate,
-        })
-    }
-    fn refresh(&self) {
-        let done = RcBlock::new(|settings: std::ptr::NonNull<UNNotificationSettings>| {
-            let settings = unsafe { settings.as_ref() };
-            let status = match settings.authorizationStatus() {
-                UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Ephemeral => {
-                    Authorization::Authorized
-                }
-                UNAuthorizationStatus::Provisional => Authorization::Provisional,
-                UNAuthorizationStatus::Denied => Authorization::Denied,
-                _ => Authorization::NotDetermined,
-            };
-            STATUS.store(encode(status), Ordering::Release);
-            pm_builtins::set_notification_status(status);
-        });
-        self.center
-            .getNotificationSettingsWithCompletionHandler(&done);
-    }
-    fn request(&self) {
-        let done = RcBlock::new(|granted: Bool, error: *mut NSError| {
-            let status = if !error.is_null() {
-                Authorization::Unavailable
-            } else if granted.as_bool() {
-                Authorization::Authorized
-            } else {
-                Authorization::Denied
-            };
-            STATUS.store(encode(status), Ordering::Release);
-            pm_builtins::set_notification_status(status);
-        });
-        self.center
-            .requestAuthorizationWithOptions_completionHandler(
-                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-                &done,
-            );
-    }
-    fn deliver(&self, notice: &CompletionNotice) {
-        let content = UNMutableNotificationContent::new();
-        content.setTitle(&NSString::from_str(&notice.title));
-        content.setBody(&NSString::from_str(&notice.body));
-        let sound = UNNotificationSound::soundNamed(&NSString::from_str(SOUND));
-        content.setSound(Some(&sound));
-        // The thread is the identifier: a newer notice replaces the old one.
-        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-            &NSString::from_str(notice.identifier()),
-            &content,
-            None,
-        );
-        self.center
-            .addNotificationRequest_withCompletionHandler(&request, None);
-    }
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "PMNativeNotificationDelegate"]
-    struct Delegate;
-    unsafe impl NSObjectProtocol for Delegate {}
-    unsafe impl UNUserNotificationCenterDelegate for Delegate {
-        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
-        fn did_receive(
-            &self,
-            _center: &UNUserNotificationCenter,
-            response: &UNNotificationResponse,
-            completion: &block2::DynBlock<dyn Fn()>,
-        ) {
-            let thread = response.notification().request().identifier().to_string();
-            if let Some(tx) = CLICKS.get() {
-                let _ = tx.try_send(thread);
-            }
-            completion.call(());
-        }
-        /// The policy already left out the frontmost-and-visible case; a
-        /// notice that got here shows as a banner (the agent is hidden).
-        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
-        fn will_present(
-            &self,
-            _center: &UNUserNotificationCenter,
-            _notification: &UNNotification,
-            completion: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
-        ) {
-            completion.call((UNNotificationPresentationOptions::Banner
-                | UNNotificationPresentationOptions::List
-                | UNNotificationPresentationOptions::Sound,));
-        }
-    }
-);
-impl Delegate {
-    fn new() -> Retained<Self> {
-        let this = Self::alloc().set_ivars(());
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
-/// Export notices share the native center and only appear in the background.
+/// Export notices share the native presenter and only appear in the background.
 pub fn export_finished(success: bool, body: &str, cx: &mut App) {
-    if frontmost() { return; }
-    let Some(center) = cx.global::<State>().center.as_ref() else { return; };
+    if platform_impl::frontmost(cx) {
+        return;
+    }
+    let Some(center) = cx.global::<State>().center.as_ref() else {
+        return;
+    };
     let mut notice = CompletionNotice::finished(
-        "export".into(), "export".into(), "export".into(), String::new());
-    notice.title = if success { "Export complete" } else { "Export failed" }.into();
+        "export".into(),
+        "export".into(),
+        "export".into(),
+        String::new(),
+    );
+    notice.title = if success {
+        "Export complete"
+    } else {
+        "Export failed"
+    }
+    .into();
     notice.body = body.into();
-    center.deliver(&notice);
+    if let Err(error) = center.deliver(&notice) {
+        eprintln!("Export notification was not delivered: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_services::surface_backing::authorization::Authorization;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct FakeHost {
+        authorization: Authorization,
+        delivered: Arc<Mutex<Vec<String>>>,
+        fail_next: Arc<Mutex<bool>>,
+    }
+    impl Default for FakeHost {
+        fn default() -> Self {
+            Self {
+                authorization: Authorization::NotDetermined,
+                delivered: Default::default(),
+                fail_next: Default::default(),
+            }
+        }
+    }
+    impl AuthorizationHost for FakeHost {
+        fn status(&mut self, capability: Capability, _: &str) -> ServiceResult<Authorization> {
+            assert_eq!(capability, Capability::Notifications);
+            Ok(self.authorization)
+        }
+        fn request(&mut self, _: &AuthorizationRequest) -> ServiceResult<Authorization> {
+            Ok(self.authorization)
+        }
+    }
+    impl NotificationHost for FakeHost {
+        fn deliver(&mut self, notice: &CompletionNotice) -> ServiceResult<()> {
+            if std::mem::replace(&mut *self.fail_next.lock().unwrap(), false) {
+                return Err(pm_services::ServiceError::message(
+                    pm_services::ServiceErrorCode::Unavailable,
+                    "transport refused",
+                ));
+            }
+            self.delivered
+                .lock()
+                .unwrap()
+                .push(notice.identifier().to_owned());
+            Ok(())
+        }
+        fn activate_thread(&mut self, _: &str, _: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+    }
+
+    fn notice() -> CompletionNotice {
+        CompletionNotice::finished("e".into(), "r".into(), "t".into(), "w".into())
+    }
+    fn context() -> NotificationContext {
+        NotificationContext {
+            enabled: true,
+            frontmost: false,
+            agent_visible: false,
+            stopped_by_user: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn sent_is_recorded_only_after_transport_acknowledgement() {
+        let mut policy = Notifications::default();
+        let mut host = FakeHost {
+            authorization: Authorization::Authorized,
+            ..Default::default()
+        };
+        *host.fail_next.lock().unwrap() = true;
+        assert!(policy.complete(&mut host, &notice(), context()).is_err());
+        assert!(host.delivered.lock().unwrap().is_empty());
+        assert_eq!(
+            policy.complete(&mut host, &notice(), context()).unwrap(),
+            Delivery::Sent
+        );
+        assert_eq!(host.delivered.lock().unwrap().as_slice(), ["t"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn authorization_and_foreground_do_not_deliver() {
+        let mut policy = Notifications::default();
+        let mut host = FakeHost::default();
+        assert_eq!(
+            policy.complete(&mut host, &notice(), context()).unwrap(),
+            Delivery::Authorization(Authorization::NotDetermined)
+        );
+        host.authorization = Authorization::Authorized;
+        let mut foreground = context();
+        foreground.frontmost = true;
+        foreground.agent_visible = true;
+        assert_eq!(
+            policy.complete(&mut host, &notice(), foreground).unwrap(),
+            Delivery::Foreground
+        );
+        assert!(host.delivered.lock().unwrap().is_empty());
+    }
 }
