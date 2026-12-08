@@ -143,6 +143,10 @@ pub(crate) fn fine_timestamps(stat: &FileStat) -> bool {
     if test_hooks::coarse(&stat_key(stat)) {
         return false;
     }
+    #[cfg(test)]
+    if test_hooks::fine(&stat_key(stat)) {
+        return true;
+    }
     stat.mtime_ns % 1_000 != 0 || stat.ctime_ns % 1_000 != 0
 }
 
@@ -158,6 +162,7 @@ pub(crate) mod test_hooks {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     static COARSE: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+    static FINE: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
     static READS: Mutex<Option<HashMap<std::path::PathBuf, usize>>> = Mutex::new(None);
     #[cfg(target_os = "linux")]
     static RETAINED_HASH_ERRORS: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
@@ -168,11 +173,19 @@ pub(crate) mod test_hooks {
         Option<HashMap<std::path::PathBuf, std::path::PathBuf>>,
     > = Mutex::new(None);
     pub(crate) fn treat_as_coarse(stat: &super::FileStat) {
+        let key = super::stat_key(stat);
+        // A verdict is keyed by (device, inode) and outlives the file: the
+        // volume may hand that inode to this test's file, so its own verdict
+        // replaces whatever an earlier test left on it.
+        FINE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .remove(&key);
         COARSE
             .lock()
             .unwrap()
             .get_or_insert_with(Default::default)
-            .insert(super::stat_key(stat));
+            .insert(key);
     }
     pub(crate) fn coarse(key: &(u64, u64)) -> bool {
         COARSE
@@ -180,6 +193,28 @@ pub(crate) mod test_hooks {
             .unwrap()
             .as_ref()
             .is_some_and(|c| c.contains(key))
+    }
+    /// The opposite of [`treat_as_coarse`]: a volume whose stamps carry
+    /// nanoseconds, on a filesystem that cannot. A test for what fine stamps
+    /// buy runs the same assertions on every machine this way, instead of
+    /// reporting that its volume is too coarse to run them.
+    pub(crate) fn treat_as_fine(stat: &super::FileStat) {
+        let key = super::stat_key(stat);
+        COARSE
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .remove(&key);
+        FINE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(key);
+    }
+    pub(crate) fn fine(key: &(u64, u64)) -> bool {
+        FINE.lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|f| f.contains(key))
     }
     pub(crate) fn note_read(path: &std::path::Path) {
         *READS
