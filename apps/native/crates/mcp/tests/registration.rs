@@ -366,6 +366,47 @@ fn exact_shape_without_an_ownership_receipt_remains_custom() {
 }
 
 #[test]
+fn codex_edits_preserve_crlf_and_final_newline_bytes() {
+    let f = Fixture::new();
+    let before = b"# Keep\r\nmodel = \"synthetic\"\r\n\r\n[other]\r\nflag = true";
+    f.write("codex", before);
+    f.service
+        .apply(f.service.prepare("codex", Action::Connect).unwrap(), None)
+        .unwrap();
+    let connected = fs::read(f.path("codex")).unwrap();
+    assert!(connected.starts_with(before));
+    assert!(connected.windows(4).any(|w| w == b"\r\n\r\n"));
+    f.service
+        .apply(
+            f.service.prepare("codex", Action::Disconnect).unwrap(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(fs::read(f.path("codex")).unwrap(), before);
+}
+
+#[test]
+fn a_receipt_does_not_follow_a_matching_entry_into_another_codex_home() {
+    let f = Fixture::new();
+    f.service
+        .apply(f.service.prepare("codex", Action::Connect).unwrap(), None)
+        .unwrap();
+    let connected = fs::read(f.path("codex")).unwrap();
+    let alternate = f.root.join("alternate-codex");
+    fs::create_dir_all(&alternate).unwrap();
+    fs::write(alternate.join("config.toml"), &connected).unwrap();
+    let service = Registration::new(
+        f.root.join("home"),
+        f.root.join("profile"),
+        EXE.into(),
+        f.root.join("applications"),
+    )
+    .unwrap()
+    .with_config_environment(None, Some(alternate));
+    assert!(service.prepare("codex", Action::Disconnect).is_err());
+}
+
+#[test]
 fn changes_during_consent_refuse_stale_publication() {
     struct Steering {
         path: PathBuf,

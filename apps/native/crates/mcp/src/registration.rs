@@ -280,9 +280,11 @@ fn claude_add_args(executable: &Path, profile: &Path) -> Vec<String> {
 
 fn validate_claude_add_args(args: &[String], executable: &Path, profile: &Path) -> Result<()> {
     let fixed = ["add", "--scope", "user", "powermove", "--"];
-    let valid = args.len() == fixed.len() + 1 + launch_args(profile).len()
+    let valid = executable.to_str().is_some()
+        && profile.to_str().is_some()
+        && args.len() == fixed.len() + 1 + launch_args(profile).len()
         && args[..fixed.len()] == fixed.map(str::to_owned)[..]
-        && args[fixed.len()] == executable.to_string_lossy()
+        && args[fixed.len()] == executable.to_str().unwrap()
         && args[fixed.len() + 1..] == launch_args(profile)[..];
     if !valid {
         return Err(Error::invalid(
@@ -396,7 +398,7 @@ impl Registration {
     };
     fs::symlink_metadata(file).is_ok()
    });
-   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref(),&self.executable,&self.profile,ownership_receipt(&self.profile,s.id))){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
+   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref(),&self.executable,&self.profile,&self.file(s),ownership_receipt(&self.profile,s.id))){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
    json!({"id":s.id,"name":s.name,"detail":s.detail,"state":state,"custom":custom,"configPath":self.file(s)})
   }).collect::<Vec<_>>(),"command":self.executable,"args":launch_args(&self.profile)})
     }
@@ -409,6 +411,7 @@ impl Registration {
             before.as_deref(),
             &self.executable,
             &self.profile,
+            &path,
             ownership_receipt(&self.profile, spec.id),
         )
         .map_err(|_| unreadable(spec, &path))?;
@@ -553,7 +556,13 @@ impl Registration {
                     managed_entry_hash(spec, observed_bytes.as_deref())?.ok_or_else(|| {
                         conflict("Claude Code did not publish the requested Powermove connection.")
                     })?;
-                write_ownership_receipt(&self.profile, spec.id, &self.executable, &hash)?;
+                write_ownership_receipt(
+                    &self.profile,
+                    spec.id,
+                    &self.executable,
+                    &plan.review.path,
+                    &hash,
+                )?;
             } else {
                 remove_ownership_receipt(&self.profile, spec.id);
             }
@@ -568,7 +577,13 @@ impl Registration {
         if plan.review.action == Action::Connect {
             let hash = managed_entry_hash(spec, Some(after))?
                 .ok_or_else(|| conflict("Powermove did not publish the requested connection."))?;
-            write_ownership_receipt(&self.profile, spec.id, &self.executable, &hash)?;
+            write_ownership_receipt(
+                &self.profile,
+                spec.id,
+                &self.executable,
+                &plan.review.path,
+                &hash,
+            )?;
         } else {
             remove_ownership_receipt(&self.profile, spec.id);
         }
@@ -741,7 +756,7 @@ fn hex64(value: &Value) -> Option<&str> {
         .filter(|text| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn ownership_receipt(profile: &Path, client: &str) -> Option<(String, String)> {
+fn ownership_receipt(profile: &Path, client: &str) -> Option<(String, String, String)> {
     let bytes = read(&ownership_path(profile, client)).ok().flatten()?;
     let receipt: Value = serde_json::from_slice(&bytes).ok()?;
     if receipt["version"] != 1 || receipt["client"] != client {
@@ -750,6 +765,7 @@ fn ownership_receipt(profile: &Path, client: &str) -> Option<(String, String)> {
     Some((
         hex64(&receipt["identity"])?.to_owned(),
         hex64(&receipt["managedEntryHash"])?.to_owned(),
+        hex64(&receipt["configPathHash"])?.to_owned(),
     ))
 }
 fn key(format: Format) -> &'static str {
@@ -822,15 +838,82 @@ fn state(
     bytes: Option<&[u8]>,
     executable: &Path,
     profile: &Path,
-    receipt: Option<(String, String)>,
+    config_path: &Path,
+    receipt: Option<(String, String, String)>,
 ) -> Result<(bool, bool)> {
     let Some(hash) = managed_entry_hash(spec, bytes)? else {
         return Ok((false, false));
     };
-    let owned = receipt.is_some_and(|(identity, managed)| {
-        identity == ownership_identity(executable, profile) && managed == hash
+    let owned = receipt.is_some_and(|(identity, managed, config_hash)| {
+        identity == ownership_identity(executable, profile)
+            && managed == hash
+            && config_hash == pm_model::hash::sha256_hex(config_path.to_string_lossy().as_bytes())
     });
     Ok((true, !owned))
+}
+
+fn codex_eol(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn codex_entry_text(exe: &Path, profile: &Path, eol: &str) -> String {
+    let args = launch_args(profile)
+        .iter()
+        .map(|arg| serde_json::to_string(arg).unwrap())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[mcp_servers.powermove]{eol}command = {}{eol}args = [{}]{eol}# The hidden editor takes a while to start the first time.{eol}startup_timeout_sec = 60{eol}",
+        serde_json::to_string(&exe.to_string_lossy()).unwrap(),
+        args
+    )
+}
+
+fn codex_newline_before(bytes: &[u8], mut pos: usize) -> usize {
+    if pos >= 2 && &bytes[pos - 2..pos] == b"\r\n" {
+        return 2;
+    }
+    if pos >= 1 && bytes[pos - 1] == b'\n' {
+        return 1;
+    }
+    0
+}
+
+fn codex_table_removal_range(
+    text: &str,
+    header: std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut start = header.start;
+    while start > 0 && bytes[start - 1] != b'\n' {
+        start -= 1;
+    }
+    let mut remove_start = start;
+    remove_start -= codex_newline_before(bytes, remove_start);
+    let mut end = text.len();
+    let mut line = start;
+    while line < text.len() {
+        let Some(next) = bytes[line..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|n| line + n + 1)
+        else {
+            break;
+        };
+        line = next;
+        if line >= text.len() {
+            break;
+        }
+        let mut first = line;
+        while first < text.len() && matches!(bytes[first], b' ' | b'\t') {
+            first += 1;
+        }
+        if bytes.get(first) == Some(&b'[') {
+            end = line;
+            break;
+        }
+    }
+    Some(remove_start..end)
 }
 
 fn transform(
@@ -843,35 +926,46 @@ fn transform(
     if spec.format == Format::Codex {
         let text = std::str::from_utf8(before.unwrap_or_default())
             .map_err(|_| Error::invalid("Unsupported configuration"))?;
+        let document: toml_edit::Document<String> = text
+            .parse()
+            .map_err(|_| Error::invalid("Invalid configuration"))?;
+        if document
+            .get("mcp_servers")
+            .is_some_and(|servers| !servers.is_table_like())
+        {
+            return Err(Error::invalid("Invalid configuration"));
+        }
+        let entry = document
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("powermove"));
+        if action == Action::Connect {
+            // Splice only the managed bytes into the original file. In
+            // particular, CRLF and the presence or absence of a final newline
+            // outside that splice survive byte-for-byte.
+            let eol = codex_eol(text);
+            let mut out = text.as_bytes().to_vec();
+            if !out.is_empty() {
+                out.extend_from_slice(eol.as_bytes());
+            }
+            out.extend_from_slice(codex_entry_text(exe, profile, eol).as_bytes());
+            return Ok(out);
+        }
+        if let Some(range) = entry
+            .and_then(toml_edit::Item::as_table)
+            .and_then(toml_edit::Table::span)
+            .and_then(|span| codex_table_removal_range(text, span))
+        {
+            let mut out = text.as_bytes().to_vec();
+            out.drain(range);
+            return Ok(out);
+        }
+        // A user can rewrite the managed entry as dotted or inline TOML while
+        // preserving its semantic hash. That rare form has no single table
+        // span; use the format-preserving document editor for just this case.
         let mut document: toml_edit::DocumentMut = text
             .parse()
             .map_err(|_| Error::invalid("Invalid configuration"))?;
-        if action == Action::Connect {
-            if document
-                .get("mcp_servers")
-                .is_some_and(|servers| !servers.is_table_like())
-            {
-                return Err(Error::invalid("Invalid configuration"));
-            }
-            if document.get("mcp_servers").is_none() {
-                let mut servers = toml_edit::Table::new();
-                servers.set_implicit(true);
-                document["mcp_servers"] = toml_edit::Item::Table(servers);
-            }
-            let mut entry = toml_edit::Table::new();
-            entry["command"] = toml_edit::value(exe.to_string_lossy().as_ref());
-            let mut args = toml_edit::Array::new();
-            for arg in launch_args(profile) {
-                args.push(arg);
-            }
-            entry["args"] = toml_edit::value(args);
-            entry["startup_timeout_sec"] = toml_edit::value(60);
-            if let Some(mut key) = entry.key_mut("startup_timeout_sec") {
-                key.leaf_decor_mut()
-                    .set_prefix("# The hidden editor takes a while to start the first time.\n");
-            }
-            document["mcp_servers"]["powermove"] = toml_edit::Item::Table(entry);
-        } else if let Some(servers) = document
+        if let Some(servers) = document
             .get_mut("mcp_servers")
             .and_then(toml_edit::Item::as_table_like_mut)
         {
@@ -912,6 +1006,7 @@ fn write_ownership_receipt(
     profile: &Path,
     client: &str,
     executable: &Path,
+    config_path: &Path,
     hash: &str,
 ) -> Result<()> {
     let path = ownership_path(profile, client);
@@ -936,6 +1031,7 @@ fn write_ownership_receipt(
             "version": 1,
             "client": client,
             "identity": ownership_identity(executable, profile),
+            "configPathHash": pm_model::hash::sha256_hex(config_path.to_string_lossy().as_bytes()),
             "managedEntryHash": hash,
         })
     );
