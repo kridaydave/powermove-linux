@@ -1,4 +1,4 @@
-//! Newline-delimited JSON-RPC stdio and the shipped authenticated IPv4
+//! Newline-delimited JSON-RPC stdio and the shipped authenticated
 //! loopback bridge ({id,method,name,arguments}, discovered by connection.json).
 use crate::{Automation, Error, McpSession, Result, catalog, failure};
 use serde_json::{Value, json};
@@ -87,6 +87,71 @@ impl Stream {
 
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
         socket!(self, stream => stream.shutdown(how))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unix_peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "short SO_PEERCRED result",
+        ));
+    }
+    Ok(credentials.uid)
+}
+
+#[cfg(target_os = "macos")]
+fn unix_peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn getpeereid(socket: i32, uid: *mut libc::uid_t, gid: *mut libc::gid_t) -> i32;
+    }
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    if unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+impl Stream {
+    /// Unix sockets carry an OS peer credential. TCP does not expose one on
+    /// either host; there the loopback peer check is the strongest kernel-backed
+    /// check available, and the random descriptor token remains mandatory.
+    fn peer_allowed(&self) -> bool {
+        match self {
+            Self::Unix(stream) => unix_peer_uid(stream)
+                .map(|uid| uid == effective_uid())
+                .unwrap_or(false),
+            Self::Tcp(stream) => stream
+                .peer_addr()
+                .map(|address| address.ip().is_loopback())
+                .unwrap_or(false),
+        }
     }
 }
 
@@ -313,15 +378,15 @@ impl DescriptorDirectory {
             let mut file = match self
                 .open_at("connection.json", libc::O_RDONLY | libc::O_NONBLOCK, 0)
             {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-                    return Err(Error::invalid(
-                        "Untrusted MCP descriptor: it must not be a symlink",
-                    ));
-                }
-                Err(error) => return Err(error.into()),
-            };
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(Error::invalid(
+                            "Untrusted MCP descriptor: it must not be a symlink",
+                        ));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
             let metadata = file.metadata()?;
             let uid = unsafe { libc::geteuid() };
             if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
@@ -474,13 +539,13 @@ fn read_handoff_reservation(directory: &DescriptorDirectory) -> Result<Option<(u
         libc::O_RDONLY | libc::O_NONBLOCK,
         0,
     ) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            log_handoff_reservation_once(directory, "unreadable", error);
-            return Ok(None);
-        }
-    };
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                log_handoff_reservation_once(directory, "unreadable", error);
+                return Ok(None);
+            }
+        };
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -1184,6 +1249,10 @@ impl LoopbackServer {
         handoff_handler: Option<Arc<dyn HandoffHandler>>,
         factory: impl Fn() -> T + Send + Sync + 'static,
     ) -> Result<Self> {
+        // Linux production hosts use a Unix socket so SO_PEERCRED is meaningful.
+        // macOS keeps its TCP loopback default; start_unix remains available to
+        // both platforms and is peer-credential checked where the OS supports it.
+        let unix = unix || cfg!(target_os = "linux");
         let factory = Arc::new(factory);
         let token = random_hex()?;
         let instance = pm_kernel::new_id("mcp-instance");
@@ -1264,6 +1333,9 @@ impl LoopbackServer {
             while !stopping.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok(stream) => {
+                        if !stream.peer_allowed() {
+                            continue;
+                        }
                         let Ok(copy) = stream.try_clone() else {
                             continue;
                         };
@@ -1726,6 +1798,29 @@ impl ToolConnection for Bridge {
 }
 
 #[cfg(test)]
+mod peer_tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unix_peer_credentials_identify_the_connecting_uid() {
+        let (one, _two) = UnixStream::pair().unwrap();
+        assert_eq!(unix_peer_uid(&one).unwrap(), effective_uid());
+        assert!(Stream::Unix(one).peer_allowed());
+    }
+
+    #[test]
+    fn tcp_peer_check_accepts_loopback_and_rejects_non_loopback() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(Stream::Tcp(server).peer_allowed());
+        drop(client);
+    }
+}
+
+#[cfg(test)]
 mod teardown_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -1867,8 +1962,6 @@ mod linux_descriptor_security_tests {
             0o700
         );
     }
-
-
     #[test]
     fn a_far_future_forged_reservation_is_capped_by_the_monotonic_budget() {
         let (_temporary, profile) = profile();

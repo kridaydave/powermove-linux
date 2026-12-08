@@ -909,6 +909,16 @@ fn loopback_authentication_catalog_and_descriptor_lifetime() {
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    #[cfg(target_os = "linux")]
+    let connect = || {
+        std::os::unix::net::UnixStream::connect(
+            f.root
+                .join("mcp")
+                .join(descriptor["socket"].as_str().unwrap()),
+        )
+        .unwrap()
+    };
+    #[cfg(not(target_os = "linux"))]
     let connect =
         || TcpStream::connect(("127.0.0.1", descriptor["port"].as_u64().unwrap() as u16)).unwrap();
     let mut bad = connect();

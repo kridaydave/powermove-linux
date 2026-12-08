@@ -565,6 +565,55 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
         }
     }
 
+    fn raw_connect(profile: &Profile, descriptor: &Value) -> std::io::Result<Stream> {
+        if let Some(socket) = descriptor["socket"].as_str() {
+            return std::os::unix::net::UnixStream::connect(profile.0.join("mcp").join(socket))
+                .map(Stream::Unix);
+        }
+        let port = descriptor["port"].as_u64().unwrap() as u16;
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map(Stream::Tcp)
+    }
+    enum Stream {
+        Tcp(TcpStream),
+        Unix(std::os::unix::net::UnixStream),
+    }
+    impl std::io::Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Tcp(stream) => stream.read(buf),
+                Self::Unix(stream) => stream.read(buf),
+            }
+        }
+    }
+    impl std::io::Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Tcp(stream) => stream.write(buf),
+                Self::Unix(stream) => stream.write(buf),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                Self::Tcp(stream) => stream.flush(),
+                Self::Unix(stream) => stream.flush(),
+            }
+        }
+    }
+    impl Stream {
+        fn try_clone(&self) -> std::io::Result<Self> {
+            match self {
+                Self::Tcp(stream) => stream.try_clone().map(Self::Tcp),
+                Self::Unix(stream) => stream.try_clone().map(Self::Unix),
+            }
+        }
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            match self {
+                Self::Tcp(stream) => stream.set_read_timeout(timeout),
+                Self::Unix(stream) => stream.set_read_timeout(timeout),
+            }
+        }
+    }
+
     // 1. An app-role server advertises "app" and is ignored by request_headless_handoff.
     let app_profile = Profile::new();
     let mut app_server = app_profile.start().unwrap();
@@ -577,9 +626,8 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
     );
     assert!(app_profile.descriptor().exists());
     // Direct handoff method sent to an app-role server is refused explicitly.
-    let port = app_desc["port"].as_u64().unwrap() as u16;
     let token = app_desc["token"].as_str().unwrap();
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut stream = raw_connect(&app_profile, &app_desc).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -617,8 +665,7 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
     assert_eq!(desc["role"], "mcp-headless");
 
     // Unauthenticated handoff is rejected without touching the server.
-    let port = desc["port"].as_u64().unwrap() as u16;
-    let mut unauth = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut unauth = raw_connect(&profile, &desc).unwrap();
     unauth
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
