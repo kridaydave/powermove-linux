@@ -4,6 +4,7 @@ mod agent_clients;
 mod agents;
 mod alert;
 mod c12a;
+mod c12b;
 mod canvas_text;
 mod engine;
 pub(crate) mod entry;
@@ -149,6 +150,7 @@ fn clear_failed_open(
     Some(error.clone())
 }
 
+#[derive(Clone)]
 struct PlanSource {
     project: String,
     document: u64,
@@ -344,6 +346,8 @@ struct Editor {
     precompose_sheet: Option<c12a::PrecomposeSheet>,
     keyframe_sheet: Option<c12a::KeyframeSheet>,
     interpret_sheet: Option<c12a::InterpretSheet>,
+    speed_sheet: Option<c12b::SpeedSheet>,
+    expression_sheet: Option<c12b::ExpressionSheet>,
     interpret_opening: bool,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
@@ -796,6 +800,8 @@ impl Editor {
             precompose_sheet: None,
             keyframe_sheet: None,
             interpret_sheet: None,
+            speed_sheet: None,
+            expression_sheet: None,
             interpret_opening: false,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
@@ -4542,6 +4548,12 @@ impl Editor {
                 cx,
             ),
             "interpretFootage" => self.show_interpret_footage_sheet(window, cx),
+            "speedDuration" => self.show_speed_sheet(window, cx),
+            "properties.expression" => {
+                if let Some(input) = args.first() {
+                    self.show_expression_sheet(input, window, cx);
+                }
+            }
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
                 if self.disposition == EditorDisposition::DevelopmentHarness {
@@ -6827,6 +6839,102 @@ mod tests {
                     editor.kernel.published(&project).unwrap().revision(),
                     revision,
                     "cancel writes no precompose"
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn speed_sheet_cancel_writes_nothing(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let project = fixture.session.project.clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let draft = crate::surfaces::speed_sheet_model::Draft {
+                    layer_id: "clip".into(),
+                    name: "Clip".into(),
+                    speed: Some(1.0),
+                    duration: 4.0,
+                    keep_pitch: true,
+                    ripple: false,
+                };
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(&WindowRef::new(35), draft.blueprint(), Some("speed"))
+                    .unwrap();
+                let sheet = open.id;
+                let seeded = crate::surfaces::speed_sheet_model::Fields::read(|id| {
+                    editor.sheet_host.text(sheet, id)
+                });
+                editor.speed_sheet = Some(c12b::SpeedSheet {
+                    draft,
+                    seeded,
+                    time: 0.,
+                    source: PlanSource::capture(editor.published.as_ref().unwrap()),
+                    sheet,
+                });
+                let revision = editor.published.as_ref().unwrap().revision();
+                assert!(editor.speed_action(&SheetEvent::Cancelled, cx));
+                assert!(editor.speed_sheet.is_none());
+                assert_eq!(
+                    editor.kernel.published(&project).unwrap().revision(),
+                    revision,
+                    "cancel writes no speed edit"
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn expression_sheet_events_validate_mark_and_cancel_without_writing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = opened_editor(cx);
+        let project = fixture.session.project.clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let document = editor.published.as_ref().unwrap().snapshot.doc_id;
+                let target = crate::surfaces::expression_sheet_model::Target {
+                    document,
+                    subject: "Layer · Position".into(),
+                    source: Some("t".into()),
+                    targets: vec![("layer".into(), "position.x".into())],
+                };
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(&WindowRef::new(36), target.blueprint(), Some("expression"))
+                    .unwrap();
+                let sheet = open.id;
+                editor.expression_sheet = Some(c12b::ExpressionSheet { target, sheet });
+                let revision = editor.published.as_ref().unwrap().revision();
+                editor.sheet_host.set_text(sheet, "expression", "1 +");
+                assert!(!editor.expression_action(
+                    &SheetEvent::Changed {
+                        id: "expression".into(),
+                        value: "1 +".into(),
+                    },
+                    cx,
+                ));
+                assert!(
+                    !editor
+                        .sheet_host
+                        .description(sheet, "expression")
+                        .unwrap_or_default()
+                        .is_empty()
+                );
+                assert_eq!(
+                    editor.sheet_host.mark_state(sheet, "expression"),
+                    Some((Some(3), pm_shell::scale().colors.danger))
+                );
+                assert_eq!(editor.sheet_host.enabled_state(sheet, "apply"), Some(false));
+                assert!(editor.expression_action(&SheetEvent::Cancelled, cx));
+                assert!(editor.expression_sheet.is_none());
+                assert_eq!(
+                    editor.kernel.published(&project).unwrap().revision(),
+                    revision,
+                    "cancel writes no expression edit"
                 );
             });
         });

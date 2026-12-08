@@ -710,7 +710,9 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** SheetHost, TextInput, NativeControl, AlertHost.
 **Tests.** Existing pure draft/validation tests; kernel command construction assertions; direct `Changed`/`Committed` event sequences; parser-error `mark` model test. Expression evaluation remains queued exactly as macOS. **GPU.** No. **macOS risk.** Medium for expression and speed presenters; preserve macOS behavior move-only.
 
-**C12a status.** Composition settings/new composition, precompose, keyframe value/velocity/scale and Interpret Footage share portable drafts and blueprint rows; Linux presents them through SheetHost and routes their commits to the same kernel commands. Speed/Duration and the expression editor remain C12b.
+**C12a status.** Composition settings/new composition, precompose, keyframe value/velocity/scale and Interpret Footage share portable drafts and blueprint rows; Linux presents them through SheetHost and routes their commits to the same kernel commands.
+
+**C12b status.** Speed/Duration and the expression editor share portable models and blueprints across macOS and Linux. Linux presents both through SheetHost, including a multiline expression editor row on the shared TextInput with parser-error marks, and applies the same kernel timing/property commands as macOS; cancel writes nothing. macOS presenters are move-only over the portable models and sheet seam.
 
 ### C13 — Timeline, playback and window command routing (S3 plus A5x routing leftovers)
 

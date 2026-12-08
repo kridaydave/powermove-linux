@@ -14,6 +14,7 @@ use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::Surface;
 use crate::surfaces::sheet_layout::SheetLayout;
 use gpui::{prelude::*, *};
+use pm_shell::text_input::TextInputKind;
 use std::collections::BTreeMap;
 use std::{cell::RefCell, rc::Rc};
 
@@ -376,17 +377,20 @@ impl LinuxSheetHost {
         })
     }
 
-    fn state(&self, sheet: SheetId) -> Option<Rc<RefCell<SheetState>>> {
-        self.registry.borrow().sheets.get(&sheet).cloned()
+    #[cfg(test)]
+    pub(crate) fn mark_state(&self, sheet: SheetId, id: &str) -> Option<(Option<usize>, u32)> {
+        self.state(sheet)
+            .and_then(|state| state.borrow().marks.get(id).copied())
     }
 
-    fn unsupported_rows(sheet: &SheetBlueprint) -> Result<(), SheetError> {
-        for row in &sheet.rows {
-            if matches!(row, SheetRowSpec::Editor(_)) {
-                return Err(SheetError::UnsupportedRow("editor"));
-            }
-        }
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn enabled_state(&self, sheet: SheetId, id: &str) -> Option<bool> {
+        self.state(sheet)
+            .and_then(|state| state.borrow().enabled.get(id).copied())
+    }
+
+    fn state(&self, sheet: SheetId) -> Option<Rc<RefCell<SheetState>>> {
+        self.registry.borrow().sheets.get(&sheet).cloned()
     }
 }
 
@@ -407,7 +411,6 @@ impl SheetHost for LinuxSheetHost {
         first: Option<&str>,
     ) -> Result<OpenSheetHandle, SheetError> {
         blueprint.validate()?;
-        Self::unsupported_rows(&blueprint)?;
         let owner_key = owner.key();
         let mut registry = self.registry.borrow_mut();
         if registry.owners.contains_key(&owner_key) {
@@ -725,6 +728,69 @@ impl SheetPresenter {
         field
     }
 
+    fn ensure_editor(
+        &mut self,
+        sheet: SheetId,
+        id: &str,
+        label: &str,
+        value: &str,
+        lines: usize,
+        write: u64,
+        mark: Option<(Option<usize>, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Field> {
+        if let Some(slot) = self.fields.get_mut(id) {
+            let publish = slot.applied_write != write;
+            slot.applied_write = write;
+            let field = slot.field.clone();
+            field.update(cx, |field, cx| {
+                field.disabled = false;
+                field.secure = false;
+                field.set_visible_lines(lines);
+                if publish {
+                    field.set_value(value, cx);
+                }
+                if let Some((offset, rgb)) = mark {
+                    field.set_diagnostic_mark(offset, rgb, cx);
+                }
+            });
+            let _ = window;
+            return field;
+        }
+        let field = cx.new(|cx| {
+            let mut field = Field::with_kind(
+                TextInputKind::Multiline,
+                label,
+                value.into(),
+                self.tokens.clone(),
+                cx,
+            );
+            field.set_visible_lines(lines);
+            if let Some((offset, rgb)) = mark {
+                field.set_diagnostic_mark(offset, rgb, cx);
+            }
+            field
+        });
+        let blur = field.update(cx, |field, cx| {
+            cx.on_blur(&field.focus, window, |field, _, cx| field.commit(cx))
+        });
+        let edit_id = id.to_owned();
+        let events = cx.subscribe(&field, move |view, _, edit, cx| {
+            view.field_event(sheet, edit_id.clone(), edit, cx);
+        });
+        self.fields.insert(
+            id.into(),
+            FieldSlot {
+                field: field.clone(),
+                applied_write: write,
+                _events: events,
+                _blur: blur,
+            },
+        );
+        field
+    }
+
     fn open_colour(
         &mut self,
         sheet: SheetId,
@@ -840,12 +906,11 @@ impl SheetPresenter {
             )
             .child(control);
         if let Some((note, note_rgb, reserve)) = note {
-            let lines = reserve
-                .as_deref()
-                .unwrap_or(&note)
-                .len()
-                .max(1)
-                .div_ceil(72) as f32;
+            let reserved = reserve.as_deref().unwrap_or(&note);
+            let lines = reserved
+                .split('\n')
+                .map(|line| line.len().max(1).div_ceil(72))
+                .sum::<usize>() as f32;
             return div()
                 .flex()
                 .flex_col()
@@ -1270,6 +1335,67 @@ impl SheetPresenter {
                         .into_any_element(),
                     );
                 }
+                SheetRowSpec::Editor(row) => {
+                    let value = state.text.get(&row.id).cloned().unwrap_or_default();
+                    let mark = state.marks.get(&row.id).copied();
+                    let field = self.ensure_editor(
+                        sheet,
+                        &row.id,
+                        &row.label,
+                        &value,
+                        row.lines,
+                        state.writes.get(&row.id).copied().unwrap_or(0),
+                        mark,
+                        window,
+                        cx,
+                    );
+                    self.register_focus(&row.id, field.read(cx).focus.clone());
+                    let mut editor = div()
+                        .id(format!("sheet-row-{}", row.id))
+                        .debug_selector(|| format!("sheet-row-{}", row.id))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(div().w_full().child(field));
+                    if let Some((note, note_rgb, reserve)) =
+                        self.note_text(state, &row.id, row.note.as_ref())
+                    {
+                        let reserved = reserve.as_deref().unwrap_or(&note);
+                        let lines = reserved
+                            .split('\n')
+                            .map(|line| line.len().max(1).div_ceil(72))
+                            .sum::<usize>() as f32;
+                        editor = editor.child(
+                            div()
+                                .id(format!("sheet-note-{}", row.id))
+                                .debug_selector(|| format!("sheet-note-{}", row.id))
+                                .min_h(px(lines
+                                    * self.tokens.typography.body
+                                    * self.tokens.typography.dense_leading))
+                                .pt(px(self.tokens.space.xs))
+                                .text_size(px(self.tokens.typography.body))
+                                .text_color(rgb(note_rgb))
+                                .child(note),
+                        );
+                    }
+                    if let Some(help) = &row.help {
+                        let help_rgb = match help.kind {
+                            SheetNoteKind::Muted => self.tokens.colors.muted,
+                            SheetNoteKind::Warning => self.tokens.colors.warning,
+                            SheetNoteKind::Danger => self.tokens.colors.danger,
+                        };
+                        editor = editor.child(
+                            div()
+                                .id(format!("sheet-help-{}", row.id))
+                                .debug_selector(|| format!("sheet-help-{}", row.id))
+                                .pt(px(self.tokens.space.xs))
+                                .text_size(px(self.tokens.typography.minimum))
+                                .text_color(rgb(help_rgb))
+                                .child(help.text.clone()),
+                        );
+                    }
+                    rows.push(div().relative().child(editor).into_any_element());
+                }
                 SheetRowSpec::Popup(row) => {
                     let selected = state.popups.get(&row.id).copied().unwrap_or(row.selected);
                     let enabled = state.enabled.get(&row.id).copied().unwrap_or(row.enabled);
@@ -1441,7 +1567,7 @@ impl SheetPresenter {
                             .into_any_element(),
                     );
                 }
-                SheetRowSpec::Editor(_) | SheetRowSpec::Button(_) => {}
+                SheetRowSpec::Button(_) => {}
             }
         }
         rows
@@ -1750,7 +1876,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_linux_sheet_host_guards_owners_and_unsupported_rows(cx: &mut gpui::TestAppContext) {
+    fn the_linux_sheet_host_guards_owners_and_opens_editor_rows(cx: &mut gpui::TestAppContext) {
         let form = new_project::NewProjectForm::new("owner".into(), None, &default_format(), &[]);
         let blueprint = new_project::blueprint(&form);
         cx.update(|cx| {
@@ -1775,23 +1901,108 @@ mod tests {
             );
             host.close(open.id);
             assert!(host.registry.borrow().modal_content.is_empty());
-            let mut unsupported = blueprint;
-            unsupported.rows.insert(
+            let mut with_editor = blueprint;
+            with_editor.rows.insert(
                 0,
                 crate::seams::sheet::SheetRowSpec::Editor(crate::seams::sheet::SheetEditorRow {
                     id: "editor".into(),
                     label: "Editor".into(),
-                    value: String::new(),
+                    value: "one\ntwo".into(),
                     lines: 3,
                     edit: crate::seams::sheet::EditPolicy::CONTINUOUS,
                     note: None,
+                    help: None,
                 }),
             );
-            assert!(matches!(
-                host.open_blueprint(&owner, unsupported, None),
-                Err(SheetError::UnsupportedRow("editor"))
-            ));
+            let editor = host.open_blueprint(&owner, with_editor, None).unwrap();
+            assert_eq!(host.text(editor.id, "editor"), "one\ntwo");
+            host.close(editor.id);
         });
+    }
+
+    #[gpui::test]
+    fn a_multiline_editor_row_edits_commits_and_marks_through_the_host(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let blueprint = crate::seams::sheet::SheetBlueprint {
+            title: "Expression".into(),
+            line: None,
+            warning: None,
+            wide: true,
+            rows: vec![
+                crate::seams::sheet::SheetRowSpec::Editor(crate::seams::sheet::SheetEditorRow {
+                    id: "expression".into(),
+                    label: "Expression".into(),
+                    value: "value".into(),
+                    lines: 7,
+                    edit: crate::seams::sheet::EditPolicy::CONTINUOUS,
+                    note: None,
+                    help: None,
+                }),
+                crate::seams::sheet::SheetRowSpec::Button(
+                    crate::seams::sheet::SheetButtonSpec::action("cancel", "Cancel", false, true),
+                ),
+                crate::seams::sheet::SheetRowSpec::Button(
+                    crate::seams::sheet::SheetButtonSpec::action("apply", "Apply", true, false),
+                ),
+            ],
+            footer: vec!["cancel".into(), "apply".into()],
+            footer_leading: None,
+            sheet_keys: false,
+        };
+        let mut host = cx.update(|cx| LinuxSheetHost::new(pm_shell::scale().clone(), cx));
+        let open = host
+            .open_blueprint(&WindowRef::new(22), blueprint, Some("expression"))
+            .unwrap();
+        let sheet = open.id;
+        let events = open.events.clone();
+        let presenter = host.presenter();
+        let probe = presenter.clone();
+        let (_root, vcx) = cx.add_window_view(move |_, _| Root { presenter });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(size(px(800.), px(640.)));
+        repaint(&mut vcx);
+        bounds(&mut vcx, "sheet-row-expression");
+        let field = probe.read_with(&vcx, |presenter, _| {
+            presenter.fields.get("expression").unwrap().field.clone()
+        });
+        let initial_len = field.read_with(&vcx, |field, _| field.editing_text().len());
+        vcx.update(|window, cx| {
+            field.update(cx, |field, cx| {
+                field.replace_text_in_range(Some(0..initial_len), "line one\nline two", window, cx);
+            });
+        });
+        repaint(&mut vcx);
+        assert_eq!(host.text(sheet, "expression"), "line one\nline two");
+        assert!(matches!(
+            events.try_recv(),
+            Ok(crate::seams::sheet::SheetEvent::Changed { id, value })
+                if id == "expression" && value == "line one\nline two"
+        ));
+
+        host.mark(
+            sheet,
+            "expression",
+            Some(5),
+            pm_shell::scale().colors.danger,
+        );
+        repaint(&mut vcx);
+        assert_eq!(
+            host.mark_state(sheet, "expression"),
+            Some((Some(5), pm_shell::scale().colors.danger))
+        );
+
+        vcx.update(|_, cx| {
+            field.update(cx, |field, cx| field.commit(cx));
+        });
+        vcx.run_until_parked();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(crate::seams::sheet::SheetEvent::Committed { id, value })
+                if id == "expression" && value == "line one\nline two"
+        ));
+        host.close(sheet);
     }
 
     #[gpui::test]

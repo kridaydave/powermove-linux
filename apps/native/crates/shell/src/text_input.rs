@@ -240,6 +240,10 @@ pub struct TextInputView {
     events_rx: async_channel::Receiver<TextEvent>,
     measured_width: Rc<std::cell::Cell<f32>>,
     wrapped_lines: usize,
+    min_lines: usize,
+    max_lines: usize,
+    /// UTF-16 offset and colour of a host diagnostic mark (a parser error).
+    diagnostic: Option<(usize, u32)>,
     layout: Rc<RefCell<Option<(Bounds<Pixels>, ShapedText)>>>,
 }
 
@@ -291,6 +295,9 @@ impl TextInputView {
             events_rx,
             measured_width: Rc::default(),
             wrapped_lines: 1,
+            min_lines: 1,
+            max_lines: 6,
+            diagnostic: None,
             layout: Rc::default(),
         }
     }
@@ -355,6 +362,28 @@ impl TextInputView {
 
     pub fn line_count(&self) -> usize {
         self.text.split('\n').count().max(1)
+    }
+
+    /// Keep exactly `lines` visible in a multiline editor; its text scrolls
+    /// inside that height. Single-line inputs ignore this presentation hint.
+    pub fn set_visible_lines(&mut self, lines: usize) {
+        let lines = lines.max(1);
+        self.min_lines = lines;
+        self.max_lines = lines;
+    }
+
+    /// Mark one UTF-16 position with an underline in `rgb`; `None` clears it.
+    pub fn set_diagnostic_mark(
+        &mut self,
+        utf16_offset: Option<usize>,
+        rgb: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let mark = utf16_offset.map(|offset| (offset, rgb));
+        if self.diagnostic != mark {
+            self.diagnostic = mark;
+            cx.notify();
+        }
     }
 
     /// UTF-8 byte selection, the representation the editing model stores.
@@ -1126,6 +1155,11 @@ impl Render for TextInputView {
         let cursor = self.cursor;
         let accent = tokens.colors.focus;
         let selection = tokens.colors.selected_fill;
+        let diagnostic_source = self.text.as_str().to_owned();
+        let diagnostic = self.diagnostic.and_then(|(at, rgb)| {
+            let units = utf8_to_utf16_offset(&self.text, self.text.len());
+            (units > 0).then(|| (at.min(units - 1), rgb))
+        });
         let layout = self.layout.clone();
         let measured_width = self.measured_width.clone();
         let focus = self.focus.clone();
@@ -1142,7 +1176,10 @@ impl Render for TextInputView {
             .w_full()
             .when(!multiline, |e| e.h(px(tokens.metrics.field)))
             .when(multiline, |e| {
-                let lines = self.line_count().max(self.wrapped_lines).clamp(1, 6) as f32;
+                let lines = self
+                    .line_count()
+                    .max(self.wrapped_lines)
+                    .clamp(self.min_lines, self.max_lines) as f32;
                 e.h(px((lines * tokens.typography.body * 1.3
                     + tokens.space.xs * 2.)
                     .max(tokens.metrics.field)))
@@ -1284,6 +1321,28 @@ impl Render for TextInputView {
                                         PaintQuad::new(shade).background(rgb(selection)),
                                     );
                                 }
+                            }
+                        }
+                        if let Some((at, mark_rgb)) = diagnostic {
+                            let start = utf16_to_utf8_offset(&diagnostic_source, at);
+                            let mut end = utf16_to_utf8_offset(&diagnostic_source, at + 1);
+                            if end <= start {
+                                end = diagnostic_source[start..]
+                                    .chars()
+                                    .next()
+                                    .map_or(diagnostic_source.len(), |ch| start + ch.len_utf8());
+                            }
+                            if let Some(a) = position(start) {
+                                let right = position(end)
+                                    .filter(|b| b.y <= a.y + px(1.))
+                                    .map_or(a.x + px(4.), |b| b.x.max(a.x + px(3.)));
+                                let underline = Bounds::new(
+                                    bounds.origin + point(a.x, a.y + line_height - px(3.)),
+                                    size((right - a.x).max(px(3.)), px(2.)),
+                                );
+                                window.paint_quad(
+                                    PaintQuad::new(underline).background(rgb(mark_rgb)),
+                                );
                             }
                         }
                         let _ = text.paint(
