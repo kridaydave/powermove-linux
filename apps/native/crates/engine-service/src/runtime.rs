@@ -1,0 +1,1618 @@
+//! Platform-neutral engine/viewer ownership contract.
+//!
+//! The engine owns render and playback state. A runtime handle is only a
+//! thread-safe command/status handle: dropping it never retires the view, and
+//! callers use `retire` explicitly. Commands are accepted under one lock and
+//! applied in acceptance order; status carries both sequence numbers so a
+//! caller can tell an accepted command from one the runtime has applied.
+//! Replacement attaches the successor to the resource feed before retiring
+//! the predecessor, so no publication or feed attachment is dropped.
+
+use crate::{Snapshot, policy};
+use anyhow::{Context as _, Result, bail, ensure};
+use pm_protocol::common::{PlaybackRate, Ticks};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+pub use pm_protocol::clock::TransportCommand;
+
+/// Geometry is normalized to the content viewport. Colours are linear P3 RGBA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OverlayLine {
+    pub ends: [f32; 4],
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayGeometry {
+    pub(crate) lines: Vec<OverlayLine>,
+    pub(crate) channels: crate::Channels,
+}
+
+#[repr(C)]
+pub(crate) struct OverlayParams {
+    pub(crate) count: u32,
+    pub(crate) reduced: u32,
+    /// The source is the whole composition (a disk render cache frame).
+    pub(crate) whole: u32,
+    /// [`crate::Channels`]: the viewer's display mode (0 shows the picture).
+    pub(crate) channels: u32,
+    pub(crate) output: [f32; 4],
+    pub(crate) canvas: [f32; 4],
+    pub(crate) drawable: [f32; 2],
+    /// [`crate::Channels::RangeOverlay`]: the peak in relative light (1.0 is
+    /// SDR white), and 1 when the delivery's gamut is Rec. 2020.
+    pub(crate) range: [f32; 2],
+    pub(crate) lines: [OverlayLine; OverlayGeometry::MAX_LINES],
+}
+
+impl OverlayGeometry {
+    /// Must match `viewer.metal`; the parameters stay inside Metal's 4 KiB inline limit.
+    pub const MAX_LINES: usize = 120;
+
+    pub fn new(lines: Vec<OverlayLine>) -> Result<Self> {
+        ensure!(
+            lines.len() <= Self::MAX_LINES,
+            "at most {} locked overlay lines",
+            Self::MAX_LINES
+        );
+        ensure!(
+            lines
+                .iter()
+                .all(|l| l.ends.iter().chain(&l.color).all(|v| v.is_finite())
+                    && (0. ..=1.).contains(&l.color[3])),
+            "invalid overlay geometry"
+        );
+        Ok(Self {
+            lines,
+            channels: crate::Channels::Rgb,
+        })
+    }
+
+    /// The same lines with the viewer showing `channels` of the picture.
+    pub fn with_channels(self, channels: crate::Channels) -> Self {
+        Self { channels, ..self }
+    }
+
+    /// The lines that can be drawn, at most [`Self::MAX_LINES`] of them: a
+    /// line with a non-finite end or color is left out, and lines past the
+    /// limit are dropped. Never fails: overlay geometry is derived from the
+    /// person's document on the main thread, where an error has nowhere to go
+    /// but a crash.
+    pub fn lossy(lines: impl IntoIterator<Item = OverlayLine>) -> Self {
+        Self {
+            lines: lines
+                .into_iter()
+                .filter(|l| {
+                    l.ends.iter().chain(&l.color).all(|v| v.is_finite())
+                        && (0. ..=1.).contains(&l.color[3])
+                })
+                .take(Self::MAX_LINES)
+                .collect(),
+            channels: crate::Channels::Rgb,
+        }
+    }
+
+    pub(crate) fn params(&self) -> OverlayParams {
+        let mut p = OverlayParams {
+            count: self.lines.len() as u32,
+            reduced: 0,
+            whole: 0,
+            channels: self.channels as u32,
+            output: [0.; 4],
+            canvas: [0.; 4],
+            drawable: [0.; 2],
+            range: [1., 0.],
+            lines: [OverlayLine::default(); Self::MAX_LINES],
+        };
+        p.lines[..self.lines.len()].copy_from_slice(&self.lines);
+        p
+    }
+}
+
+/// GPUI supplies geometry/bindings once; this native Rust evaluator runs on
+/// the render worker against the very document and time used for the picture.
+/// It must never call GPUI, JS, or wait for the main thread.
+pub type LockedOverlayProvider =
+    Arc<dyn Fn(&pm_model::Document, &str, Ticks) -> Result<OverlayGeometry> + Send + Sync>;
+
+#[derive(Clone, Default, PartialEq)]
+pub struct MediaCatalog {
+    pub originals: BTreeMap<String, std::path::PathBuf>,
+    pub proxies: BTreeMap<String, std::path::PathBuf>,
+    /// Optimized media: full-size high-quality transcodes the viewer plays
+    /// in Automatic in place of their originals (Final Cut's optimized
+    /// media). Exports never read them.
+    pub optimized: BTreeMap<String, std::path::PathBuf>,
+    /// High-resolution originals whose preview should use a ready HD proxy.
+    /// Runtime-only policy; never serialized into the project.
+    pub automatic_proxies: BTreeSet<String>,
+    /// Always Play Original: these assets never play a proxy or optimized
+    /// media, in any mode.
+    pub play_original: BTreeSet<String>,
+    /// Assets the app is still resolving (just imported or relinked): the
+    /// viewer draws nothing for them until they land, never Media Offline.
+    pub resolving: BTreeSet<String>,
+}
+
+/// What the viewer plays for each clip (View › Media). Exports read
+/// originals whatever this says; only an explicit draft export uses proxies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaMode {
+    /// HD proxies for large sources, otherwise originals/optimized media.
+    #[default]
+    Automatic,
+    /// Originals only: a clip whose original is missing is offline.
+    Originals,
+    /// A proxy where one exists, the original otherwise.
+    ProxyPreferred,
+    /// Proxies only: a clip without one is offline.
+    ProxyOnly,
+}
+
+impl MediaCatalog {
+    /// Export safety: a draft is the only path that can substitute proxy pixels.
+    pub fn export_paths(&self, draft: bool) -> pm_export::render::MediaPaths {
+        let mut paths = self.originals.clone();
+        if draft {
+            paths.extend(self.proxies.clone());
+        }
+        pm_export::render::MediaPaths {
+            originals: self.copied(&paths),
+            paths,
+            ..Default::default()
+        }
+    }
+
+    /// The originals of the assets `paths` draws from a proxy or optimized
+    /// copy: Interpret Footage describes the original, and the renderer
+    /// carries it to the copy (`pm_render::footage::for_copy`).
+    pub(crate) fn copied(
+        &self,
+        paths: &BTreeMap<String, std::path::PathBuf>,
+    ) -> BTreeMap<String, std::path::PathBuf> {
+        self.originals
+            .iter()
+            .filter(|(id, original)| paths.get(*id).is_some_and(|path| path != *original))
+            .map(|(id, original)| (id.clone(), original.clone()))
+            .collect()
+    }
+
+    /// The file the viewer reads for each asset in `mode`.
+    pub fn viewer_paths(&self, mode: MediaMode) -> BTreeMap<String, std::path::PathBuf> {
+        // Most preferred last: each later map overrides the earlier ones.
+        let order: &[&BTreeMap<String, std::path::PathBuf>] = match mode {
+            MediaMode::Automatic => &[&self.proxies, &self.originals, &self.optimized],
+            MediaMode::Originals => &[&self.originals],
+            MediaMode::ProxyPreferred => &[&self.originals, &self.optimized, &self.proxies],
+            MediaMode::ProxyOnly => &[&self.proxies],
+        };
+        let mut paths = BTreeMap::new();
+        for map in order {
+            paths.extend(map.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if mode == MediaMode::Automatic {
+            for id in &self.automatic_proxies {
+                if let Some(proxy) = self.proxies.get(id) {
+                    paths.insert(id.clone(), proxy.clone());
+                }
+            }
+        }
+        for id in &self.play_original {
+            match self.originals.get(id) {
+                Some(original) => paths.insert(id.clone(), original.clone()),
+                None => paths.remove(id),
+            };
+        }
+        paths
+    }
+
+    /// Assets the viewer draws from a proxy in `mode`.
+    pub fn proxied(&self, mode: MediaMode) -> usize {
+        let paths = self.viewer_paths(mode);
+        self.proxies
+            .iter()
+            .filter(|(id, path)| {
+                paths.get(*id) == Some(path) && self.originals.get(*id) != Some(path)
+            })
+            .count()
+    }
+
+    pub fn audio_paths(&self, mode: MediaMode) -> crate::media::MediaMap {
+        crate::media::MediaMap(Arc::new(
+            self.viewer_paths(mode)
+                .into_iter()
+                .map(|(k, v)| (k, Some(v)))
+                .collect(),
+        ))
+    }
+}
+
+/// One viewer-open request. `surface: None` renders offscreen; a surface is
+/// otherwise only an opaque presentation sink to the engine.
+pub struct ViewerRequest {
+    pub snapshot: Snapshot,
+    pub composition: String,
+    pub media: MediaCatalog,
+    pub output: policy::Output,
+    pub surface: Option<ViewerSurfaceHandle>,
+    pub rate: pm_time::Rate,
+    pub end: Option<i64>,
+    pub audio: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ViewerId(pub u64);
+
+/// An opaque frame texture owned by the platform presenter. Linux surfaces
+/// downcast it to `wgpu::Texture`; tests and offscreen consumers can keep it
+/// opaque. The engine never exposes a main-thread object through this type.
+#[derive(Clone)]
+pub struct ViewerTexture(Arc<dyn Any + Send + Sync>);
+
+impl ViewerTexture {
+    pub fn new<T: Any + Send + Sync>(texture: T) -> Self {
+        Self(Arc::new(texture))
+    }
+
+    pub fn from_arc(texture: Arc<dyn Any + Send + Sync>) -> Self {
+        Self(texture)
+    }
+
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.0.clone().downcast::<T>().ok()
+    }
+
+    pub fn opaque(&self) -> &Arc<dyn Any + Send + Sync> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ViewerTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ViewerTexture(..)")
+    }
+}
+
+/// One frame the runtime produced. Presentation itself remains owned by the
+/// app surface; engine workers only enqueue this immutable description.
+#[derive(Clone, Debug)]
+pub struct ViewerFrame {
+    pub time: Ticks,
+    pub size: (u32, u32),
+    pub texture: ViewerTexture,
+    pub mastering: crate::color::Mastering,
+    pub cost_ms: f64,
+    pub gpu_ms: f64,
+    pub quality_scale: f64,
+    pub failure: Option<String>,
+}
+
+/// The result of one caller-driven legacy frame request. Runtimes whose
+/// engine owns its presentation loop do not use this compatibility operation.
+#[derive(Debug)]
+pub struct ViewerDraw {
+    pub frame: ViewerFrame,
+    pub media: Option<Arc<pm_export::render::MediaPaths>>,
+    pub quality_changed: bool,
+}
+
+/// A caller-driven frame request, used only by the legacy Linux adapter while
+/// its presentation loop still lives in the shell. `scrubbing` selects the
+/// interactive quality moment; it is presentation input, not a playback clock.
+#[derive(Clone, Debug)]
+pub struct ViewerDrawRequest {
+    /// A gesture-time immutable document view. It does not replace the
+    /// runtime's published state; it only pins this compatibility frame.
+    pub snapshot: Option<Snapshot>,
+    pub presentation_size: [u32; 2],
+    pub channels: crate::Channels,
+    pub scrubbing: bool,
+}
+
+/// Engine-facing presentation sink. Implementations marshal work back to the
+/// app/main thread themselves and never expose GPUI, AppKit, or other
+/// main-thread-only objects to engine workers.
+pub trait ViewerFrameSink: Send + Sync + 'static {
+    fn enqueue_present(&self, frame: ViewerFrame);
+    fn set_overlay(&self, lines: Vec<OverlayLine>, geometry: OverlayGeometry);
+    /// Platform adapters can recover a native presentation token without
+    /// making the neutral contract name that platform type.
+    fn as_any(&self) -> &dyn Any;
+}
+
+pub type ViewerSurfaceHandle = Arc<dyn ViewerFrameSink>;
+
+/// Minimal app-owned surface contract. The app owns main-thread presentation;
+/// the engine receives only the thread-safe handle created here.
+pub trait ViewerSurface {
+    fn engine_handle(&self) -> ViewerSurfaceHandle;
+}
+
+/// A frame sink useful in tests and for offscreen runtimes.
+#[derive(Default)]
+pub struct NullViewerSurface;
+
+impl ViewerFrameSink for NullViewerSurface {
+    fn enqueue_present(&self, _: ViewerFrame) {}
+    fn set_overlay(&self, _: Vec<OverlayLine>, _: OverlayGeometry) {}
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Platform-neutral runtime status. `command_sequence` rises when a command
+/// is accepted; `applied_sequence` rises when the runtime has applied it. In a
+/// synchronous legacy adapter they can rise together; in a worker runtime the
+/// gap is visible and ordered.
+#[derive(Clone, Debug)]
+pub struct ViewerStatus {
+    pub command_sequence: u64,
+    pub applied_sequence: u64,
+    pub time: Ticks,
+    pub rate: PlaybackRate,
+    pub playing: bool,
+    pub starting: bool,
+    pub audio_fallback: bool,
+    pub effective_quality: f64,
+    pub error: Option<String>,
+}
+
+impl Default for ViewerStatus {
+    fn default() -> Self {
+        Self {
+            command_sequence: 0,
+            applied_sequence: 0,
+            time: Ticks::ZERO,
+            rate: PlaybackRate::STOPPED,
+            playing: false,
+            starting: false,
+            audio_fallback: false,
+            effective_quality: 1.,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewerCapabilities {
+    pub atomic_replace: bool,
+    pub scopes: bool,
+    pub hdr_output: bool,
+    pub studio_navigation: bool,
+    pub display_link_pacing: bool,
+    pub popout_retargeting: bool,
+    pub settled_frame_capture: bool,
+    pub caller_driven_frames: bool,
+}
+
+#[cfg(target_os = "macos")]
+pub type ExportActivity = crate::jobs::Activity;
+
+/// Minimal activity flag on platforms whose export scheduler has not yet
+/// converged. It has the same ownership rule as the macOS activity: clones
+/// share one busy/epoch state.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Default)]
+pub struct ExportActivity {
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl ExportActivity {
+    pub fn set(&self, busy: bool) {
+        self.busy.store(busy, std::sync::atomic::Ordering::Release);
+        if busy {
+            self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    pub fn touch(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    pub fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.busy.clone()
+    }
+}
+
+pub trait EngineHost: Send + Sync {
+    fn notifications(&self) -> async_channel::Receiver<()>;
+    fn open_viewer_fed(
+        &self,
+        request: ViewerRequest,
+        feed: crate::resources::ResourceFeed,
+    ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)>;
+    /// Replace an existing viewer while preserving the already-attached feed.
+    /// The successor is attached before the predecessor is retired.
+    fn replace_viewer_fed(
+        &self,
+        old: ViewerId,
+        request: ViewerRequest,
+        feed: crate::resources::ResourceFeed,
+    ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)>;
+    fn memory_usage(&self) -> crate::memory::CacheUsage;
+    fn export_activity(&self) -> ExportActivity;
+}
+
+pub trait ViewerRuntime: Send + Sync {
+    fn id(&self) -> ViewerId;
+    /// Explicitly retire the engine-owned view. Dropping this handle alone is
+    /// not lifetime management, matching the existing macOS Viewer::retire.
+    fn retire(&self) -> Result<()>;
+    #[cfg(feature = "kernel")]
+    fn publish(&self, published: &pm_kernel::Published) -> Result<()>;
+    fn snapshot(&self, snapshot: Snapshot) -> Result<()>;
+    fn media(&self, media: MediaCatalog) -> Result<()>;
+    fn command(&self, command: TransportCommand) -> Result<()>;
+    fn skim(&self, time: Option<Ticks>, input: f64) -> Result<()>;
+    fn scrub(&self, time: Ticks) -> Result<()>;
+    fn quality(&self, quality: policy::Quality) -> Result<()>;
+    fn set_shown(&self, shown: bool) -> Result<()>;
+    fn overlays(&self, stamp: policy::Stamp, time: Ticks, geometry: OverlayGeometry) -> Result<()>;
+    fn status(&self) -> ViewerStatus;
+    fn capabilities(&self) -> ViewerCapabilities;
+
+    /// Legacy presentation-loop compatibility. The default truthfully refuses;
+    /// only adapters whose shell still requests frames implement it.
+    fn draw(&self, _request: ViewerDrawRequest) -> Result<ViewerDraw> {
+        bail!("viewer runtime does not accept caller-driven frame requests")
+    }
+}
+
+/// Validate a request once, before either platform adapter commits state.
+pub(crate) fn validate_request(request: &ViewerRequest) -> Result<()> {
+    request.output.validate()?;
+    ensure!(
+        request.rate.exact_frame_ticks().is_some(),
+        "frame rate must divide engine ticks exactly"
+    );
+    ensure!(
+        request.snapshot.revision == request.snapshot.document.revision(),
+        "snapshot revision mismatch"
+    );
+    ensure!(
+        !request.composition.is_empty(),
+        "viewer composition is empty"
+    );
+    if let Some(end) = request.end {
+        ensure!(end >= 0, "viewer end precedes the composition");
+    }
+    Ok(())
+}
+
+pub(crate) fn unsupported(what: &str) -> anyhow::Error {
+    anyhow::anyhow!("{what} is unsupported by this viewer runtime")
+}
+
+/// macOS adapter over the existing service. It keeps a handle registry only
+/// so the neutral replacement API can address the predecessor by id; opening,
+/// placement, feed attachment, replacement and cache ownership remain the
+/// existing `EngineService` operations.
+#[cfg(target_os = "macos")]
+pub mod macos_adapter {
+    use super::*;
+    use crate::{EngineService, Viewer, ViewerConfig};
+    use std::sync::Mutex;
+
+    /// Direct Metal presentation token. The existing macOS engine presents
+    /// into this layer itself, so frame sinking is intentionally unused; the
+    /// token only carries surface ownership across the neutral boundary.
+    pub struct MetalSurfaceToken {
+        layer: metal::MetalLayer,
+    }
+
+    impl MetalSurfaceToken {
+        pub fn new(layer: metal::MetalLayer) -> ViewerSurfaceHandle {
+            Arc::new(Self { layer })
+        }
+        pub fn layer(&self) -> metal::MetalLayer {
+            self.layer.clone()
+        }
+    }
+
+    impl ViewerFrameSink for MetalSurfaceToken {
+        fn enqueue_present(&self, _: ViewerFrame) {}
+        fn set_overlay(&self, _: Vec<OverlayLine>, _: OverlayGeometry) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    pub struct MacEngineHost {
+        service: EngineService,
+        viewers: Mutex<BTreeMap<ViewerId, Viewer>>,
+    }
+
+    impl MacEngineHost {
+        pub fn new(service: EngineService) -> Self {
+            Self {
+                service,
+                viewers: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        pub fn service(&self) -> &EngineService {
+            &self.service
+        }
+
+        fn config(request: ViewerRequest) -> ViewerConfig {
+            let layer = request.surface.as_ref().and_then(|surface| {
+                surface
+                    .as_any()
+                    .downcast_ref::<MetalSurfaceToken>()
+                    .map(MetalSurfaceToken::layer)
+            });
+            ViewerConfig {
+                snapshot: request.snapshot,
+                composition: request.composition,
+                media: request.media,
+                output: request.output,
+                layer,
+                rate: request.rate,
+                end: request.end,
+                audio: request.audio,
+            }
+        }
+
+        fn place(
+            &self,
+            request: ViewerRequest,
+            feed: crate::resources::ResourceFeed,
+            replace: Option<ViewerId>,
+        ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)> {
+            validate_request(&request)?;
+            let config = Self::config(request);
+            let viewer = if let Some(old) = replace {
+                let old = self
+                    .viewers
+                    .lock()
+                    .unwrap()
+                    .get(&old)
+                    .cloned()
+                    .context("viewer runtime is unknown")?;
+                self.service.replace_viewer_fed(&old, config, &feed)?
+            } else {
+                self.service.viewer_fed(config, &feed)?
+            };
+            let id = ViewerId(viewer.identity());
+            self.viewers.lock().unwrap().insert(id, viewer.clone());
+            Ok((id, Arc::new(MacViewerRuntime { viewer })))
+        }
+    }
+
+    impl EngineHost for MacEngineHost {
+        fn notifications(&self) -> async_channel::Receiver<()> {
+            self.service.notifications()
+        }
+
+        fn open_viewer_fed(
+            &self,
+            request: ViewerRequest,
+            feed: crate::resources::ResourceFeed,
+        ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)> {
+            self.place(request, feed, None)
+        }
+
+        fn replace_viewer_fed(
+            &self,
+            old: ViewerId,
+            request: ViewerRequest,
+            feed: crate::resources::ResourceFeed,
+        ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)> {
+            self.place(request, feed, Some(old))
+        }
+
+        fn memory_usage(&self) -> crate::memory::CacheUsage {
+            self.service.memory_usage()
+        }
+
+        fn export_activity(&self) -> ExportActivity {
+            self.service.export_activity()
+        }
+    }
+
+    struct MacViewerRuntime {
+        viewer: Viewer,
+    }
+
+    impl ViewerRuntime for MacViewerRuntime {
+        fn id(&self) -> ViewerId {
+            ViewerId(self.viewer.identity())
+        }
+
+        fn retire(&self) -> Result<()> {
+            self.viewer.retire();
+            Ok(())
+        }
+
+        #[cfg(feature = "kernel")]
+        fn publish(&self, published: &pm_kernel::Published) -> Result<()> {
+            self.viewer.publish(published)
+        }
+
+        fn snapshot(&self, snapshot: Snapshot) -> Result<()> {
+            self.viewer.snapshot(snapshot)
+        }
+
+        fn media(&self, media: MediaCatalog) -> Result<()> {
+            self.viewer.media(media)
+        }
+
+        fn command(&self, command: TransportCommand) -> Result<()> {
+            self.viewer.command(command)
+        }
+
+        fn skim(&self, time: Option<Ticks>, input: f64) -> Result<()> {
+            self.viewer.skim(time, input)
+        }
+
+        fn scrub(&self, time: Ticks) -> Result<()> {
+            self.viewer.scrub(time)
+        }
+
+        fn quality(&self, quality: policy::Quality) -> Result<()> {
+            self.viewer.quality(quality)
+        }
+
+        fn set_shown(&self, shown: bool) -> Result<()> {
+            self.viewer.set_shown(shown)
+        }
+
+        fn overlays(
+            &self,
+            stamp: policy::Stamp,
+            time: Ticks,
+            geometry: OverlayGeometry,
+        ) -> Result<()> {
+            self.viewer.overlays(stamp, time, geometry)
+        }
+
+        fn status(&self) -> ViewerStatus {
+            let status = self.viewer.status();
+            let now = pm_protocol::common::HostMicros::new(pm_audio::clock::host_now_us())
+                .unwrap_or(pm_protocol::common::HostMicros::MAX);
+            let (time, rate, playing) = status.clock.as_ref().map_or_else(
+                || (Ticks::ZERO, PlaybackRate::STOPPED, false),
+                |clock| (clock.media_time_at(now), clock.rate, clock.rate.num != 0),
+            );
+            ViewerStatus {
+                time,
+                rate,
+                playing: playing || self.viewer.desired_playing(),
+                starting: self.viewer.running() && !playing,
+                audio_fallback: status.audio_fallback,
+                effective_quality: status.effective_quality,
+                error: status.error,
+                ..Default::default()
+            }
+        }
+
+        fn capabilities(&self) -> ViewerCapabilities {
+            ViewerCapabilities {
+                atomic_replace: true,
+                scopes: true,
+                hdr_output: true,
+                studio_navigation: true,
+                display_link_pacing: true,
+                popout_retargeting: true,
+                settled_frame_capture: true,
+                caller_driven_frames: false,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_adapter::{MacEngineHost, MetalSurfaceToken};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_textures_downcast_only_to_their_platform_type() {
+        let texture = ViewerTexture::new(7u32);
+        assert_eq!(texture.get::<u32>().as_deref(), Some(&7));
+        assert!(texture.get::<String>().is_none());
+    }
+
+    #[test]
+    fn draw_refusal_is_truthful_by_default() {
+        struct NoDraw;
+        impl ViewerRuntime for NoDraw {
+            fn id(&self) -> ViewerId {
+                ViewerId(1)
+            }
+            fn retire(&self) -> Result<()> {
+                Ok(())
+            }
+            #[cfg(feature = "kernel")]
+            fn publish(&self, _: &pm_kernel::Published) -> Result<()> {
+                Ok(())
+            }
+            fn snapshot(&self, _: Snapshot) -> Result<()> {
+                Ok(())
+            }
+            fn media(&self, _: MediaCatalog) -> Result<()> {
+                Ok(())
+            }
+            fn command(&self, _: TransportCommand) -> Result<()> {
+                Ok(())
+            }
+            fn skim(&self, _: Option<Ticks>, _: f64) -> Result<()> {
+                Ok(())
+            }
+            fn scrub(&self, _: Ticks) -> Result<()> {
+                Ok(())
+            }
+            fn quality(&self, _: policy::Quality) -> Result<()> {
+                Ok(())
+            }
+            fn set_shown(&self, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn overlays(&self, _: policy::Stamp, _: Ticks, _: OverlayGeometry) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> ViewerStatus {
+                ViewerStatus::default()
+            }
+            fn capabilities(&self) -> ViewerCapabilities {
+                ViewerCapabilities::default()
+            }
+        }
+        let error = NoDraw
+            .draw(ViewerDrawRequest {
+                snapshot: None,
+                presentation_size: [2, 2],
+                channels: crate::Channels::Rgb,
+                scrubbing: false,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("does not accept"));
+    }
+}
+
+/// Linux adapter over `linux_viewer` and `linux_audio`. It is deliberately
+/// free of GPUI and window types: the shell owns presentation and calls the
+/// compatibility `draw` operation from a background worker. Playback time,
+/// skimming time, quality measurement and media ownership live here.
+#[cfg(all(target_os = "linux", feature = "kernel"))]
+pub mod linux_adapter {
+    use super::*;
+    use crate::{linux_audio, linux_viewer};
+    use pm_protocol::clock::SeekMode;
+    use pm_render::text::host::RenderFonts;
+    use std::sync::{
+        Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+    use std::time::Instant;
+
+    const TICKS: f64 = pm_protocol::common::TICKS_PER_SECOND as f64;
+
+    pub struct LinuxEngineHost {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        fonts: RenderFonts,
+        audio: linux_audio::Audio,
+        notifications_send: async_channel::Sender<()>,
+        notifications: async_channel::Receiver<()>,
+        next: AtomicU64,
+        viewers: Mutex<BTreeMap<ViewerId, Weak<Inner>>>,
+        activity: ExportActivity,
+    }
+
+    impl LinuxEngineHost {
+        pub fn new(device: wgpu::Device, queue: wgpu::Queue, fonts: RenderFonts) -> Result<Self> {
+            Self::with_audio(device, queue, fonts, linux_audio::Audio::new()?)
+        }
+
+        pub fn with_audio(
+            device: wgpu::Device,
+            queue: wgpu::Queue,
+            fonts: RenderFonts,
+            audio: linux_audio::Audio,
+        ) -> Result<Self> {
+            let (notifications_send, notifications) = async_channel::unbounded();
+            Ok(Self {
+                device,
+                queue,
+                fonts,
+                audio,
+                notifications_send,
+                notifications,
+                next: AtomicU64::new(1),
+                viewers: Mutex::new(BTreeMap::new()),
+                activity: ExportActivity::default(),
+            })
+        }
+
+        pub(crate) fn open(
+            &self,
+            request: ViewerRequest,
+            feed: &crate::resources::ResourceFeed,
+        ) -> Result<(ViewerId, Arc<LinuxViewerRuntime>)> {
+            validate_request(&request)?;
+            let id = ViewerId(self.next.fetch_add(1, Ordering::Relaxed));
+            let runtime = LinuxViewerRuntime::new(
+                id,
+                request,
+                self.device.clone(),
+                self.queue.clone(),
+                self.fonts.sibling(),
+                self.audio.clone(),
+                self.notifications_send.clone(),
+            )?;
+            feed.attach_consumer(runtime.inner.consumer())?;
+            self.viewers
+                .lock()
+                .unwrap()
+                .insert(id, Arc::downgrade(&runtime.inner));
+            Ok((id, Arc::new(runtime)))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn replace(
+            &self,
+            old: ViewerId,
+            request: ViewerRequest,
+            feed: &crate::resources::ResourceFeed,
+        ) -> Result<(ViewerId, Arc<LinuxViewerRuntime>)> {
+            let old = self.lookup(old)?;
+            let (id, runtime) = self.open(request, feed)?;
+            old.retire();
+            Ok((id, runtime))
+        }
+
+        fn lookup(&self, id: ViewerId) -> Result<Arc<Inner>> {
+            self.viewers
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(Weak::upgrade)
+                .context("viewer runtime is unknown or retired")
+        }
+    }
+
+    impl EngineHost for LinuxEngineHost {
+        fn notifications(&self) -> async_channel::Receiver<()> {
+            self.notifications.clone()
+        }
+
+        fn open_viewer_fed(
+            &self,
+            request: ViewerRequest,
+            feed: crate::resources::ResourceFeed,
+        ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)> {
+            let (id, runtime) = self.open(request, &feed)?;
+            Ok((id, runtime))
+        }
+
+        fn replace_viewer_fed(
+            &self,
+            old: ViewerId,
+            request: ViewerRequest,
+            feed: crate::resources::ResourceFeed,
+        ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)> {
+            let old = self.lookup(old)?;
+            // The successor is constructed, attached to the feed and registered
+            // before the predecessor retires. A publication in between reaches both.
+            let (id, runtime) = self.open(request, &feed)?;
+            old.retire();
+            Ok((id, runtime))
+        }
+
+        fn memory_usage(&self) -> crate::memory::CacheUsage {
+            crate::memory::CacheUsage::default()
+        }
+
+        fn export_activity(&self) -> ExportActivity {
+            self.activity.clone()
+        }
+    }
+
+    struct Consumer {
+        live: AtomicBool,
+        snapshots: Mutex<Vec<Arc<crate::resources::ResourceSnapshot>>>,
+    }
+
+    impl crate::resources::ResourceConsumer for Consumer {
+        fn resources(&self, snapshot: Arc<crate::resources::ResourceSnapshot>) -> Result<()> {
+            ensure!(
+                self.live.load(Ordering::Acquire),
+                "viewer runtime is retired"
+            );
+            self.snapshots.lock().unwrap().push(snapshot);
+            Ok(())
+        }
+        fn live(&self) -> bool {
+            self.live.load(Ordering::Acquire)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Playback {
+        run: u64,
+        rate: PlaybackRate,
+        started_ticks: i64,
+        started: Instant,
+    }
+
+    struct State {
+        snapshot: Snapshot,
+        composition: String,
+        catalog: MediaCatalog,
+        table: pm_kernel::project_io::MediaTable,
+        output: policy::Output,
+        quality: policy::Quality,
+        rate: pm_time::Rate,
+        end: Option<i64>,
+        surface: Option<ViewerSurfaceHandle>,
+        media: Option<ResolvedMedia>,
+        time_ticks: i64,
+        skim: Option<Ticks>,
+        playback: Option<Playback>,
+        loop_range: Option<pm_protocol::common::TickRange>,
+        audio_scrub: bool,
+        shown: bool,
+        retired: bool,
+        command_sequence: u64,
+        applied_sequence: u64,
+        error: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct ResolvedMedia {
+        viewer: Option<Arc<linux_viewer::Media>>,
+        paths: Arc<pm_export::render::MediaPaths>,
+        audio: linux_audio::AudioMedia,
+    }
+
+    struct Inner {
+        id: ViewerId,
+        state: Mutex<State>,
+        preview: Mutex<Option<linux_viewer::Preview>>,
+        quality_measure: Mutex<linux_viewer::PlaybackQuality>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        fonts: RenderFonts,
+        audio: linux_audio::Audio,
+        notifications: async_channel::Sender<()>,
+        consumer: Arc<Consumer>,
+    }
+
+    impl Inner {
+        fn consumer(self: &Arc<Self>) -> Arc<dyn crate::resources::ResourceConsumer> {
+            self.consumer.clone()
+        }
+
+        fn notify(&self) {
+            let _ = self.notifications.try_send(());
+        }
+
+        fn live(&self) -> Result<()> {
+            let state = self.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            Ok(())
+        }
+
+        fn bump(state: &mut State) {
+            state.command_sequence += 1;
+            state.applied_sequence = state.command_sequence;
+        }
+
+        fn frame_ticks(state: &State) -> i64 {
+            state.rate.exact_frame_ticks().unwrap_or(1)
+        }
+
+        fn quantize(state: &State, ticks: i64) -> i64 {
+            let frame = state.rate.frame_of(ticks);
+            let mut ticks = state.rate.frame_start(frame).unwrap_or(ticks);
+            if let Some(end) = state.end {
+                ticks = ticks.min(end);
+            }
+            ticks.max(0)
+        }
+
+        fn wrap(mut ticks: i64, range: Option<pm_protocol::common::TickRange>) -> i64 {
+            if let Some(range) = range {
+                let start = range.start.get();
+                let length = range.end.get() - start;
+                if length > 0 {
+                    ticks = start + (ticks - start).rem_euclid(length);
+                }
+            }
+            ticks
+        }
+
+        fn refresh_time(state: &mut State, audio: &linux_audio::Audio) {
+            let Some(play) = state.playback.clone() else {
+                return;
+            };
+            let raw = match audio.time(play.run) {
+                linux_audio::AudioTime::Playing(seconds) => (seconds * TICKS) as i64,
+                linux_audio::AudioTime::Starting => play.started_ticks,
+                linux_audio::AudioTime::Unavailable => {
+                    let elapsed = play.started.elapsed().as_secs_f64();
+                    play.started_ticks
+                        + (elapsed * TICKS * f64::from(play.rate.num) / f64::from(play.rate.den))
+                            as i64
+                }
+            };
+            let wrapped = Self::wrap(raw, state.loop_range);
+            state.time_ticks = Self::quantize(state, wrapped);
+        }
+
+        fn catalog_paths(catalog: &MediaCatalog) -> Arc<pm_export::render::MediaPaths> {
+            let paths = catalog.viewer_paths(MediaMode::Automatic);
+            Arc::new(pm_export::render::MediaPaths {
+                originals: catalog.copied(&paths),
+                resolving: catalog.resolving.clone(),
+                paths,
+            })
+        }
+
+        fn resolve_media(state: &mut State) -> Result<ResolvedMedia> {
+            if let Some(media) = &state.media {
+                let table_matches = media
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.matches(&state.table));
+                if table_matches || (state.table.is_empty() && media.viewer.is_none()) {
+                    return Ok(media.clone());
+                }
+            }
+            let resolved = if state.table.is_empty() {
+                let paths = Self::catalog_paths(&state.catalog);
+                ResolvedMedia {
+                    viewer: None,
+                    audio: linux_audio::AudioMedia::paths(paths.clone()),
+                    paths,
+                }
+            } else {
+                let viewer = Arc::new(linux_viewer::Media::resolve(
+                    &state.snapshot,
+                    state.table.clone(),
+                )?);
+                ResolvedMedia {
+                    audio: linux_audio::AudioMedia::owned(viewer.clone(), viewer.paths.clone()),
+                    paths: viewer.paths.clone(),
+                    viewer: Some(viewer),
+                }
+            };
+            state.media = Some(resolved.clone());
+            Ok(resolved)
+        }
+
+        fn pause_locked(&self, state: &mut State) {
+            if let Some(play) = state.playback.take() {
+                self.audio.pause(play.run);
+            }
+        }
+
+        fn retire(&self) {
+            let mut state = self.state.lock().unwrap();
+            if state.retired {
+                return;
+            }
+            Self::refresh_time(&mut state, &self.audio);
+            self.pause_locked(&mut state);
+            state.retired = true;
+            self.consumer.live.store(false, Ordering::Release);
+            self.notify();
+        }
+
+        fn command(&self, command: TransportCommand) -> Result<()> {
+            let mut state = self.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            Self::refresh_time(&mut state, &self.audio);
+            match command {
+                TransportCommand::Play { rate } => {
+                    ensure!(rate.is_valid(), "invalid playback rate");
+                    ensure!(rate.num != 0, "a zero-rate Play is Pause");
+                    self.pause_locked(&mut state);
+                    let media = Self::resolve_media(&mut state)?;
+                    let time = Ticks::new(state.time_ticks).unwrap_or(Ticks::ZERO);
+                    let run = self.audio.play(
+                        state.snapshot.clone(),
+                        media.audio,
+                        time,
+                        rate,
+                        state.loop_range.map(|range| (range.start, range.end)),
+                    );
+                    state.playback = Some(Playback {
+                        run,
+                        rate,
+                        started_ticks: state.time_ticks,
+                        started: Instant::now(),
+                    });
+                }
+                TransportCommand::Pause => self.pause_locked(&mut state),
+                TransportCommand::Seek { time, .. } => {
+                    self.pause_locked(&mut state);
+                    state.time_ticks = Self::quantize(&state, time.get());
+                }
+                TransportCommand::Step { frames } => {
+                    self.pause_locked(&mut state);
+                    let step = Self::frame_ticks(&state)
+                        .checked_mul(i64::from(frames))
+                        .unwrap_or(0);
+                    state.time_ticks = Self::quantize(&state, state.time_ticks + step);
+                }
+                TransportCommand::SetLoop { range } => {
+                    state.loop_range = range.filter(|range| range.is_valid());
+                }
+                TransportCommand::AudioScrub { enabled } => {
+                    state.audio_scrub = enabled;
+                    self.audio.audio_scrub(enabled);
+                }
+                TransportCommand::Grain { time, .. } => {
+                    if state.playback.is_none() && state.audio_scrub {
+                        let media = Self::resolve_media(&mut state)?;
+                        self.audio.scrub(state.snapshot.clone(), media.audio, time);
+                    }
+                }
+                TransportCommand::PlayAround { .. } => {
+                    bail!("PlayAround is unsupported by the Linux runtime adapter")
+                }
+            }
+            Self::bump(&mut state);
+            drop(state);
+            self.notify();
+            Ok(())
+        }
+
+        fn status(&self) -> ViewerStatus {
+            let mut state = self.state.lock().unwrap();
+            Self::refresh_time(&mut state, &self.audio);
+            let playing = state.playback.is_some();
+            let audio_time = state
+                .playback
+                .as_ref()
+                .map(|play| self.audio.time(play.run));
+            let starting = matches!(audio_time, Some(linux_audio::AudioTime::Starting));
+            let effective_quality = self.quality_measure.lock().unwrap().scale(if playing {
+                policy::Moment::Playing
+            } else if state.skim.is_some() {
+                policy::Moment::Scrub
+            } else {
+                policy::Moment::Paused
+            });
+            ViewerStatus {
+                command_sequence: state.command_sequence,
+                applied_sequence: state.applied_sequence,
+                time: Ticks::new(state.time_ticks).unwrap_or(Ticks::ZERO),
+                rate: state
+                    .playback
+                    .as_ref()
+                    .map_or(PlaybackRate::STOPPED, |p| p.rate),
+                playing,
+                starting,
+                audio_fallback: playing
+                    && matches!(audio_time, Some(linux_audio::AudioTime::Unavailable)),
+                effective_quality,
+                error: state.error.clone(),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct LinuxViewerRuntime {
+        inner: Arc<Inner>,
+    }
+
+    impl LinuxViewerRuntime {
+        fn new(
+            id: ViewerId,
+            request: ViewerRequest,
+            device: wgpu::Device,
+            queue: wgpu::Queue,
+            fonts: RenderFonts,
+            audio: linux_audio::Audio,
+            notifications: async_channel::Sender<()>,
+        ) -> Result<Self> {
+            let state = State {
+                snapshot: request.snapshot,
+                composition: request.composition,
+                catalog: request.media,
+                table: pm_kernel::project_io::MediaTable::default(),
+                output: request.output,
+                quality: policy::Quality::Auto,
+                rate: request.rate,
+                end: request.end,
+                surface: request.surface,
+                media: None,
+                time_ticks: 0,
+                skim: None,
+                playback: None,
+                loop_range: None,
+                audio_scrub: false,
+                shown: true,
+                retired: false,
+                command_sequence: 0,
+                applied_sequence: 0,
+                error: None,
+            };
+            let inner = Arc::new(Inner {
+                id,
+                state: Mutex::new(state),
+                preview: Mutex::new(None),
+                quality_measure: Mutex::new(linux_viewer::PlaybackQuality::new(
+                    policy::Quality::Auto,
+                )),
+                device,
+                queue,
+                fonts,
+                audio,
+                notifications,
+                consumer: Arc::new(Consumer {
+                    live: AtomicBool::new(true),
+                    snapshots: Mutex::new(Vec::new()),
+                }),
+            });
+            Ok(Self { inner })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn consumer_snapshots(&self) -> usize {
+            self.inner.consumer.snapshots.lock().unwrap().len()
+        }
+    }
+
+    impl ViewerRuntime for LinuxViewerRuntime {
+        fn id(&self) -> ViewerId {
+            self.inner.id
+        }
+
+        fn retire(&self) -> Result<()> {
+            self.inner.retire();
+            Ok(())
+        }
+
+        fn publish(&self, published: &pm_kernel::Published) -> Result<()> {
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            let changed = !published.media.shares_entries_with(&state.table);
+            state.snapshot = published.snapshot.clone();
+            state.table = published.media.clone();
+            if changed {
+                state.media = None;
+            }
+            Inner::bump(&mut state);
+            drop(state);
+            self.inner.notify();
+            Ok(())
+        }
+
+        fn snapshot(&self, snapshot: Snapshot) -> Result<()> {
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            state.snapshot = snapshot;
+            Inner::bump(&mut state);
+            drop(state);
+            self.inner.notify();
+            Ok(())
+        }
+
+        fn media(&self, media: MediaCatalog) -> Result<()> {
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            state.catalog = media;
+            state.table = pm_kernel::project_io::MediaTable::default();
+            state.media = None;
+            Inner::bump(&mut state);
+            drop(state);
+            self.inner.notify();
+            Ok(())
+        }
+
+        fn command(&self, command: TransportCommand) -> Result<()> {
+            self.inner.command(command)
+        }
+
+        fn skim(&self, time: Option<Ticks>, _input: f64) -> Result<()> {
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            state.skim = time
+                .map(|time| Ticks::new(Inner::quantize(&state, time.get())).unwrap_or(Ticks::ZERO));
+            if state.playback.is_none() && state.audio_scrub {
+                if let Some(time) = state.skim {
+                    let media = Inner::resolve_media(&mut state)?;
+                    self.inner
+                        .audio
+                        .scrub(state.snapshot.clone(), media.audio, time);
+                }
+            }
+            Inner::bump(&mut state);
+            drop(state);
+            self.inner.notify();
+            Ok(())
+        }
+
+        fn scrub(&self, time: Ticks) -> Result<()> {
+            self.inner.command(TransportCommand::Seek {
+                time,
+                mode: SeekMode::Exact,
+            })
+        }
+
+        fn quality(&self, quality: policy::Quality) -> Result<()> {
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            state.quality = quality;
+            self.inner.quality_measure.lock().unwrap().set(quality);
+            Inner::bump(&mut state);
+            drop(state);
+            self.inner.notify();
+            Ok(())
+        }
+
+        fn set_shown(&self, shown: bool) -> Result<()> {
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            state.shown = shown;
+            Inner::bump(&mut state);
+            Ok(())
+        }
+
+        fn overlays(
+            &self,
+            _stamp: policy::Stamp,
+            _time: Ticks,
+            geometry: OverlayGeometry,
+        ) -> Result<()> {
+            self.inner.live()?;
+            if let Some(surface) = &self.inner.state.lock().unwrap().surface {
+                surface.set_overlay(geometry.lines.clone(), geometry);
+            }
+            Ok(())
+        }
+
+        fn status(&self) -> ViewerStatus {
+            self.inner.status()
+        }
+
+        fn capabilities(&self) -> ViewerCapabilities {
+            ViewerCapabilities {
+                caller_driven_frames: true,
+                ..ViewerCapabilities::default()
+            }
+        }
+
+        fn draw(&self, request: ViewerDrawRequest) -> Result<ViewerDraw> {
+            self.inner.live()?;
+            let (snapshot, media, time, playing, quality_scale, run) = {
+                let mut state = self.inner.state.lock().unwrap();
+                Inner::refresh_time(&mut state, &self.inner.audio);
+                let media = Inner::resolve_media(&mut state)?;
+                let playing = state.playback.is_some();
+                let moment = if playing {
+                    policy::Moment::Playing
+                } else if request.scrubbing || state.skim.is_some() {
+                    policy::Moment::Scrub
+                } else {
+                    policy::Moment::Paused
+                };
+                let quality_scale = self.inner.quality_measure.lock().unwrap().scale(moment);
+                let time = if playing {
+                    state.time_ticks
+                } else {
+                    state.skim.map_or(state.time_ticks, |time| time.get())
+                };
+                (
+                    request
+                        .snapshot
+                        .clone()
+                        .unwrap_or_else(|| state.snapshot.clone()),
+                    media,
+                    time,
+                    playing,
+                    quality_scale,
+                    state.playback.as_ref().map(|play| play.run),
+                )
+            };
+            let frame_ticks = {
+                let state = self.inner.state.lock().unwrap();
+                Inner::frame_ticks(&state)
+            };
+            let mut preview = self.inner.preview.lock().unwrap();
+            let preview = preview.get_or_insert_with(|| {
+                linux_viewer::Preview::new(
+                    self.inner.device.clone(),
+                    self.inner.queue.clone(),
+                    self.inner.fonts.sibling(),
+                )
+            });
+            let (texture, failure, cost) = preview.frame(
+                &snapshot,
+                &media.paths,
+                Ticks::new(time).unwrap_or(Ticks::ZERO),
+                playing,
+                quality_scale,
+                request.channels,
+                request.presentation_size,
+            )?;
+            let content_ms = frame_ticks as f64 * 1000. / TICKS;
+            let refresh_ms = 1000. / 60.;
+            let quality_changed = {
+                let mut measure = self.inner.quality_measure.lock().unwrap();
+                if playing {
+                    measure.measure_play_gpu(
+                        cost.total_ms,
+                        cost.gpu_ms,
+                        content_ms,
+                        run.unwrap_or(0),
+                    )
+                } else {
+                    measure.measure_still(cost.total_ms, refresh_ms, quality_scale)
+                }
+            };
+            let frame = ViewerFrame {
+                time: Ticks::new(time).unwrap_or(Ticks::ZERO),
+                size: request.presentation_size.into(),
+                texture: ViewerTexture::from_arc(texture as Arc<dyn Any + Send + Sync>),
+                mastering: crate::color::Mastering::LinearP3,
+                cost_ms: cost.total_ms,
+                gpu_ms: cost.gpu_ms,
+                quality_scale,
+                failure,
+            };
+            if let Some(surface) = &self.inner.state.lock().unwrap().surface {
+                surface.enqueue_present(frame.clone());
+            }
+            Ok(ViewerDraw {
+                frame,
+                media: Some(media.paths),
+                quality_changed,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::resources::{ResourceFeed, ResourceSnapshot};
+
+        fn snapshot() -> Snapshot {
+            let root = pm_model::json::parse(
+                r#"{"id":"P","compId":"C","w":32,"h":32,"fps":30,"dur":1,"layers":[],"comps":{},"assets":{},"params":{}}"#,
+            )
+            .unwrap();
+            Snapshot {
+                doc_id: 1,
+                revision: 1,
+                document: Arc::new(pm_model::Document::new(Some(root), 1)),
+            }
+        }
+
+        fn request(snapshot: Snapshot) -> ViewerRequest {
+            ViewerRequest {
+                composition: snapshot.render_comp(),
+                snapshot,
+                media: MediaCatalog::default(),
+                output: policy::Output {
+                    width: 16,
+                    height: 16,
+                    display: 60,
+                    headroom: 1.,
+                    crop: None,
+                },
+                surface: None,
+                rate: pm_time::Rate::FPS_30,
+                end: Some(pm_protocol::common::TICKS_PER_SECOND),
+                audio: true,
+            }
+        }
+
+        fn host() -> LinuxEngineHost {
+            let gpu = pm_gpu::Gpu::new("pm-engine-service runtime test").unwrap();
+            LinuxEngineHost::new(
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                RenderFonts::new(pm_text::host::FontBroker::new()),
+            )
+            .unwrap()
+        }
+
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        #[test]
+        fn linux_runtime_state_machine_orders_commands_and_draws_offscreen() {
+            assert_send_sync::<LinuxViewerRuntime>();
+            assert_send_sync::<ViewerTexture>();
+            assert_send_sync::<ViewerFrame>();
+
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            let initial = runtime.status();
+            assert_eq!(initial.command_sequence, initial.applied_sequence);
+
+            runtime
+                .command(TransportCommand::Step { frames: 1 })
+                .unwrap();
+            let stepped = runtime.status();
+            assert_eq!(stepped.command_sequence, initial.command_sequence + 1);
+            assert_eq!(stepped.applied_sequence, stepped.command_sequence);
+            assert_eq!(
+                stepped.time.get(),
+                pm_time::Rate::FPS_30.exact_frame_ticks().unwrap()
+            );
+
+            runtime
+                .command(TransportCommand::Play {
+                    rate: PlaybackRate::NORMAL,
+                })
+                .unwrap();
+            let playing = runtime.status();
+            assert!(playing.playing);
+            assert_eq!(playing.rate, PlaybackRate::NORMAL);
+            assert_eq!(playing.applied_sequence, playing.command_sequence);
+            runtime.command(TransportCommand::Pause).unwrap();
+            let paused = runtime.status();
+            assert!(!paused.playing);
+            assert_eq!(paused.rate, PlaybackRate::STOPPED);
+            assert_eq!(paused.applied_sequence, paused.command_sequence);
+
+            // The compatibility draw is run on an engine worker in the shell.
+            // Running it on a plain thread here is the compile-time and runtime
+            // assertion that no GPUI/main-thread object is part of the path.
+            let drawn = runtime
+                .draw(ViewerDrawRequest {
+                    snapshot: None,
+                    presentation_size: [16, 16],
+                    channels: crate::Channels::Rgb,
+                    scrubbing: false,
+                })
+                .unwrap();
+            assert!(drawn.frame.texture.get::<wgpu::Texture>().is_some());
+            assert_eq!(drawn.frame.size, (16, 16));
+            assert!(drawn.frame.failure.is_none());
+            // NVIDIA's Vulkan driver compiles pipelines on its own worker even
+            // after the queue is idle; tearing the device down while that worker
+            // is still finishing crashes the driver, not the runtime. Let the
+            // small offscreen compilation drain before testing teardown too.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+
+        #[test]
+        fn replace_attaches_the_successor_to_the_same_feed_before_retiring() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (old_id, old) = host.open(request(snapshot()), &feed).unwrap();
+            assert_eq!(old.consumer_snapshots(), 1);
+            feed.publish(Arc::new(ResourceSnapshot {
+                generation: 1,
+                ..ResourceSnapshot::default()
+            }))
+            .unwrap();
+            assert_eq!(old.consumer_snapshots(), 2);
+
+            let (_new_id, new) = host.replace(old_id, request(snapshot()), &feed).unwrap();
+            // Attachment itself delivers the feed's current generation; the old
+            // consumer remains in the feed until the successor is registered.
+            assert_eq!(new.consumer_snapshots(), 1);
+            feed.publish(Arc::new(ResourceSnapshot {
+                generation: 2,
+                ..ResourceSnapshot::default()
+            }))
+            .unwrap();
+            assert_eq!(new.consumer_snapshots(), 2);
+            assert!(!old.inner.consumer.live.load(Ordering::Acquire));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "kernel"))]
+pub use linux_adapter::{LinuxEngineHost, LinuxViewerRuntime};

@@ -1,5 +1,5 @@
 //! Linux playback on CPAL's default output device.
-use crate::{Snapshot, linux_viewer::Media};
+use crate::Snapshot;
 use pm_audio::{
     MixFormat, SourceCache,
     clock::host_now_us,
@@ -9,6 +9,7 @@ use pm_protocol::{
     clock::{SeekMode, TransportCommand, TransportState},
     common::{HostMicros, PlaybackRate, TICKS_PER_SECOND, Ticks},
 };
+use std::any::Any;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -24,6 +25,33 @@ pub struct Audio {
 }
 
 static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+/// Media and the owner keeping its decoded files alive. Linux viewer media
+/// can be extracted into a temporary directory, so audio must retain the
+/// owner even after a later publication replaces the viewer's media table.
+#[derive(Clone)]
+pub struct AudioMedia {
+    pub paths: Arc<pm_export::render::MediaPaths>,
+    _owner: Arc<dyn Any + Send + Sync>,
+}
+
+impl AudioMedia {
+    pub fn owned<T: Any + Send + Sync>(
+        owner: Arc<T>,
+        paths: Arc<pm_export::render::MediaPaths>,
+    ) -> Self {
+        Self {
+            paths,
+            _owner: owner,
+        }
+    }
+
+    pub fn paths(paths: Arc<pm_export::render::MediaPaths>) -> Self {
+        Self {
+            _owner: paths.clone(),
+            paths,
+        }
+    }
+}
 
 enum OutputClock {
     Unavailable,
@@ -46,7 +74,7 @@ enum Control {
     Play {
         run: u64,
         snapshot: Snapshot,
-        media: Arc<Media>,
+        media: AudioMedia,
         time: Ticks,
         rate: PlaybackRate,
         loop_range: Option<(Ticks, Ticks)>,
@@ -56,7 +84,7 @@ enum Control {
     },
     Scrub {
         snapshot: Snapshot,
-        media: Arc<Media>,
+        media: AudioMedia,
         time: Ticks,
     },
     AudioScrub(bool),
@@ -169,7 +197,7 @@ impl Audio {
     pub fn play(
         &self,
         snapshot: Snapshot,
-        media: Arc<Media>,
+        media: AudioMedia,
         time: Ticks,
         rate: PlaybackRate,
         loop_range: Option<(Ticks, Ticks)>,
@@ -217,7 +245,7 @@ impl Audio {
     /// A skim grain of the hovered composition at `time`. The output binds
     /// it on first use; while a run plays the grain is the run's, so this
     /// is the hover's alone.
-    pub fn scrub(&self, snapshot: Snapshot, media: Arc<Media>, time: Ticks) {
+    pub fn scrub(&self, snapshot: Snapshot, media: AudioMedia, time: Ticks) {
         let _ = self.commands.send(Control::Scrub {
             snapshot,
             media,
@@ -269,7 +297,7 @@ impl Audio {
 fn bind<'a>(
     output: &'a mut Option<Playback>,
     snapshot: &Snapshot,
-    media: &Media,
+    media: &AudioMedia,
 ) -> pm_audio::Result<&'a Playback> {
     let sample_rate = pm_audio::mixer::project_sample_rate(&snapshot.document);
     if output.as_ref().is_some_and(|playback| {
@@ -300,7 +328,7 @@ fn bind<'a>(
 fn start<'a>(
     output: &'a mut Option<Playback>,
     snapshot: &Snapshot,
-    media: &Media,
+    media: &AudioMedia,
     time: Ticks,
     rate: PlaybackRate,
     loop_range: Option<(Ticks, Ticks)>,

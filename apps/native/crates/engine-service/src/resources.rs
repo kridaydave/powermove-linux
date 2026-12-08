@@ -99,10 +99,17 @@ impl ResourceSnapshot {
 /// wait for them forever, and none draws an effect's old code after a reload.
 #[derive(Clone, Default)]
 pub struct ResourceFeed(std::sync::Arc<std::sync::Mutex<Feed>>);
+/// A viewer or runtime consumer attached to a feed. Platform viewers implement
+/// this narrow interface; the feed itself never names a platform type.
+pub trait ResourceConsumer: Send + Sync + 'static {
+    fn resources(&self, snapshot: std::sync::Arc<ResourceSnapshot>) -> anyhow::Result<()>;
+    fn live(&self) -> bool;
+}
+
 #[derive(Default)]
 struct Feed {
     current: std::sync::Arc<ResourceSnapshot>,
-    viewers: Vec<crate::Viewer>,
+    viewers: Vec<std::sync::Arc<dyn ResourceConsumer>>,
 }
 impl ResourceFeed {
     /// A feed whose viewers draw `snapshot` until another is published.
@@ -114,23 +121,39 @@ impl ResourceFeed {
     }
     /// A viewer placed by `make` with this feed's latest snapshot, attached
     /// before any publication can pass it by (`EngineService::viewer_fed`).
+    #[cfg(target_os = "macos")]
     pub(crate) fn place(
         &self,
         make: impl FnOnce(std::sync::Arc<ResourceSnapshot>) -> anyhow::Result<crate::Viewer>,
     ) -> anyhow::Result<crate::Viewer> {
         let mut feed = self.0.lock().unwrap();
-        feed.viewers.retain(crate::Viewer::live);
+        feed.viewers.retain(|viewer| viewer.live());
         let viewer = make(feed.current.clone())?;
-        feed.viewers.push(viewer.clone());
+        feed.viewers.push(std::sync::Arc::new(viewer.clone()));
         Ok(viewer)
     }
     /// The viewer draws this feed's resources from now on (one already
     /// drawing; a new one is placed with [`crate::EngineService::viewer_fed`]).
+    #[cfg(target_os = "macos")]
     pub fn attach(&self, viewer: &crate::Viewer) -> anyhow::Result<()> {
         let mut feed = self.0.lock().unwrap();
-        feed.viewers.retain(crate::Viewer::live);
+        feed.viewers.retain(|attached| attached.live());
         viewer.resources(feed.current.clone())?;
-        feed.viewers.push(viewer.clone());
+        feed.viewers.push(std::sync::Arc::new(viewer.clone()));
+        Ok(())
+    }
+
+    /// Attach any platform-neutral consumer. The current snapshot is delivered
+    /// while the feed lock is held, before the consumer is registered, so a
+    /// publication can never pass between placement and attachment.
+    pub fn attach_consumer(
+        &self,
+        consumer: std::sync::Arc<dyn ResourceConsumer>,
+    ) -> anyhow::Result<()> {
+        let mut feed = self.0.lock().unwrap();
+        feed.viewers.retain(|attached| attached.live());
+        consumer.resources(feed.current.clone())?;
+        feed.viewers.push(consumer);
         Ok(())
     }
     /// Every attached viewer draws `snapshot` from now on; the first refusal
@@ -139,7 +162,7 @@ impl ResourceFeed {
         snapshot.validate()?;
         let mut feed = self.0.lock().unwrap();
         feed.current = snapshot;
-        feed.viewers.retain(crate::Viewer::live);
+        feed.viewers.retain(|viewer| viewer.live());
         let mut refused = Ok(());
         for viewer in &feed.viewers {
             let told = viewer.resources(feed.current.clone());
@@ -148,6 +171,16 @@ impl ResourceFeed {
         refused
     }
 }
+#[cfg(target_os = "macos")]
+impl ResourceConsumer for crate::Viewer {
+    fn resources(&self, snapshot: std::sync::Arc<ResourceSnapshot>) -> anyhow::Result<()> {
+        crate::Viewer::resources(self, snapshot)
+    }
+    fn live(&self) -> bool {
+        crate::Viewer::live(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
