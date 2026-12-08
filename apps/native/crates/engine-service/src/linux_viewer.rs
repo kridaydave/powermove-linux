@@ -374,6 +374,36 @@ impl Media {
             };
             paths.insert(id, path);
         }
+        // Apply LUT retains its small file in the profile archive and records
+        // it as the asset's sourcePath, as macOS reads it. LUTs are not part
+        // of the media admission lane, so resolve that record here; every
+        // other asset kind still needs the project media table.
+        if let Some(records) = snapshot
+            .root()
+            .and_then(|root| root.get("assets"))
+            .map(|assets| assets.to_value())
+        {
+            for id in assets {
+                if paths.paths.contains_key(&id) {
+                    continue;
+                }
+                let Some(record) = records.get(&id) else {
+                    continue;
+                };
+                if record.get("kind").and_then(pm_model::Value::as_str) != Some("lut") {
+                    continue;
+                }
+                let Some(source) = record
+                    .get("sourcePath")
+                    .and_then(pm_model::Value::as_str)
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_file())
+                else {
+                    continue;
+                };
+                paths.insert(id, source);
+            }
+        }
         Ok(Self {
             table,
             paths: Arc::new(paths),
@@ -396,6 +426,31 @@ mod tests {
     use super::{PlaybackQuality, bounded_presentation_size, preview_size};
     use crate::policy::{self, Moment};
     use pm_protocol::common::Size;
+
+    #[test]
+    fn lut_assets_resolve_their_retained_source_path() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let lut = dir.path().join("Look.cube");
+        std::fs::write(&lut, "LUT_3D_SIZE 2\n").unwrap();
+        let project = format!(
+            r#"{{"id":"p","w":16,"h":16,"fps":30,"dur":1,"assets":{{"look":{{"id":"look","kind":"lut","sourcePath":"{}"}},"clip":{{"id":"clip","kind":"video","sourcePath":"{}"}}}},"layers":[],"comps":{{}}}}"#,
+            lut.display(),
+            lut.display()
+        );
+        let root = pm_model::Node::from_value(pm_model::json::parse(&project).unwrap(), 0);
+        let snapshot = crate::Snapshot {
+            doc_id: 1,
+            revision: 0,
+            document: Arc::new(pm_model::Document::from_root(Some(root), 0)),
+        };
+        let media = super::Media::resolve(&snapshot, Default::default()).unwrap();
+        assert_eq!(media.paths.paths.get("look"), Some(&lut));
+        assert!(
+            !media.paths.paths.contains_key("clip"),
+            "other media still uses the project media table"
+        );
+    }
 
     /// Auto's playback rule on Linux: a run of full frames that keeps
     /// missing its content frame plays at half, a run of cheap reduced

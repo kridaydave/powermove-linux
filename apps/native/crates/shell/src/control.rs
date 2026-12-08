@@ -236,6 +236,35 @@ pub fn row_title(option: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// `#RRGGBBAA` for the hex colour spellings the shell accepts (`#RGB`,
+/// `#RGBA`, `#RRGGBB` and `#RRGGBBAA`, with the leading `#` optional).
+pub(crate) fn hex_rgba(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digit = |index: usize| {
+        hex.as_bytes()
+            .get(index)
+            .copied()
+            .and_then(|b| (b as char).to_digit(16))
+    };
+    let pair = |index: usize| Some((digit(index)? << 4) | digit(index + 1)?);
+    let duplicated = |index: usize| digit(index).map(|d| (d << 4) | d);
+    match hex.len() {
+        3 => Some((duplicated(0)? << 24) | (duplicated(1)? << 16) | (duplicated(2)? << 8) | 0xff),
+        4 => Some(
+            (duplicated(0)? << 24)
+                | (duplicated(1)? << 16)
+                | (duplicated(2)? << 8)
+                | duplicated(3)?,
+        ),
+        6 => Some((pair(0)? << 24) | (pair(2)? << 16) | (pair(4)? << 8) | 0xff),
+        8 => Some((pair(0)? << 24) | (pair(2)? << 16) | (pair(4)? << 8) | pair(6)?),
+        _ => None,
+    }
+}
+
 /// Rows are the same menu rows when their values are pairwise identical;
 /// title/detail-only changes may update rows in place while a menu is open.
 pub fn same_row_values(a: &[Value], b: &[Value]) -> bool {
@@ -288,6 +317,18 @@ mod tests {
         let log = Range::of(&[json!({"min":1.,"max":100.,"log":true})]);
         assert_eq!(log.value(log.position(10.)), 10.);
         assert!(log.nudge(10., true) > 10.);
+    }
+
+    #[test]
+    fn hex_colours_keep_their_alpha() {
+        assert_eq!(hex_rgba("#ff000080"), Some(0xff000080));
+        assert_eq!(hex_rgba("#f008"), Some(0xff000088));
+        assert_eq!(hex_rgba("#ff0000"), Some(0xff0000ff));
+        assert_eq!(hex_rgba("#f00"), Some(0xff0000ff));
+        assert_eq!(hex_rgba("ff000080"), Some(0xff000080));
+        assert_eq!(hex_rgba("#ff00"), Some(0xffff0000));
+        assert_eq!(hex_rgba("#ff"), None);
+        assert_eq!(hex_rgba("#ff0000gg"), None);
     }
 
     #[test]

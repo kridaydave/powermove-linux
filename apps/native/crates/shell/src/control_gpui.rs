@@ -675,7 +675,7 @@ impl Render for GpuiControl {
         let (width, height) = self.measure();
         let content = match self.spec().kind {
             Kind::Push | Kind::PopupTrigger => self.push(&kit, cx).into_any_element(),
-            Kind::Popup => self.popup(&kit, cx).into_any_element(),
+            Kind::Popup => self.popup(&kit, window, cx).into_any_element(),
             Kind::Checkbox | Kind::Radio => self.check(&kit, cx).into_any_element(),
             Kind::Switch => self.switch(&kit, cx).into_any_element(),
             Kind::Segmented => self.segmented(&kit, cx).into_any_element(),
@@ -720,7 +720,7 @@ impl GpuiControl {
         .on_click(cx.listener(|this, _, _, cx| this.press(cx)))
     }
 
-    fn popup(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Div {
+    fn popup(&mut self, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.tokens.clone();
         let title = self.core.popup_title();
         let bezel_bounds = self.popup_bezel.clone();
@@ -752,6 +752,8 @@ impl GpuiControl {
         let menu_rows = self.popup_entries(kit, &entries, selected, &mut preorder, cx);
         let open = self.core.is_open();
         let bezel_bounds = self.popup_bezel.clone();
+        let max_height = (window.viewport_size().height - px(t.metrics.menu_row + t.space.sm))
+            .max(px(t.metrics.menu_row));
         div().relative().size_full().child(bezel).when(open, |d| {
             d.child(
                 div()
@@ -760,18 +762,24 @@ impl GpuiControl {
                     .left(px(0.))
                     .top_full()
                     .pt(px(t.space.xs))
-                    .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        if bezel_bounds
-                            .get()
-                            .is_none_or(|bounds| !bounds.contains(&event.position))
-                        {
-                            this.dismiss(cx);
-                        }
-                    }))
                     .child(deferred(
-                        anchored()
-                            .snap_to_window()
-                            .child(kit.menu().children(menu_rows)),
+                        anchored().snap_to_window().child(
+                            kit.menu()
+                                .id(format!("control.{}.menu.surface", self.spec().identifier))
+                                .max_h(max_height)
+                                .overflow_y_scroll()
+                                .on_mouse_down_out(cx.listener(
+                                    move |this, event: &MouseDownEvent, _, cx| {
+                                        if bezel_bounds
+                                            .get()
+                                            .is_none_or(|bounds| !bounds.contains(&event.position))
+                                        {
+                                            this.dismiss(cx);
+                                        }
+                                    },
+                                ))
+                                .children(menu_rows),
+                        ),
                     )),
             )
         })
@@ -1004,14 +1012,14 @@ impl GpuiControl {
             .spec()
             .value
             .as_str()
-            .and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok())
-            .unwrap_or(0);
+            .and_then(crate::control::hex_rgba)
+            .unwrap_or(0x000000ff);
         div()
             .id(format!("control.{}", self.spec().identifier))
             .flex_none()
             .size_full()
             .rounded(px(t.radius.xs))
-            .bg(rgb(colour))
+            .bg(rgba(colour))
             .shadow(vec![BoxShadow {
                 color: kit::ink(t.colors.text, 0.28).into(),
                 offset: point(px(0.), px(0.)),

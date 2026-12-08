@@ -277,6 +277,11 @@ fn color_wheels(p: &Published, layer: &str) -> Option<String> {
     })
 }
 
+/// Whether `layer` already has a Color Wheels correction Export CDL can read.
+pub(crate) fn has_color_wheels(p: &Published, layer: &str) -> bool {
+    color_wheels(p, layer).is_some()
+}
+
 /// Import CDL: `cdl` onto `layer`'s first Color Wheels at the playhead (as a
 /// value typed into each control: a key where the control is animated), or
 /// on a new Color Wheels, in one Undo step. Balance, exposure and contrast

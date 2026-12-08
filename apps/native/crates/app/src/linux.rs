@@ -327,6 +327,48 @@ fn wrap_loop(current: f64, start: f64, end: f64, forward: bool) -> f64 {
     }
 }
 
+/// Whether the media table can currently read this asset's bytes. Embedded
+/// and in-memory payloads count even when the original import path is stale,
+/// as Save reads them from the project rather than relinking that path.
+fn media_entry_available(entry: &pm_kernel::project_io::MediaEntry) -> bool {
+    use pm_kernel::project_io::MediaSource;
+    match &entry.source {
+        MediaSource::Memory(_) => true,
+        MediaSource::Embedded { file, .. } => file.check(false).is_ok(),
+        MediaSource::File { path, length, .. } => std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *length),
+    }
+}
+
+fn missing_lut_assets_in(
+    assets: &pm_model::Value,
+    media: &pm_kernel::project_io::MediaTable,
+) -> BTreeSet<String> {
+    assets
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, asset)| {
+            if asset.get("kind").and_then(pm_model::Value::as_str) != Some("lut") {
+                return false;
+            }
+            let Some(id) = id.as_str() else {
+                return false;
+            };
+            let available = if let Some(entry) = media.get(id) {
+                media_entry_available(entry)
+            } else {
+                asset
+                    .get("sourcePath")
+                    .and_then(pm_model::Value::as_str)
+                    .is_some_and(|path| std::path::Path::new(path).is_file())
+            };
+            !available
+        })
+        .map(|(id, _)| id.to_string_lossy())
+        .collect()
+}
+
 /// LUT assets whose retained source is absent, so Apply LUT can relink the
 /// layer's open LUT effect instead of adding another one.
 fn missing_lut_assets(p: &Published) -> BTreeSet<String> {
@@ -338,19 +380,7 @@ fn missing_lut_assets(p: &Published) -> BTreeSet<String> {
     else {
         return BTreeSet::new();
     };
-    assets
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(_, asset)| {
-            asset.get("kind").and_then(pm_model::Value::as_str) == Some("lut")
-                && asset
-                    .get("sourcePath")
-                    .and_then(pm_model::Value::as_str)
-                    .is_some_and(|path| !std::path::Path::new(path).exists())
-        })
-        .map(|(id, _)| id.to_string())
-        .collect()
+    missing_lut_assets_in(&assets, &p.media)
 }
 
 /// A playback run: its start position, rate and loop, re-anchored to the
@@ -2106,6 +2136,25 @@ impl Editor {
 
     fn selected_layer(&self) -> Option<String> {
         self.timeline.selection.layers().first().cloned()
+    }
+
+    /// Whether the menu's colour-file operations have an existing selected
+    /// layer; Export CDL also needs the correction it reads.
+    fn colour_file_command_available(&self, export: bool) -> bool {
+        if self.busy {
+            return false;
+        }
+        let (Some(layer), Some(published)) = (self.selected_layer(), self.published.as_ref())
+        else {
+            return false;
+        };
+        let Some(root) = published.snapshot.root() else {
+            return false;
+        };
+        if pm_kernel::model::find_layer(root, &layer).is_none() {
+            return false;
+        }
+        !export || crate::colour_ops::has_color_wheels(published, &layer)
     }
 
     /// `Apply LUT…`: portal-pick a `.cube`/`.3dl`, validate and retain it,
@@ -4315,6 +4364,9 @@ impl Editor {
             "pasteLayers" | "contextPaste" => {
                 !self.busy && self.published.is_some() && paste_clipboard_available(cx)
             }
+            "viewer.applyLut" => self.colour_file_command_available(false),
+            "color.importCdl" => self.colour_file_command_available(false),
+            "color.exportCdl" => self.colour_file_command_available(true),
             "text.editSelected" => self.selected_text_editable(),
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
@@ -4432,6 +4484,9 @@ impl Editor {
             "copyLayers" | "contextCopy" => self.copy_selection(false, cx),
             "cutLayers" | "contextCut" => self.copy_selection(true, cx),
             "pasteLayers" | "contextPaste" => self.paste_clipboard(cx),
+            "viewer.applyLut" => self.apply_lut(cx),
+            "color.importCdl" => self.import_cdl(None, cx),
+            "color.exportCdl" => self.export_cdl(None, cx),
             "text.editSelected" => {
                 self.edit_selected_text(window, cx);
             }
@@ -5971,6 +6026,69 @@ mod tests {
         fixture.actor.shutdown();
     }
 
+    #[test]
+    fn lut_availability_reads_embedded_media_before_a_stale_source_path() {
+        use pm_kernel::project_io::{FileVersion, MediaEntry, MediaSource, MediaTable};
+        let dir = tempfile::tempdir().unwrap();
+        let project_path = dir.path().join("project.pmv");
+        std::fs::write(&project_path, b"0123456789").unwrap();
+        let version = Arc::new(FileVersion::read(&project_path).unwrap().unwrap());
+        let linked = dir.path().join("linked.cube");
+        std::fs::write(&linked, b"linked").unwrap();
+        let entry = |id: &str, source: MediaSource| MediaEntry {
+            id: id.into(),
+            media_type: "text/plain".into(),
+            revision: "r".into(),
+            source,
+        };
+        let mut media = MediaTable::default();
+        media.insert(entry(
+            "embedded",
+            MediaSource::Embedded {
+                file: version,
+                offset: 1,
+                length: 3,
+                sha256: None,
+            },
+        ));
+        media.insert(entry(
+            "memory",
+            MediaSource::Memory(Arc::from(&b"bytes"[..])),
+        ));
+        media.insert(entry(
+            "file",
+            MediaSource::File {
+                path: linked.clone(),
+                length: 6,
+                sha256: None,
+            },
+        ));
+        media.insert(entry(
+            "missing-file",
+            MediaSource::File {
+                path: dir.path().join("gone.cube"),
+                length: 6,
+                sha256: None,
+            },
+        ));
+        let stale = dir.path().join("stale.cube");
+        let assets = pm_model::json::parse(&format!(
+            r#"{{"embedded":{{"kind":"lut","sourcePath":"{0}"}},
+                "memory":{{"kind":"lut","sourcePath":"{0}"}},
+                "file":{{"kind":"lut","sourcePath":"{0}"}},
+                "missing-file":{{"kind":"lut","sourcePath":"{0}"}},
+                "absent":{{"kind":"lut"}}}}"#,
+            stale.display()
+        ))
+        .unwrap();
+        let missing = missing_lut_assets_in(&assets, &media);
+        assert!(!missing.contains("embedded"));
+        assert!(!missing.contains("memory"));
+        assert!(!missing.contains("file"));
+        assert!(missing.contains("missing-file"));
+        assert!(missing.contains("absent"));
+    }
+
     /// View ▸ Skimming / Audio Skimming persist, snap the skimmer to a
     /// frame and clear it when skimming goes off.
     #[gpui::test]
@@ -6049,8 +6167,14 @@ mod tests {
                 );
                 // Selected-event navigation is availability-gated on a
                 // selection, as the shared planner answers it: disabled
-                // here, never dead.
-                for command in ["prevSelectedEvent", "nextSelectedEvent"] {
+                // here, never dead. So are the colour-file menu items.
+                for command in [
+                    "prevSelectedEvent",
+                    "nextSelectedEvent",
+                    "viewer.applyLut",
+                    "color.importCdl",
+                    "color.exportCdl",
+                ] {
                     assert!(
                         !editor.command_available(command, cx),
                         "{command} needs a selection"
@@ -6068,6 +6192,76 @@ mod tests {
                         "{command} must be disabled, not dead"
                     );
                 }
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    /// View ▸ Apply LUT / Import CDL follow a real selected layer, and
+    /// Export CDL stays unavailable until that layer has Color Wheels.
+    #[gpui::test]
+    fn colour_file_menu_availability_follows_the_selection(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let project_id = fixture.session.project.clone();
+        let run_commands = |label: &str, commands: Vec<Command>| {
+            let published = fixture.kernel.published(&project_id).unwrap();
+            let ack = fixture
+                .kernel
+                .call(
+                    &project_id,
+                    project::transaction(&published, label, commands),
+                )
+                .wait()
+                .unwrap()
+                .unwrap();
+            assert!(
+                !matches!(ack.reply, Reply::Throw(_)),
+                "{label}: {:?}",
+                ack.reply
+            );
+        };
+        let published = fixture.kernel.published(&project_id).unwrap();
+        let (layer, add) = project::add_layer("solid", None, 0., None, Default::default());
+        run_commands("Add Layer", vec![add]);
+        let document = published.snapshot.doc_id;
+        let select = SelectionCall::Layers {
+            ids: vec![layer.clone()],
+            add: false,
+        };
+        fixture
+            .kernel
+            .call(
+                &project_id,
+                Request::new(Caller::native(), select).with_document(document),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                timeline::mount_test(editor, cx);
+                let published = fixture.kernel.published(&project_id).unwrap();
+                editor.adopt(published, cx);
+                assert!(editor.command_available("viewer.applyLut", cx));
+                assert!(editor.command_available("color.importCdl", cx));
+                assert!(
+                    !editor.command_available("color.exportCdl", cx),
+                    "Export CDL needs Color Wheels to read"
+                );
+            });
+        });
+        let published = fixture.kernel.published(&project_id).unwrap();
+        let cdl = pm_color::cdl::parse(
+            r#"<ColorCorrection><SOPNode><Slope>1 1 1</Slope><Offset>0 0 0</Offset><Power>1 1 1</Power></SOPNode><SatNode><Saturation>1</Saturation></SatNode></ColorCorrection>"#,
+        )
+        .unwrap();
+        let commands = crate::colour_ops::cdl_commands(&published, &layer, &cdl, 0.).unwrap();
+        run_commands("Import CDL", commands);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let published = fixture.kernel.published(&project_id).unwrap();
+                editor.adopt(published, cx);
+                assert!(editor.command_available("color.exportCdl", cx));
             });
         });
         fixture.actor.shutdown();
