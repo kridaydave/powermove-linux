@@ -1,0 +1,176 @@
+//! Direct-dispatch tests of the GPUI control core: control-spec-to-control
+//! construction and the events each interaction sends, driven without a
+//! windowing harness or input injection.
+use pm_shell::control::{ControlSpecData, Kind};
+use pm_shell::control_gpui::ControlCore;
+use serde_json::{Value, json};
+
+fn spec(kind: Kind, value: Value) -> ControlSpecData {
+    ControlSpecData::new(kind, "Label", "test.control", value)
+}
+
+fn core(data: ControlSpecData) -> ControlCore {
+    ControlCore::new(data.as_spec())
+}
+
+#[test]
+fn every_kind_builds_and_measures() {
+    for kind in [
+        Kind::Popup,
+        Kind::PopupTrigger,
+        Kind::Checkbox,
+        Kind::Radio,
+        Kind::Switch,
+        Kind::Push,
+        Kind::Segmented,
+        Kind::Slider,
+        Kind::Search,
+        Kind::Text,
+        Kind::Well,
+    ] {
+        let mut data = spec(kind, json!(false));
+        if matches!(kind, Kind::Popup | Kind::Segmented) {
+            data.options = vec![
+                json!({"label":"One","v":"a"}),
+                json!({"label":"Two","v":"b"}),
+            ];
+        }
+        let control = core(data);
+        let (width, height) = control.measure(pm_shell::scale());
+        assert!(width > 0. && height > 0., "{kind:?} measures a size");
+    }
+}
+
+#[test]
+fn a_push_button_press_sends_null() {
+    let mut control = core(spec(Kind::Push, Value::Null));
+    assert_eq!(control.press(), vec![Value::Null]);
+}
+
+#[test]
+fn a_disabled_control_sends_nothing() {
+    let mut control = core(spec(Kind::Push, Value::Null));
+    control.set_enabled(false);
+    assert!(control.press().is_empty());
+    assert!(control.toggle().is_empty());
+    assert!(control.insert_text("a").is_empty());
+}
+
+#[test]
+fn a_switch_flips_and_reports_its_state() {
+    let mut control = core(spec(Kind::Switch, json!(false)));
+    assert_eq!(control.toggle(), vec![json!(true)]);
+    assert_eq!(control.toggle(), vec![json!(false)]);
+}
+
+#[test]
+fn a_radio_button_does_not_switch_itself_off() {
+    let mut control = core(spec(Kind::Radio, json!(true)));
+    assert!(control.toggle().is_empty());
+    assert_eq!(control.spec().value, json!(true));
+}
+
+#[test]
+fn a_popup_choice_sends_the_rows_value_and_closes() {
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.options = vec![
+        json!({"label":"Alpha","v":"a"}),
+        json!({"label":"Beta","v":"b"}),
+    ];
+    let mut control = core(data);
+    control.press();
+    assert!(control.is_open(), "the bezel opens the menu");
+    assert_eq!(control.choose(1), vec![json!("b")]);
+    assert!(!control.is_open(), "a choice closes the menu");
+    assert_eq!(control.spec().value, json!("b"));
+    assert_eq!(control.popup_title(), "Beta");
+}
+
+#[test]
+fn a_segmented_choice_sends_the_index() {
+    let mut data = spec(Kind::Segmented, json!(0));
+    data.options = vec![json!({"label":"One"}), json!({"label":"Two"})];
+    let mut control = core(data);
+    assert_eq!(control.choose_segment(1), vec![json!(1)]);
+    assert!(
+        control.choose_segment(7).is_empty(),
+        "an out-of-range segment sends nothing"
+    );
+}
+
+#[test]
+fn a_slider_sends_its_value_once_the_drag_ends() {
+    let mut data = spec(Kind::Slider, json!(2.));
+    data.options = vec![json!({"min":0.,"max":4.,"step":0.5})];
+    let mut control = core(data);
+    control.slide_to(2.6);
+    assert_eq!(control.spec().value, json!(2.5));
+    assert_eq!(control.end_slide(), vec![json!(2.5)]);
+    assert!(
+        control.end_slide().is_empty(),
+        "the release value goes out once"
+    );
+    assert_eq!(control.nudge(true), vec![json!(3.)]);
+    assert_eq!(control.nudge(false), vec![json!(2.5)]);
+}
+
+#[test]
+fn a_search_field_sends_text_as_it_is_typed_and_navigation_keys() {
+    let mut control = core(spec(Kind::Search, json!("")));
+    assert_eq!(control.insert_text("a"), vec![json!("a")]);
+    assert_eq!(control.insert_text("b"), vec![json!("ab")]);
+    assert_eq!(control.delete_backward(), vec![json!("a")]);
+    assert_eq!(control.key_down("enter", None), vec![json!({"key":"Enter"})]);
+    assert_eq!(control.key_down("down", None), vec![json!({"key":"ArrowDown"})]);
+    assert_eq!(control.key_down("x", Some("x")), vec![json!("ax")]);
+}
+
+#[test]
+fn a_plain_field_keeps_tab_and_sends_no_arrow_down() {
+    let mut control = core(spec(Kind::Text, json!("")));
+    assert_eq!(control.key_down("tab", None), vec![json!({"key":"Tab"})]);
+    assert!(control.key_down("down", None).is_empty());
+}
+
+#[test]
+fn a_code_field_keeps_at_most_six_digits() {
+    let mut data = spec(Kind::Text, json!(""));
+    data.symbol = Some("code".into());
+    let mut control = core(data);
+    assert_eq!(control.insert_text("12ab3456789"), vec![json!("123456")]);
+}
+
+#[test]
+fn keys_drive_toggles_sliders_and_popups() {
+    let mut switch = core(spec(Kind::Switch, json!(false)));
+    assert_eq!(switch.key_down("space", None), vec![json!(true)]);
+    let mut slider = core(spec(Kind::Slider, json!(0.5)));
+    assert!(!slider.key_down("right", None).is_empty());
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.options = vec![json!("a")];
+    let mut popup = core(data);
+    popup.key_down("down", None);
+    assert!(popup.is_open());
+    popup.key_down("escape", None);
+    assert!(!popup.is_open());
+}
+
+#[test]
+fn set_value_replaces_the_value_and_rows() {
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.options = vec![json!({"label":"Alpha","v":"a"})];
+    let mut control = core(data);
+    control.set_value(json!("c"), vec![json!({"label":"Gamma","v":"c"})]);
+    assert_eq!(control.spec().value, json!("c"));
+    assert_eq!(control.popup_title(), "Gamma");
+}
+
+#[test]
+fn a_owned_spec_is_the_contract_the_core_is_built_from() {
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.inline = true;
+    data.pull = true;
+    data.glass = true;
+    let control = core(data.clone());
+    assert_eq!(control.spec(), &data);
+}

@@ -15,6 +15,9 @@ pub fn set_tabs_mode(tabs: bool) {
 pub mod agent_menu;
 pub mod area;
 pub mod brand;
+pub mod control;
+#[cfg(target_os = "linux")]
+pub mod control_gpui;
 pub mod drag;
 pub mod ease;
 pub mod grade;

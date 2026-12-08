@@ -8,6 +8,8 @@
 //! (`NativeControlSlot`), staged with the element's bounds and the content
 //! mask of the scroll region it is in, so it scrolls and clips with GPUI's
 //! frame and never draws outside its panel.
+pub use crate::control::{ControlSpec, ControlSpecData, Kind, Range};
+use crate::control::{readable, row_title, row_value};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -366,104 +368,6 @@ mod variant_click_tests {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Kind {
-    Popup,
-    /// A kit pop-up bezel whose searchable menu is supplied by its panel.
-    PopupTrigger,
-    Checkbox,
-    /// One radio button; its group is the caller's.
-    Radio,
-    Switch,
-    Push,
-    /// `options` are the segments (`"label"` or `"symbol"` with a `"label"`
-    /// for accessibility); the value is the selected index.
-    Segmented,
-    /// A slider. Its one option is its range (`{"min","max","step","log"}`);
-    /// without one the value is 0–1.
-    Slider,
-    /// The system search field: `label` is its placeholder, the value its
-    /// text, sent as it is typed. Return, Escape and Down hand the keyboard
-    /// back to the window's content and are sent as `{"key": …}` (`Enter`,
-    /// `Escape`, `ArrowDown`) for the view to act on.
-    Search,
-    /// A plain one-line field: `label` is its placeholder, the value its
-    /// text, sent as it is typed. `symbol` is its content type, the hint
-    /// AutoFill reads: `email`, or `code` for a one-time code (digits
-    /// only, six at most: a pasted "123 456" arrives as "123456"). Return,
-    /// Escape and Tab are sent as `{"key": …}` (`Enter`, `Escape`, `Tab`);
-    /// the keyboard stays in the field.
-    Text,
-    /// AppKit's colour well in its minimal style (a swatch with a chevron
-    /// that opens the system's colours): the value is `#rrggbb`.
-    Well,
-}
-/// A slider's value range. A logarithmic one moves its track in ln(value),
-/// so each equal pull multiplies the value (brightness, size).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Range {
-    pub min: f64,
-    pub max: f64,
-    pub step: f64,
-    pub log: bool,
-}
-impl Range {
-    /// From the slider's single option (`{"min","max","step","log"}`).
-    pub fn of(options: &[Value]) -> Self {
-        let o = options.first().cloned().unwrap_or(Value::Null);
-        let n = |k: &str, d: f64| o[k].as_f64().filter(|v| v.is_finite()).unwrap_or(d);
-        let (min, max) = (n("min", 0.), n("max", 1.));
-        let log = o["log"] == true && min > 0. && max > min;
-        Self {
-            min,
-            max: max.max(min),
-            step: n("step", 0.).max(0.),
-            log,
-        }
-    }
-    fn position(self, value: f64) -> f64 {
-        let v = value.clamp(self.min, self.max);
-        if self.log { v.ln() } else { v }
-    }
-    fn value(self, position: f64) -> f64 {
-        let v = if self.log { position.exp() } else { position };
-        let v = if self.step > 0. {
-            (v / self.step).round() * self.step
-        } else {
-            // Three significant digits: a pull lands on a value one can read.
-            let digits = 2 - v.abs().max(1e-9).log10().floor() as i32;
-            let scale = 10f64.powi(digits.max(0));
-            (v * scale).round() / scale
-        };
-        v.clamp(self.min, self.max)
-    }
-    /// One arrow-key step: the declared step, else 1/20 of the track.
-    fn nudge(self, value: f64, up: bool) -> f64 {
-        let sign = if up { 1. } else { -1. };
-        if self.log {
-            let span = (self.max.ln() - self.min.ln()) / 20.;
-            return self
-                .value((self.position(value) + sign * span).clamp(self.min.ln(), self.max.ln()));
-        }
-        let step = if self.step > 0. {
-            self.step
-        } else {
-            (self.max - self.min) / 20.
-        };
-        self.value((value + sign * step).clamp(self.min, self.max))
-    }
-}
-/// The value VoiceOver reads: up to three significant digits, trailing
-/// zeros trimmed.
-fn readable(v: f64) -> String {
-    let digits = (2 - v.abs().max(1e-9).log10().floor() as i32).clamp(0, 6) as usize;
-    let text = format!("{v:.digits$}");
-    if text.contains('.') {
-        text.trim_end_matches('0').trim_end_matches('.').to_owned()
-    } else {
-        text
-    }
-}
 struct TargetState {
     sender: async_channel::Sender<Value>,
     /// The rows the pop-up's menu shows now: what an action's index means.
@@ -645,7 +549,7 @@ impl Control {
                 let title = options
                     .iter()
                     .find(|o| row_value(o) == value)
-                    .map(row_title)
+                    .map(|o| NSString::from_str(row_title(o)))
                     .unwrap_or_else(|| NSString::from_str(value.as_str().unwrap_or("")));
                 if let Some(item) = v.itemAtIndex(0) {
                     item.setTitle(&title);
@@ -957,43 +861,6 @@ impl NativeControl {
     pub fn height(&self) -> f32 {
         self.height
     }
-}
-
-pub struct ControlSpec<'a> {
-    pub kind: Kind,
-    pub label: &'a str,
-    pub identifier: &'a str,
-    pub value: &'a Value,
-    pub options: Vec<Value>,
-    pub disabled: bool,
-    pub default: bool,
-    pub destructive: bool,
-    /// A borderless pop-up sized to its title, for panel bars (the viewer's
-    /// zoom and resolution); rows and sheets keep the bezel at `value_column`.
-    pub inline: bool,
-    /// An inline pop-up titled in the secondary ink: an option under the
-    /// content it qualifies (a composer's option bar, a list's sort). A bar
-    /// of controls keeps the primary ink, so its titles never read disabled.
-    pub quiet: bool,
-    /// A pull-down (the menu drops below a title that names the value, as
-    /// the Project header's picker): its first item is the title.
-    pub pull: bool,
-    /// The view's one accent action: a push button tinted with this colour.
-    pub tint: Option<u32>,
-    /// A push button's leading SF Symbol. On a search field, its shortcut
-    /// (`⌘F`): the field is then the view's one prominent search, drawn large
-    /// with the shortcut at its trailing end while it is empty.
-    pub symbol: Option<&'a str>,
-    /// A push button with the system's liquid glass bezel at the large size
-    /// (macOS 26 and later; the plain bezel before): a surface's one raised
-    /// action. A segmented control in the system's capsule at the large
-    /// size: a header's one mode switch.
-    pub glass: bool,
-    /// In a row's value column: as high as a value well. A pop-up has no
-    /// bezel there and fills the well its row draws under it, so it is the
-    /// same well as the fields beside it; a segmented control is the small
-    /// size.
-    pub well: bool,
 }
 
 /// What a button's or a switch's size follows: one made with the same
@@ -2111,19 +1978,6 @@ pub fn native_occlusion_backdrop() -> AnyElement {
     .inset_0()
     .into_any_element()
 }
-/// The value a row stands for (a plain string row is its own value).
-fn row_value(option: &Value) -> &Value {
-    option.get("v").unwrap_or(option)
-}
-fn row_title(option: &Value) -> Retained<NSString> {
-    NSString::from_str(
-        option
-            .get("label")
-            .and_then(Value::as_str)
-            .or_else(|| option.as_str())
-            .unwrap_or(""),
-    )
-}
 /// One menu item a row, in order. (`addItemWithTitle:` would drop an
 /// earlier row of the same title, and an action's index would then name
 /// another row.)
@@ -2146,7 +2000,7 @@ fn add_items(popup: &NSPopUpButton, options: &[Value]) {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &row_title(option),
+                &NSString::from_str(row_title(option)),
                 None,
                 &NSString::from_str(""),
             )
@@ -2206,7 +2060,7 @@ fn set_rows(target: &Target, popup: &NSPopUpButton, next: &[Value], value: &Valu
         if shown.as_slice() != next {
             let first = isize::from(popup.pullsDown());
             for (index, option) in next.iter().enumerate() {
-                let title = row_title(option);
+                let title = NSString::from_str(row_title(option));
                 if let Some(item) = popup.itemAtIndex(index as isize + first) {
                     if item.title() != title {
                         item.setTitle(&title);
