@@ -1,10 +1,11 @@
 //! Settings › Providers' secure API-key prompt on Linux.
-use super::panel_input::Field;
 use gpui::{prelude::*, *};
 use pm_agents::account::Accounts;
-use std::{sync::{mpsc, Arc}, time::Duration};
-use zeroize::Zeroizing;
-
+use pm_shell::text_input::{TextInputKind, TextInputView};
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 const OPENAI_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn receive_openai_key_save(
@@ -27,8 +28,7 @@ pub(super) fn saving_openai_accounts(cx: &App) -> Vec<Arc<Accounts>> {
             let window = window.downcast::<KeyPrompt>()?;
             window
                 .read_with(cx, |prompt, _| {
-                    (prompt.kind == Kind::OpenAi && prompt.saving)
-                        .then(|| prompt.accounts.clone())
+                    (prompt.kind == Kind::OpenAi && prompt.saving).then(|| prompt.accounts.clone())
                 })
                 .ok()
                 .flatten()
@@ -45,7 +45,7 @@ pub(super) enum Kind {
 pub(super) struct KeyPrompt {
     kind: Kind,
     accounts: Arc<Accounts>,
-    field: Entity<Field>,
+    field: Entity<TextInputView>,
     error: Option<String>,
     saving: bool,
     window: AnyWindowHandle,
@@ -122,9 +122,7 @@ impl KeyPrompt {
         if self.saving {
             return;
         }
-        let source = self.field.read(cx).text.trim();
-        let mut key = Zeroizing::new(String::with_capacity(source.len()));
-        key.push_str(source);
+        let key = self.field.read(cx).trimmed_zeroizing();
         self.wipe_field(cx);
         match self.kind {
             Kind::OpenAi => {
@@ -174,7 +172,11 @@ fn button(
         .rounded(px(tokens.radius.md))
         .bg(rgb(tokens.colors.fill))
         .text_size(px(12.))
-        .text_color(rgb(if enabled { tokens.colors.text } else { tokens.colors.muted }))
+        .text_color(rgb(if enabled {
+            tokens.colors.text
+        } else {
+            tokens.colors.muted
+        }))
         .child(label)
         .when(enabled, |button| {
             button
@@ -219,66 +221,60 @@ impl Render for KeyPrompt {
                     .child(title),
             );
         }
-        root
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(tokens.space.md))
-                    .p(px(tokens.space.lg))
-                    .child(div().text_size(px(tokens.typography.title)).child(title))
-                    .child(
+        root.child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(tokens.space.md))
+                .p(px(tokens.space.lg))
+                .child(div().text_size(px(tokens.typography.title)).child(title))
+                .child(
+                    div()
+                        .text_size(px(tokens.typography.body))
+                        .text_color(rgb(tokens.colors.muted))
+                        .child(line),
+                )
+                .child(self.field.clone())
+                .when_some(self.error.clone(), |root, error| {
+                    root.child(
                         div()
                             .text_size(px(tokens.typography.body))
-                            .text_color(rgb(tokens.colors.muted))
-                            .child(line),
+                            .text_color(rgb(tokens.colors.danger))
+                            .child(error),
                     )
-                    .child(self.field.clone())
-                    .when_some(self.error.clone(), |root, error| {
-                        root.child(
-                            div()
-                                .text_size(px(tokens.typography.body))
-                                .text_color(rgb(tokens.colors.danger))
-                                .child(error),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(tokens.space.sm))
-                            .child(button(
-                                "cancel",
-                                "Cancel",
-                                !self.saving,
-                                tokens,
-                                cx,
-                                KeyPrompt::cancel,
-                            ))
-                            .child(button(
-                                "save",
-                                if self.saving { "Saving…" } else { "Save" },
-                                !self.saving,
-                                tokens,
-                                cx,
-                                KeyPrompt::save,
-                            )),
-                    ),
-            )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(tokens.space.sm))
+                        .child(button(
+                            "cancel",
+                            "Cancel",
+                            !self.saving,
+                            tokens,
+                            cx,
+                            KeyPrompt::cancel,
+                        ))
+                        .child(button(
+                            "save",
+                            if self.saving { "Saving…" } else { "Save" },
+                            !self.saving,
+                            tokens,
+                            cx,
+                            KeyPrompt::save,
+                        )),
+                ),
+        )
     }
 }
 
 /// Open the secure key sheet as a small dialog. The action names are the
 /// macOS ones (`providerKey.openai` / `providerKey.anthropic`); Settings does
 /// not know which platform fulfilled them.
-pub(super) fn open(
-    kind: Kind,
-    accounts: Arc<Accounts>,
-    parent: &mut Window,
-    cx: &mut App,
-) {
+pub(super) fn open(kind: Kind, accounts: Arc<Accounts>, parent: &mut Window, cx: &mut App) {
     let tokens = pm_shell::scale().clone();
     let bounds = Bounds::centered(None, size(px(430.), px(260.)), cx);
     let options = WindowOptions {
@@ -298,9 +294,14 @@ pub(super) fn open(
             cx.new(|cx| {
                 install_close_guard(window, cx);
                 let field = cx.new(|cx| {
-                    let mut field = Field::new(String::new(), tokens.clone(), cx);
-                    field.secure = true;
-                    field.placeholder = placeholder(kind).into();
+                    let mut field = TextInputView::with_kind(
+                        TextInputKind::Secure,
+                        "API key",
+                        String::new(),
+                        tokens.clone(),
+                        cx,
+                    );
+                    field.set_placeholder(placeholder(kind));
                     field
                 });
                 let focus = field.read(cx).focus.clone();
@@ -328,11 +329,13 @@ fn placeholder(kind: Kind) -> &'static str {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_agents::{edge::{MemorySecrets, Secrets}, launch::Environment};
+    use pm_agents::{
+        edge::{MemorySecrets, Secrets},
+        launch::Environment,
+    };
     use std::{cell::RefCell, rc::Rc};
     use zeroize::Zeroizing;
 
@@ -353,14 +356,19 @@ mod tests {
         app: &mut TestAppContext,
         kind: Kind,
         accounts: Arc<Accounts>,
-    ) -> (WindowHandle<KeyPrompt>, Entity<Field>) {
+    ) -> (WindowHandle<KeyPrompt>, Entity<TextInputView>) {
         let out = Rc::new(RefCell::new(None));
         let install = out.clone();
         let tokens = pm_shell::scale().clone();
         let window = app.add_window(|window, cx| {
             let field = cx.new(|cx| {
-                let mut field = Field::new(String::new(), tokens.clone(), cx);
-                field.secure = true;
+                let mut field = TextInputView::with_kind(
+                    TextInputKind::Secure,
+                    "API key",
+                    String::new(),
+                    tokens.clone(),
+                    cx,
+                );
                 field
             });
             *install.borrow_mut() = Some(field.clone());
@@ -378,7 +386,12 @@ mod tests {
         (window, out.borrow_mut().take().unwrap())
     }
 
-    fn put(field: &Entity<Field>, window: &WindowHandle<KeyPrompt>, app: &mut TestAppContext, key: &str) {
+    fn put(
+        field: &Entity<TextInputView>,
+        window: &WindowHandle<KeyPrompt>,
+        app: &mut TestAppContext,
+        key: &str,
+    ) {
         window
             .update(app, |prompt, _, cx| {
                 assert!(prompt.field == *field);
@@ -494,10 +507,8 @@ mod tests {
             .update(&mut app, |prompt, _, cx| {
                 prompt.saving = true;
                 prompt.wipe_field(cx);
-                let close = prompt.finish_save(
-                    Err("Codex couldn’t sign in with that API key.".into()),
-                    cx,
-                );
+                let close =
+                    prompt.finish_save(Err("Codex couldn’t sign in with that API key.".into()), cx);
                 assert!(!close);
                 assert!(!prompt.saving);
                 assert_eq!(

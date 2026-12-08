@@ -409,7 +409,7 @@ impl PanelView {
                 field.sync(text, field.focus.is_focused(window));
                 field.placeholder = placeholder;
                 field.disabled = node.disabled;
-                field.number = node.number;
+                field.number = node.number.map(Into::into);
             });
             return Some(slot.field.clone());
         }
@@ -418,7 +418,7 @@ impl PanelView {
             let mut field = Field::new(text, self.table.tokens.clone(), cx);
             field.placeholder = placeholder;
             field.disabled = node.disabled;
-            field.number = node.number;
+            field.number = node.number.map(Into::into);
             blur = Some(cx.on_blur(&field.focus, window, |field, _, cx| field.commit(cx)));
             field
         });
