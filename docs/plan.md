@@ -95,7 +95,7 @@ over to `session::Controller`, and C28 covers the GPU-heavy Wave 3 work.
 | D | Open | Simple-editor removal and continuing upstream parity remain. |
 
 B5/B6 core functionality is landed, but shared hardening remains:
-- X11 wire/INCR clipboard buffers still use plain bytes; the app-owned Wayland clipboard shortcut bypasses the bounded secure read; pending XIM callbacks can still reach a password window.
+- Linux secure paste now zeroizes X11 wire/INCR chunks, raw property replies and decode output; app-owned Wayland clipboard data is refused on secure paste instead of copied through ordinary clipboard items; password windows drop stale XIM input and Wayland IME batches. x11rb's private receive buffering remains upstream plain-memory behavior outside the vendored clipboard path. Claude launches inheriting `ANTHROPIC_API_KEY` remain shared macOS/Linux behavior.
 
 ## Test facts and limits on main
 
