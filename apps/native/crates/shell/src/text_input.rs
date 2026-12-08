@@ -33,6 +33,10 @@ impl TextInputKind {
     pub fn secure(self) -> bool {
         self == Self::Secure
     }
+
+    pub fn number(self) -> bool {
+        matches!(self, Self::FormNumber | Self::DenseNumber)
+    }
 }
 
 /// Portable editing events. Linux secure fields report masked text in these
@@ -227,6 +231,7 @@ pub struct TextInputView {
     anchor: usize,
     cursor: usize,
     marked: Option<Range<usize>>,
+    composing: bool,
     editing: bool,
     host_value: u64,
     undo: Vec<EditSnapshot>,
@@ -277,6 +282,7 @@ impl TextInputView {
             anchor: len,
             cursor: len,
             marked: None,
+            composing: false,
             editing: false,
             host_value: 0,
             undo: Vec::new(),
@@ -380,16 +386,22 @@ impl TextInputView {
     /// Replace the value from its host. Host revisions are monotonic: a new
     /// host value wins even while editing; stale answers never replace input.
     pub fn replace_from_host(&mut self, value: &str, revision: u64, cx: &mut Context<Self>) {
-        if revision > self.host_value {
-            self.host_value = revision;
-            if self.text.as_str() != value {
-                self.set(value.to_owned());
-                self.clear_history();
-                cx.notify();
-            }
-        } else if !self.is_editing() {
-            self.set_value(value, cx);
+        if revision < self.host_value {
+            return;
         }
+        let authoritative = revision > self.host_value;
+        if authoritative {
+            self.host_value = revision;
+        }
+        if self.is_editing() && !authoritative {
+            return;
+        }
+        if self.text.as_str() != value {
+            self.set(value.to_owned());
+            self.clear_history();
+            cx.notify();
+        }
+        self.saved = self.text.clone();
     }
 
     pub fn focus_input(&mut self, window: &mut Window, cx: &mut App) {
@@ -400,10 +412,14 @@ impl TextInputView {
     }
 
     pub fn blur_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_editing = self.editing || self.focus.is_focused(window);
         if self.focus.is_focused(window) {
-            self.commit(cx);
             window.blur(cx);
         }
+        if !was_editing {
+            return;
+        }
+        self.commit(cx);
         self.editing = false;
         self.emit_portable(TextEvent::Blurred, cx);
         cx.notify();
@@ -483,6 +499,7 @@ impl TextInputView {
         self.anchor = self.text.len();
         self.cursor = self.anchor;
         self.marked = None;
+        self.composing = false;
     }
 
     fn selection(&self) -> Range<usize> {
@@ -546,6 +563,14 @@ impl TextInputView {
 
     pub fn commit(&mut self, cx: &mut Context<Self>) {
         if self.text != self.saved && self.marked.is_none() {
+            let valid_number = self.text.trim().parse::<f64>().is_ok_and(f64::is_finite);
+            if (self.kind.number() || self.number.is_some()) && !valid_number {
+                self.set_zeroizing(self.saved.clone());
+                cx.emit(Edit::Cancel);
+                self.emit_portable(TextEvent::Cancelled, cx);
+                cx.notify();
+                return;
+            }
             self.saved = self.text.clone();
             let text = self.public_text();
             cx.emit(Edit::Commit(text.clone()));
@@ -588,6 +613,19 @@ impl TextInputView {
         cx.emit(Edit::Input(text.clone()));
         self.emit_portable(TextEvent::Changed(text), cx);
         cx.notify();
+    }
+
+    fn emit_canvas_selection(&self, cx: &mut Context<Self>) {
+        if self.kind == TextInputKind::Canvas {
+            let range = self.selection_utf16();
+            self.emit_portable(
+                TextEvent::Selection {
+                    start: range.start,
+                    end: range.end,
+                },
+                cx,
+            );
+        }
     }
 
     fn scrub(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -665,10 +703,14 @@ impl TextInputView {
                     }
                 }
                 "z" => {
-                    self.undo_edit(cx);
+                    if !self.undo_edit(cx) {
+                        return;
+                    }
                 }
                 "y" => {
-                    self.redo_edit(cx);
+                    if !self.redo_edit(cx) {
+                        return;
+                    }
                 }
                 _ => return,
             }
@@ -699,6 +741,7 @@ impl TextInputView {
                     if !modifiers.shift {
                         self.anchor = self.cursor;
                     }
+                    self.emit_canvas_selection(cx);
                 }
                 "backspace" | "delete" => {
                     let range = if !selection.is_empty() {
@@ -781,15 +824,21 @@ impl TextInput for TextInputView {
     }
 
     fn replace_from_host(&mut self, value: &str, revision: u64) {
-        if revision > self.host_value {
+        if revision < self.host_value {
+            return;
+        }
+        let authoritative = revision > self.host_value;
+        if authoritative {
             self.host_value = revision;
+        }
+        if self.is_editing() && !authoritative {
+            return;
+        }
+        if self.text.as_str() != value {
             self.set(value.to_owned());
-            self.clear_history();
-        } else if !self.is_editing() {
-            self.set(value.to_owned());
-            self.saved = self.text.clone();
             self.clear_history();
         }
+        self.saved = self.text.clone();
     }
 
     fn set_placeholder(&mut self, value: &str) {
@@ -853,10 +902,9 @@ impl EntityInputHandler for TextInputView {
         let bytes = self.from_utf16(range);
         *adjusted = Some(self.to_utf16(bytes.clone()));
         if self.secure {
-            let mask = self.public_text();
-            let start = bytes.start.min(mask.len());
-            let end = bytes.end.min(mask.len()).max(start);
-            return Some(mask[start..end].to_owned());
+            let units = utf8_to_utf16_offset(&self.text, bytes.end)
+                .saturating_sub(utf8_to_utf16_offset(&self.text, bytes.start));
+            return Some("*".repeat(units));
         }
         self.text.get(bytes).map(str::to_owned)
     }
@@ -879,6 +927,7 @@ impl EntityInputHandler for TextInputView {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.marked.take().is_some() {
+            self.composing = false;
             self.edited(cx);
         }
     }
@@ -909,7 +958,12 @@ impl EntityInputHandler for TextInputView {
             .or(self.marked.take())
             .unwrap_or_else(|| self.selection());
         self.marked = None;
-        self.replace(range, text);
+        if self.composing {
+            self.composing = false;
+            self.replace_without_undo(range, text);
+        } else {
+            self.replace(range, text);
+        }
         self.edited(cx);
     }
 
@@ -925,7 +979,11 @@ impl EntityInputHandler for TextInputView {
             .map(|range| self.from_utf16(range))
             .or(self.marked.take())
             .unwrap_or_else(|| self.selection());
-        let marked = self.replace(range, text);
+        if !self.composing {
+            self.push_undo();
+            self.composing = true;
+        }
+        let marked = self.replace_without_undo(range, text);
         if let Some(selection) = selection {
             let slice = &self.text[marked.clone()];
             self.anchor = marked.start + utf16_to_utf8_offset(slice, selection.start);
@@ -947,15 +1005,12 @@ impl EntityInputHandler for TextInputView {
             return Some(bounds);
         };
         let range = self.from_utf16(range);
-        let a = text
-            .visual_position_for_byte_index(range.start, px(self.tokens.typography.body * 1.3))?
-            .x;
-        let b = text
-            .visual_position_for_byte_index(range.end, px(self.tokens.typography.body * 1.3))?
-            .x;
+        let line_height = px(self.tokens.typography.body * 1.3);
+        let a = text.visual_position_for_byte_index(range.start, line_height)?;
+        let b = text.visual_position_for_byte_index(range.end, line_height)?;
         Some(Bounds::new(
-            bounds.origin + point(a.min(b), px(0.)),
-            size((a - b).abs().max(px(1.)), bounds.size.height),
+            bounds.origin + point(a.x.min(b.x), a.y.min(b.y)),
+            size((a.x - b.x).abs().max(px(1.)), line_height),
         ))
     }
 
@@ -1021,9 +1076,13 @@ impl EntityInputHandler for TextInputView {
 impl Render for TextInputView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = window.text_style();
-        let tokens = &self.tokens;
         let focused = self.focus.is_focused(window) && !self.disabled;
+        if self.editing && !focused {
+            self.commit(cx);
+            self.emit_portable(TextEvent::Blurred, cx);
+        }
         self.editing = focused;
+        let tokens = &self.tokens;
         let multiline = self.kind.multiline();
         let placeholder = self.text.is_empty() && !focused;
         let masked;
@@ -1128,6 +1187,7 @@ impl Render for TextInputView {
                                 field.anchor = field.cursor;
                             }
                         }
+                        field.emit_canvas_selection(cx);
                         cx.notify();
                         cx.stop_propagation();
                     }),
@@ -1308,6 +1368,12 @@ mod tests {
                 );
                 assert_eq!(adjusted, Some(0..len));
                 assert!(field.text_input_configuration(window, cx).password);
+                field.set_zeroizing(Zeroizing::new("A😺Z".to_owned()));
+                assert_eq!(
+                    field.text_for_range(1..3, &mut adjusted, window, cx),
+                    Some("**".into())
+                );
+                field.set_zeroizing(Zeroizing::new("fake-secret-key".to_owned()));
                 field.secure = false;
                 assert!(!field.text_input_configuration(window, cx).password);
                 assert_eq!(
@@ -1478,16 +1544,120 @@ two", window, cx,
     }
 
     #[::core::prelude::v1::test]
+    fn ime_composition_is_one_undo_step() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            TextInputView::new("A😺Z".to_owned(), pm_shell::scale().clone(), cx)
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.replace_and_mark_text_in_range(Some(1..3), "k", Some(1..1), window, cx);
+                field.replace_and_mark_text_in_range(None, "かな", Some(2..2), window, cx);
+                field.replace_text_in_range(None, "仮名", window, cx);
+                assert_eq!(field.text.as_str(), "A仮名Z");
+                assert!(field.undo_edit(cx));
+                assert_eq!(field.text.as_str(), "A😺Z");
+                assert!(!field.undo_edit(cx));
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn ordinary_focus_loss_commits_and_emits_blurred() {
+        let mut app = TestAppContext::single();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let install = events.clone();
+        let (field, cx) = app.add_window_view(|_, cx| {
+            let field = TextInputView::new(String::new(), pm_shell::scale().clone(), cx);
+            *install.borrow_mut() = Some(field.events());
+            field
+        });
+        let events = events.borrow_mut().take().unwrap();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            field.update(cx, |field, field_cx| {
+                field.focus_input(window, field_cx);
+                field.replace_text_in_range(None, "hello", window, field_cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.blur(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        field.read_with(cx, |field, _| {
+            assert!(!field.is_editing());
+            assert_eq!(field.value(), "hello");
+        });
+        assert_eq!(events.try_recv(), Ok(TextEvent::Changed("hello".into())));
+        assert_eq!(events.try_recv(), Ok(TextEvent::Committed("hello".into())));
+        assert_eq!(events.try_recv(), Ok(TextEvent::Blurred));
+    }
+
+    #[::core::prelude::v1::test]
+    fn invalid_number_commit_cancels_and_restores_the_saved_value() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field = TextInputView::with_kind(
+                TextInputKind::DenseNumber,
+                "Number",
+                "2".to_owned(),
+                pm_shell::scale().clone(),
+                cx,
+            );
+            field.number = Some(NumberFacts {
+                value: 2.,
+                step: 1.,
+                speed: 1.,
+                min: 0.,
+                max: 10.,
+                precision: None,
+            });
+            field
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.replace_text_in_range(Some(0..1), "abc", window, cx);
+                field.commit(cx);
+                assert_eq!(field.text.as_str(), "2");
+                field.replace_text_in_range(Some(0..1), "3", window, cx);
+                field.commit(cx);
+                assert_eq!(field.value(), "3");
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn host_revisions_replace_while_stale_revisions_do_not() {
         let mut app = TestAppContext::single();
         let field = app.add_window(|_, cx| {
             TextInputView::new("old".to_owned(), pm_shell::scale().clone(), cx)
         });
         field
-            .update(&mut app, |field, _, cx| {
+            .update(&mut app, |field, window, cx| {
                 field.editing = true;
                 field.replace_from_host("newer", 2, cx);
                 assert_eq!(field.text.as_str(), "newer");
+                assert_eq!(field.value(), "newer");
+                field.key(
+                    &KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: "escape".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(field.text.as_str(), "newer");
+                field.replace_from_host("stale", 1, cx);
+                assert_eq!(field.text.as_str(), "newer");
+                field.editing = false;
                 field.replace_from_host("stale", 1, cx);
                 assert_eq!(field.text.as_str(), "newer");
                 field.replace_from_host("newest", 3, cx);

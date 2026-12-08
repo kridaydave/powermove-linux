@@ -388,6 +388,9 @@ impl TextField {
         self.slot.has_keyboard()
     }
     pub fn begin_editing(&mut self, cx: &mut Context<Self>) {
+        if !self.contract_enabled {
+            return;
+        }
         // Already typing in it: asked again (a double-click's second press,
         // a focus that follows the first), it keeps the keyboard. Taking it
         // again ends the edit, committing it and closing a field opened on
@@ -414,6 +417,9 @@ impl TextField {
     }
     /// Focused with all its text selected, so typing replaces it.
     pub fn begin_editing_selecting_all(&mut self, cx: &mut Context<Self>) {
+        if !self.contract_enabled {
+            return;
+        }
         if !self.slot.has_keyboard() {
             self.slot.begin_editing();
         }
@@ -431,6 +437,9 @@ impl TextField {
     }
     /// Select a UTF-16 prefix, leaving a filename extension intact.
     pub fn begin_editing_selecting_to(&mut self, end: usize, cx: &mut Context<Self>) {
+        if !self.contract_enabled {
+            return;
+        }
         self.slot.begin_editing();
         self.slot.set_selection(0, end);
         cx.notify();
@@ -693,7 +702,7 @@ impl Render for TextField {
                     // A press while it already has the keyboard (a double-click's
                     // second press) leaves it: taking it again ended the edit,
                     // which commits and closes a field opened on demand.
-                    if this.build.is_none() && !this.slot.has_keyboard() {
+                    if this.contract_enabled && this.build.is_none() && !this.slot.has_keyboard() {
                         this.slot.begin_editing();
                         // Under load the keyboard moves a slow frame later:
                         // what is typed until then is for this field, never
@@ -837,6 +846,14 @@ impl crate::text_input::TextInput for TextField {
     }
 
     fn set_value(&mut self, value: &str) {
+        if value.is_empty()
+            && let Some(sent) = self.submitted.take()
+            && self.slot.value() == sent
+        {
+            self.slot.replace_value("");
+            self.value.clear();
+            return;
+        }
         self.slot.set_value(value);
         if !self.slot.is_editing() {
             self.value = value.into();
@@ -864,6 +881,9 @@ impl crate::text_input::TextInput for TextField {
 
     fn set_enabled(&mut self, enabled: bool) {
         self.contract_enabled = enabled;
+        if !enabled {
+            self.slot.blur();
+        }
     }
 
     fn focus(&mut self, _window: &mut Window, cx: &mut App) {
@@ -885,6 +905,7 @@ impl crate::text_input::TextInput for TextField {
     fn wipe(&mut self) {
         // The macOS slot is not used for secure fields yet (`native_kind`
         // refuses Secure). Clearing still resets every copy this adapter owns.
+        self.slot.blur();
         self.slot.set_value("");
         self.value.clear();
         self.submitted = None;
