@@ -5920,6 +5920,13 @@ impl Editor {
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }
+        if let Some(overlay) = self
+            .integration
+            .as_ref()
+            .and_then(|i| i.workspace_overlay(cx))
+        {
+            root = root.child(overlay);
+        }
         root.child(
             positioned(Rect {
                 x: 0.,
@@ -6126,6 +6133,22 @@ mod keyboard_tests {
         fn modal_active(&self, _: &App) -> bool {
             true
         }
+        fn action_toast(&self, _: &mut App) -> Option<AnyElement> {
+            Some(
+                div()
+                    .id("integration-toast")
+                    .debug_selector(|| "integration-toast".into())
+                    .into_any_element(),
+            )
+        }
+        fn workspace_overlay(&self, _: &mut App) -> Option<AnyElement> {
+            Some(
+                div()
+                    .id("integration-overlay")
+                    .debug_selector(|| "integration-overlay".into())
+                    .into_any_element(),
+            )
+        }
         fn project_id(&self, _: &App) -> Option<String> {
             None
         }
@@ -6164,6 +6187,18 @@ mod keyboard_tests {
                 .unwrap()
                 .is_some(),
             "the shell root mounts the integration modal"
+        );
+        assert!(
+            cx.debug_bounds(window.into(), "integration-toast")
+                .unwrap()
+                .is_some(),
+            "the workspace mounts the integration action toast"
+        );
+        assert!(
+            cx.debug_bounds(window.into(), "integration-overlay")
+                .unwrap()
+                .is_some(),
+            "the workspace mounts the integration overlay"
         );
     }
 

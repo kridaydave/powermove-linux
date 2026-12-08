@@ -492,7 +492,7 @@ fn queue_posters(
         return false;
     };
     let ffmpeg = linux_ffmpeg();
-    let thumbnails = update.profile.join("media-cache/media-thumbnails");
+    let thumbnails = crate::media_thumbs::cache_dir(&update.profile);
     let mut items = Vec::new();
     let mut current = HashSet::new();
     for (id, record) in assets.iter() {
@@ -1535,14 +1535,20 @@ impl Editor {
                 .await;
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
-                if let Some((frames, picked)) = plan.sequence {
-                    editor.choose_sequence(frames, Some(picked), false, place, folder, cx);
-                    return;
-                }
+                let mut plan = plan;
+                let sequence = plan.sequence.take();
                 let received = lease.map(crate::seams::file_drop::lease_as_media);
                 let requests = super::c11::import_requests_for_plan(
-                    plan, place, folder, originals, svg, received,
+                    plan,
+                    place,
+                    folder.clone(),
+                    originals,
+                    svg,
+                    received,
                 );
+                if let Some((frames, picked)) = sequence {
+                    editor.choose_sequence(frames, Some(picked), false, place, folder, cx);
+                }
                 editor.run_import_requests(requests, cx);
             });
         })

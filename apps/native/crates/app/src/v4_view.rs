@@ -6175,7 +6175,8 @@ impl SurfaceView {
                     .on_drop(cx.listener(move |v, paths: &ExternalPaths, window, cx| {
                         cx.stop_propagation();
                         let detail = file_drop(paths.paths(), window.modifiers().alt);
-                        let received = crate::seams::file_drop::system_file_drops().lease_for_paths(paths.paths());
+                        let received = crate::seams::file_drop::system_file_drops()
+                            .lease_for_paths(paths.paths());
                         v.send_with_drop(id, "drop", detail, received, cx);
                     }));
             }

@@ -1388,7 +1388,8 @@ pub(crate) fn plan_import(paths: Vec<PathBuf>, alt: bool) -> Brought {
             && !frames
                 .iter()
                 .any(|path| pm_builtins::media_import::is_svg_path(path))
-            && crate::media_sequence::candidate(&frames)
+            && !folder_has_nested_media(&dir)
+            && crate::media_sequence::offered(&frames).is_some()
         {
             plan.sequence = Some((frames.clone(), frames));
         } else {
@@ -1421,6 +1422,28 @@ fn folder_frames(dir: &std::path::Path) -> Vec<PathBuf> {
         .collect();
     frames.sort();
     frames
+}
+
+/// Whether media lives below a folder candidate's own files. Then the folder
+/// itself must import: treating only its root frames as the drop would silently
+/// leave that nested media out.
+fn folder_has_nested_media(dir: &std::path::Path) -> bool {
+    fn scan(dir: &std::path::Path, nested: bool) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                scan(&path, true)
+            } else {
+                nested
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && pm_builtins::media_import::classify(&path).is_some()
+            }
+        })
+    }
+    scan(dir, false)
 }
 
 #[cfg(test)]
@@ -1467,6 +1490,22 @@ mod drop_tests {
                 sequence: None,
             }
         );
+
+        let uneven = vec![
+            dir.path().join("frame_1.png"),
+            dir.path().join("frame_02.png"),
+        ];
+        for path in &uneven {
+            std::fs::write(path, b"png").unwrap();
+        }
+        assert_eq!(
+            plan_import(uneven.clone(), false),
+            Brought {
+                files: uneven,
+                ..Default::default()
+            },
+            "frames a sequence manifest cannot name stay in the ordinary import"
+        );
     }
 
     /// A dropped folder of numbered frames is offered as one image sequence
@@ -1497,6 +1536,15 @@ mod drop_tests {
             ]
         );
         assert!(crate::media_sequence::candidate(&frames));
+        assert_eq!(
+            plan_import(vec![renders.clone()], false),
+            Brought {
+                kept: vec![renders.clone()],
+                files: vec![],
+                sequence: None,
+            },
+            "nested media keeps the folder import instead of being omitted"
+        );
         let mixed = dir.path().join("mixed");
         std::fs::create_dir_all(&mixed).unwrap();
         std::fs::write(mixed.join("intro.png"), b"png").unwrap();

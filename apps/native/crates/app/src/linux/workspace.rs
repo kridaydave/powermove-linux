@@ -454,6 +454,19 @@ impl Integration for Bridge {
         self.0.read(cx).sheet_host.has_active_modal()
     }
 
+    fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
+        self.0
+            .read(cx)
+            .action_toast
+            .clone()
+            .map(|toast| toast.into_any_element())
+    }
+
+    fn workspace_overlay(&self, cx: &mut App) -> Option<AnyElement> {
+        self.0
+            .update(cx, |editor, cx| editor.project_preview_element(cx))
+    }
+
     fn recent(&self, cx: &App) -> Vec<(String, String)> {
         super::routing::shared_recents(cx).unwrap_or_else(|| self.0.read(cx).recent.clone())
     }

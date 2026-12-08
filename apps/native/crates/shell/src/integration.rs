@@ -109,6 +109,11 @@ pub trait Integration {
     fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> {
         None
     }
+    /// A non-modal floating layer inside the workspace window, regenerated
+    /// every frame (the Linux project preview); `None` means no overlay.
+    fn workspace_overlay(&self, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
     /// Commands that cannot run now, so menus never offer a silent no-op.
     fn disabled(&self, _cx: &App) -> std::collections::BTreeSet<String> {
         Default::default()

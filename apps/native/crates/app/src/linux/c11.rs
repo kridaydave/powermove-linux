@@ -276,26 +276,47 @@ impl super::Editor {
         let owner_window = self.window_ref();
         let handle = self.alert_host.show(&owner_window, alert, cx);
         let answer = handle.answer.clone();
+        let undo_owner = owner.clone();
         cx.spawn(async move |this, cx| {
             let approved = answer.recv().await.ok().flatten().is_some_and(|o| o.action);
-            let pending = cx
+            let confirmed = cx
                 .background_executor()
                 .spawn(async move { runtime.project_confirm_delete(owner, token, approved) })
                 .await;
-            let failed = match pending {
-                Ok(Some(pending)) => match pending.await {
-                    Some(Ok(ack)) => match ack.reply {
-                        Reply::Throw(error) => Some(error.to_string()),
-                        _ => None,
-                    },
-                    Some(Err(error)) => Some(format!("{error:?}")),
-                    None => None,
-                },
-                Ok(None) => None,
-                Err(error) => Some(error.to_string()),
+            let outcome = match confirmed {
+                Ok(confirmed) => {
+                    let delete_message = confirmed.delete_message;
+                    match confirmed.pending {
+                        Some(pending) => match pending.await {
+                            Some(Ok(ack)) => match ack.reply {
+                                Reply::Throw(error) => Err(error.to_string()),
+                                _ => Ok(delete_message.map(|message| (ack.revision, message))),
+                            },
+                            Some(Err(error)) => Err(format!("{error:?}")),
+                            None => Ok(None),
+                        },
+                        None => Ok(None),
+                    }
+                }
+                Err(error) => Err(error.to_string()),
             };
-            if let Some(message) = failed {
-                let _ = this.update(cx, |editor, cx| editor.message(message, cx));
+            match outcome {
+                Err(message) => {
+                    let _ = this.update(cx, |editor, cx| editor.message(message, cx));
+                }
+                Ok(Some((revision, message))) => {
+                    let _ = this.update(cx, |editor, cx| {
+                        editor.show_delete_toast(
+                            pm_panel_media::Stamp {
+                                revision,
+                                ..undo_owner.clone()
+                            },
+                            message,
+                            cx,
+                        );
+                    });
+                }
+                Ok(None) => {}
             }
         })
         .detach();
@@ -400,11 +421,19 @@ impl super::Editor {
             self.message("Open a project before importing media", cx);
             return;
         };
-        if requests.is_empty() || self.busy {
+        if requests.is_empty() {
+            return;
+        }
+        if self.import_active {
+            self.import_queue.push_back(requests);
+            return;
+        }
+        if self.busy {
             return;
         }
         let runtime = mounted.runtime.clone();
         self.pause();
+        self.import_active = true;
         self.busy = true;
         self.message("Importing media…", cx);
         let document = published.snapshot.doc_id;
@@ -429,12 +458,16 @@ impl super::Editor {
                 })
                 .await;
             let _ = this.update(cx, |editor, cx| {
+                editor.import_active = false;
                 editor.busy = false;
                 match result {
                     Ok(summary) => editor.message(summary, cx),
                     Err(error) => editor.failure("Media Import", error, cx),
                 }
                 editor.refresh(cx);
+                if let Some(next) = editor.import_queue.pop_front() {
+                    editor.run_import_requests(next, cx);
+                }
             });
         })
         .detach();
@@ -693,7 +726,8 @@ impl super::Editor {
         let image = if item.kind == "image" && file.is_file() {
             Some(file.clone())
         } else {
-            crate::media_thumbs::cached(&self.profile, &item).map(|(_, path)| path)
+            crate::media_thumbs::cached(&crate::media_thumbs::cache_dir(&self.profile), &item)
+                .map(|(_, path)| path)
         };
         (item.kind, image)
     }
@@ -816,7 +850,7 @@ mod tests {
         let plan = crate::media_import::Brought {
             kept: vec!["folder".into()],
             files: vec!["a.mov".into()],
-            sequence: None,
+            sequence: Some((vec!["f0001.png".into(), "f0002.png".into()], vec![])),
         };
         let requests = import_requests_for_plan(
             plan,

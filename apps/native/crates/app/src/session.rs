@@ -2761,32 +2761,86 @@ impl Controller {
             .and_then(|id| self.asset_names().get(id).cloned());
         let rx = delete_media_alert(name.as_deref(), assets.len(), references)
             .sheet(&self.host.borrow().window);
+        let undo_owner = owner.clone();
         cx.spawn(async move |this, cx| {
             let approved = rx.recv().await == Ok(Some(true));
-            let pending = cx
+            let confirmed = cx
                 .background_executor()
                 .spawn(async move { runtime.project_confirm_delete(owner, token, approved) })
                 .await;
-            let failed = match pending {
-                Ok(Some(pending)) => match pending.await {
-                    Some(Ok(ack)) => match ack.reply {
-                        Reply::Throw(e) => Some(e.to_string()),
-                        _ => None,
-                    },
-                    Some(Err(e)) => Some(format!("{e:?}")),
-                    None => None,
-                },
-                Ok(None) => None,
-                Err(e) => Some(e.to_string()),
+            let outcome = match confirmed {
+                Ok(confirmed) => {
+                    let delete_message = confirmed.delete_message;
+                    match confirmed.pending {
+                        Some(pending) => match pending.await {
+                            Some(Ok(ack)) => match ack.reply {
+                                Reply::Throw(e) => Err(e.to_string()),
+                                _ => Ok(delete_message.map(|message| (ack.revision, message))),
+                            },
+                            Some(Err(e)) => Err(format!("{e:?}")),
+                            None => Ok(None),
+                        },
+                        None => Ok(None),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
             };
-            if let Some(message) = failed {
-                let _ = this.update(cx, |v, cx| {
-                    v.message = message;
-                    cx.notify();
-                });
+            match outcome {
+                Err(message) => {
+                    let _ = this.update(cx, |v, cx| {
+                        v.message = message;
+                        cx.notify();
+                    });
+                }
+                Ok(Some((revision, message))) => {
+                    let _ = this.update(cx, |v, cx| {
+                        v.show_project_delete_toast(
+                            pm_panel_media::Stamp {
+                                revision,
+                                ..undo_owner.clone()
+                            },
+                            message,
+                            cx,
+                        );
+                    });
+                }
+                Ok(None) => {}
             }
         })
         .detach();
+    }
+    /// The Project-panel deletion toast macOS shows only after the delete's
+    /// acknowledgement; Undo is scoped to that document and revision.
+    pub(crate) fn show_project_delete_toast(
+        &mut self,
+        owner: pm_panel_media::Stamp,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        crate::v4_native::announce(&self.host.borrow().window, &message);
+        let kernel = self.kernel.clone();
+        self.action_toast = Some(cx.new(|cx| {
+            crate::action_toast::ToastView::new(
+                message,
+                move |cx| {
+                    let pending = kernel.call(
+                        &owner.project,
+                        pm_kernel::Request::new(
+                            pm_kernel::Caller::native(),
+                            pm_kernel::HistoryCall::Undo,
+                        )
+                        .with_document(owner.document)
+                        .outside_revision(owner.revision),
+                    );
+                    cx.spawn(async move |_| {
+                        let _ = pending.await;
+                    })
+                    .detach();
+                },
+                cx,
+            )
+        }));
+        cx.notify();
     }
     /// Project panel ▸ New Comp from Selection: a composition matching the
     /// media, holding it, opened (`media_import::comp_from_asset`).

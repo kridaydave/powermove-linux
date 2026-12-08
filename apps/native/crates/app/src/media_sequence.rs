@@ -57,10 +57,25 @@ pub fn offered(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
                 .filter(|p| frame(p).as_ref() == Some(&run) && p.is_file())
                 .collect();
             frames.sort();
-            (frames.len() >= 2).then_some(frames)
+            (frames.len() >= 2 && manifest_compatible(&frames)).then_some(frames)
         }
-        _ => candidate(paths).then(|| paths.to_vec()),
+        _ => (candidate(paths) && manifest_compatible(paths)).then(|| paths.to_vec()),
     }
+}
+
+/// Whether the frame naming can become the retained sequence manifest. This
+/// is stricter than the loose candidate shape: mixed padding, directories or
+/// filename case cannot be written as one pattern, so those files stay in the
+/// ordinary import instead of opening a sheet whose Import answer must fail.
+fn manifest_compatible(paths: &[PathBuf]) -> bool {
+    use pm_media::image::sequence::{ImageSequence, Manifest};
+    let Ok(sequence) = ImageSequence::from_paths(paths) else {
+        return false;
+    };
+    pm_time::Rate::new(24, 1)
+        .ok()
+        .and_then(|rate| Manifest::of(&sequence, rate).ok())
+        .is_some()
 }
 
 /// What the sheet shows for one selection, recomputed as the rate is typed.
@@ -423,20 +438,20 @@ mod tests {
         for name in [
             "shot.0003.png",
             "shot.0001.png",
-            "shot.0002.PNG",
+            "shot.0002.png",
             "shot.0001.exr",
             "take.0001.png",
         ] {
             file(name);
         }
         let notes = file("notes.txt");
-        let picked = dir.path().join("shot.0002.PNG");
+        let picked = dir.path().join("shot.0002.png");
         let run = offered(std::slice::from_ref(&picked)).unwrap();
         let names: Vec<_> = run
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["shot.0001.png", "shot.0002.PNG", "shot.0003.png"]);
+        assert_eq!(names, ["shot.0001.png", "shot.0002.png", "shot.0003.png"]);
         let choice = Choice::new(run.clone(), false).picked(vec![picked.clone()]);
         assert_eq!(choice.count(), "3 frames in this folder");
         assert_eq!(
@@ -505,6 +520,12 @@ mod tests {
     fn numbered_stills_are_offered_as_a_sequence_and_anything_else_is_not() {
         assert!(candidate(&paths(&["a_1.png", "a_2.PNG"])));
         assert!(candidate(&paths(&["shot.0001.jpg", "shot.0003.jpg"])));
+        assert!(offered(&paths(&["shot.0001.jpg", "shot.0003.jpg"])).is_some());
+        assert!(
+            offered(&paths(&["a_1.png", "a_2.PNG"])).is_none(),
+            "a manifest cannot name mixed-case extensions on a case-sensitive filesystem"
+        );
+        assert!(offered(&paths(&["a_1.png", "a_02.png"])).is_none());
         // Film scans and renders from compositing and design tools.
         for ext in ["dpx", "tga", "psd"] {
             assert!(candidate(&paths(&[

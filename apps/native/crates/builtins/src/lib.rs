@@ -492,6 +492,15 @@ impl EffectDesk {
         }
     }
 }
+/// The confirmed Project-panel delete: its kernel acknowledgement and the
+/// shared reducer's undo message. Hosts show the message only after the edit
+/// succeeds, scoped to the acknowledgement revision.
+pub struct ProjectDeleteConfirmation {
+    pub pending:
+        Option<pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>>,
+    pub delete_message: Option<String>,
+}
+
 impl Builtins {
     /// Invalidates disk covers whenever the built-in panel bundle changes.
     pub fn cover_version() -> &'static str {
@@ -1298,11 +1307,9 @@ impl Builtins {
         owner: pm_panel_media::Stamp,
         token: u64,
         approved: bool,
-    ) -> Result<
-        Option<pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>>,
-    > {
+    ) -> Result<ProjectDeleteConfirmation> {
         let backend = self.backend(PROJECT_PANEL)?;
-        let command = {
+        let (command, delete_message) = {
             let mut backend = backend.shared();
             let request = pm_panel_media::v4::Request {
                 owner,
@@ -1311,18 +1318,34 @@ impl Builtins {
                     approved,
                 }),
             };
-            backend
+            let command = backend
                 .native_command(
                     "panel.project",
                     &serde_json::to_value(request).map_err(|e| Error::Host(e.to_string()))?,
                 )
-                .map_err(Error::Host)?
+                .map_err(Error::Host)?;
+            let delete_message = if matches!(command, models::NativeCommand::Kernel(_)) {
+                backend
+                    .native
+                    .project_reply
+                    .as_mut()
+                    .and_then(|reply| reply.as_object_mut())
+                    .and_then(|reply| reply.remove("delete_message"))
+                    .and_then(|message| message.as_str().map(str::to_owned))
+            } else {
+                None
+            };
+            (command, delete_message)
         };
-        Ok(match command {
+        let pending = match command {
             models::NativeCommand::Kernel(request) => {
                 Some(self.broker.kernel.call(&self.broker.project, request))
             }
             _ => None,
+        };
+        Ok(ProjectDeleteConfirmation {
+            pending,
+            delete_message,
         })
     }
     /// The Project panel's selected assets, in its order.

@@ -336,6 +336,11 @@ fn key_file(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
     Some((key, dir.join(format!("{digest}.png"))))
 }
 
+/// The Linux Project panel's poster cache directory.
+pub(crate) fn cache_dir(profile: &Path) -> PathBuf {
+    profile.join("media-cache/media-thumbnails")
+}
+
 /// The cached thumbnail for `item`, without starting its potentially slow
 /// decode when the cache is cold.
 pub(crate) fn cached(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {

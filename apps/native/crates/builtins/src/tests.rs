@@ -7777,6 +7777,68 @@ fn the_export_sheet_knows_the_work_area_it_would_export() {
 }
 
 #[test]
+fn confirmed_project_delete_returns_the_undo_message_with_its_acknowledgement() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    kernel
+        .open(
+            "confirm-delete",
+            OpenSource::Untitled(
+                pm_model::json::parse(r#"{"id":"confirm-delete","name":"Confirm Delete","compId":"C1","compName":"Main","w":640,"h":360,"fps":30,"dur":10,"assets":{"a":{"id":"a","name":"Alpha.mov","kind":"video","dur":8}},"layers":[{"id":"v","type":"video","from":0,"dur":5,"d":{"asset":"a"}}],"comps":{}}"#).unwrap(),
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut panels = Builtins::new(kernel.clone(), "confirm-delete", || {}).unwrap();
+    finish(panels.mount(PROJECT_PANEL).unwrap());
+    panels.take_publications();
+    let published = kernel.published("confirm-delete").unwrap();
+    let catalog = pm_panel_media::Catalog::published(&published).unwrap();
+    let owner = catalog.stamp.clone();
+    let args = serde_json::to_value(pm_panel_media::v4::Request {
+        owner: owner.clone(),
+        action: pm_panel_media::v4::Action::Input(pm_panel_media::Input::DeleteAsset("a".into())),
+    })
+    .unwrap();
+    let token = {
+        let backend = panels.backend(PROJECT_PANEL).unwrap();
+        let mut backend = backend.lock().unwrap();
+        backend.native_command("panel.project", &args).unwrap();
+        std::mem::take(&mut backend.native.platform)
+            .into_iter()
+            .filter(|(op, _)| op == "project.effect")
+            .filter_map(|(_, value)| {
+                serde_json::from_value::<pm_panel_media::HostRequest>(value).ok()
+            })
+            .find_map(|request| match request.effect {
+                pm_panel_media::Effect::ConfirmDelete { token, .. } => Some(token),
+                _ => None,
+            })
+            .expect("referenced media asks before deletion")
+    };
+    let confirmed = panels
+        .project_confirm_delete(owner, token, true)
+        .expect("the held confirmation produces the deletion");
+    assert_eq!(
+        confirmed.delete_message.as_deref(),
+        Some("Deleted Alpha.mov")
+    );
+    let ack = confirmed
+        .pending
+        .expect("an approved confirmation is a kernel edit")
+        .wait()
+        .expect("kernel alive")
+        .unwrap();
+    assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)));
+    let after =
+        pm_panel_media::Catalog::published(&kernel.published("confirm-delete").unwrap()).unwrap();
+    assert!(!after.assets.contains_key("a"));
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
 fn delete_toast_is_emitted_only_after_project_delete_acknowledgement() {
     use pm_surface::host_api::{HOST_API_VERSION, HostOperation, HostRequest, Identity};
     use pm_surface::host_data::KernelData;
