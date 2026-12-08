@@ -54,6 +54,7 @@ mod timeline_surface;
 #[cfg(target_os = "linux")]
 mod transitions;
 mod vector_thumbnail;
+mod platform;
 #[cfg(target_os = "linux")]
 mod waveforms;
 
