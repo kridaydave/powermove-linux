@@ -96,8 +96,6 @@ over to `session::Controller`, and C28 covers the GPU-heavy Wave 3 work.
 
 B5/B6 core functionality is landed, but shared hardening remains:
 - X11 wire/INCR clipboard buffers still use plain bytes; the app-owned Wayland clipboard shortcut bypasses the bounded secure read; pending XIM callbacks can still reach a password window.
-- Claude registration performs its CLI exchange before checking exact launch arguments; registration ownership depends on configuration shape and Codex TOML rewriting can normalize blank lines.
-- Provider-run grant tokens remain visible in process arguments; MCP server authentication remains shared-owner rather than an OS peer-credential check.
 
 ## Test facts and limits on main
 
