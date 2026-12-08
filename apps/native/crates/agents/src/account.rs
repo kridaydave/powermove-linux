@@ -366,7 +366,11 @@ impl Accounts {
     }
     /// Removes the key on a worker; the row follows when it is gone.
     pub fn remove_anthropic_key(self: &Arc<Self>) -> Result<(), String> {
-        let secrets = self.environment.secrets.clone().ok_or("The Keychain is unavailable.")?;
+        let secrets = self
+            .environment
+            .secrets
+            .clone()
+            .ok_or("The Keychain is unavailable.")?;
         let this = self.clone();
         std::thread::spawn(move || {
             let service = crate::keys::anthropic_service(&this.environment);
@@ -385,7 +389,10 @@ impl Accounts {
         if !self.environment.provider_keys() {
             return;
         }
-        let (Some(secrets), Some(net)) = (self.environment.secrets.clone(), self.environment.net.clone()) else {
+        let (Some(secrets), Some(net)) = (
+            self.environment.secrets.clone(),
+            self.environment.net.clone(),
+        ) else {
             return;
         };
         let this = self.clone();
@@ -687,11 +694,7 @@ impl Accounts {
             Ok(binary) => binary,
             Err(status) => return Ok(status),
         };
-        let mut peer = Peer::start(
-            &binary,
-            &["app-server"],
-            self.environment.codex_vars()?,
-        )?;
+        let mut peer = Peer::start(&binary, &["app-server"], self.environment.codex_vars()?)?;
         peer.request(
             "initialize",
             json!({"clientInfo":{"name":"powermove","title":"Powermove","version":self.environment.app_version},
@@ -723,11 +726,13 @@ impl Accounts {
                 };
                 let key = key.trim();
                 if !crate::keys::valid_openai_key(key) {
-                    return Ok(Status::of(State::Disconnected, Some("That doesn’t look like an API key.".into())));
+                    return Ok(Status::of(
+                        State::Disconnected,
+                        Some("That doesn’t look like an API key.".into()),
+                    ));
                 }
-                peer.request_api_key_login(key, REQUEST, cancel).map_err(|_| {
-                    "Codex couldn’t sign in with that API key.".to_owned()
-                })?;
+                peer.request_api_key_login(key, REQUEST, cancel)
+                    .map_err(|_| "Codex couldn’t sign in with that API key.".to_owned())?;
             }
             JobKind::Connect => {
                 let status = chatgpt_status(&mut peer)?;
@@ -750,15 +755,24 @@ impl Accounts {
                 // A development build against the local fakes signs in on a
                 // loopback issuer; everything else only on OpenAI's own.
                 let fake = cfg!(debug_assertions)
-                    && self.environment.vars.get("PM_AGENT_FAKE_BROWSER").is_some_and(|v| v == "1")
+                    && self
+                        .environment
+                        .vars
+                        .get("PM_AGENT_FAKE_BROWSER")
+                        .is_some_and(|v| v == "1")
                     && url.starts_with("http://127.0.0.1:");
-                let url = if fake { url.to_owned() } else { trusted_auth_url(url)? };
+                let url = if fake {
+                    url.to_owned()
+                } else {
+                    trusted_auth_url(url)?
+                };
                 let mut browser = match (self.open)(&url) {
                     Ok(browser) => browser,
                     Err(error) => {
                         // Do not leave Codex's OAuth login armed when no browser
                         // ever reached the user.
-                        let _ = peer.request("account/login/cancel", json!({"loginId":login}), REQUEST);
+                        let _ =
+                            peer.request("account/login/cancel", json!({"loginId":login}), REQUEST);
                         return Err(error);
                     }
                 };
@@ -770,17 +784,13 @@ impl Accounts {
                     ),
                 );
                 let (manual, copy_url) = manual_sign_in_detail(&url);
-                if let Some(failure) = wait_for_login(
-                    &mut peer,
-                    login,
-                    cancel,
-                    &mut browser,
-                    || {
+                if let Some(failure) =
+                    wait_for_login(&mut peer, login, cancel, &mut browser, || {
                         let mut status = Status::of(State::Connecting, Some(manual.clone()));
                         status.copy_url = copy_url.clone();
                         self.publish(Provider::Chatgpt, status);
-                    },
-                )? {
+                    })?
+                {
                     return Ok(Status::of(State::Disconnected, Some(failure)));
                 }
             }
@@ -794,13 +804,19 @@ impl Accounts {
             crate::codex_auth::identity_changed();
         }
         if status.state == State::Connected {
-            self.slots.lock().unwrap().get_mut(Provider::Chatgpt.name()).unwrap().finding_models = true;
+            self.slots
+                .lock()
+                .unwrap()
+                .get_mut(Provider::Chatgpt.name())
+                .unwrap()
+                .finding_models = true;
             self.bump();
             match chatgpt_models(&mut peer) {
                 Ok(models) => self.set_models(Provider::Chatgpt, models),
                 Err(_) => {
                     status.detail = Some(if self.models(Provider::Chatgpt).is_empty() {
-                        "Couldn't load ChatGPT models. The provider's default is still available.".into()
+                        "Couldn't load ChatGPT models. The provider's default is still available."
+                            .into()
                     } else {
                         "Couldn't refresh ChatGPT models. Showing the last known models.".into()
                     });
@@ -953,7 +969,9 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             params["cursor"] = json!(cursor);
         }
         let page = peer.request("model/list", params, REQUEST)?;
-        let entries = page["data"].as_array().ok_or("Codex returned an invalid model list.")?;
+        let entries = page["data"]
+            .as_array()
+            .ok_or("Codex returned an invalid model list.")?;
         for entry in entries {
             let id = entry["model"].as_str().or(entry["id"].as_str());
             let Some(id) = id.filter(|id| is_valid_model_id(id)) else {
@@ -978,7 +996,11 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             });
         }
         if page["nextCursor"].is_null() {
-            return if models.is_empty() { Err("Codex returned no usable models.".into()) } else { Ok(models) };
+            return if models.is_empty() {
+                Err("Codex returned no usable models.".into())
+            } else {
+                Ok(models)
+            };
         }
         let next = text(&page["nextCursor"], 500)
             .filter(|c| !seen.contains(c))
@@ -991,16 +1013,26 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
 
 /// A display name for GPT model identifiers; preserves other model names.
 pub fn codex_model_label(label: &str) -> String {
-    let Some((_, rest)) = label.split_once('-').filter(|(family, _)| family.eq_ignore_ascii_case("gpt")) else {
+    let Some((_, rest)) = label
+        .split_once('-')
+        .filter(|(family, _)| family.eq_ignore_ascii_case("gpt"))
+    else {
         return label.to_owned();
     };
     let (version, tier) = rest.split_once(['-', ' ']).unwrap_or((rest, ""));
-    if !version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
+    if !version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
         return label.to_owned();
     }
     let tier = tier.trim_start();
     if let Some(first) = tier.chars().next() {
-        format!("GPT-{version} {}{}", first.to_ascii_uppercase(), &tier[first.len_utf8()..])
+        format!(
+            "GPT-{version} {}{}",
+            first.to_ascii_uppercase(),
+            &tier[first.len_utf8()..]
+        )
     } else {
         format!("GPT-{version}")
     }
@@ -1065,7 +1097,10 @@ pub fn plan_name(id: &str) -> String {
         .join(" ")
 }
 /// Claude Code's own report of its sign-in.
-pub(crate) fn claude_status_of(binary: &PathBuf, vars: &BTreeMap<String, String>) -> Result<Status, String> {
+pub(crate) fn claude_status_of(
+    binary: &PathBuf,
+    vars: &BTreeMap<String, String>,
+) -> Result<Status, String> {
     claude_status(binary, vars, &AtomicBool::new(false))
 }
 /// Claude Code may run on Settings › Providers' Anthropic key only when its
@@ -1319,13 +1354,19 @@ impl Peer {
         })
     }
     fn write(&mut self, message: &Value) -> Result<(), String> {
-        let stdin = self.stdin.as_mut().ok_or("The agent runtime stopped responding.")?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or("The agent runtime stopped responding.")?;
         writeln!(stdin, "{message}")
             .and_then(|_| stdin.flush())
             .map_err(|_| "The agent runtime stopped responding.".to_owned())
     }
     fn write_bytes(&mut self, message: &[u8]) -> Result<(), String> {
-        let stdin = self.stdin.as_mut().ok_or("The agent runtime stopped responding.")?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or("The agent runtime stopped responding.")?;
         stdin
             .write_all(message)
             .and_then(|_| stdin.write_all(b"\n"))
@@ -1353,7 +1394,12 @@ impl Peer {
             };
         }
     }
-    pub(crate) fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
+    pub(crate) fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> Result<Value, String> {
         let id = self.next;
         self.next += 1;
         self.write(&json!({"method":method,"id":id,"params":params}))?;
@@ -1511,10 +1557,17 @@ mod tests {
     fn claude_falls_back_to_the_key_only_on_an_explicit_signed_out_status() {
         let of = |state| Ok(Status::of(state, None));
         assert!(claude_key_fallback(&of(State::Disconnected)));
-        for state in [State::Connected, State::Unavailable, State::Checking, State::Connecting] {
+        for state in [
+            State::Connected,
+            State::Unavailable,
+            State::Checking,
+            State::Connecting,
+        ] {
             assert!(!claude_key_fallback(&of(state)), "{state:?}");
         }
-        assert!(!claude_key_fallback(&Err("Claude Code did not return an account status.".into())));
+        assert!(!claude_key_fallback(&Err(
+            "Claude Code did not return an account status.".into()
+        )));
     }
     use super::*;
     #[test]
@@ -1570,7 +1623,10 @@ mod tests {
             claude_listing([e("opus[1m]", "claude-opus-5-5[1m]", "Opus (1M context)")].iter());
         assert_eq!(wide[0].label, "Opus 5.5 (1M context)");
         assert_eq!(wide[0].id, "opus[1m]");
-        assert_eq!(versioned("Opus-5.5 (1M context)", "opus", "5.5"), "Opus 5.5 (1M context)");
+        assert_eq!(
+            versioned("Opus-5.5 (1M context)", "opus", "5.5"),
+            "Opus 5.5 (1M context)"
+        );
         assert_eq!(versioned("Best", "opus", "5.5"), "Best");
         assert_eq!(
             claude_version("claude-3-5-sonnet-20241022"),
@@ -1581,8 +1637,12 @@ mod tests {
             (only[0].id.as_str(), only[0].default),
             ("claude-next", true)
         );
-        let only = claude_listing([e("default", "claude-haiku-4-5", "Default (recommended)")].iter());
-        assert_eq!((only[0].id.as_str(), only[0].label.as_str()), ("claude-haiku-4-5", "Haiku 4.5"));
+        let only =
+            claude_listing([e("default", "claude-haiku-4-5", "Default (recommended)")].iter());
+        assert_eq!(
+            (only[0].id.as_str(), only[0].label.as_str()),
+            ("claude-haiku-4-5", "Haiku 4.5")
+        );
     }
 
     struct FakeClaude(PathBuf);
@@ -1841,16 +1901,33 @@ for line in sys.stdin:
         );
         let provider = Provider::Chatgpt;
         let cancel = AtomicBool::default();
-        assert_eq!(accounts.run(provider, Job::Refresh, &cancel).state, State::Connected);
+        assert_eq!(
+            accounts.run(provider, Job::Refresh, &cancel).state,
+            State::Connected
+        );
         let good = accounts.models(provider);
         assert_eq!(
             good.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-terra"]
+            [
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-terra",
+                "gpt-6.1-sol",
+                "gpt-6-astra",
+                "gpt-5.6-terra"
+            ]
         );
         assert!(good[0].default);
         assert_eq!(
             good.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-            ["GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-6.1 Terra", "GPT-6.1 Sol", "GPT-6 Astra", "GPT-5.6 Terra"],
+            [
+                "GPT-6.2 Sol",
+                "GPT-6.2 Astra",
+                "GPT-6.1 Terra",
+                "GPT-6.1 Sol",
+                "GPT-6 Astra",
+                "GPT-5.6 Terra"
+            ],
         );
         assert_eq!(good[0].efforts, ["low"]);
         for mode in ["error", "empty", "malformed"] {
@@ -1859,7 +1936,10 @@ for line in sys.stdin:
                 .environment
                 .vars
                 .insert("DISCOVERY".into(), mode.into());
-            assert_eq!(accounts.run(provider, Job::Refresh, &cancel).state, State::Connected);
+            assert_eq!(
+                accounts.run(provider, Job::Refresh, &cancel).state,
+                State::Connected
+            );
             assert_eq!(accounts.models(provider), good, "{mode}");
         }
     }
@@ -1978,10 +2058,8 @@ for line in sys.stdin:
 
     fn fake_codex_root(name: &str, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!(
-            "pm-account-{name}-{}",
-            crate::runtime::unique()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("pm-account-{name}-{}", crate::runtime::unique()));
         std::fs::create_dir_all(root.join("home")).unwrap();
         let codex = root.join("codex");
         std::fs::write(&codex, script).unwrap();
@@ -1995,7 +2073,10 @@ for line in sys.stdin:
             vars: BTreeMap::from([
                 ("HOME".into(), root.join("home").display().to_string()),
                 ("PATH".into(), std::env::var("PATH").unwrap()),
-                ("CODEX_BINARY".into(), root.join("codex").display().to_string()),
+                (
+                    "CODEX_BINARY".into(),
+                    root.join("codex").display().to_string(),
+                ),
                 (
                     "PM_AGENT_FAKE_KEYCHAIN".into(),
                     root.join("fake-keychain.json").display().to_string(),
@@ -2008,7 +2089,10 @@ for line in sys.stdin:
     fn wait_for_slot(name: &'static str, accounts: &Accounts, worker: bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while accounts.slots.lock().unwrap()[name].worker != worker {
-            assert!(Instant::now() < deadline, "worker state never became {worker}");
+            assert!(
+                Instant::now() < deadline,
+                "worker state never became {worker}"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2023,9 +2107,8 @@ for line in sys.stdin:
         );
         accounts.refresh(Provider::Chatgpt);
         wait_for_slot("chatgpt", &accounts, true);
-        let result = accounts.connect_openai_key_zeroizing(Zeroizing::new(
-            "sk-test-queued-close".to_owned(),
-        ));
+        let result = accounts
+            .connect_openai_key_zeroizing(Zeroizing::new("sk-test-queued-close".to_owned()));
         assert!(matches!(
             accounts.slots.lock().unwrap()["chatgpt"].next,
             Some(Job::ConnectKey(_))
@@ -2058,9 +2141,8 @@ for line in sys.stdin:
         opener_entered
             .recv_timeout(Duration::from_secs(5))
             .expect("the worker reached the browser opener");
-        let result = accounts.connect_openai_key_zeroizing(Zeroizing::new(
-            "sk-test-queued-panic".to_owned(),
-        ));
+        let result = accounts
+            .connect_openai_key_zeroizing(Zeroizing::new("sk-test-queued-panic".to_owned()));
         assert!(matches!(
             accounts.slots.lock().unwrap()["chatgpt"].next,
             Some(Job::ConnectKey(_))
@@ -2078,7 +2160,8 @@ for line in sys.stdin:
     #[test]
     fn an_api_key_login_error_never_echoes_the_key() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("pm-account-key-error-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("pm-account-key-error-{}", std::process::id()));
         std::fs::create_dir_all(root.join("home")).unwrap();
         let codex = root.join("codex");
         std::fs::write(&codex, r#"#!/usr/bin/python3
@@ -2133,7 +2216,8 @@ for line in sys.stdin:
             Some("Codex couldn’t sign in with that API key.")
         );
         assert!(!status.detail.as_deref().unwrap().contains(key));
-        let request = std::fs::read_to_string(root.join("profile/codex-runtime/login-request")).unwrap();
+        let request =
+            std::fs::read_to_string(root.join("profile/codex-runtime/login-request")).unwrap();
         let request: Value = serde_json::from_str(&request).unwrap();
         assert_eq!(request["method"], "account/login/start");
         assert_eq!(request["params"]["type"], "apiKey");
@@ -2223,15 +2307,17 @@ for line in sys.stdin:
         // The person's own login is never copied in: they sign in inside Powermove.
         assert!(!home.join("auth.json").exists());
         let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
-        assert!(config.contains(if cfg!(target_os = "linux") { "cli_auth_credentials_store = \"keyring\"" } else { "cli_auth_credentials_store = \"file\"" }));
+        assert!(config.contains(if cfg!(target_os = "linux") {
+            "cli_auth_credentials_store = \"keyring\""
+        } else {
+            "cli_auth_credentials_store = \"file\""
+        }));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn refresh_without_bundled_runtime_reports_disconnected_ready_for_on_demand_download() {
-        let root = std::env::temp_dir().join(format!(
-            "pm-account-missing-{}",
-            crate::runtime::unique()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("pm-account-missing-{}", crate::runtime::unique()));
         let accounts = Accounts::new(
             Environment {
                 profile: root.join("profile"),
