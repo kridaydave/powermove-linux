@@ -16,6 +16,8 @@ const FILE_PICKER_PORTAL_MISSING: &str =
 type PickReceiver = async_channel::Receiver<Result<Option<Vec<PathBuf>>, PickError>>;
 type SaveReceiver = async_channel::Receiver<Result<Option<PathBuf>, PickError>>;
 
+const FOLLOWUP_DIRECTORIES_CHOICE: &str = "powermove-followup-directories";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenPickSpec {
     files: bool,
@@ -23,6 +25,7 @@ pub(crate) struct OpenPickSpec {
     multiple: bool,
     prompt: Option<String>,
     extensions: Vec<String>,
+    choices: Vec<gpui::PathPromptChoice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +86,7 @@ fn open_spec(
         multiple,
         prompt: Some(prompt.into()),
         extensions,
+        choices: vec![],
     }
 }
 
@@ -95,7 +99,7 @@ fn normalized_extensions(extensions: &[String]) -> Vec<String> {
 }
 
 /// The portal-independent mapping. `Media` is one mixed pick where the platform
-/// supports it and a file pick followed by a folder pick where it does not.
+/// supports it; otherwise it is a file pick with an explicit folder follow-up.
 fn pick_spec(kind: &PickKind, mixed_supported: bool) -> PickSpec {
     match kind {
         PickKind::Project {
@@ -125,10 +129,13 @@ fn pick_spec(kind: &PickKind, mixed_supported: bool) -> PickSpec {
             if mixed_supported {
                 PickSpec::Open(vec![open_spec(true, true, true, "Import", extensions)])
             } else {
-                PickSpec::Open(vec![
-                    open_spec(true, false, true, "Import", extensions),
-                    open_spec(false, true, true, "Import", vec![]),
-                ])
+                let mut files = open_spec(true, false, true, "Import", extensions);
+                files.choices.push(gpui::PathPromptChoice::boolean(
+                    FOLLOWUP_DIRECTORIES_CHOICE,
+                    "Also choose folders",
+                    false,
+                ));
+                PickSpec::Open(vec![files, open_spec(false, true, true, "Import", vec![])])
             }
         }
         PickKind::Lut => PickSpec::Open(vec![open_spec(
@@ -155,11 +162,34 @@ fn prompt_options(spec: &OpenPickSpec) -> gpui::PathPromptOptions {
         multiple: spec.multiple,
         prompt: spec.prompt.clone().map(Into::into),
         extensions: spec.extensions.clone(),
+        choices: spec.choices.clone(),
+    }
+}
+
+fn portal_service_missing(error: &anyhow::Error) -> bool {
+    if error.to_string() == FILE_PICKER_PORTAL_MISSING {
+        return true;
+    }
+    let Some(error) = error.downcast_ref::<ashpd::Error>() else {
+        return false;
+    };
+    match error {
+        ashpd::Error::PortalNotFound(_) => true,
+        ashpd::Error::Zbus(ashpd::zbus::Error::FDO(error)) => matches!(
+            error.as_ref(),
+            ashpd::zbus::fdo::Error::ServiceUnknown(_) | ashpd::zbus::fdo::Error::NameHasNoOwner(_)
+        ),
+        ashpd::Error::Zbus(ashpd::zbus::Error::MethodError(name, _, _)) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        ),
+        _ => false,
     }
 }
 
 fn map_prompt_error(error: &anyhow::Error) -> PickError {
-    if error.to_string() == FILE_PICKER_PORTAL_MISSING {
+    if portal_service_missing(error) {
         PickError::Unavailable
     } else {
         PickError::Failed(error.to_string())
@@ -204,15 +234,16 @@ impl<'a> GpuiBackend<'a> {
                     }
                 };
                 let first_result = receive(first_receiver).await;
+                let followup_selected = first.choices.iter().any(|choice| choice.selected());
                 let result = match (first_result, second) {
                     (Err(error), _) => Err(error),
-                    (first_result, Some(second)) => {
+                    (first_result, Some(second)) if followup_selected => {
                         let second_receiver =
                             cx.update(|app| app.prompt_for_paths(prompt_options(&second)));
                         let second_result = receive(second_receiver).await;
                         combine_split_results(first_result, second_result)
                     }
-                    (first_result, None) => first_result,
+                    (first_result, _) => first_result,
                 };
                 let _ = tx.try_send(result);
             })
@@ -424,7 +455,7 @@ impl ProcessActivity for NoopProcessActivity {}
 impl<B: LinuxBackend> LinuxPlatformIo<B> {
     fn open_url_with_policy(&self, url: &str, debug: bool, lane: bool) -> OpenOutcome {
         if blocked_url_open(url, debug, lane) {
-            return OpenOutcome::HandedOff;
+            return OpenOutcome::Refused;
         }
         if url::Url::parse(url).is_err() {
             return OpenOutcome::Refused;
@@ -517,6 +548,7 @@ mod tests {
     struct FakeState {
         open_specs: Vec<Vec<OpenPickSpec>>,
         open_results: VecDeque<Result<Option<Vec<PathBuf>>, PickError>>,
+        open_followups: VecDeque<bool>,
         save_specs: Vec<SavePickSpec>,
         save_results: VecDeque<Result<Option<PathBuf>, PickError>>,
         clipboard: Option<ClipboardItem>,
@@ -544,8 +576,18 @@ mod tests {
             self.state.lock().unwrap()
         }
 
+        fn push_open(&self, result: Result<Option<Vec<PathBuf>>, PickError>, followup: bool) {
+            let mut state = self.state();
+            state.open_results.push_back(result);
+            state.open_followups.push_back(followup);
+        }
+
         fn queue_open(&self, result: Result<Option<Vec<PathBuf>>, PickError>) {
-            self.state().open_results.push_back(result);
+            self.push_open(result, false);
+        }
+
+        fn queue_open_with_followup(&self, result: Result<Option<Vec<PathBuf>>, PickError>) {
+            self.push_open(result, true);
         }
 
         fn queue_save(&self, result: Result<Option<PathBuf>, PickError>) {
@@ -562,18 +604,20 @@ mod tests {
     impl LinuxBackend for FakeBackend {
         fn pick_open_sequence(&mut self, specs: Vec<OpenPickSpec>) -> PickReceiver {
             let count = specs.len();
-            self.state().open_specs.push(specs);
-            let mut results = Vec::new();
-            for _ in 0..count {
-                results.push(self.state().open_results.pop_front().unwrap_or(Ok(None)));
+            let followup = self.state().open_followups.pop_front().unwrap_or(false);
+            if followup {
+                for choice in specs.first().into_iter().flat_map(|spec| &spec.choices) {
+                    choice.set_selected(true);
+                }
             }
-            let result = if count == 1 {
-                results.pop().unwrap_or(Ok(None))
+            self.state().open_specs.push(specs);
+            let first = self.state().open_results.pop_front().unwrap_or(Ok(None));
+            let result = if count > 1 && followup && !matches!(first, Err(_)) {
+                let second = self.state().open_results.pop_front().unwrap_or(Ok(None));
+                let _ = self.state().open_followups.pop_front();
+                combine_split_results(first, second)
             } else {
-                combine_split_results(
-                    results.first().cloned().unwrap_or(Ok(None)),
-                    results.get(1).cloned().unwrap_or(Ok(None)),
-                )
+                first
             };
             finished(result)
         }
@@ -653,6 +697,7 @@ mod tests {
                 multiple: true,
                 prompt: Some("Choose".into()),
                 extensions: vec!["png".into(), "mov".into()],
+                choices: vec![],
             }
         );
         assert_eq!(
@@ -704,7 +749,11 @@ mod tests {
         assert!((split[0].files, split[0].directories) == (true, false));
         assert!((split[1].files, split[1].directories) == (false, true));
         assert_eq!(split[0].extensions, vec!["png"]);
+        assert_eq!(split[0].choices.len(), 1);
+        assert_eq!(split[0].choices[0].id.as_str(), FOLLOWUP_DIRECTORIES_CHOICE);
+        assert!(!split[0].choices[0].selected());
         assert!(split[1].extensions.is_empty());
+        assert!(split[1].choices.is_empty());
 
         let (mut mixed_io, mixed_backend) = fake(true);
         let _ = mixed_io.pick(
@@ -726,7 +775,7 @@ mod tests {
         let folder = dir.path().join("frames");
         std::fs::create_dir(&folder).unwrap();
         let (mut io, backend) = fake(false);
-        backend.queue_open(Ok(Some(vec![file.clone()])));
+        backend.queue_open_with_followup(Ok(Some(vec![file.clone()])));
         backend.queue_open(Ok(Some(vec![folder.clone()])));
         let rx = io.pick(
             &WindowRef::current(),
@@ -739,13 +788,43 @@ mod tests {
             Ok(Some(vec![file.clone(), folder.clone()]))
         );
 
-        backend.queue_open(Ok(None));
+        backend.queue_open_with_followup(Ok(None));
         backend.queue_open(Ok(None));
         let rx = io.pick(
             &WindowRef::current(),
             PickKind::Media { extensions: vec![] },
         );
         assert_eq!(rx.recv_blocking().unwrap(), Ok(None));
+    }
+
+    #[test]
+    fn split_file_pick_without_the_folder_choice_finishes_after_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("frame.png");
+        std::fs::write(&file, b"png").unwrap();
+        let folder = dir.path().join("frames");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut io, backend) = fake(false);
+        backend.queue_open(Ok(Some(vec![file.clone()])));
+        backend.queue_open(Ok(Some(vec![folder])));
+        let rx = io.pick(
+            &WindowRef::current(),
+            PickKind::Media {
+                extensions: vec!["png".into()],
+            },
+        );
+        assert_eq!(rx.recv_blocking().unwrap(), Ok(Some(vec![file])));
+        assert_eq!(backend.state().open_results.len(), 1);
+
+        let (mut io, backend) = fake(false);
+        backend.queue_open(Ok(None));
+        backend.queue_open(Ok(Some(vec![dir.path().join("unused")])));
+        let rx = io.pick(
+            &WindowRef::current(),
+            PickKind::Media { extensions: vec![] },
+        );
+        assert_eq!(rx.recv_blocking().unwrap(), Ok(None));
+        assert_eq!(backend.state().open_results.len(), 1);
     }
 
     #[test]
@@ -785,6 +864,13 @@ mod tests {
         assert_eq!(rx.recv_blocking().unwrap(), Err(PickError::Unavailable));
         assert_eq!(
             map_prompt_error(&anyhow::anyhow!(FILE_PICKER_PORTAL_MISSING)),
+            PickError::Unavailable
+        );
+        let service_unknown = ashpd::Error::Zbus(ashpd::zbus::Error::FDO(Box::new(
+            ashpd::zbus::fdo::Error::ServiceUnknown("portal service is absent".into()),
+        )));
+        assert_eq!(
+            map_prompt_error(&anyhow::Error::new(service_unknown)),
             PickError::Unavailable
         );
     }
@@ -841,7 +927,11 @@ mod tests {
         );
         assert_eq!(
             io.open_url_with_policy("https://example.com/blocked", true, false),
-            OpenOutcome::HandedOff
+            OpenOutcome::Refused
+        );
+        assert_eq!(
+            io.open_url_with_policy("https://example.com/lane", false, true),
+            OpenOutcome::Refused
         );
         assert_eq!(backend.state().urls.len(), 1);
         assert_eq!(

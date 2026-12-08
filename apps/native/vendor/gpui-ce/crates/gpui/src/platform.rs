@@ -3270,6 +3270,50 @@ pub enum TextRenderingMode {
     Grayscale,
 }
 
+/// A boolean choice shown by a file dialog prompt.
+///
+/// Choice state is shared with the caller because the prompt result contains
+/// only paths. Platforms that cannot present choices leave the state unchanged.
+#[derive(Clone, Debug)]
+pub struct PathPromptChoice {
+    /// A stable identifier for the choice.
+    pub id: SharedString,
+    /// The user-visible label for the choice.
+    pub label: SharedString,
+    selected: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PathPromptChoice {
+    /// Creates a boolean choice with an initial state.
+    pub fn boolean(id: impl Into<SharedString>, label: impl Into<SharedString>, selected: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            selected: Arc::new(std::sync::atomic::AtomicBool::new(selected)),
+        }
+    }
+
+    /// Whether the choice was selected when the prompt completed.
+    pub fn selected(&self) -> bool {
+        self.selected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Records the choice state. Platform implementations call this when the
+    /// prompt completes; callers normally only read `selected`.
+    pub fn set_selected(&self, selected: bool) {
+        self.selected
+            .store(selected, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl PartialEq for PathPromptChoice {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.label == other.label && self.selected() == other.selected()
+    }
+}
+
+impl Eq for PathPromptChoice {}
+
 /// The options that can be configured for a file dialog prompt
 #[derive(Clone, Debug)]
 pub struct PathPromptOptions {
@@ -3284,6 +3328,9 @@ pub struct PathPromptOptions {
     /// File extensions (without a leading dot) the picker should offer. An
     /// empty list leaves the prompt unfiltered.
     pub extensions: Vec<String>,
+    /// Boolean choices presented with the prompt. Platforms that do not support
+    /// prompt choices ignore them.
+    pub choices: Vec<PathPromptChoice>,
 }
 
 /// What kind of prompt styling to show

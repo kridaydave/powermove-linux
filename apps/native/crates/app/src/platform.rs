@@ -4,8 +4,7 @@
 //! name AppKit or a portal backend. Raw clipboard entries intentionally remain
 //! GPUI's existing envelope until the A5x clipboard work replaces them.
 //! `OpenOutcome::HandedOff` means only that the operating system accepted the
-//! handoff request, never that another
-//! application opened the URL or document.
+//! handoff request, never that another application opened the URL or document.
 
 use std::path::{Path, PathBuf};
 

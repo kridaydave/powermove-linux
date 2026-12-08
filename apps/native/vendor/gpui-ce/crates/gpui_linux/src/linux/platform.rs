@@ -49,6 +49,22 @@ pub(crate) const KEYRING_LABEL: &str = "gpui-ce";
 const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 
+/// Portal glob matching is case-sensitive, while file extensions are not.
+fn case_insensitive_extension_glob(extension: &str) -> String {
+    let mut glob = String::from("*.");
+    for character in extension.trim_start_matches('.').chars() {
+        if character.is_ascii_alphabetic() {
+            glob.push('[');
+            glob.push(character.to_ascii_lowercase());
+            glob.push(character.to_ascii_uppercase());
+            glob.push(']');
+        } else {
+            glob.push(character);
+        }
+    }
+    glob
+}
+
 pub(crate) trait LinuxClient {
     fn compositor_name(&self) -> &'static str;
     fn with_common<R>(&self, f: impl FnOnce(&mut LinuxCommon) -> R) -> R;
@@ -427,9 +443,17 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                 if !options.extensions.is_empty() {
                     let mut filter = ashpd::desktop::file_chooser::FileFilter::new("Supported files");
                     for extension in &options.extensions {
-                        filter = filter.glob(&format!("*.{}", extension.trim_start_matches('.')));
+                        filter = filter.glob(&case_insensitive_extension_glob(extension));
                     }
                     request_builder = request_builder.filter(filter);
+                }
+                for choice in &options.choices {
+                    request_builder =
+                        request_builder.choice(ashpd::desktop::file_chooser::Choice::boolean(
+                            choice.id.as_str(),
+                            choice.label.as_str(),
+                            choice.selected(),
+                        ));
                 }
                 let request = match request_builder.send().await
                 {
@@ -445,14 +469,24 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                 };
 
                 let result = match request.response() {
-                    Ok(response) => Ok(Some(
-                        response
-                            .uris()
-                            .iter()
-                            .filter_map(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .filter_map(|uri: url::Url| uri.to_file_path().ok())
-                            .collect::<Vec<_>>(),
-                    )),
+                    Ok(response) => {
+                        for choice in &options.choices {
+                            let selected = response
+                                .choices()
+                                .iter()
+                                .find(|(id, _)| id == choice.id.as_str())
+                                .is_some_and(|(_, value)| value == "true");
+                            choice.set_selected(selected);
+                        }
+                        Ok(Some(
+                            response
+                                .uris()
+                                .iter()
+                                .filter_map(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
+                                .filter_map(|uri: url::Url| uri.to_file_path().ok())
+                                .collect::<Vec<_>>(),
+                        ))
+                    }
                     Err(ashpd::Error::Response(_)) => Ok(None),
                     Err(e) => Err(e.into()),
                 };
@@ -1379,6 +1413,14 @@ pub(super) fn compositor_gpu_hint_from_dev_t(dev: u64) -> Option<gpui_wgpu::Comp
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn extension_globs_match_either_ascii_case() {
+        assert_eq!(case_insensitive_extension_glob("mov"), "*.[mM][oO][vV]");
+        assert_eq!(case_insensitive_extension_glob("Mov"), "*.[mM][oO][vV]");
+        assert_eq!(case_insensitive_extension_glob("3dl"), "*.3[dD][lL]");
+    }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]

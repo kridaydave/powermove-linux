@@ -1378,6 +1378,7 @@ mod tests {
                 multiple: true,
                 prompt: None,
                 extensions: vec![],
+                choices: vec![],
             })
         });
         assert!(cx.did_prompt_for_paths());
@@ -1405,6 +1406,7 @@ mod tests {
                 multiple: false,
                 prompt: None,
                 extensions: vec![],
+                choices: vec![],
             })
         });
 
