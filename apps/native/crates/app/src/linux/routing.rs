@@ -466,6 +466,79 @@ fn attaching_idle(editor: &Editor) -> bool {
         && editor.queued_open.is_none()
 }
 
+fn same_colour_project(editor: &Editor, project: Option<&str>) -> bool {
+    project.is_none_or(|project| {
+        editor
+            .session
+            .as_ref()
+            .is_some_and(|session| session.project == project)
+            || editor
+                .published
+                .as_ref()
+                .is_some_and(|published| published.project == project)
+    })
+}
+
+pub(super) fn colour_open_for_project_except(
+    project: Option<&str>,
+    except: Option<&gpui::Entity<Editor>>,
+    cx: &App,
+) -> bool {
+    cx.try_global::<Router>().is_some_and(|router| {
+        router.windows.iter().any(|entry| {
+            entry.editor.upgrade().is_some_and(|editor| {
+                if except.is_some_and(|except| editor == *except) {
+                    return false;
+                }
+                let editor = editor.read(cx);
+                same_colour_project(editor, project) && editor.own_colour_session_open(cx)
+            })
+        })
+    })
+}
+
+pub(super) fn colour_open_for_project(project: Option<&str>, cx: &App) -> bool {
+    colour_open_for_project_except(project, None, cx)
+}
+
+pub(super) fn settle_colours_for_project(project: Option<&str>, cx: &mut App) {
+    let entries = cx
+        .try_global::<Router>()
+        .map(|router| router.windows.clone())
+        .unwrap_or_default();
+    for entry in entries {
+        let Some(editor) = entry.editor.upgrade() else {
+            continue;
+        };
+        if !same_colour_project(editor.read(cx), project) {
+            continue;
+        }
+        let _ = editor.update(cx, |editor, cx| editor.settle_colour_edits(cx));
+    }
+}
+
+fn message_colour_quit_timeout(cx: &mut App) {
+    let entries = cx
+        .try_global::<Router>()
+        .map(|router| router.windows.clone())
+        .unwrap_or_default();
+    for entry in entries {
+        let Some(editor) = entry.editor.upgrade() else {
+            continue;
+        };
+        if !editor.read(cx).own_colour_session_open(cx) {
+            continue;
+        }
+        let _ = editor.update(cx, |editor, cx| {
+            editor.message(
+                "The colour edit is still finishing; try quitting again in a moment",
+                cx,
+            );
+        });
+        return;
+    }
+}
+
 pub fn quitting(cx: &App) -> bool {
     cx.try_global::<Router>()
         .is_some_and(|router| router.quit.is_some())
@@ -818,6 +891,7 @@ pub fn refuse_individual_close(cx: &mut App) -> bool {
 const QUIT_KEY_SAVE_WAIT: Duration = Duration::from_millis(1500);
 const QUIT_KEY_SAVE_CANCEL_GRACE: Duration = Duration::from_millis(500);
 const QUIT_KEY_SAVE_POLL: Duration = Duration::from_millis(25);
+const QUIT_COLOUR_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeySaveWaitAction {
@@ -825,6 +899,7 @@ enum KeySaveWaitAction {
     Cancel,
     Proceed,
     Finished,
+    ColourTimedOut,
 }
 
 fn key_save_wait_action(elapsed: Duration, saving: bool, cancelled: bool) -> KeySaveWaitAction {
@@ -836,6 +911,21 @@ fn key_save_wait_action(elapsed: Duration, saving: bool, cancelled: bool) -> Key
         KeySaveWaitAction::Proceed
     } else {
         KeySaveWaitAction::Wait
+    }
+}
+
+fn quit_preflight_action(
+    elapsed: Duration,
+    colour_open: bool,
+    saving: bool,
+    cancelled: bool,
+) -> KeySaveWaitAction {
+    if colour_open && elapsed >= QUIT_COLOUR_WAIT {
+        KeySaveWaitAction::ColourTimedOut
+    } else if colour_open {
+        KeySaveWaitAction::Wait
+    } else {
+        key_save_wait_action(elapsed, saving, cancelled)
     }
 }
 
@@ -854,6 +944,58 @@ fn quit_token_is_current(token: u64, cx: &App) -> bool {
     })
 }
 
+fn wait_for_quit_preflight(token: u64, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let started = Instant::now();
+        let mut cancelled = false;
+        loop {
+            cx.background_executor().timer(QUIT_KEY_SAVE_POLL).await;
+            let step = cx.update(|cx| {
+                if !quit_token_is_current(token, cx) {
+                    return KeySaveWaitAction::Finished;
+                }
+                let colour_open = colour_open_for_project(None, cx);
+                if colour_open {
+                    settle_colours_for_project(None, cx);
+                }
+                let mut accounts = super::key_prompt::saving_openai_accounts(cx);
+                accounts.sort_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
+                accounts.dedup_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
+                let key_action =
+                    key_save_wait_action(started.elapsed(), !accounts.is_empty(), cancelled);
+                let action = quit_preflight_action(
+                    started.elapsed(),
+                    colour_open,
+                    !accounts.is_empty(),
+                    cancelled,
+                );
+                if key_action == KeySaveWaitAction::Cancel {
+                    for accounts in &accounts {
+                        accounts.cancel_openai_key_saves();
+                    }
+                }
+                action
+            });
+            match step {
+                KeySaveWaitAction::Wait => {}
+                KeySaveWaitAction::Cancel => cancelled = true,
+                KeySaveWaitAction::ColourTimedOut => {
+                    cx.update(|cx| {
+                        message_colour_quit_timeout(cx);
+                        abort_quit(cx);
+                    });
+                    return;
+                }
+                KeySaveWaitAction::Proceed | KeySaveWaitAction::Finished => {
+                    cx.update(|cx| begin_quit_collection(token, cx));
+                    return;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
 fn start_key_save_quit(cx: &mut App) {
     let token = next_quit_token(cx);
     cx.global_mut::<Router>().quit = Some(QuitState {
@@ -864,38 +1006,8 @@ fn start_key_save_quit(cx: &mut App) {
         closing: HashSet::new(),
         token,
     });
-    cx.spawn(async move |cx| {
-        let started = Instant::now();
-        let mut cancelled = false;
-        loop {
-            cx.background_executor().timer(QUIT_KEY_SAVE_POLL).await;
-            let step = cx.update(|cx| {
-                if !quit_token_is_current(token, cx) {
-                    return KeySaveWaitAction::Finished;
-                }
-                let mut accounts = super::key_prompt::saving_openai_accounts(cx);
-                accounts.sort_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
-                accounts.dedup_by_key(|accounts| std::sync::Arc::as_ptr(accounts) as usize);
-                let action =
-                    key_save_wait_action(started.elapsed(), !accounts.is_empty(), cancelled);
-                if action == KeySaveWaitAction::Cancel {
-                    for accounts in &accounts {
-                        accounts.cancel_openai_key_saves();
-                    }
-                }
-                action
-            });
-            match step {
-                KeySaveWaitAction::Wait => {}
-                KeySaveWaitAction::Cancel => cancelled = true,
-                KeySaveWaitAction::Proceed | KeySaveWaitAction::Finished => {
-                    cx.update(|cx| begin_quit_collection(token, cx));
-                    return;
-                }
-            }
-        }
-    })
-    .detach();
+    settle_colours_for_project(None, cx);
+    wait_for_quit_preflight(token, cx);
 }
 
 fn quit_collection_blocked(entries: &[WindowEntry], cx: &mut App) -> bool {
@@ -980,8 +1092,13 @@ fn collect_quit_decisions(token: Option<u64>, cx: &mut App) {
         }
         return;
     }
-    if token.is_none() && !super::key_prompt::saving_openai_accounts(cx).is_empty() {
-        start_key_save_quit(cx);
+    let colour_open = colour_open_for_project(None, cx);
+    if colour_open || !super::key_prompt::saving_openai_accounts(cx).is_empty() {
+        if let Some(token) = token {
+            wait_for_quit_preflight(token, cx);
+        } else {
+            start_key_save_quit(cx);
+        }
         return;
     }
     let dirty = dirty_quit_windows(&entries, cx);
@@ -1574,6 +1691,26 @@ mod tests {
         assert_eq!(
             key_save_wait_action(Duration::ZERO, false, false),
             KeySaveWaitAction::Finished
+        );
+    }
+
+    #[test]
+    fn colour_preflight_shares_the_key_save_quit_wait() {
+        assert_eq!(
+            quit_preflight_action(Duration::ZERO, true, false, false),
+            KeySaveWaitAction::Wait
+        );
+        assert_eq!(
+            quit_preflight_action(QUIT_COLOUR_WAIT, true, false, false),
+            KeySaveWaitAction::ColourTimedOut
+        );
+        assert_eq!(
+            quit_preflight_action(Duration::ZERO, false, false, false),
+            KeySaveWaitAction::Finished
+        );
+        assert_eq!(
+            quit_preflight_action(Duration::ZERO, false, true, false),
+            KeySaveWaitAction::Wait
         );
     }
 

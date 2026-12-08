@@ -856,8 +856,7 @@ impl Editor {
             .and_then(|canvas| canvas.read(cx).gizmo.read(cx).text_edit_ticket())
     }
 
-
-    fn colour_session_open(&self, cx: &App) -> bool {
+    fn own_colour_session_open(&self, cx: &App) -> bool {
         self.panels.colour_open(cx)
             || self.viewer.canvas.as_ref().is_some_and(|canvas| {
                 canvas
@@ -868,6 +867,42 @@ impl Editor {
             })
     }
 
+    fn colour_project(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(|session| session.project.clone())
+            .or_else(|| {
+                self.published
+                    .as_ref()
+                    .map(|published| published.project.clone())
+            })
+    }
+
+    fn colour_session_open(&self, cx: &Context<Self>) -> bool {
+        let own = self.own_colour_session_open(cx);
+        if cx.try_global::<routing::Router>().is_none() {
+            return own;
+        }
+        let Some(project) = self.colour_project() else {
+            return own;
+        };
+        own || routing::colour_open_for_project_except(
+            Some(project.as_str()),
+            Some(&cx.entity()),
+            cx,
+        )
+    }
+
+    pub(super) fn settle_colour_edits(&mut self, cx: &mut Context<Self>) {
+        self.panels.settle_colours(cx);
+        if let Some(canvas) = &self.viewer.canvas {
+            let gizmo = canvas.read(cx).gizmo.clone();
+            gizmo.update(cx, |gizmo, cx| {
+                gizmo.settle_effect_colour(cx);
+            });
+        }
+    }
+
     /// Commit open colour gestures, then continue once every kernel Finish has
     /// been acknowledged. The bounded wait keeps a broken kernel from wedging
     /// window lifecycle forever.
@@ -876,15 +911,24 @@ impl Editor {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
     ) -> bool {
+        self.finish_colour_edits_then_boxed(cx, Box::new(then))
+    }
+
+    fn finish_colour_edits_then_boxed(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: Box<dyn FnOnce(&mut Self, bool, &mut Context<Self>)>,
+    ) -> bool {
         if !self.colour_session_open(cx) {
             return false;
         }
-        self.panels.settle_colours(cx);
-        if let Some(canvas) = &self.viewer.canvas {
-            let gizmo = canvas.read(cx).gizmo.clone();
-            gizmo.update(cx, |gizmo, cx| {
-                gizmo.settle_effect_colour(cx);
-            });
+        if let Some(project) = self
+            .colour_project()
+            .filter(|_| cx.try_global::<routing::Router>().is_some())
+        {
+            cx.defer(move |cx| routing::settle_colours_for_project(Some(project.as_str()), cx));
+        } else {
+            self.settle_colour_edits(cx);
         }
         cx.spawn(async move |this, cx| {
             let deadline = Instant::now() + TEXT_FINISH_TIMEOUT;
@@ -902,10 +946,76 @@ impl Editor {
                     .timer(Duration::from_millis(25))
                     .await;
             };
-            let _ = this.update(cx, |editor, cx| then(editor, settled, cx));
+            let _ = this.update(cx, |editor, cx| {
+                if settled {
+                    then(editor, true, cx);
+                } else {
+                    editor.prompt_colour_finish_timeout(then, cx);
+                }
+            });
         })
         .detach();
         true
+    }
+
+    fn colour_window_handle(&self, cx: &mut App) -> Option<gpui::AnyWindowHandle> {
+        let key = self.mcp.as_ref().map(|(_, key)| *key);
+        cx.windows()
+            .into_iter()
+            .find(|handle| {
+                key.is_some_and(|key| {
+                    handle
+                        .update(cx, |_, window, _| {
+                            window.window_handle().window_id().as_u64() == key
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| cx.windows().into_iter().next())
+    }
+
+    fn prompt_colour_finish_timeout(
+        &mut self,
+        then: Box<dyn FnOnce(&mut Self, bool, &mut Context<Self>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.colour_window_handle(cx) else {
+            self.message(
+                "The colour edit is still finishing; repeat the action in a moment",
+                cx,
+            );
+            return;
+        };
+        let answer = handle.update(cx, |_, window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                "The colour edit is taking too long to finish.",
+                Some("Retry waits for the colour edit again. Cancel leaves the action undone."),
+                &["Retry", "Cancel"],
+                cx,
+            )
+        });
+        let Ok(answer) = answer else {
+            self.message(
+                "The colour edit is still finishing; repeat the action in a moment",
+                cx,
+            );
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await.ok();
+            let _ = this.update(cx, |editor, cx| match answer {
+                Some(0) => {
+                    if editor.colour_session_open(cx) {
+                        editor.finish_colour_edits_then_boxed(cx, then);
+                    } else {
+                        then(editor, true, cx);
+                    }
+                }
+                _ => editor.message("Cancelled while the colour edit finishes", cx),
+            });
+        })
+        .detach();
     }
 
     /// Commit the canvas text edit, then run `then`. The wait is bounded so a
@@ -1962,6 +2072,16 @@ impl Editor {
     }
 
     fn open_composition(&mut self, comp_id: String, cx: &mut Context<Self>) {
+        if self.finish_colour_edits_then(cx, {
+            let retry = comp_id.clone();
+            move |editor, settled, cx| {
+                if settled {
+                    editor.open_composition(retry, cx);
+                }
+            }
+        }) {
+            return;
+        }
         if let Some(published) = &self.published {
             let document = published.snapshot.doc_id;
             self.submit(

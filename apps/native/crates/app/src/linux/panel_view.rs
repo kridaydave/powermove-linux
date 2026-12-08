@@ -35,6 +35,7 @@ pub(super) struct PanelView {
     scrub_owner: Option<ScrubOwner>,
     scrub_busy: bool,
     colour_kernel_open: bool,
+    colour_listener_tickets: usize,
     fields: HashMap<Id, FieldSlot>,
     split_header: bool,
     inspector_scroll: ScrollHandle,
@@ -108,6 +109,7 @@ impl PanelView {
             scrub_owner: None,
             scrub_busy: false,
             colour_kernel_open: false,
+            colour_listener_tickets: 0,
             fields: HashMap::new(),
             split_header,
             inspector_scroll: ScrollHandle::new(),
@@ -122,7 +124,10 @@ impl PanelView {
         if self.publication.generation != publication.generation {
             self.scrolls.clear();
             self.menu = None;
-            self.settle_colour(cx);
+            if let Some((_, slot)) = &self.colour {
+                slot.picker
+                    .update(cx, |picker, cx| picker.finish_invalidated(true, cx));
+            }
             self.fields.clear();
             self.dragging = None;
             self.inspector_scroll = ScrollHandle::new();
@@ -338,10 +343,11 @@ impl PanelView {
     }
 
     pub(super) fn colour_activity_open(&self) -> bool {
-        self.colour.is_some() || self.colour_kernel_open
+        self.colour.is_some() || self.colour_kernel_open || self.colour_listener_tickets > 0
     }
 
     pub(super) fn settle_colour(&mut self, cx: &mut Context<Self>) -> bool {
+        self.revalidate_colour(cx);
         if let Some((_, slot)) = &self.colour {
             slot.picker.update(cx, |picker, cx| picker.finish(true, cx));
         }
@@ -356,6 +362,9 @@ impl PanelView {
             let Some(node) = self.prepared.node(*id) else {
                 return Some(slot.picker.clone());
             };
+            if node.component != Some(Component::ColourWell) {
+                return Some(slot.picker.clone());
+            }
             let listener = raw.listeners.contains_key("change");
             let binding = node
                 .binding
@@ -368,7 +377,7 @@ impl PanelView {
                 .then_some(slot.picker.clone())
         });
         if let Some(picker) = stale {
-            picker.update(cx, |picker, cx| picker.finish(true, cx));
+            picker.update(cx, |picker, cx| picker.finish_invalidated(true, cx));
         }
     }
 
@@ -386,9 +395,12 @@ impl PanelView {
         }
         self.scrub_busy = true;
         let runtime = self.runtime.clone();
+        let cleanup_runtime = runtime.clone();
         let panel = self.publication.panel.clone();
+        let cleanup_panel = panel.clone();
         let gesture = self.scrub_gesture;
         let finishing = matches!(op, ScrubOp::Finish(_));
+        let finishing_gesture = finishing.then_some(gesture).flatten();
         let begin_owner = match &op {
             ScrubOp::Begin(_, owner) => Some(*owner),
             _ => None,
@@ -410,12 +422,15 @@ impl PanelView {
                                 .ok_or("Kernel closed")?
                                 .map_err(|e| e.to_string())?;
                             let started = match ack.reply {
-                                pm_kernel::Reply::Gesture(id) => Some(id),
-                                _ => None,
+                                pm_kernel::Reply::Gesture(id) => id,
+                                pm_kernel::Reply::Throw(error) => {
+                                    return Err(error.to_string());
+                                }
+                                _ => return Err("Scrub gesture was refused".to_owned()),
                             };
                             Ok::<(Option<pm_kernel::Ack>, Option<u64>), String>((
-                                Some(ack),
-                                started,
+                                None,
+                                Some(started),
                             ))
                         }
                         (ScrubOp::Value(handle, value), Some(gesture)) => {
@@ -441,12 +456,37 @@ impl PanelView {
                                 }
                                 _ => return Err("Scrub gesture was refused".to_owned()),
                             };
-                            let step_ack = runtime
-                                .scrub_step(&panel, &handle, new_gesture, value)
-                                .map_err(|e| e.to_string())?
-                                .await
-                                .ok_or("Kernel closed")?
-                                .map_err(|e| e.to_string())?;
+                            let step = match runtime.scrub_step(&panel, &handle, new_gesture, value)
+                            {
+                                Ok(pending) => pending.await,
+                                Err(error) => {
+                                    if let Ok(pending) =
+                                        runtime.scrub_finish(&panel, new_gesture, true)
+                                    {
+                                        let _ = pending.await;
+                                    }
+                                    return Err(error.to_string());
+                                }
+                            };
+                            let step_ack = match step {
+                                Some(Ok(ack)) => ack,
+                                Some(Err(error)) => {
+                                    if let Ok(pending) =
+                                        runtime.scrub_finish(&panel, new_gesture, true)
+                                    {
+                                        let _ = pending.await;
+                                    }
+                                    return Err(error.to_string());
+                                }
+                                None => {
+                                    if let Ok(pending) =
+                                        runtime.scrub_finish(&panel, new_gesture, true)
+                                    {
+                                        let _ = pending.await;
+                                    }
+                                    return Err("Kernel closed".to_owned());
+                                }
+                            };
                             Ok((Some(step_ack), Some(new_gesture)))
                         }
                         (ScrubOp::Finish(commit), Some(gesture)) => {
@@ -462,9 +502,15 @@ impl PanelView {
                     }
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| {
+            let cleanup_gesture = match &result {
+                Ok((_, opened)) => (*opened).or(gesture),
+                Err(_) => gesture,
+            }
+            .filter(|_| !finishing);
+            let finish_acknowledged = finishing && result.is_ok();
+            let updated = this.update(cx, |view, cx| {
                 view.scrub_busy = false;
-                if finishing {
+                if finish_acknowledged && finishing_gesture == view.scrub_gesture {
                     view.scrub_gesture = None;
                     view.scrub_owner = None;
                     if owner == Some(ScrubOwner::Colour) {
@@ -485,7 +531,15 @@ impl PanelView {
                             eprintln!("Panel scrub: {error}");
                         }
                     }
-                    Err(error) => eprintln!("Panel scrub: {error}"),
+                    Err(error) => {
+                        if begin_owner.is_some() {
+                            view.scrub_owner = None;
+                        }
+                        if begin_owner == Some(ScrubOwner::Colour) {
+                            view.colour_kernel_open = false;
+                        }
+                        eprintln!("Panel scrub: {error}");
+                    }
                 }
                 if view.scrub_ops.is_empty()
                     && view.scrub_gesture.is_some()
@@ -496,6 +550,18 @@ impl PanelView {
                 }
                 view.scrub_pump(cx);
             });
+            if updated.is_err()
+                && let Some(gesture) = cleanup_gesture
+            {
+                std::thread::spawn(move || {
+                    if let Ok(pending) = cleanup_runtime.scrub_finish(&cleanup_panel, gesture, true)
+                    {
+                        pollster::block_on(async move {
+                            let _ = pending.await;
+                        });
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -533,8 +599,18 @@ impl PanelView {
             return;
         };
         if let Ok(ticket) = result {
-            cx.spawn(async move |_, _| {
+            let listener = target.listener;
+            if listener {
+                self.colour_listener_tickets += 1;
+            }
+            cx.spawn(async move |this, cx| {
                 let _ = ticket.await;
+                if listener {
+                    let _ = this.update(cx, |view, _| {
+                        view.colour_listener_tickets =
+                            view.colour_listener_tickets.saturating_sub(1);
+                    });
+                }
             })
             .detach();
         }
@@ -571,8 +647,18 @@ impl PanelView {
             return;
         };
         if let Ok(ticket) = result {
-            cx.spawn(async move |_, _| {
+            let listener = target.listener;
+            if listener {
+                self.colour_listener_tickets += 1;
+            }
+            cx.spawn(async move |this, cx| {
                 let _ = ticket.await;
+                if listener {
+                    let _ = this.update(cx, |view, _| {
+                        view.colour_listener_tickets =
+                            view.colour_listener_tickets.saturating_sub(1);
+                    });
+                }
             })
             .detach();
         }
