@@ -919,11 +919,14 @@ fn quit_preflight_action(
     colour_open: bool,
     saving: bool,
     cancelled: bool,
+    key_save_done: bool,
 ) -> KeySaveWaitAction {
     if colour_open && elapsed >= QUIT_COLOUR_WAIT {
         KeySaveWaitAction::ColourTimedOut
     } else if colour_open {
         KeySaveWaitAction::Wait
+    } else if key_save_done {
+        KeySaveWaitAction::Finished
     } else {
         key_save_wait_action(elapsed, saving, cancelled)
     }
@@ -944,7 +947,7 @@ fn quit_token_is_current(token: u64, cx: &App) -> bool {
     })
 }
 
-fn wait_for_quit_preflight(token: u64, cx: &mut App) {
+fn wait_for_quit_preflight(token: u64, key_save_done: bool, cx: &mut App) {
     cx.spawn(async move |cx| {
         let started = Instant::now();
         let mut cancelled = false;
@@ -968,8 +971,9 @@ fn wait_for_quit_preflight(token: u64, cx: &mut App) {
                     colour_open,
                     !accounts.is_empty(),
                     cancelled,
+                    key_save_done,
                 );
-                if key_action == KeySaveWaitAction::Cancel {
+                if !key_save_done && key_action == KeySaveWaitAction::Cancel {
                     for accounts in &accounts {
                         accounts.cancel_openai_key_saves();
                     }
@@ -1007,7 +1011,7 @@ fn start_key_save_quit(cx: &mut App) {
         token,
     });
     settle_colours_for_project(None, cx);
-    wait_for_quit_preflight(token, cx);
+    wait_for_quit_preflight(token, false, cx);
 }
 
 fn quit_collection_blocked(entries: &[WindowEntry], cx: &mut App) -> bool {
@@ -1067,6 +1071,10 @@ fn dirty_quit_windows(entries: &[WindowEntry], cx: &App) -> Vec<u64> {
 }
 
 fn collect_quit_decisions(token: Option<u64>, cx: &mut App) {
+    collect_quit_decisions_after_key_save(token, false, cx);
+}
+
+fn collect_quit_decisions_after_key_save(token: Option<u64>, key_save_done: bool, cx: &mut App) {
     let waiting_for_key_save = match token {
         Some(token) => {
             if !quit_token_is_current(token, cx) {
@@ -1093,9 +1101,11 @@ fn collect_quit_decisions(token: Option<u64>, cx: &mut App) {
         return;
     }
     let colour_open = colour_open_for_project(None, cx);
-    if colour_open || !super::key_prompt::saving_openai_accounts(cx).is_empty() {
+    let key_save_pending =
+        !key_save_done && !super::key_prompt::saving_openai_accounts(cx).is_empty();
+    if colour_open || key_save_pending {
         if let Some(token) = token {
-            wait_for_quit_preflight(token, cx);
+            wait_for_quit_preflight(token, key_save_done, cx);
         } else {
             start_key_save_quit(cx);
         }
@@ -1127,7 +1137,7 @@ fn collect_quit_decisions(token: Option<u64>, cx: &mut App) {
 }
 
 fn begin_quit_collection(token: u64, cx: &mut App) {
-    collect_quit_decisions(Some(token), cx);
+    collect_quit_decisions_after_key_save(Some(token), true, cx);
 }
 
 pub fn request_quit(cx: &mut App) {
@@ -1697,20 +1707,25 @@ mod tests {
     #[test]
     fn colour_preflight_shares_the_key_save_quit_wait() {
         assert_eq!(
-            quit_preflight_action(Duration::ZERO, true, false, false),
+            quit_preflight_action(Duration::ZERO, true, false, false, false),
             KeySaveWaitAction::Wait
         );
         assert_eq!(
-            quit_preflight_action(QUIT_COLOUR_WAIT, true, false, false),
+            quit_preflight_action(QUIT_COLOUR_WAIT, true, false, false, false),
             KeySaveWaitAction::ColourTimedOut
         );
         assert_eq!(
-            quit_preflight_action(Duration::ZERO, false, false, false),
+            quit_preflight_action(Duration::ZERO, false, false, false, false),
             KeySaveWaitAction::Finished
         );
         assert_eq!(
-            quit_preflight_action(Duration::ZERO, false, true, false),
+            quit_preflight_action(Duration::ZERO, false, true, false, false),
             KeySaveWaitAction::Wait
+        );
+        assert_eq!(
+            quit_preflight_action(Duration::ZERO, false, true, false, true),
+            KeySaveWaitAction::Finished,
+            "a completed key-save fallback must not start a fresh bounded wait"
         );
     }
 
