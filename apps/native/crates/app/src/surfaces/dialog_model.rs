@@ -132,6 +132,10 @@ pub struct Surface {
     pub result_error: bool,
     /// A sheet-wide problem (a failed sign-in, a publish check) under the fields.
     pub warning: Option<String>,
+    /// Whether Return/Escape in a focused text editor dispatch the sheet's
+    /// configured default/cancel actions. Most sheets leave this off so Return
+    /// can edit text normally.
+    pub sheet_keys: bool,
 }
 impl Surface {
     pub fn sheet(
@@ -160,6 +164,7 @@ impl Surface {
             result_line: None,
             result_error: false,
             warning: None,
+            sheet_keys: false,
         }
     }
     pub fn valid(&mut self) {

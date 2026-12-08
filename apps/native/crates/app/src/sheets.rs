@@ -4,7 +4,8 @@
 use crate::dialogs::sheet_layout::native::Sheet;
 use crate::seams::sheet::{
     EditPolicy, OpenSheetHandle, SheetBlueprint, SheetError, SheetEvent, SheetEventAdapter,
-    SheetHost, SheetId, SheetNoteKind, SheetRowNote, SheetRowSpec,
+    SheetHost, SheetId, SheetKeyCommand, SheetNoteKind, SheetRowNote, SheetRowSpec,
+    sheet_key_action,
 };
 use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::{NativePiece, Surface};
@@ -20,17 +21,21 @@ use objc2_app_kit::{
     NSTextView, NSTextViewDelegate, NSUserInterfaceItemIdentification, NSWindow,
 };
 use objc2_foundation::{NSNotification, NSRect, NSString};
-use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeMap,
-};
+use std::{cell::RefCell, collections::BTreeMap};
 
 pub struct TargetState {
     legacy: async_channel::Sender<String>,
-    events: async_channel::Sender<SheetEvent>,
+    events: Option<async_channel::Sender<SheetEvent>>,
     edit_policies: BTreeMap<String, EditPolicy>,
     adapter: RefCell<SheetEventAdapter>,
-    sheet_keys: Cell<bool>,
+    sheet_keys: RefCell<Option<(String, String)>>,
+}
+impl TargetState {
+    fn send_event(&self, event: SheetEvent) {
+        if let Some(events) = &self.events {
+            let _ = events.try_send(event);
+        }
+    }
 }
 
 fn control_edit(notification: &NSNotification) -> Option<(String, String)> {
@@ -67,7 +72,7 @@ define_class!(
                     .copied()
                     .unwrap_or(EditPolicy::CONTINUOUS);
                 if let Some(event) = state.adapter.borrow_mut().changed(&id, value, policy) {
-                    let _ = state.events.try_send(event);
+                    state.send_event(event);
                 }
             }
         }
@@ -76,29 +81,28 @@ define_class!(
             if let Some((id, value)) = control_edit(notification) {
                 let state = self.ivars();
                 if let Some(event) = state.adapter.borrow_mut().committed(&id, value) {
-                    let _ = state.events.try_send(event);
+                    state.send_event(event);
                 }
             }
         }
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn command(&self, _: &NSControl, _: &NSTextView, selector: Sel) -> bool {
-            let action = if !self.ivars().sheet_keys.get() {
-                None
-            } else if selector == sel!(insertNewline:) {
-                Some("apply")
-            } else if selector == sel!(cancelOperation:) {
-                Some("cancel")
-            } else {
-                None
+            let action = {
+                let keys = self.ivars().sheet_keys.borrow();
+                if selector == sel!(insertNewline:) {
+                    sheet_key_action(keys.as_ref(), SheetKeyCommand::Submit).map(str::to_owned)
+                } else if selector == sel!(cancelOperation:) {
+                    sheet_key_action(keys.as_ref(), SheetKeyCommand::Cancel).map(str::to_owned)
+                } else {
+                    None
+                }
             };
+            let handled = action.is_some();
             if let Some(action) = action {
-                let _ = self.ivars().legacy.try_send(action.into());
-                let _ = self
-                    .ivars()
-                    .events
-                    .try_send(SheetEvent::Action(action.into()));
+                let _ = self.ivars().legacy.try_send(action.clone());
+                self.ivars().send_event(SheetEvent::Action(action));
             }
-            action.is_some()
+            handled
         }
     }
     unsafe impl NSTextFieldDelegate for Target {}
@@ -118,7 +122,7 @@ define_class!(
                     .copied()
                     .unwrap_or(EditPolicy::CONTINUOUS);
                 if let Some(event) = state.adapter.borrow_mut().changed(&id, value, policy) {
-                    let _ = state.events.try_send(event);
+                    state.send_event(event);
                 }
             }
         }
@@ -127,7 +131,7 @@ define_class!(
             if let Some((id, value)) = text_edit(notification) {
                 let state = self.ivars();
                 if let Some(event) = state.adapter.borrow_mut().committed(&id, value) {
-                    let _ = state.events.try_send(event);
+                    state.send_event(event);
                 }
             }
         }
@@ -143,7 +147,7 @@ define_class!(
                 let editable = state.edit_policies.contains_key(&id);
                 let value = sender.stringValue().to_string();
                 if let Some(event) = state.adapter.borrow_mut().action(&id, value, editable) {
-                    let _ = state.events.try_send(event);
+                    state.send_event(event);
                 }
             }
         }
@@ -166,14 +170,25 @@ pub struct OpenSheet {
     pub events: async_channel::Receiver<SheetEvent>,
 }
 impl OpenSheet {
-    pub fn present(
+    pub fn present(parts: SheetParts, owner: &NSWindow, first: Option<&str>) -> Self {
+        Self::present_inner(parts, owner, first, false)
+    }
+    /// Presents the sheet with a live typed-event stream. Plain `present`
+    /// keeps legacy-only callers from accumulating contract events they never
+    /// drain (some of those sheets edit secrets).
+    pub(crate) fn present_typed(parts: SheetParts, owner: &NSWindow, first: Option<&str>) -> Self {
+        Self::present_inner(parts, owner, first, true)
+    }
+    fn present_inner(
         (sheet, descriptions): SheetParts,
         owner: &NSWindow,
         first: Option<&str>,
+        typed_events: bool,
     ) -> Self {
         let mtm = MainThreadMarker::new().unwrap();
         let (legacy, actions) = async_channel::unbounded();
         let (events_tx, events) = async_channel::unbounded();
+        let events_tx = typed_events.then_some(events_tx);
         let cancelled_legacy = legacy.clone();
         let cancelled_events = events_tx.clone();
         let edit_policies = sheet.edit_policies.clone();
@@ -184,7 +199,7 @@ impl OpenSheet {
                     events: events_tx,
                     edit_policies,
                     adapter: RefCell::new(SheetEventAdapter::default()),
-                    sheet_keys: Cell::new(false),
+                    sheet_keys: RefCell::new(None),
                 })),
                 init
             ]
@@ -201,7 +216,9 @@ impl OpenSheet {
         // Never begun (held, then dropped): the loop hears Cancel.
         sheet.present(owner, first, move || {
             let _ = cancelled_legacy.try_send("cancel".into());
-            let _ = cancelled_events.try_send(SheetEvent::Cancelled);
+            if let Some(cancelled) = cancelled_events {
+                let _ = cancelled.try_send(SheetEvent::Cancelled);
+            }
         });
         let seeded = sheet
             .controls
@@ -218,9 +235,14 @@ impl OpenSheet {
             events,
         }
     }
-    /// Sends the sheet's Return and Escape actions from its text editor.
+    /// Sends the sheet's legacy Return/Escape actions (`apply`/`cancel`) from
+    /// its text editor.
     pub fn use_sheet_keys(&self) {
-        self.target.ivars().sheet_keys.set(true);
+        self.use_sheet_key_actions("apply", "cancel");
+    }
+    /// Sends configured default/cancel action ids for Return/Escape in a text editor.
+    fn use_sheet_key_actions(&self, submit: &str, cancel: &str) {
+        *self.target.ivars().sheet_keys.borrow_mut() = Some((submit.to_owned(), cancel.to_owned()));
     }
 
     /// Rewrites a field's description line (its reserved height stays).
@@ -340,14 +362,17 @@ impl AppKitSheetHost {
         parts: SheetParts,
         owner: &WindowRef,
         first: Option<&str>,
+        key_actions: Option<(String, String)>,
     ) -> Result<OpenSheetHandle, SheetError> {
+        // Do not police an already attached sheet here: the established
+        // presenter delegates that situation to AppKit, which queues it.
         let window = owner.ns_window();
-        if window.attachedSheet().is_some() {
-            return Err(SheetError::OwnerBusy);
-        }
         self.next += 1;
         let id = SheetId(self.next);
-        let open = OpenSheet::present(parts, window, first);
+        let open = OpenSheet::present_typed(parts, window, first);
+        if let Some((submit, cancel)) = key_actions {
+            open.use_sheet_key_actions(&submit, &cancel);
+        }
         let events = open.events.clone();
         self.sheets.insert(id, open);
         Ok(OpenSheetHandle { id, events })
@@ -360,8 +385,9 @@ impl SheetHost for AppKitSheetHost {
         surface: Surface,
         first: Option<&str>,
     ) -> Result<OpenSheetHandle, SheetError> {
+        let key_actions = surface_key_actions(&surface);
         let parts = from_surface(&surface, &self.tokens);
-        self.open_parts(parts, owner, first)
+        self.open_parts(parts, owner, first, key_actions)
     }
 
     fn open_blueprint(
@@ -370,8 +396,9 @@ impl SheetHost for AppKitSheetHost {
         sheet: SheetBlueprint,
         first: Option<&str>,
     ) -> Result<OpenSheetHandle, SheetError> {
+        let key_actions = blueprint_key_actions(&sheet);
         let parts = blueprint_parts(&sheet, &self.tokens)?;
-        self.open_parts(parts, owner, first)
+        self.open_parts(parts, owner, first, key_actions)
     }
 
     fn text(&self, sheet: SheetId, id: &str) -> String {
@@ -415,6 +442,38 @@ impl SheetHost for AppKitSheetHost {
             sheet.close();
         }
     }
+}
+
+fn surface_key_actions(surface: &Surface) -> Option<(String, String)> {
+    if !surface.sheet_keys {
+        return None;
+    }
+    let submit = surface.buttons.iter().find(|button| button.default)?.id;
+    let cancel = surface
+        .buttons
+        .iter()
+        .find(|button| button.id == "cancel" || button.label == "Cancel")?
+        .id;
+    Some((submit.into(), cancel.into()))
+}
+
+fn blueprint_key_actions(blueprint: &SheetBlueprint) -> Option<(String, String)> {
+    if !blueprint.sheet_keys {
+        return None;
+    }
+    let mut submit = None;
+    let mut cancel = None;
+    for row in &blueprint.rows {
+        if let SheetRowSpec::Button(button) = row {
+            if button.default {
+                submit = Some(button.id.clone());
+            }
+            if button.cancel {
+                cancel = Some(button.id.clone());
+            }
+        }
+    }
+    Some((submit?, cancel?))
 }
 
 fn note_rgb(kind: &SheetNoteKind, tokens: &pm_design::Tokens) -> u32 {

@@ -420,7 +420,7 @@ impl ProjectLibrary {
         };
         let mtm = objc2::MainThreadMarker::new().unwrap();
         let sheet = new_project_sheet(&form, &self.tokens, mtm);
-        let open = OpenSheet::present((sheet, Default::default()), &window, Some("name"));
+        let open = OpenSheet::present_typed((sheet, Default::default()), &window, Some("name"));
         let events = open.events.clone();
         *self.sheet.borrow_mut() = Some(open);
         cx.spawn(async move |this, cx| {
@@ -460,8 +460,14 @@ impl ProjectLibrary {
             match event {
                 // The end of a size edit: a locked aspect moves the other side.
                 SheetEvent::Committed { id, .. } if id == "width" || id == "height" => {
-                    if let SizeEditDecision::Rebalance { width, draft } = decision {
-                        let _ = form.edit_dimension(width, draft);
+                    match decision {
+                        SizeEditDecision::Rebalance { width, draft } => {
+                            let _ = form.edit_dimension(width, draft);
+                        }
+                        SizeEditDecision::AcceptPair { width, height } => {
+                            let _ = form.edit_size(width, height);
+                        }
+                        SizeEditDecision::None => {}
                     }
                     open.set_text("width", &form.width);
                     open.set_text("height", &form.height);

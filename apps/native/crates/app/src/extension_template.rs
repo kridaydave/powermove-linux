@@ -126,6 +126,7 @@ pub(crate) fn surface() -> Surface {
         "Create",
     );
     surface.buttons[1].enabled = false;
+    surface.sheet_keys = true;
     surface
 }
 

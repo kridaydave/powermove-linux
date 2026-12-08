@@ -26,6 +26,26 @@ pub enum SheetEvent {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SheetId(pub u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetKeyCommand {
+    Submit,
+    Cancel,
+}
+
+/// Translates a focused editor key command through a sheet's configured
+/// default/cancel action ids. `None` is the contract opt-out: the platform
+/// editor keeps its ordinary key behavior.
+pub fn sheet_key_action<'a>(
+    keys: Option<&'a (String, String)>,
+    command: SheetKeyCommand,
+) -> Option<&'a str> {
+    let (submit, cancel) = keys?;
+    Some(match command {
+        SheetKeyCommand::Submit => submit,
+        SheetKeyCommand::Cancel => cancel,
+    })
+}
+
 pub struct OpenSheetHandle {
     pub id: SheetId,
     pub events: async_channel::Receiver<SheetEvent>,
@@ -248,6 +268,9 @@ pub struct SheetBlueprint {
     /// Stable button ids in display order.
     pub footer: Vec<String>,
     pub footer_leading: Option<String>,
+    /// Whether Return/Escape in a focused text editor dispatch the default and
+    /// cancel buttons declared in `rows`.
+    pub sheet_keys: bool,
 }
 impl SheetBlueprint {
     pub fn row_keys(&self) -> Vec<&str> {
@@ -373,7 +396,7 @@ pub fn size_edit_decision(
             "height" => Some(false),
             _ => None,
         };
-        if let Some(width) = width {
+        if let Some(width) = width.filter(|_| linked) {
             let current = if width { form_width } else { form_height };
             return if value != current {
                 SizeEditDecision::Rebalance {
@@ -478,6 +501,7 @@ mod tests {
             ],
             footer: vec!["cancel".into(), "create".into()],
             footer_leading: None,
+            sheet_keys: false,
         }
     }
 
@@ -588,6 +612,21 @@ mod tests {
     }
 
     #[test]
+    fn sheet_keys_dispatch_configured_actions_only_when_enabled() {
+        let keys = ("create".to_owned(), "cancel".to_owned());
+        assert_eq!(
+            sheet_key_action(Some(&keys), SheetKeyCommand::Submit),
+            Some("create")
+        );
+        assert_eq!(
+            sheet_key_action(Some(&keys), SheetKeyCommand::Cancel),
+            Some("cancel")
+        );
+        assert_eq!(sheet_key_action(None, SheetKeyCommand::Submit), None);
+        assert_eq!(sheet_key_action(None, SheetKeyCommand::Cancel), None);
+    }
+
+    #[test]
     fn linked_size_rebalances_only_on_end_edit_or_submit_pair_rules() {
         let changed = SheetEvent::Changed {
             id: "width".into(),
@@ -632,6 +671,14 @@ mod tests {
                 "create",
             ),
             SizeEditDecision::None
+        );
+        assert_eq!(
+            size_edit_decision(&committed, false, "2000", "1125", "1920", "1080", "create"),
+            SizeEditDecision::AcceptPair {
+                width: "2000".into(),
+                height: "1125".into(),
+            },
+            "an unlocked commit keeps both visible drafts"
         );
         assert_eq!(
             size_edit_decision(
