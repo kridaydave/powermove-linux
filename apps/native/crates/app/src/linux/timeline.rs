@@ -122,17 +122,21 @@ impl Delegate for TimelineHost {
                     super::LinuxClipboard::Keys(tracks),
                 );
             }
-            HostEffect::EditKeyValues(keys) => {
-                self.keyframe_sheet(crate::dialogs::keyframe_sheet_model::Kind::Value, keys, cx)
-            }
+            HostEffect::EditKeyValues(keys) => self.keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Value,
+                keys,
+                cx,
+            ),
             HostEffect::EditVelocity(keys) => self.keyframe_sheet(
                 crate::dialogs::keyframe_sheet_model::Kind::Velocity,
                 keys,
                 cx,
             ),
-            HostEffect::ScaleKeys(keys) => {
-                self.keyframe_sheet(crate::dialogs::keyframe_sheet_model::Kind::Scale, keys, cx)
-            }
+            HostEffect::ScaleKeys(keys) => self.keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Scale,
+                keys,
+                cx,
+            ),
             _ => {}
         }
     }

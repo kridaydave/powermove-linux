@@ -671,7 +671,7 @@ mod tests {
         let (_view, vcx) = cx.add_window_view(|_, _| super::LinuxTasksWindow {
             motion: Default::default(),
             store,
-            publish: Arc::new(|_| {}),
+            publish: std::sync::Arc::new(|_| {}),
             rows,
             _watch: None,
         });
