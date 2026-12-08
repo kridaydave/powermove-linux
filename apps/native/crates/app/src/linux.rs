@@ -1352,6 +1352,7 @@ impl Editor {
 
     fn close_new_project_sheet(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = self.new_project_sheet.take() {
+            let return_focus = self.sheet_host.return_focus(open.sheet);
             self.sheet_host.close(open.sheet);
             self.sheet_host.notify(cx);
             let handle = cx.windows().into_iter().find(|handle| {
@@ -1362,8 +1363,8 @@ impl Editor {
                     .unwrap_or(false)
             });
             if let Some(handle) = handle {
-                self.defer_with_window(handle, cx, |editor, window, cx| {
-                    window.focus(&editor.focus, cx);
+                self.defer_with_window(handle, cx, move |editor, window, cx| {
+                    window.focus(return_focus.as_ref().unwrap_or(&editor.focus), cx);
                 });
             }
         }
@@ -1380,7 +1381,7 @@ impl Editor {
         form.name = self.sheet_host.text(sheet, "name");
         form.fps = self.sheet_host.text(sheet, "fps");
         form.duration = self.sheet_host.text(sheet, "duration");
-        if let Some(colour) = self.sheet_host.changed_colour(sheet, "background") {
+        if let Some(colour) = self.sheet_host.swatch(sheet, "background") {
             form.background = colour;
         }
         let (width, height) = (
@@ -1391,6 +1392,20 @@ impl Editor {
         if fold_new_project_event(form, event, &width, &height, popup) {
             self.sheet_host.set_text(sheet, "width", &form.width);
             self.sheet_host.set_text(sheet, "height", &form.height);
+            let custom = pm_builtins::RESOLUTIONS.len() + 1;
+            self.sheet_host
+                .select(sheet, "resolution", form.preset.unwrap_or(custom));
+        }
+        let validation = form.validation();
+        let danger = pm_shell::scale().colors.danger;
+        for (id, error) in [
+            ("name", validation.name),
+            ("width", validation.size),
+            ("fps", validation.fps),
+            ("duration", validation.duration),
+        ] {
+            self.sheet_host
+                .describe(sheet, id, error.unwrap_or(""), danger);
         }
         self.sheet_host.enable(sheet, "create", form.can_create());
         self.sheet_host.notify(cx);
@@ -4783,6 +4798,110 @@ mod tests {
             None,
         ));
         assert_eq!((form.width.as_str(), form.height.as_str()), ("800", "600"));
+    }
+
+    #[gpui::test]
+    fn new_project_events_refresh_notes_colour_and_resolution(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        let editor = cx.new(|cx| Editor::new(kernel.clone(), profile.clone(), fonts, audio, cx));
+        cx.update(|cx| {
+            editor.update(cx, |editor, cx| {
+                editor.ready = true;
+                editor.attachment = EditorAttachment::Ready;
+                let form = new_project::NewProjectForm::new(
+                    "owner".into(),
+                    None,
+                    &new_project::default_format(),
+                    &[],
+                );
+                let seed_background = form.background.clone();
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(
+                        &WindowRef::new(23),
+                        new_project::blueprint(&form),
+                        Some("name"),
+                    )
+                    .unwrap();
+                let sheet = open.id;
+                editor.new_project_sheet = Some(NewProjectSheet {
+                    form,
+                    sheet,
+                    owner: 23,
+                });
+
+                editor.sheet_host.set_text(sheet, "name", "");
+                assert!(!editor.new_project_action(
+                    &SheetEvent::Changed {
+                        id: "name".into(),
+                        value: String::new(),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    editor.sheet_host.description(sheet, "name").as_deref(),
+                    Some(new_project::NAME_ERROR)
+                );
+                editor.sheet_host.set_text(sheet, "name", "Valid");
+                assert!(!editor.new_project_action(
+                    &SheetEvent::Changed {
+                        id: "name".into(),
+                        value: "Valid".into(),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    editor.sheet_host.description(sheet, "name").as_deref(),
+                    Some(""),
+                    "a corrected note clears its text but keeps its reserved row"
+                );
+
+                editor.sheet_host.set_swatch(sheet, "background", "#112233");
+                assert!(!editor.new_project_action(&SheetEvent::Action("background".into()), cx,));
+                assert_eq!(
+                    editor.new_project_sheet.as_ref().unwrap().form.background,
+                    "#112233"
+                );
+                editor
+                    .sheet_host
+                    .set_swatch(sheet, "background", &seed_background);
+                assert!(!editor.new_project_action(&SheetEvent::Action("background".into()), cx,));
+                assert_eq!(
+                    editor.new_project_sheet.as_ref().unwrap().form.background,
+                    seed_background,
+                    "resetting the picker to its seed still reaches the form"
+                );
+
+                assert_ne!(
+                    editor.sheet_host.popup(sheet, "resolution"),
+                    Some(pm_builtins::RESOLUTIONS.len() + 1)
+                );
+                editor.sheet_host.set_text(sheet, "width", "960");
+                editor.sheet_host.set_text(sheet, "height", "540");
+                assert!(!editor.new_project_action(
+                    &SheetEvent::Committed {
+                        id: "width".into(),
+                        value: "960".into(),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    editor.sheet_host.popup(sheet, "resolution"),
+                    Some(pm_builtins::RESOLUTIONS.len() + 1),
+                    "editing a custom size selects Custom in the popup"
+                );
+
+                assert!(editor.new_project_action(&SheetEvent::Cancelled, cx));
+            });
+        });
+        actor.shutdown();
     }
 
     #[test]

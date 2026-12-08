@@ -1510,6 +1510,13 @@ impl Editor {
         if window.has_active_prompt() {
             return false;
         }
+        if self
+            .integration
+            .as_ref()
+            .is_some_and(|integration| integration.modal_active(cx))
+        {
+            return false;
+        }
         if event.keystroke.key == "escape"
             && self
                 .integration
@@ -3475,7 +3482,15 @@ impl Render for Editor {
         } else {
             root
         };
-        root
+        if let Some(modal) = self
+            .integration
+            .as_ref()
+            .and_then(|integration| integration.modal(w, cx))
+        {
+            root.child(modal)
+        } else {
+            root
+        }
     }
 }
 
@@ -6073,6 +6088,76 @@ mod keyboard_tests {
             Arc::new(()),
             || None,
         )
+    }
+
+    struct ModalFixture;
+
+    impl crate::integration::Integration for ModalFixture {
+        fn observe(&self, _: &mut Context<Editor>) {}
+        fn command(&self, _: &Command, _: &mut Window, _: &mut App) -> bool {
+            false
+        }
+        fn panel(
+            &self,
+            _: &str,
+            _: layout::Rect,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<AnyElement> {
+            None
+        }
+        fn modal(&self, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+            Some(
+                div()
+                    .id("integration-modal")
+                    .debug_selector(|| "integration-modal".into())
+                    .absolute()
+                    .inset_0()
+                    .into_any_element(),
+            )
+        }
+        fn modal_active(&self, _: &App) -> bool {
+            true
+        }
+        fn project_id(&self, _: &App) -> Option<String> {
+            None
+        }
+        fn status(&self, _: &App) -> String {
+            String::new()
+        }
+        fn drop_paths(&self, _: Vec<PathBuf>, _: &mut App) {}
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_shell_mounts_the_integrations_modal_layer() {
+        let mut cx = app();
+        let window = cx
+            .open_window(size(px(1000.), px(600.)), |_, cx| {
+                cx.new(|cx| {
+                    Editor::new(
+                        Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |editor, _, cx| {
+                editor.integration = Some(Rc::new(ModalFixture));
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(window.into(), "integration-modal")
+                .unwrap()
+                .is_some(),
+            "the shell root mounts the integration modal"
+        );
     }
 
     /// The owner closed the Colour panel from its menu and the next pointer

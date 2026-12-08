@@ -423,6 +423,14 @@ impl Integration for Bridge {
         )
     }
 
+    fn modal(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.0.read(cx).sheet_host.modal_element()
+    }
+
+    fn modal_active(&self, cx: &App) -> bool {
+        self.0.read(cx).sheet_host.has_active_modal()
+    }
+
     fn recent(&self, cx: &App) -> Vec<(String, String)> {
         super::routing::shared_recents(cx).unwrap_or_else(|| self.0.read(cx).recent.clone())
     }

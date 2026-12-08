@@ -33,6 +33,7 @@ struct SheetState {
     marks: BTreeMap<String, (Option<usize>, u32)>,
     toggles: BTreeMap<String, bool>,
     writes: BTreeMap<String, u64>,
+    return_focus: Option<FocusHandle>,
 }
 
 impl SheetState {
@@ -107,6 +108,7 @@ impl SheetState {
             marks: BTreeMap::new(),
             toggles,
             writes: BTreeMap::new(),
+            return_focus: None,
         }
     }
 
@@ -142,12 +144,120 @@ impl SheetState {
     }
 }
 
+type ModalContentFactory = Rc<dyn Fn() -> AnyElement>;
+
+/// GPUI elements are frame-owned. A modal therefore carries a small factory
+/// element: the host keeps the factory and asks it for a fresh tree each frame.
+struct ModalContent {
+    content: ModalContentFactory,
+}
+
+impl ModalContent {
+    fn new(content: impl Fn() -> AnyElement + 'static) -> Self {
+        Self {
+            content: Rc::new(content),
+        }
+    }
+
+    fn factory(&self) -> ModalContentFactory {
+        self.content.clone()
+    }
+}
+
+impl Element for ModalContent {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut child = (self.content)();
+        let layout = child.request_layout(window, cx);
+        (layout, Some(child))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let mut child = request_layout.take()?;
+        child.prepaint(window, cx);
+        Some(child)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = prepaint {
+            child.paint(window, cx);
+        }
+    }
+}
+
+impl IntoElement for ModalContent {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+fn present_modal_content(registry: &mut SheetRegistry, id: ModalId, mut content: AnyElement) {
+    // A frame-owned element cannot be replayed after its frame. This concrete
+    // GPUI host retains the regenerating carrier above; anything else has no
+    // frame content to offer the modal slot.
+    if let Some(content) = content.downcast_mut::<ModalContent>() {
+        registry.modal_content.insert(id, content.factory());
+    } else {
+        registry.modal_content.remove(&id);
+    }
+    if let Some(placement) = registry.modal_placements.get(&id) {
+        let owner = placement.owner().key();
+        registry.modal_active.insert(owner, id);
+    }
+}
+
+fn dismiss_modal(registry: &mut SheetRegistry, id: ModalId) {
+    registry.modal_content.remove(&id);
+    if let Some(placement) = registry.modal_placements.remove(&id) {
+        let owner = placement.owner().key();
+        if registry.modal_active.get(&owner) == Some(&id) {
+            registry.modal_active.remove(&owner);
+        }
+    }
+}
+
 #[derive(Default)]
 struct SheetRegistry {
     sheets: BTreeMap<SheetId, Rc<RefCell<SheetState>>>,
     owners: BTreeMap<u64, SheetId>,
     modal_placements: BTreeMap<ModalId, ModalPlacement>,
     modal_active: BTreeMap<u64, ModalId>,
+    modal_content: BTreeMap<ModalId, ModalContentFactory>,
     next_modal: u64,
 }
 
@@ -173,12 +283,8 @@ impl ModalHost for EmbeddedModalHost {
         id
     }
 
-    fn present(&mut self, id: ModalId, _content: AnyElement, _cx: &mut App) {
-        let mut registry = self.registry.borrow_mut();
-        if let Some(placement) = registry.modal_placements.get(&id) {
-            let owner = placement.owner().key();
-            registry.modal_active.insert(owner, id);
-        }
+    fn present(&mut self, id: ModalId, content: AnyElement, _cx: &mut App) {
+        present_modal_content(&mut self.registry.borrow_mut(), id, content);
     }
 
     fn update(&mut self, id: ModalId, content: AnyElement, cx: &mut App) {
@@ -186,13 +292,7 @@ impl ModalHost for EmbeddedModalHost {
     }
 
     fn dismiss(&mut self, id: ModalId, _cx: &mut App) {
-        let mut registry = self.registry.borrow_mut();
-        if let Some(placement) = registry.modal_placements.remove(&id) {
-            let owner = placement.owner().key();
-            if registry.modal_active.get(&owner) == Some(&id) {
-                registry.modal_active.remove(&owner);
-            }
-        }
+        dismiss_modal(&mut self.registry.borrow_mut(), id);
     }
 
     fn active(&self, owner: &WindowRef) -> Option<ModalId> {
@@ -239,13 +339,39 @@ impl LinuxSheetHost {
     }
 
     pub fn modal_element(&self) -> Option<AnyElement> {
-        (!self.registry.borrow().sheets.is_empty()).then(|| {
+        let content = {
+            let registry = self.registry.borrow();
+            registry
+                .modal_active
+                .values()
+                .find_map(|id| registry.modal_content.get(id).cloned())
+        }?;
+        Some(
             div()
+                .id("linux-modal-slot")
                 .absolute()
                 .inset_0()
-                .child(self.presenter.clone())
-                .into_any_element()
-        })
+                .child(content())
+                .into_any_element(),
+        )
+    }
+
+    pub fn has_active_modal(&self) -> bool {
+        let registry = self.registry.borrow();
+        registry
+            .modal_active
+            .values()
+            .any(|id| registry.modal_content.contains_key(id))
+    }
+
+    pub fn swatch(&self, sheet: SheetId, id: &str) -> Option<String> {
+        self.state(sheet)
+            .and_then(|state| state.borrow().swatches.get(id).cloned())
+    }
+
+    pub fn return_focus(&self, sheet: SheetId) -> Option<FocusHandle> {
+        self.state(sheet)
+            .and_then(|state| state.borrow().return_focus.clone())
     }
 
     pub fn notify(&self, cx: &mut App) {
@@ -255,6 +381,24 @@ impl LinuxSheetHost {
     #[cfg(test)]
     pub fn presenter(&self) -> Entity<SheetPresenter> {
         self.presenter.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_swatch(&mut self, sheet: SheetId, id: &str, value: &str) {
+        if let Some(state) = self.state(sheet) {
+            state.borrow_mut().swatches.insert(id.into(), value.into());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn description(&self, sheet: SheetId, id: &str) -> Option<String> {
+        self.state(sheet).and_then(|state| {
+            state
+                .borrow()
+                .descriptions
+                .get(id)
+                .map(|(text, _)| text.clone())
+        })
     }
 
     fn state(&self, sheet: SheetId) -> Option<Rc<RefCell<SheetState>>> {
@@ -308,7 +452,15 @@ impl SheetHost for LinuxSheetHost {
         registry
             .modal_placements
             .insert(modal, ModalPlacement::Sheet(owner.clone()));
-        registry.modal_active.insert(owner_key, modal);
+        let presenter = self.presenter.downgrade();
+        let content = ModalContent::new(move || {
+            presenter.upgrade().map_or_else(
+                || div().into_any_element(),
+                |presenter| div().size_full().child(presenter).into_any_element(),
+            )
+        })
+        .into_any_element();
+        present_modal_content(&mut registry, modal, content);
         registry.sheets.insert(id, state);
         registry.owners.insert(owner_key, id);
         Ok(OpenSheetHandle { id, events: rx })
@@ -377,8 +529,8 @@ impl SheetHost for LinuxSheetHost {
             if registry.owners.get(&owner) == Some(&sheet) {
                 registry.owners.remove(&owner);
             }
-            if let Some(modal) = registry.modal_active.remove(&owner) {
-                registry.modal_placements.remove(&modal);
+            if let Some(modal) = registry.modal_active.get(&owner).copied() {
+                dismiss_modal(&mut registry, modal);
             }
         }
     }
@@ -388,6 +540,9 @@ pub struct SheetPresenter {
     registry: Rc<RefCell<SheetRegistry>>,
     tokens: pm_design::Tokens,
     fields: BTreeMap<String, FieldSlot>,
+    focus_handles: BTreeMap<String, FocusHandle>,
+    focus_order: Vec<(String, FocusHandle)>,
+    active_sheet: Option<SheetId>,
     popup: Option<String>,
     colour: Option<(String, ColourSlot)>,
     #[cfg(test)]
@@ -404,6 +559,9 @@ impl SheetPresenter {
             registry,
             tokens,
             fields: BTreeMap::new(),
+            focus_handles: BTreeMap::new(),
+            focus_order: Vec::new(),
+            active_sheet: None,
             popup: None,
             colour: None,
             #[cfg(test)]
@@ -418,6 +576,40 @@ impl SheetPresenter {
             .iter()
             .next()
             .map(|(id, state)| (*id, state.clone()))
+    }
+
+    fn control_focus(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus_handles
+            .entry(id.into())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    fn register_focus(&mut self, id: &str, focus: FocusHandle) {
+        if !self.focus_order.iter().any(|(seen, _)| seen == id) {
+            self.focus_order.push((id.into(), focus));
+        }
+    }
+
+    fn focus_tab(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_order.is_empty() {
+            return;
+        }
+        let current = self
+            .focus_order
+            .iter()
+            .position(|(_, focus)| focus.contains_focused(window, cx));
+        let len = self.focus_order.len();
+        let index = current.map_or(if reverse { len - 1 } else { 0 }, |index| {
+            if reverse {
+                (index + len - 1) % len
+            } else {
+                (index + 1) % len
+            }
+        });
+        window.note_keyboard_input();
+        window.focus(&self.focus_order[index].1, cx);
+        cx.notify();
     }
 
     fn send_action(registry: &Rc<RefCell<SheetRegistry>>, sheet: SheetId, action: &str) {
@@ -702,7 +894,8 @@ impl SheetPresenter {
         width: f64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tokens = &self.tokens;
+        let tokens = self.tokens.clone();
+        let tokens = &tokens;
         let radius = tokens.radius.md;
         let selected_label = items
             .get(selected)
@@ -710,6 +903,13 @@ impl SheetPresenter {
             .cloned()
             .unwrap_or_else(|| "Custom".into());
         let open = self.popup.as_deref() == Some(id);
+        let focus = if enabled {
+            let focus = self.control_focus(id, cx);
+            self.register_focus(id, focus.clone());
+            Some(focus)
+        } else {
+            None
+        };
         let popup_id = id.to_owned();
         let mut control = div()
             .id(format!("sheet-popup-{id}"))
@@ -732,17 +932,19 @@ impl SheetPresenter {
             .child(selected_label)
             .child("⌄");
         if enabled {
-            control = control
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.stop_propagation();
-                    view.popup = if view.popup.as_deref() == Some(popup_id.as_str()) {
-                        None
-                    } else {
-                        Some(popup_id.clone())
-                    };
-                    cx.notify();
-                }));
+            control = control.cursor_pointer();
+            if let Some(focus) = focus {
+                control = control.track_focus(&focus);
+            }
+            control = control.on_click(cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
+                view.popup = if view.popup.as_deref() == Some(popup_id.as_str()) {
+                    None
+                } else {
+                    Some(popup_id.clone())
+                };
+                cx.notify();
+            }));
         }
         if open {
             let radius = tokens.radius.lg;
@@ -824,6 +1026,7 @@ impl SheetPresenter {
         sheet: SheetId,
         spec: &crate::seams::sheet::SheetButtonSpec,
         enabled: bool,
+        focus: Option<&FocusHandle>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let spec = spec.clone();
@@ -882,10 +1085,13 @@ impl SheetPresenter {
                 spec.label.clone().into_any_element()
             })
             .when(enabled, |button| {
+                let button = button.cursor_pointer();
+                let button = if let Some(focus) = focus {
+                    button.track_focus(focus)
+                } else {
+                    button
+                };
                 button
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
                     .hover_style(|style| {
                         style.bg(rgb(if default {
                             tokens.colors.accent
@@ -950,6 +1156,9 @@ impl SheetPresenter {
                         window,
                         cx,
                     );
+                    if enabled {
+                        self.register_focus(&row.id, field.read(cx).focus.clone());
+                    }
                     let note = self.note_text(state, &row.id, row.note.as_ref());
                     rows.push(
                         div()
@@ -977,6 +1186,9 @@ impl SheetPresenter {
                         window,
                         cx,
                     );
+                    if enabled {
+                        self.register_focus(&row.id, field.read(cx).focus.clone());
+                    }
                     let tokens = &self.tokens;
                     let control = div()
                         .flex()
@@ -1028,6 +1240,10 @@ impl SheetPresenter {
                         window,
                         cx,
                     );
+                    if enabled {
+                        self.register_focus(&row.first.id, first.read(cx).focus.clone());
+                        self.register_focus(&row.second.id, second.read(cx).focus.clone());
+                    }
                     let mut pair = div()
                         .flex()
                         .items_center()
@@ -1041,13 +1257,17 @@ impl SheetPresenter {
                             .get(&button.id)
                             .copied()
                             .unwrap_or(button.enabled);
-                        pair = pair.child(
-                            div()
-                                .w(px(control_width))
-                                .flex()
-                                .justify_center()
-                                .child(self.button_element(sheet, button, enabled, cx)),
-                        );
+                        let focus = if enabled {
+                            let focus = self.control_focus(&button.id, cx);
+                            self.register_focus(&button.id, focus.clone());
+                            Some(focus)
+                        } else {
+                            None
+                        };
+                        pair =
+                            pair.child(div().w(px(control_width)).flex().justify_center().child(
+                                self.button_element(sheet, button, enabled, focus.as_ref(), cx),
+                            ));
                     } else if !row.unit.is_empty() {
                         pair = pair.child(div().text_color(rgb(muted)).child(row.unit.clone()));
                     }
@@ -1083,7 +1303,8 @@ impl SheetPresenter {
                     );
                 }
                 SheetRowSpec::Swatch(row) => {
-                    let tokens = &self.tokens;
+                    let tokens = self.tokens.clone();
+                    let tokens = &tokens;
                     let value = state
                         .swatches
                         .get(&row.id)
@@ -1095,6 +1316,13 @@ impl SheetPresenter {
                     let [hue, saturation, lightness] = colour.hsl();
                     let alpha = colour.0[3];
                     let swatch_id = row.id.clone();
+                    let focus = if enabled {
+                        let focus = self.control_focus(&row.id, cx);
+                        self.register_focus(&row.id, focus.clone());
+                        Some(focus)
+                    } else {
+                        None
+                    };
                     let mut control = div()
                         .id(format!("sheet-swatch-{}", row.id))
                         .debug_selector(|| format!("sheet-swatch-{}", row.id))
@@ -1108,12 +1336,16 @@ impl SheetPresenter {
                         .border_color(rgb(tokens.colors.hairline))
                         .bg(hsla(hue / 360., saturation, lightness, alpha))
                         .when(enabled, |swatch| {
-                            swatch.cursor_pointer().on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    cx.stop_propagation();
-                                    view.open_colour(sheet, &swatch_id, window, cx);
-                                },
-                            ))
+                            let swatch = swatch.cursor_pointer();
+                            let swatch = if let Some(focus) = focus {
+                                swatch.track_focus(&focus)
+                            } else {
+                                swatch
+                            };
+                            swatch.on_click(cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.open_colour(sheet, &swatch_id, window, cx);
+                            }))
                         });
                     if self
                         .colour
@@ -1158,10 +1390,22 @@ impl Render for SheetPresenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((sheet, state)) = self.active() else {
             self.fields.clear();
+            self.focus_handles.clear();
+            self.focus_order.clear();
+            self.active_sheet = None;
             self.popup = None;
             self.colour = None;
             return div().into_any_element();
         };
+        if self.active_sheet != Some(sheet) {
+            self.fields.clear();
+            self.focus_handles.clear();
+            self.focus_order.clear();
+            self.active_sheet = Some(sheet);
+            self.popup = None;
+            self.colour = None;
+        }
+        self.focus_order.clear();
         let state = state.borrow().clone();
         let layout = SheetLayout::resolve(&self.tokens, state.blueprint.wide);
         let tokens = self.tokens.clone();
@@ -1191,10 +1435,14 @@ impl Render for SheetPresenter {
             && let Some(slot) = self.fields.get(first)
         {
             let focus = slot.field.read(cx).focus.clone();
-            window.focus(&focus, cx);
             if let Some(active) = self.registry.borrow().sheets.get(&sheet).cloned() {
-                active.borrow_mut().first_focused = true;
+                let mut active = active.borrow_mut();
+                if active.return_focus.is_none() {
+                    active.return_focus = window.focused(cx);
+                }
+                active.first_focused = true;
             }
+            window.focus(&focus, cx);
         }
         let footer_buttons = state
             .blueprint
@@ -1207,7 +1455,14 @@ impl Render for SheetPresenter {
                     .get(&button.id)
                     .copied()
                     .unwrap_or(button.enabled);
-                self.button_element(sheet, button, enabled, cx)
+                let focus = if enabled {
+                    let focus = self.control_focus(&button.id, cx);
+                    self.register_focus(&button.id, focus.clone());
+                    Some(focus)
+                } else {
+                    None
+                };
+                self.button_element(sheet, button, enabled, focus.as_ref(), cx)
                     .into_any_element()
             })
             .collect::<Vec<_>>();
@@ -1242,7 +1497,12 @@ impl Render for SheetPresenter {
                     .text_size(px(tokens.typography.body))
                     .shadow(pm_shell::kit::shadows(tokens, pm_design::Elevation::Menu))
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "tab" {
+                            cx.stop_propagation();
+                            view.focus_tab(event.keystroke.modifiers.shift, window, cx);
+                            return;
+                        }
                         let command = match event.keystroke.key.as_str() {
                             "enter" => Some(SheetKeyCommand::Submit),
                             "escape" => Some(SheetKeyCommand::Cancel),
@@ -1254,7 +1514,6 @@ impl Render for SheetPresenter {
                             cx.stop_propagation();
                             Self::send_key_action(&registry, sheet, action);
                         }
-                        let _ = view;
                     }))
                     .child(
                         div()
@@ -1302,9 +1561,11 @@ mod tests {
     use crate::seams::sheet::{SheetError, SheetHost, SheetKeyCommand, sheet_key_action};
     use crate::seams::window::WindowRef;
     use crate::surfaces::new_project::{self, default_format};
+    use gpui::prelude::FluentBuilder as _;
     use gpui::{
-        AppContext as _, Bounds, Context, Entity, EntityInputHandler, IntoElement, ParentElement,
-        Pixels, Render, Styled, VisualTestContext, Window, div, px, size,
+        AppContext as _, Bounds, Context, Entity, EntityInputHandler, FocusHandle, InputEvent as _,
+        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels,
+        Render, Styled, VisualTestContext, Window, div, px, size,
     };
 
     struct Root {
@@ -1313,6 +1574,17 @@ mod tests {
     impl Render for Root {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(self.presenter.clone())
+        }
+    }
+
+    struct HostedRoot(LinuxSheetHost);
+
+    impl Render for HostedRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .when_some(self.0.modal_element(), |root, modal| root.child(modal))
         }
     }
 
@@ -1332,20 +1604,30 @@ mod tests {
         let owner = WindowRef::new(11);
         let other = WindowRef::new(12);
         let registry = std::rc::Rc::new(std::cell::RefCell::new(super::SheetRegistry::default()));
-        let mut host = EmbeddedModalHost::new(registry);
+        let mut host = EmbeddedModalHost::new(registry.clone());
         let modal = host.reserve(ModalPlacement::Sheet(owner.clone()));
         assert_eq!(host.active(&owner), None);
         cx.update(|cx| {
-            host.present(modal, div().into_any_element(), cx);
+            host.present(
+                modal,
+                super::ModalContent::new(|| div().into_any_element()).into_any_element(),
+                cx,
+            );
         });
         assert_eq!(host.active(&owner), Some(modal));
         assert_eq!(host.active(&other), None);
+        assert!(registry.borrow().modal_content.contains_key(&modal));
         cx.update(|cx| {
-            host.update(modal, div().into_any_element(), cx);
+            host.update(
+                modal,
+                super::ModalContent::new(|| div().into_any_element()).into_any_element(),
+                cx,
+            );
         });
         assert_eq!(host.active(&owner), Some(modal));
         cx.update(|cx| host.dismiss(modal, cx));
         assert_eq!(host.active(&owner), None);
+        assert!(!registry.borrow().modal_content.contains_key(&modal));
     }
 
     #[gpui::test]
@@ -1362,6 +1644,7 @@ mod tests {
                 host.open_blueprint(&owner, blueprint.clone(), Some("name")),
                 Err(SheetError::OwnerBusy)
             ));
+            assert_eq!(host.registry.borrow().modal_content.len(), 1);
             let keys = host.state(open.id).unwrap().borrow().key_actions().unwrap();
             assert_eq!(
                 sheet_key_action(Some(&keys), SheetKeyCommand::Submit),
@@ -1372,6 +1655,7 @@ mod tests {
                 Some("cancel")
             );
             host.close(open.id);
+            assert!(host.registry.borrow().modal_content.is_empty());
             let mut unsupported = blueprint;
             unsupported.rows.insert(
                 0,
@@ -1431,6 +1715,181 @@ mod tests {
             Ok(crate::seams::sheet::SheetEvent::Committed { id, value })
                 if id == "width" && value == "960"
         ));
+    }
+
+    #[gpui::test]
+    fn the_modal_slot_renders_the_presented_sheet(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let form = new_project::NewProjectForm::new("owner".into(), None, &default_format(), &[]);
+        let mut host = cx.update(|cx| LinuxSheetHost::new(pm_shell::scale().clone(), cx));
+        host.open_blueprint(
+            &WindowRef::new(20),
+            new_project::blueprint(&form),
+            Some("name"),
+        )
+        .unwrap();
+        let (_root, vcx) = cx.add_window_view(move |_, _| HostedRoot(host));
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(size(px(800.), px(640.)));
+        repaint(&mut vcx);
+        bounds(&mut vcx, "linux-sheet");
+        bounds(&mut vcx, "sheet-row-name");
+    }
+
+    #[gpui::test]
+    fn reopening_rebuilds_fields_for_the_new_sheet(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let form = new_project::NewProjectForm::new("owner".into(), None, &default_format(), &[]);
+        let seed_name = form.name.clone();
+        let blueprint = new_project::blueprint(&form);
+        let mut host = cx.update(|cx| LinuxSheetHost::new(pm_shell::scale().clone(), cx));
+        let first = host
+            .open_blueprint(&WindowRef::new(21), blueprint.clone(), Some("name"))
+            .unwrap();
+        let presenter = host.presenter();
+        let probe = presenter.clone();
+        let (_root, vcx) = cx.add_window_view(move |_, _| Root { presenter });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(size(px(800.), px(640.)));
+        repaint(&mut vcx);
+        let first_field = probe.read_with(&vcx, |presenter, _| {
+            presenter.fields.get("name").unwrap().field.clone()
+        });
+        let initial_len = probe.read_with(&vcx, |presenter, cx| {
+            presenter
+                .fields
+                .get("name")
+                .unwrap()
+                .field
+                .read(cx)
+                .editing_text()
+                .len()
+        });
+        vcx.update(|window, cx| {
+            first_field.update(cx, |field, cx| {
+                field.replace_text_in_range(Some(0..initial_len), "Draft", window, cx);
+            });
+        });
+        repaint(&mut vcx);
+        assert_eq!(host.text(first.id, "name"), "Draft");
+
+        host.close(first.id);
+        let second = host
+            .open_blueprint(&WindowRef::new(21), blueprint, Some("name"))
+            .unwrap();
+        repaint(&mut vcx);
+        let second_field = probe.read_with(&vcx, |presenter, _| {
+            presenter.fields.get("name").unwrap().field.clone()
+        });
+        assert_ne!(first_field.entity_id(), second_field.entity_id());
+        let visible = second_field.read_with(&vcx, |field, _| field.editing_text());
+        assert_eq!(visible, seed_name);
+        host.close(second.id);
+    }
+
+    struct PriorFocus {
+        focus: FocusHandle,
+    }
+
+    impl Render for PriorFocus {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().track_focus(&self.focus)
+        }
+    }
+
+    struct PriorRoot {
+        prior: Entity<PriorFocus>,
+        presenter: Entity<SheetPresenter>,
+    }
+
+    impl Render for PriorRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.prior.clone())
+                .child(self.presenter.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn the_sheet_captures_the_owner_focus_it_should_restore(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let mut host = cx.update(|cx| LinuxSheetHost::new(pm_shell::scale().clone(), cx));
+        let presenter = host.presenter();
+        let prior = cx.new(|cx| PriorFocus {
+            focus: cx.focus_handle().tab_stop(true),
+        });
+        let root_prior = prior.clone();
+        let root_presenter = presenter.clone();
+        let (_root, vcx) = cx.add_window_view(move |_, _| PriorRoot {
+            prior: root_prior,
+            presenter: root_presenter,
+        });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(size(px(800.), px(640.)));
+        repaint(&mut vcx);
+        let prior_focus = prior.read_with(&vcx, |prior, _| prior.focus.clone());
+        vcx.update(|window, cx| window.focus(&prior_focus, cx));
+
+        let form = new_project::NewProjectForm::new("owner".into(), None, &default_format(), &[]);
+        let open = host
+            .open_blueprint(
+                &WindowRef::new(24),
+                new_project::blueprint(&form),
+                Some("name"),
+            )
+            .unwrap();
+        repaint(&mut vcx);
+        assert_eq!(host.return_focus(open.id), Some(prior_focus));
+        host.close(open.id);
+    }
+
+    #[gpui::test]
+    fn tab_cycles_within_the_sheet(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let form = new_project::NewProjectForm::new("owner".into(), None, &default_format(), &[]);
+        let mut host = cx.update(|cx| LinuxSheetHost::new(pm_shell::scale().clone(), cx));
+        let open = host
+            .open_blueprint(
+                &WindowRef::new(22),
+                new_project::blueprint(&form),
+                Some("name"),
+            )
+            .unwrap();
+        let presenter = host.presenter();
+        let probe = presenter.clone();
+        let (_root, vcx) = cx.add_window_view(move |_, _| Root { presenter });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(size(px(800.), px(640.)));
+        repaint(&mut vcx);
+        let press = |vcx: &mut VisualTestContext, keystroke: &str| {
+            vcx.update(|window, cx| {
+                window.dispatch_event(
+                    KeyDownEvent {
+                        keystroke: Keystroke::parse(keystroke).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            });
+        };
+        press(&mut vcx, "tab");
+        repaint(&mut vcx);
+        vcx.update(|window, cx| {
+            let presenter = probe.read(cx);
+            let resolution = presenter.focus_handles.get("resolution").unwrap();
+            assert!(resolution.is_focused(window), "Tab reaches the popup");
+        });
+        press(&mut vcx, "shift-tab");
+        repaint(&mut vcx);
+        vcx.update(|window, cx| {
+            let presenter = probe.read(cx);
+            let name = &presenter.fields.get("name").unwrap().field.read(cx).focus;
+            assert!(name.is_focused(window), "Shift-Tab returns to the name");
+        });
+        host.close(open.id);
     }
 
     fn open_sheet_id(host: &LinuxSheetHost) -> crate::seams::sheet::SheetId {

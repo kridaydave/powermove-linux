@@ -91,6 +91,16 @@ pub trait Integration {
     fn home(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
         None
     }
+    /// The integration's active modal layer, regenerated every frame. The
+    /// shell mounts it above the workspace and chrome; `None` means no modal.
+    fn modal(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
+    /// While true, Linux shell shortcuts and focus traversal stay out of the
+    /// modal's way; the modal owner scopes keys itself.
+    fn modal_active(&self, _cx: &App) -> bool {
+        false
+    }
     fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> {
         None
     }
