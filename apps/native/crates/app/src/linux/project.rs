@@ -418,7 +418,14 @@ pub async fn open(
             (open.id, SessionSource::File(open.path))
         }
         SessionSource::Library { ref project, .. } => (project.clone(), source),
-        SessionSource::New(_) => (pm_kernel::new_id("P"), source),
+        SessionSource::New(ref value) => {
+            let id = value
+                .get("id")
+                .and_then(pm_model::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| pm_kernel::new_id("P"));
+            (id, source)
+        }
     };
     match shell(
         kernel,

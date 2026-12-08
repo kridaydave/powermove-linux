@@ -1,4 +1,4 @@
-use super::{Destination, Editor, Pick, SessionSource, project};
+use super::{Destination, Editor, Pick};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, DevicePixels, Div, ElementId, ExternalPaths,
     IntoElement, MouseButton, MouseDownEvent, ObjectFit, PaintQuad, Render, Role, SharedString,
@@ -91,9 +91,13 @@ impl Render for Editor {
                     .text_size(px(15.))
                     .child(if dirty { format!("{name} •") } else { name }),
             )
-            .child(button("new", "New", can_work, cx, |editor, _, _, cx| {
-                editor.open(SessionSource::New(project::new_project()), cx)
-            }))
+            .child(button(
+                "new",
+                "New",
+                can_work,
+                cx,
+                |editor, _, window, cx| editor.show_new_project(window, cx),
+            ))
             .child(button(
                 "open",
                 "Open…",
@@ -146,6 +150,9 @@ impl Render for Editor {
             } else {
                 self.home_view(false, cx)
             })
+            .when_some(self.sheet_host.modal_element(), |root, modal| {
+                root.child(modal)
+            })
             .when(!status.is_empty(), |root| {
                 root.child(
                     div()
@@ -182,9 +189,7 @@ impl Editor {
                         "New Project",
                         can_work,
                         cx,
-                        |editor, _, _, cx| {
-                            editor.open(SessionSource::New(project::new_project()), cx)
-                        },
+                        |editor, _, window, cx| editor.show_new_project(window, cx),
                     ))
                     .child(button(
                         "home-open",

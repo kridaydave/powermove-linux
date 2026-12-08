@@ -16,12 +16,17 @@ mod project;
 mod recovery_prompt;
 mod routing;
 mod session_store;
+mod sheet;
 pub(crate) mod timeline;
 mod viewer;
 mod workspace;
 
 use crate::gizmo::text::TextEditTicket;
 use crate::platform::{PickKind, PlatformIo, WindowRef};
+use crate::seams::modal::ModalHost;
+use crate::seams::sheet::{SheetEvent, SheetHost, SizeEditDecision, size_edit_decision};
+use crate::seams::window::WindowRef as ShellWindowRef;
+use crate::surfaces::new_project;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Task, Window};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
@@ -218,6 +223,12 @@ fn end_nudge_burst_for_adoption(open: bool, same_context: bool, selection_change
     open && (!same_context || selection_changed)
 }
 
+struct NewProjectSheet {
+    form: new_project::NewProjectForm,
+    sheet: crate::seams::sheet::SheetId,
+    owner: u64,
+}
+
 struct Editor {
     kernel: KernelHandle,
     profile: PathBuf,
@@ -259,6 +270,8 @@ struct Editor {
     focus: FocusHandle,
     shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     menu_bar: Entity<pm_shell::linux::MenuBar>,
+    sheet_host: sheet::LinuxSheetHost,
+    new_project_sheet: Option<NewProjectSheet>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
     disabled_commands: BTreeSet<String>,
@@ -504,6 +517,56 @@ fn take_document_undo(
     committed && same_document
 }
 
+/// The New Project form reducer shared by the sheet event task and tests.
+/// `width`/`height` are the controls' visible drafts; the form's stored pair is
+/// the last accepted value. Returns whether both controls must be republished.
+fn fold_new_project_event(
+    form: &mut new_project::NewProjectForm,
+    event: &SheetEvent,
+    width: &str,
+    height: &str,
+    popup: Option<usize>,
+) -> bool {
+    let decision = size_edit_decision(
+        event,
+        form.linked == Some(true),
+        width,
+        height,
+        &form.width,
+        &form.height,
+        "create",
+    );
+    match event {
+        SheetEvent::Committed { id, .. } if id == "width" || id == "height" => {
+            match decision {
+                SizeEditDecision::Rebalance { width, draft } => {
+                    let _ = form.edit_dimension(width, draft);
+                }
+                SizeEditDecision::AcceptPair { width, height } => {
+                    let _ = form.edit_size(width, height);
+                }
+                SizeEditDecision::None => {}
+            }
+            true
+        }
+        SheetEvent::Action(id) if id == "link" => {
+            form.linked = form.linked.map(|linked| !linked);
+            false
+        }
+        SheetEvent::Action(id) if id == "resolution" => {
+            let _ =
+                form.choose_preset(popup.filter(|index| *index < pm_builtins::RESOLUTIONS.len()));
+            true
+        }
+        _ => {
+            if let SizeEditDecision::AcceptPair { width, height } = decision {
+                let _ = form.edit_size(width, height);
+            }
+            false
+        }
+    }
+}
+
 impl Editor {
     fn new(
         kernel: KernelHandle,
@@ -590,6 +653,8 @@ impl Editor {
             focus: cx.focus_handle(),
             shell: None,
             menu_bar,
+            sheet_host: sheet::LinuxSheetHost::new(pm_shell::scale().clone(), cx),
+            new_project_sheet: None,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
             disabled_commands: BTreeSet::new(),
@@ -1217,6 +1282,153 @@ impl Editor {
     fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.status = message.into();
         cx.notify();
+    }
+
+    /// Present the portable New Project form as this window's sheet. Linux
+    /// keeps the GPUI controls in `linux::sheet`; this reducer sees only the
+    /// same typed row events as macOS.
+    pub(super) fn show_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner_key = window.window_handle().window_id().as_u64();
+        self.show_new_project_for_owner(owner_key, cx);
+    }
+
+    pub(super) fn show_new_project_for_owner(&mut self, owner_key: u64, cx: &mut Context<Self>) {
+        if self.new_project_sheet.is_some() || self.opening || self.busy {
+            return;
+        }
+        let owner = ShellWindowRef::new(owner_key);
+        if self.sheet_host.modal().active(&owner).is_some() {
+            return;
+        }
+        let published = self.current_published();
+        let current = new_project::current_format(published.as_deref());
+        let store = pm_kernel::library::LibraryStore::open(&self.profile);
+        let mut names = store
+            .projects()
+            .into_iter()
+            .chain(store.trash())
+            .flatten()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            names = self.recent.iter().map(|(_, name)| name.clone()).collect();
+        }
+        let form = new_project::NewProjectForm::new(
+            owner_key.to_string(),
+            current.as_ref(),
+            &new_project::default_format(),
+            &names,
+        );
+        let blueprint = new_project::blueprint(&form);
+        let open = match self
+            .sheet_host
+            .open_blueprint(&owner, blueprint, Some("name"))
+        {
+            Ok(open) => open,
+            Err(error) => {
+                self.message(format!("The New Project sheet could not open: {error}"), cx);
+                return;
+            }
+        };
+        let sheet = open.id;
+        let events = open.events.clone();
+        self.new_project_sheet = Some(NewProjectSheet {
+            form,
+            sheet,
+            owner: owner_key,
+        });
+        self.sheet_host.notify(cx);
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let done = this.update(cx, |editor, cx| editor.new_project_action(&event, cx));
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_new_project_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.new_project_sheet.take() {
+            self.sheet_host.close(open.sheet);
+            self.sheet_host.notify(cx);
+            let handle = cx.windows().into_iter().find(|handle| {
+                handle
+                    .update(cx, |_, window, _| {
+                        window.window_handle().window_id().as_u64() == open.owner
+                    })
+                    .unwrap_or(false)
+            });
+            if let Some(handle) = handle {
+                self.defer_with_window(handle, cx, |editor, window, cx| {
+                    window.focus(&editor.focus, cx);
+                });
+            }
+        }
+    }
+
+    /// Reads the sheet back into the portable form. Returns true once the
+    /// sheet has ended. The size/link/resolution decisions mirror macOS.
+    fn new_project_action(&mut self, event: &SheetEvent, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.new_project_sheet.as_mut() else {
+            return true;
+        };
+        let sheet = open.sheet;
+        let form = &mut open.form;
+        form.name = self.sheet_host.text(sheet, "name");
+        form.fps = self.sheet_host.text(sheet, "fps");
+        form.duration = self.sheet_host.text(sheet, "duration");
+        if let Some(colour) = self.sheet_host.changed_colour(sheet, "background") {
+            form.background = colour;
+        }
+        let (width, height) = (
+            self.sheet_host.text(sheet, "width"),
+            self.sheet_host.text(sheet, "height"),
+        );
+        let popup = self.sheet_host.popup(sheet, "resolution");
+        if fold_new_project_event(form, event, &width, &height, popup) {
+            self.sheet_host.set_text(sheet, "width", &form.width);
+            self.sheet_host.set_text(sheet, "height", &form.height);
+        }
+        self.sheet_host.enable(sheet, "create", form.can_create());
+        self.sheet_host.notify(cx);
+        if matches!(event, SheetEvent::Cancelled)
+            || matches!(event, SheetEvent::Action(id) if id == "cancel")
+        {
+            self.close_new_project_sheet(cx);
+            cx.notify();
+            true
+        } else if matches!(event, SheetEvent::Action(id) if id == "create") {
+            let Some(values) = form.values() else {
+                form.submitting = false;
+                self.sheet_host.enable(sheet, "create", form.can_create());
+                self.sheet_host.enable(sheet, "cancel", true);
+                self.sheet_host.notify(cx);
+                self.message("The project values are incomplete.", cx);
+                return false;
+            };
+            form.submitting = true;
+            let id = pm_kernel::new_id("P");
+            match new_project::project_value(&id, &values) {
+                Ok(project) => {
+                    self.close_new_project_sheet(cx);
+                    routing::open_from_editor(self, SessionSource::New(project), cx);
+                }
+                Err(_) => {
+                    form.submitting = false;
+                    self.sheet_host.enable(sheet, "create", form.can_create());
+                    self.sheet_host.enable(sheet, "cancel", true);
+                    self.sheet_host.notify(cx);
+                    self.message("The project could not be created.", cx);
+                    return false;
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn load_recent(&mut self, cx: &mut Context<Self>) {
@@ -3480,7 +3692,7 @@ impl Editor {
             } else if mods.number_of_modifiers() == 1 {
                 // Keep the simple editor's existing New and Redo shortcuts.
                 match key.as_str() {
-                    "n" => self.open(SessionSource::New(project::new_project()), cx),
+                    "n" => self.show_new_project(window, cx),
                     "y" => self.history(true, cx),
                     _ => return,
                 }
@@ -3744,7 +3956,8 @@ impl Editor {
             "closeTab" => self.session.is_some(),
             "toggleSkimming" | "toggleAudioSkimming" => true,
             "openRecent" => self.ready && !self.recent.is_empty(),
-            "newProject" | "open" => self.ready && !self.busy,
+            "newProject" => self.ready && !self.busy && self.new_project_sheet.is_none(),
+            "open" => self.ready && !self.busy,
             "delete" => {
                 !self.busy
                     && (!self.timeline.selection.layers().is_empty()
@@ -3800,9 +4013,7 @@ impl Editor {
         }
         let frame = 1. / self.timeline.index.fps.max(1.);
         match command {
-            "newProject" => {
-                routing::open_from_editor(self, SessionSource::New(project::new_project()), cx)
-            }
+            "newProject" => self.show_new_project(window, cx),
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
                 if self.simple_editor {
@@ -4503,6 +4714,229 @@ mod tests {
                     .unwrap_or(0)
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn new_project_reducer_dispatches_changed_committed_and_action_events() {
+        let mut form = new_project::NewProjectForm::new(
+            "owner".into(),
+            None,
+            &new_project::default_format(),
+            &[],
+        );
+        assert!(!fold_new_project_event(
+            &mut form,
+            &SheetEvent::Changed {
+                id: "width".into(),
+                value: "960".into(),
+            },
+            "960",
+            "1080",
+            None,
+        ));
+        assert_eq!(
+            (form.width.as_str(), form.height.as_str()),
+            ("1920", "1080")
+        );
+
+        assert!(fold_new_project_event(
+            &mut form,
+            &SheetEvent::Committed {
+                id: "width".into(),
+                value: "960".into(),
+            },
+            "960",
+            "1080",
+            None,
+        ));
+        assert_eq!((form.width.as_str(), form.height.as_str()), ("960", "540"));
+
+        assert!(!fold_new_project_event(
+            &mut form,
+            &SheetEvent::Action("link".into()),
+            "960",
+            "540",
+            None,
+        ));
+        assert_eq!(form.linked, Some(false));
+
+        assert!(fold_new_project_event(
+            &mut form,
+            &SheetEvent::Action("resolution".into()),
+            "960",
+            "540",
+            Some(2),
+        ));
+        let (_, width, height) = pm_builtins::RESOLUTIONS[2];
+        assert_eq!(
+            (form.width, form.height),
+            (width.to_string(), height.to_string())
+        );
+
+        form.width = "1920".into();
+        form.height = "1080".into();
+        assert!(!fold_new_project_event(
+            &mut form,
+            &SheetEvent::Action("create".into()),
+            "800",
+            "600",
+            None,
+        ));
+        assert_eq!((form.width.as_str(), form.height.as_str()), ("800", "600"));
+    }
+
+    #[test]
+    fn a_valid_form_project_value_opens_in_the_kernel_with_its_authored_identity() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let form = new_project::NewProjectForm::new(
+            "owner".into(),
+            None,
+            &new_project::default_format(),
+            &[],
+        );
+        let values = form.values().expect("the seeded form is valid");
+        let id = pm_kernel::new_id("P");
+        let value = new_project::project_value(&id, &values).unwrap();
+        let (session, published, _) =
+            pollster::block_on(project::open(&kernel, &profile, SessionSource::New(value)))
+                .unwrap();
+        assert_eq!(session.project, id);
+        assert_eq!(published.project, id);
+        let root = published.snapshot.root().unwrap();
+        assert_eq!(
+            root.get("name").and_then(crate::node_string),
+            Some(values.name.as_str())
+        );
+        let comp = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
+            .expect("the new project has an open composition");
+        assert_eq!(comp.get("w").and_then(crate::node_number), Some(1920.));
+        assert_eq!(comp.get("h").and_then(crate::node_number), Some(1080.));
+        assert_eq!(comp.get("fps").and_then(crate::node_number), Some(30.));
+        assert_eq!(comp.get("dur").and_then(crate::node_number), Some(10.));
+        assert_eq!(comp.get("bg").and_then(crate::node_string), Some("#09090A"));
+        assert!(matches!(
+            published.session.as_ref().map(|session| &session.destination),
+            Some(SessionDestination::Library(library)) if library == &id
+        ));
+    }
+
+    #[gpui::test]
+    fn cancelling_the_new_project_sheet_writes_no_project(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        let editor = cx.new(|cx| Editor::new(kernel.clone(), profile.clone(), fonts, audio, cx));
+        cx.update(|cx| {
+            editor.update(cx, |editor, cx| {
+                editor.ready = true;
+                editor.attachment = EditorAttachment::Ready;
+                let form = new_project::NewProjectForm::new(
+                    "owner".into(),
+                    None,
+                    &new_project::default_format(),
+                    &[],
+                );
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(
+                        &ShellWindowRef::new(9),
+                        new_project::blueprint(&form),
+                        Some("name"),
+                    )
+                    .unwrap();
+                editor.new_project_sheet = Some(NewProjectSheet {
+                    form,
+                    sheet: open.id,
+                    owner: 9,
+                });
+                assert!(editor.new_project_action(&SheetEvent::Cancelled, cx));
+                assert!(editor.new_project_sheet.is_none());
+                assert!(editor.session.is_none());
+                assert!(!editor.busy);
+            });
+        });
+        let store = pm_kernel::library::LibraryStore::open(&profile);
+        assert!(store.projects().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn creating_the_new_project_sheet_opens_the_authored_project(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        let editor = cx.new(|cx| Editor::new(kernel.clone(), profile.clone(), fonts, audio, cx));
+        cx.update(|cx| {
+            editor.update(cx, |editor, cx| {
+                editor.ready = true;
+                editor.attachment = EditorAttachment::Ready;
+                let mut form = new_project::NewProjectForm::new(
+                    "owner".into(),
+                    None,
+                    &new_project::default_format(),
+                    &[],
+                );
+                form.name = "Authored Film".into();
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(
+                        &ShellWindowRef::new(10),
+                        new_project::blueprint(&form),
+                        Some("name"),
+                    )
+                    .unwrap();
+                editor.new_project_sheet = Some(NewProjectSheet {
+                    form,
+                    sheet: open.id,
+                    owner: 10,
+                });
+                assert!(editor.new_project_action(&SheetEvent::Action("create".into()), cx));
+                assert!(editor.new_project_sheet.is_none());
+                assert!(editor.busy);
+            });
+        });
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if cx.update(|cx| editor.read_with(cx, |editor, _| !editor.busy)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update(|cx| {
+            editor.read_with(cx, |editor, _| {
+                assert!(!editor.busy);
+                let published = editor.published.as_ref().expect("the project opened");
+                assert_eq!(
+                    published
+                        .snapshot
+                        .root()
+                        .and_then(|root| root.get("name"))
+                        .and_then(crate::node_string),
+                    Some("Authored Film")
+                );
+                assert!(matches!(
+                    published
+                        .session
+                        .as_ref()
+                        .map(|session| &session.destination),
+                    Some(SessionDestination::Library(_))
+                ));
+            });
+        });
+        actor.shutdown();
     }
 
     #[gpui::test]

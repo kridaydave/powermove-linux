@@ -40,11 +40,7 @@ pub(super) fn open(
                 use pm_shell::welcome::{Button, Frame};
                 let actions = Rc::new(move |action: &str, cx: &mut App| {
                     let _ = owner.update(cx, |editor, cx| match action {
-                        "new" => super::routing::open_from_editor(
-                            editor,
-                            pm_kernel::session::SessionSource::New(super::project::new_project()),
-                            cx,
-                        ),
+                        "new" => editor.show_new_project_for_owner(key, cx),
                         "open" => editor.pick(super::Pick::Project, cx),
                         _ => {}
                     });
