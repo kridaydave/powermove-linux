@@ -589,7 +589,7 @@ impl OpenJob {
                 // so the verdict here is computed from it too.
                 let (document, history, upgraded) =
                     open_upgrade(opened.document.clone(), opened.history.clone());
-                let hash = document.canonical_hash().unwrap_or_default();
+                let hash = crate::model::file_hash(&document);
                 if let Some(dir) = self.journal_dir {
                     let inputs = freshness(journal_inputs(&dir));
                     if !inputs.is_empty() {
@@ -744,9 +744,9 @@ impl SaveJob {
         // Found once and kept where the save looks for it.
         (self.warm)();
         let proof = self.snapshot.map(|(document, history)| {
-            let stripped = crate::model::without_derived_key_ids(&document);
+            let stripped = crate::model::written_form(&document);
             let reopened = crate::model::hash_reopened_stripped(&stripped);
-            let actual = document.canonical_hash().unwrap_or_default();
+            let actual = crate::model::file_hash(&document);
             SaveRecoveryProof {
                 edition: document.edition(),
                 history_steps: history.saved_steps(),
@@ -2113,9 +2113,7 @@ impl Kernel {
                     }
                     None => (open_upgrade(document, None).0, None),
                 };
-                let hash = document
-                    .canonical_hash()
-                    .unwrap_or_else(|| crate::kernel::base_hash_of(&p.project));
+                let hash = crate::model::file_hash(&document);
                 opened_state = held.map(|(history, upgraded)| OpenedState {
                     document: document.clone(),
                     history,
@@ -2435,10 +2433,7 @@ impl Kernel {
                         }
                     }
                 };
-                let hash = state
-                    .document
-                    .canonical_hash()
-                    .unwrap_or_else(|| crate::kernel::base_hash_of(&Value::Null));
+                let hash = crate::model::file_hash(&state.document);
                 opened_state = Some(state);
                 (OpenSource::File(opened), Destination::File(path), hash)
             }
@@ -2492,7 +2487,7 @@ impl Kernel {
             if matches!(mode, RecoveryMode::Ask)
                 && let Recovery::Recovered(r) | Recovery::Copy { recovered: r, .. } = &recovered
                 && !r.truncated
-                && r.document.canonical_hash().as_deref() == Some(&base)
+                && crate::model::file_hash(&r.document) == base
                 && let Some((history, workspace)) = &saved
                 && (r.history.saves_as(history) || r.history.regroups(history))
                 && r.workspace == *workspace

@@ -427,11 +427,7 @@ impl Kernel {
         saved &= supersedes.is_empty() && history_error.is_none() && !store.upgraded_on_open();
         let base_hash = match known_base.filter(|_| !store.upgraded_on_open()) {
             Some(hash) => hash,
-            None => store
-                .current()
-                .root()
-                .map(pm_model::hash::canonical_hash)
-                .unwrap_or_default(),
+            None => model::file_hash(&store.current()),
         };
         if store
             .root()
@@ -858,12 +854,14 @@ impl Kernel {
         let (hash, history, rekeyed) = match proof {
             Some(proof) => (proof.hash.clone(), proof.history.clone(), proof.rekeyed),
             None => {
-                let reopened = if std::sync::Arc::ptr_eq(document, current) {
-                    model::reopened_hash(current)
+                let (reopened, actual) = if std::sync::Arc::ptr_eq(document, current) {
+                    model::identity(current)
                 } else {
-                    model::hash_reopened_stripped(document)
+                    (
+                        model::hash_reopened_stripped(document),
+                        model::file_hash(current),
+                    )
                 };
-                let actual = current.canonical_hash().unwrap_or_default();
                 let rekeyed = reopened.as_ref().is_some_and(|hash| hash != &actual);
                 (
                     reopened.unwrap_or(actual),
@@ -955,15 +953,13 @@ impl Kernel {
         // Keys stored without ids are named by place when the base is read
         // back; once a session moved some, its names differ from that read,
         // so it continues from a checkpoint as for a base it does not read.
-        let reopened = model::reopened_hash(current);
+        let (reopened, actual) = model::identity(current);
         if let Some(reopened) = &reopened
-            && Some(reopened) != current.canonical_hash().as_ref()
+            && *reopened != actual
         {
             base_is_read_back = false;
         }
-        let hash = library_hash.unwrap_or_else(|| {
-            reopened.unwrap_or_else(|| current.canonical_hash().unwrap_or_default())
-        });
+        let hash = library_hash.unwrap_or_else(|| reopened.unwrap_or(actual));
         if let (Some(d), Some(dir)) = (&self.durability, dir) {
             if let Some(j) = &slot.journal {
                 j.sync_now()
@@ -1152,7 +1148,9 @@ impl Kernel {
 /// The canonical hash the journal uses for a project value (stored or
 /// canonical form): pass it as `current_base` to [`Kernel::recover`].
 pub fn base_hash_of(project: &Value) -> String {
-    pm_model::hash::canonical_hash(&model::to_canonical(project.clone()))
+    let mut project = project.clone();
+    model::strip_legacy_vertex_channels(&mut project);
+    pm_model::hash::canonical_hash(&model::to_canonical(project))
 }
 
 #[allow(dead_code)]

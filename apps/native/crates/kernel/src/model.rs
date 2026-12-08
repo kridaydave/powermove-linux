@@ -916,10 +916,6 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
 /// `None` when it has no key stored without an id (its own hash is that).
 /// A recovery journal's base is that document: a session whose keys moved
 /// since they were named differs from it.
-pub(crate) fn reopened_hash(document: &std::sync::Arc<pm_model::Document>) -> Option<String> {
-    hash_reopened_stripped(&without_derived_key_ids(document))
-}
-
 pub(crate) fn hash_reopened_stripped(stripped: &pm_model::Document) -> Option<String> {
     let root_stripped = stripped.root()?;
     let naming = naming_ops(root_stripped, None);
@@ -1046,6 +1042,247 @@ pub fn strip_derived_key_ids(project: &mut pm_model::Value) {
     }
 }
 
+// ── legacy vertex channels ─────────────────────────────────────────────────
+//
+// A shape path stores its geometry in `vertices`; the open-time upgrade
+// (`pm_eval::vector::migrate_project`) gives each one a `p.path` channel that
+// snapshots the evaluated geometry, marked `legacyVertices`, so the timeline,
+// inspector and evaluator address the path as a channel while the vertices
+// stay the playback source. The same upgrade turns a non-default trim or
+// repeater into a `d.shapeAnimators` record marked `legacyNative`. The
+// shipped app writes neither, so both live for the session and are taken off
+// whenever the project is written ([`without_legacy_vertex_channels`]): the
+// file keeps main's form. A path an edit materialises loses its marker
+// (`commands::channels::materialize`, `commands::vector::edit_path`), so its
+// channel is real data and stays; so is an authored animator record.
+
+/// Whether `node` is a marker the legacy-vertex upgrade wrote.
+fn legacy_marker(node: &Node) -> bool {
+    match node.kind() {
+        NodeKind::Bool(marked) => *marked,
+        NodeKind::Number(n) => *n != 0.0 && !n.is_nan(),
+        NodeKind::String(s) => !s.as_bytes().is_empty(),
+        _ => false,
+    }
+}
+
+fn is_legacy_vertex_channel_node(node: &Node) -> bool {
+    node.get("legacyVertices").is_some_and(legacy_marker)
+}
+
+fn is_legacy_native_animator_node(node: &Node) -> bool {
+    node.get("legacyNative").is_some_and(legacy_marker)
+}
+
+/// The value twin of [`legacy_marker`], so the two walks agree on a file.
+fn marker_value(value: &pm_model::Value) -> bool {
+    match value {
+        pm_model::Value::Bool(marked) => *marked,
+        pm_model::Value::Number(n) => *n != 0.0 && !n.is_nan(),
+        pm_model::Value::String(s) => !s.as_bytes().is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `value` is a channel the legacy-vertex upgrade wrote.
+fn is_legacy_vertex_channel(value: &pm_model::Value) -> bool {
+    matches!(value, pm_model::Value::Object(map)
+        if map.get("legacyVertices").is_some_and(marker_value))
+}
+
+fn is_legacy_native_animator(value: &pm_model::Value) -> bool {
+    matches!(value, pm_model::Value::Object(map)
+        if map.get("legacyNative").is_some_and(marker_value))
+}
+
+/// Takes every member the legacy-vertex upgrade wrote off a project value
+/// (stored or canonical) about to be written.
+pub fn strip_legacy_vertex_channels(project: &mut pm_model::Value) {
+    use pm_model::Value;
+    match project {
+        Value::Object(m) => {
+            if m.get("path").is_some_and(is_legacy_vertex_channel) {
+                m.remove("path");
+            }
+            let edited = m.contains_key("shapeStackEdited");
+            if let Some(Value::Array(records)) = m.get_mut("shapeAnimators") {
+                // An untouched stack is all the open's: the member goes and the
+                // next open derives the records again from the path's legacy
+                // trim and repeater fields. Once a person edits the stack every
+                // record is theirs — the open derives records only when the
+                // member is absent, so they stay and lose the marker only.
+                let untouched = !edited && records.iter().all(is_legacy_native_animator);
+                if untouched {
+                    m.remove("shapeAnimators");
+                } else {
+                    for record in records.iter_mut() {
+                        if let Value::Object(record) = record {
+                            record.remove("legacyNative");
+                        }
+                    }
+                }
+            }
+            for (_, child) in m.iter_mut() {
+                strip_legacy_vertex_channels(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_legacy_vertex_channels),
+        _ => {}
+    }
+}
+
+/// Takes the open's markers off a value, leaving whatever they are on. A
+/// history entry records a channel or a stack whole, and marks a step whose
+/// value is the state at capture time; the file keeps main's form, so the
+/// saved copy keeps no marker. The value stays: an undo restores the state it
+/// recorded, and a marker only means "recompute from the legacy source".
+pub fn strip_derived_markers(value: &mut pm_model::Value) {
+    use pm_model::Value;
+    match value {
+        Value::Object(map) => {
+            map.remove("legacyVertices");
+            map.remove("legacyNative");
+            for (_, child) in map.iter_mut() {
+                strip_derived_markers(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_derived_markers),
+        _ => {}
+    }
+}
+
+/// The document without its [`is_legacy_vertex_channel`]s, for a save: the
+/// same document when it has none.
+pub fn without_legacy_vertex_channels(
+    document: &std::sync::Arc<pm_model::Document>,
+) -> std::sync::Arc<pm_model::Document> {
+    std::sync::Arc::new(legacy_vertex_channels_stripped(document))
+}
+
+/// [`without_legacy_vertex_channels`] for a document the caller borrows.
+pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_model::Document {
+    fn walk(node: &Node, path: &mut Vec<PathPart>, out: &mut Vec<Vec<PathPart>>) {
+        match node.kind() {
+            NodeKind::Object(map) => {
+                for (name, child) in map.iter() {
+                    if name.as_bytes() == b"path" && is_legacy_vertex_channel_node(child) {
+                        let mut at = path.clone();
+                        at.push(PathPart::Key(name.clone()));
+                        out.push(at);
+                        continue;
+                    }
+                    if name.as_bytes() == b"shapeAnimators"
+                        && let NodeKind::Array(records) = child.kind()
+                    {
+                        let derived: Vec<usize> = records
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, record)| is_legacy_native_animator_node(record))
+                            .map(|(i, _)| i)
+                            .collect();
+                        // An untouched stack is all the open's: the member
+                        // goes and the next open derives it again. An edited or
+                        // mixed one is the person's: every record stays and
+                        // loses its marker only, because the open derives
+                        // records only when the member is absent.
+                        let untouched = map.get("shapeStackEdited".as_bytes()).is_none()
+                            && derived.len() == records.len();
+                        if untouched {
+                            let mut at = path.clone();
+                            at.push(PathPart::Key(name.clone()));
+                            out.push(at);
+                            continue;
+                        }
+                        for i in derived {
+                            let mut at = path.clone();
+                            at.push(PathPart::Key(name.clone()));
+                            at.push(PathPart::Index(i as f64));
+                            at.push(PathPart::Key(JsString::from("legacyNative")));
+                            out.push(at);
+                        }
+                    }
+                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
+                        path.push(PathPart::Key(name.clone()));
+                        walk(child, path, out);
+                        path.pop();
+                    }
+                }
+            }
+            NodeKind::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
+                        path.push(PathPart::Index(i as f64));
+                        walk(child, path, out);
+                        path.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(root) = document.root() else {
+        return document.clone();
+    };
+    let mut deletes = Vec::new();
+    walk(root, &mut Vec::new(), &mut deletes);
+    if deletes.is_empty() {
+        return document.clone();
+    }
+    let ops: Vec<pm_model::Op> = deletes
+        .into_iter()
+        .map(|path| pm_model::Op::Leaf(pm_model::patch::Patch::delete(path)))
+        .collect();
+    apply_strip(document, root, &ops, strip_legacy_vertex_channels)
+}
+
+/// The document as a save writes it: no [`derived_key_id`]s, and no channels
+/// the open-time legacy-vertex upgrade added.
+pub fn written_form(
+    document: &std::sync::Arc<pm_model::Document>,
+) -> std::sync::Arc<pm_model::Document> {
+    without_legacy_vertex_channels(&without_derived_key_ids(document))
+}
+
+/// The two identities a journal base is compared by, over one stripped form:
+/// the hash a reopen of the written document reads (keys named by place), and
+/// the document's own hash as written.
+pub(crate) fn identity(document: &std::sync::Arc<pm_model::Document>) -> (Option<String>, String) {
+    let written = without_legacy_vertex_channels(document);
+    let reopened = hash_reopened_stripped(&without_derived_key_ids(&written));
+    let actual = written.canonical_hash().unwrap_or_default();
+    (reopened, actual)
+}
+
+/// The canonical hash of `document` as the file holds it. A base identity
+/// (a journal's base, a save point, the file a reopen reads) is taken from
+/// this: the legacy-vertex channels are not in the file, and one a session
+/// edited a path under is a snapshot from the open, so it must not decide
+/// whether a document is the one a journal was written against.
+pub fn file_hash(document: &pm_model::Document) -> String {
+    legacy_vertex_channels_stripped(document)
+        .canonical_hash()
+        .unwrap_or_default()
+}
+
+/// `document` with the leaf deletes `ops` taken off, or a copy stripped by
+/// `fallback` when a delete does not apply.
+fn apply_strip(
+    document: &pm_model::Document,
+    root: &Node,
+    ops: &[pm_model::Op],
+    fallback: fn(&mut pm_model::Value),
+) -> pm_model::Document {
+    let revision = document.revision();
+    let mut stripped = pm_model::Document::from_root(Some(root.clone()), revision);
+    if stripped.apply_ops_at(ops, revision + 1).is_err() {
+        // Not expected (the paths come from this tree): strip a copy.
+        let mut value = root.to_value();
+        fallback(&mut value);
+        stripped = pm_model::Document::new(Some(value), revision);
+    }
+    stripped
+}
+
 /// The document without its [`derived_key_id`]s, for a save: the same
 /// document when it has none.
 pub fn without_derived_key_ids(
@@ -1111,6 +1348,219 @@ pub fn without_derived_key_ids(
 }
 
 #[cfg(test)]
+mod legacy_channel_tests {
+    use super::*;
+    use pm_model::json::parse;
+
+    fn layer(project: &pm_model::Value) -> Option<&pm_model::Value> {
+        project
+            .get("layers")
+            .and_then(|l| l.as_array())
+            .and_then(|l| l.first())
+    }
+
+    fn records(project: &pm_model::Value) -> Option<Vec<pm_model::Value>> {
+        layer(project)
+            .and_then(|l| l.get("d"))
+            .and_then(|d| d.get("shapeAnimators"))
+            .and_then(|a| a.as_array())
+            .cloned()
+    }
+
+    /// A save leaves the file as main wrote it: what the open-time upgrade
+    /// added goes, an edit's own channel and the shape conversion's stay.
+    #[test]
+    fn what_the_legacy_vertex_upgrade_added_is_not_written() {
+        let mut project = parse(
+            r##"{"id":"P","compId":"C","w":10,"h":10,"fps":30,"dur":4,"assets":{},
+            "layers":[{"id":"L","d":{"paths":[{"id":"legacy","vertices":[{"id":"v0","p":{"x":{"v":1,"kf":[],"expr":null}}}],"p":{"path":{"v":{"contours":[]},
+            "kf":[],"expr":null,"legacyVertices":true}}},
+            {"id":"edited","p":{"path":{"v":{"contours":[]},"kf":[],"expr":null}}},
+            {"id":"converted","p":{"path":{"v":{"contours":[]},
+            "kf":[],"expr":null,"legacyShape":true}}}]},
+            "masks":[{"id":"m","path":{"p":{"path":{"v":{"contours":[]},
+            "kf":[],"expr":null,"legacyVertices":true}}}}]}]}"##,
+        )
+        .unwrap();
+        let channel = |project: &pm_model::Value, i: usize| {
+            layer(project)
+                .and_then(|l| l.get("d"))
+                .and_then(|d| d.get("paths"))
+                .and_then(|p| p.as_array())
+                .and_then(|p| p.get(i))
+                .and_then(|p| p.get("p"))
+                .and_then(|p| p.get("path"))
+                .cloned()
+        };
+        strip_legacy_vertex_channels(&mut project);
+        assert!(
+            channel(&project, 0).is_none(),
+            "the upgrade's channel is not written"
+        );
+        assert!(
+            channel(&project, 1).is_some(),
+            "an edit's channel is written"
+        );
+        assert!(
+            channel(&project, 2).is_some(),
+            "the shape conversion's channel is written"
+        );
+        let mask = layer(&project)
+            .and_then(|l| l.get("masks"))
+            .and_then(|m| m.as_array())
+            .and_then(|m| m.first())
+            .and_then(|m| m.get("path"))
+            .and_then(|p| p.get("p"));
+        assert!(
+            mask.is_some_and(|p| p.get("path").is_none()),
+            "a mask's upgraded channel goes and its path record stays"
+        );
+        let vertices = layer(&project)
+            .and_then(|l| l.get("d"))
+            .and_then(|d| d.get("paths"))
+            .and_then(|p| p.as_array())
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("vertices"));
+        assert!(vertices.is_some(), "the vertices the upgrade reads stay");
+    }
+
+    /// The stack: an untouched one is the open's and the member goes; a stack
+    /// a person edited keeps every card, marked ones losing only the marker,
+    /// because the open derives records only when the member is absent.
+    #[test]
+    fn a_stack_keeps_the_cards_a_person_kept() {
+        let untouched = r##"{"layers":[{"id":"L","d":{"shapeAnimators":[
+            {"id":"legacy-g.trim","legacyNative":true},
+            {"id":"legacy-g.repeater","legacyNative":true}]}}]}"##;
+        let mut project = parse(untouched).unwrap();
+        strip_legacy_vertex_channels(&mut project);
+        assert!(
+            records(&project).is_none(),
+            "an untouched stack is not written"
+        );
+
+        let mut edited = parse(untouched).unwrap();
+        let pm_model::Value::Object(root) = &mut edited else {
+            unreachable!("an object")
+        };
+        let Some(pm_model::Value::Array(layers)) = root.get_mut("layers") else {
+            unreachable!("layers")
+        };
+        let pm_model::Value::Object(layer) = &mut layers[0] else {
+            unreachable!("a layer")
+        };
+        let Some(pm_model::Value::Object(d)) = layer.get_mut("d") else {
+            unreachable!("d")
+        };
+        d.insert("shapeStackEdited", pm_model::Value::Bool(true));
+        strip_legacy_vertex_channels(&mut edited);
+        let kept = records(&edited).expect("an edited stack keeps its cards");
+        assert_eq!(kept.len(), 2, "both cards stay");
+        assert!(
+            kept.iter().all(|r| r.get("legacyNative").is_none()),
+            "the kept cards are the person's"
+        );
+
+        let empty_edited =
+            parse(r##"{"layers":[{"id":"L","d":{"shapeStackEdited":true,"shapeAnimators":[]}}]}"##)
+                .unwrap();
+        let mut empty_edited = empty_edited;
+        strip_legacy_vertex_channels(&mut empty_edited);
+        assert_eq!(
+            records(&empty_edited).map(|r| r.len()),
+            Some(0),
+            "an edited stack keeps its empty list"
+        );
+    }
+}
+
+#[cfg(test)]
+mod written_form_tests {
+    use super::*;
+    use pm_model::json::parse;
+
+    fn written(project: &pm_model::Value) -> pm_model::Value {
+        let document = pm_model::Document::new(Some(project.clone()), 1);
+        without_legacy_vertex_channels(&std::sync::Arc::new(document))
+            .to_value()
+            .unwrap_or(pm_model::Value::Null)
+    }
+
+    fn files(project: &pm_model::Value) -> Option<pm_model::Value> {
+        project
+            .get("layers")
+            .and_then(|l| l.as_array())
+            .and_then(|l| l.first())
+            .and_then(|l| l.get("d"))
+            .and_then(|d| d.get("shapeAnimators"))
+            .and_then(|a| a.as_array())
+            .cloned()
+            .map(|records| pm_model::Value::Array(records))
+    }
+
+    /// The save's own walk over a project carrying both the open's members
+    /// and a person's: the channel and stack the open derived go, the ones an
+    /// edit made stay.
+    #[test]
+    fn a_written_form_keeps_what_a_person_made() {
+        let project = parse(
+            r##"{"id":"P","compId":"C","assets":{},"layers":[{"id":"L","d":{
+                "paths":[{"id":"g","vertices":[{"id":"v0","p":{"x":{"v":0,"kf":[],"expr":null}}}],
+                          "p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyVertices":true}}}],
+                "shapeAnimators":[{"id":"legacy-g.trim","kind":"trim","pathId":"g","legacyNative":true},
+                                  {"id":"authored","kind":"trim","pathId":"g"}]}}]}"##,
+        )
+        .unwrap();
+        let out = written(&project);
+        let path = out
+            .get("layers")
+            .and_then(|l| l.as_array())
+            .and_then(|l| l.first())
+            .and_then(|l| l.get("d"))
+            .and_then(|d| d.get("paths"))
+            .and_then(|p| p.as_array())
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("p"))
+            .and_then(|p| p.get("path"));
+        assert!(path.is_none(), "the derived channel goes");
+        let kept = files(&out).expect("a mixed stack is written");
+        let ids: Vec<&str> = kept
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.get("id").and_then(pm_model::Value::as_str))
+            .collect();
+        assert_eq!(
+            ids,
+            ["legacy-g.trim", "authored"],
+            "both cards stay: the open does not re-derive a card it kept one of"
+        );
+        assert!(
+            kept.as_array().unwrap()[0].get("legacyNative").is_none(),
+            "the kept derived card is the person's"
+        );
+    }
+
+    /// Removing the last card marks the stack edited, and the empty list is
+    /// written: the open must not re-derive the card.
+    #[test]
+    fn an_edited_stack_keeps_its_empty_list() {
+        let removed = parse(
+            r##"{"layers":[{"id":"L","d":{"shapeStackEdited":true,"shapeAnimators":[],
+                "paths":[{"id":"g","p":{"closed":{"v":true,"kf":[],"expr":null}}}],
+                "trimStart":{"v":10,"kf":[],"expr":null}}}]}"##,
+        )
+        .unwrap();
+        let out = written(&removed);
+        assert!(
+            files(&out).is_some_and(|a| a.as_array().is_some_and(Vec::is_empty)),
+            "an edited stack keeps its empty list"
+        );
+    }
+}
+
+#[cfg(test)]
 mod derived_key_tests {
     use super::*;
     use pm_model::json::parse;
@@ -1129,7 +1579,7 @@ mod derived_key_tests {
         };
         let session = reopen(&stored);
         assert_eq!(
-            reopened_hash(&session),
+            identity(&session).0,
             session.canonical_hash(),
             "nothing moved: the session is what a reopen reads"
         );
@@ -1154,7 +1604,7 @@ mod derived_key_tests {
         let moved = std::sync::Arc::new(pm_model::Document::new(Some(moved), 2));
         let written = without_derived_key_ids(&moved);
         let read_back = reopen(&written.root().unwrap().to_value());
-        assert_eq!(reopened_hash(&moved), read_back.canonical_hash());
-        assert_ne!(reopened_hash(&moved), moved.canonical_hash());
+        assert_eq!(identity(&moved).0, read_back.canonical_hash());
+        assert_ne!(identity(&moved).0, moved.canonical_hash());
     }
 }

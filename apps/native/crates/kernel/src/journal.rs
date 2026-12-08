@@ -1923,8 +1923,7 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
             let revision = head.get("revision").and_then(Value::as_f64).unwrap_or(0.0) as u64;
             // A torn tail the first recovery left behind is fine when what it
             // replays to is exactly what this session adopted.
-            let verified =
-                || earlier.document.canonical_hash().as_deref() == Some(session_base.as_str());
+            let verified = || crate::model::file_hash(&earlier.document) == session_base;
             if earlier.revision != revision || (earlier.truncated && !verified()) {
                 return Err("the session's first checkpoint never landed".into());
             }
@@ -1946,7 +1945,7 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
         None => {
             let identity = history_identity(base);
             let base = base.ok_or("no checkpoint was written and no base was given")?;
-            let hash = base.document.canonical_hash().unwrap_or_default();
+            let hash = crate::model::file_hash(base.document);
             let mut bases = bases_of(&head, &session_base);
             // The base may be a save this session published while edits
             // went on (or that a Quit Now left without a checkpoint): replay

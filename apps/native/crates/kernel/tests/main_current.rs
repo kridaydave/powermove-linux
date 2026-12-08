@@ -8,6 +8,7 @@
 mod common;
 use common::TempDir;
 use pm_kernel::commands::layers::LayerPatch;
+use pm_kernel::commands::vector::{PathEdit, VectorCommand};
 use pm_kernel::{DocumentStore, LayerCommand, OpenOptions, Origin, open_project};
 use pm_model::container::{ReadOptions, read_container};
 use pm_model::json::{Value, to_canonical_string};
@@ -87,6 +88,31 @@ fn as_opened(doc: &Value) -> Value {
         }
     }
     doc
+}
+
+/// The `p.path` channel of one shape path (`d.paths[path]` of `layers[layer]`),
+/// in a stored document (`proj.layers`) or a canonical one (`comps[compId]`).
+fn path_channel(doc: &Value, layer: usize, path: usize) -> Option<Value> {
+    let layers = doc
+        .get("proj")
+        .and_then(|p| p.get("layers"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            doc.get("compId")
+                .and_then(Value::as_str)
+                .and_then(|id| doc.get("comps").and_then(|c| c.get(id)))
+                .and_then(|c| c.get("layers"))
+                .and_then(Value::as_array)
+        })?;
+    layers
+        .get(layer)
+        .and_then(|l| l.get("d"))
+        .and_then(|d| d.get("paths"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(path))
+        .and_then(|p| p.get("p"))
+        .and_then(|p| p.get("path"))
+        .cloned()
 }
 
 fn layer_index(doc: &Value, name: &str) -> usize {
@@ -174,11 +200,102 @@ fn main_saved_project_opens_and_an_untouched_save_keeps_every_document_value() {
     let mut changed = vec![];
     diff(&opened, &saved, "", &mut changed);
     assert!(changed.is_empty(), "untouched save changed {changed:?}");
+    // The legacy-vertex upgrade is the session's view of `vertices`, never a
+    // file member: each shape path has a channel in memory and main's
+    // `vertices` form in the save.
+    let session = store.root().unwrap().to_value();
+    for (layer, path) in [
+        (16, 0),
+        (16, 1),
+        (33, 0),
+        (35, 0),
+        (36, 0),
+        (36, 1),
+        (38, 0),
+    ] {
+        assert!(
+            path_channel(&session, layer, path).is_some(),
+            "the open gives layer {layer} path {path} a channel"
+        );
+        assert!(
+            path_channel(&saved, layer, path).is_none(),
+            "a save keeps layer {layer} path {path} in main's form"
+        );
+        assert!(path_channel(&original, layer, path).is_none());
+    }
     // V2 writes canonical JSON (sorted keys); every number and string is
     // otherwise identical to main's bytes. Main's reader re-checks it below.
     assert_eq!(to_canonical_string(&saved), to_canonical_string(&opened));
     let reopened = open_project(&output, OpenOptions { verify_media: true }).unwrap();
     assert_eq!(reopened.file.media.len(), 1);
+}
+
+/// A path a person edits loses the open's marker and is written: the strip
+/// takes off only what the open derived.
+#[test]
+fn an_edited_legacy_path_is_written() {
+    let dir = TempDir::new("main-current-path-edit");
+    let input = fixture(&dir);
+    let original = document(&input);
+    let id = original
+        .get("proj")
+        .unwrap()
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()[16]
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let path_id = original
+        .get("proj")
+        .unwrap()
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()[16]
+        .get("d")
+        .unwrap()
+        .get("paths")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let mut store = DocumentStore::open(open_project(&input, OpenOptions::default()).unwrap());
+    assert!(path_channel(&store.root().unwrap().to_value(), 16, 0).is_some());
+    store
+        .execute(
+            VectorCommand::EditPath {
+                layer_id: id,
+                path_id,
+                time: 0.0,
+                edit: PathEdit::SetClosed {
+                    contour: 0,
+                    closed: false,
+                },
+            }
+            .into(),
+            Origin::Interface,
+        )
+        .unwrap();
+    let edited = dir.path("edited.pmv");
+    save_as(&mut store, &edited);
+    let saved = document(&edited);
+    let channel = path_channel(&saved, 16, 0).expect("the edited channel is written");
+    assert!(
+        channel.get("legacyVertices").is_none(),
+        "an edited channel carries no marker"
+    );
+    for (layer, path) in [(16, 1), (33, 0), (35, 0), (36, 0), (36, 1), (38, 0)] {
+        assert!(
+            path_channel(&saved, layer, path).is_none(),
+            "an untouched path keeps main's form (layer {layer} path {path})"
+        );
+    }
 }
 
 #[test]

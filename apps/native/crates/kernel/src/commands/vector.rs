@@ -1214,6 +1214,8 @@ fn edit_animators(layer: &mut Value, command: &VectorCommand) -> Result<(), Comm
                     item.insert(k.clone(), v.clone());
                 }
             }
+            // Edited, so the record is data, not what the open derived.
+            item.remove("legacyNative");
         }
         VectorCommand::RemoveAnimator { animator_id, .. } => {
             let i = find(list, animator_id)?;

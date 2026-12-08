@@ -3,7 +3,9 @@
 
 mod common;
 
+use pm_kernel::kernel::base_hash_of;
 use pm_kernel::library::{LibraryStore, StoreKey, legacy_apply_patches, parse_key};
+use pm_kernel::persistence::DiskFormat;
 use pm_kernel::{Caller, History, HistoryCall, Kernel, KernelConfig, OpenSource, Reply, Request};
 use pm_model::json::{Value, parse, to_canonical_string};
 
@@ -21,6 +23,52 @@ fn layers(v: &Value) -> Vec<String> {
         .iter()
         .map(|l| l.get("name").and_then(Value::as_str).unwrap().to_owned())
         .collect()
+}
+
+/// A slot's body keeps main's form: the members the open derives are not
+/// written, and the base a journal compares it by does not see them.
+#[test]
+fn a_saved_slot_does_not_keep_what_the_open_derived() {
+    let root = common::TempDir::new("library-derived-members");
+    let project = parse(
+        r##"{"id":"film","name":"Film","compId":"C","assets":{},"comps":{"C":{"id":"C","layers":[
+            {"id":"L","d":{
+              "paths":[{"id":"g","vertices":[{"id":"v0","p":{"x":{"v":0,"kf":[],"expr":null}}}],
+                        "p":{"path":{"v":{"contours":[]},"kf":[],"expr":null,"legacyVertices":true}}}],
+              "shapeAnimators":[{"id":"legacy-g.trim","kind":"trim","pathId":"g","legacyNative":true}]}}]}}}"##,
+    )
+    .unwrap();
+    let writer =
+        || pm_kernel::persistence::LibraryWriter::open(&root.0, DiskFormat::V1_2, None).unwrap();
+    writer()
+        .save_project(
+            "film",
+            project.clone(),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        )
+        .unwrap();
+    let body = writer()
+        .store()
+        .read("project.film")
+        .unwrap()
+        .expect("the slot body");
+    let saved = body.get("proj").cloned().unwrap_or(Value::Null);
+    let text = to_canonical_string(&saved);
+    assert!(
+        !text.contains("legacyVertices"),
+        "no derived channel in the slot"
+    );
+    assert!(
+        !text.contains("legacyNative"),
+        "no derived animator in the slot"
+    );
+    assert_eq!(
+        base_hash_of(&saved),
+        base_hash_of(&project),
+        "a base identity is the same with or without what an open derives"
+    );
 }
 
 #[test]

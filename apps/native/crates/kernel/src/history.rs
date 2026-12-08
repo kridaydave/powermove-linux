@@ -342,7 +342,10 @@ impl HistoryRecord {
                 ),
                 None => (self.forward.value(), self.inverse.value()),
             };
-            let form = Value::Array(vec![forward, backward]);
+            let mut form = Value::Array(vec![forward, backward]);
+            // The digest names the bytes a save writes, which carry no marker
+            // the open derived ([`Self::saved_sides`]).
+            crate::model::strip_derived_markers(&mut form);
             pm_model::hash::sha256_hex(pm_model::json::to_canonical_string(&form).as_bytes())
         })
     }
@@ -436,10 +439,19 @@ impl HistoryRecord {
     /// The forward and backward lists `to_saved` stores for this step.
     fn saved_sides(&self) -> (Value, Value) {
         let list = |p: Vec<Patch>| Value::Array(p.iter().map(Patch::to_value).collect());
-        match self.saved_form() {
+        let (mut forward, mut backward) = match self.saved_form() {
             Some((forward, backward)) => (list(forward), list(backward)),
             None => (self.forward.value(), self.inverse.value()),
-        }
+        };
+        // A step records whole subtree values, captured while a channel still
+        // carried the open's marker; the file keeps main's form, and every
+        // saved copy of this step (`to_saved`, the packed entry, the text the
+        // writers stream) is built from these two. The values stay as
+        // recorded — an undo restores the state it recorded — only the
+        // markers go.
+        crate::model::strip_derived_markers(&mut forward);
+        crate::model::strip_derived_markers(&mut backward);
+        (forward, backward)
     }
     /// What `History::import` makes of this step's saved entry.
     pub(crate) fn import_facts(&self) -> Result<ImportFacts, String> {
@@ -1756,11 +1768,7 @@ impl HistorySnapshot {
             .iter()
             .filter(|r| r.is_document())
             .map(|r| {
-                let list = |p: Vec<Patch>| Value::Array(p.iter().map(Patch::to_value).collect());
-                let (forward, backward) = match r.saved_form() {
-                    Some((forward, backward)) => (list(forward), list(backward)),
-                    None => (r.forward.value(), r.inverse.value()),
-                };
+                let (forward, backward) = r.saved_sides();
                 let mut e = Map::new();
                 e.insert("label", Value::from(r.label.as_str()));
                 e.insert("forward", forward);
@@ -2110,6 +2118,50 @@ mod tests {
             None,
             1,
         )
+    }
+
+    #[test]
+    fn a_step_that_sets_a_derived_channel_writes_it_as_main_would() {
+        let mut h = History::new();
+        let path = |marker: Option<&str>| {
+            let mut channel =
+                pm_model::json::parse(r##"{"v":{"contours":[]},"kf":[],"expr":null}"##).unwrap();
+            if let Some(marker) = marker {
+                if let Some(map) = channel.as_object_mut() {
+                    map.insert(marker, pm_model::Value::Bool(true));
+                }
+            }
+            channel
+        };
+        let at = vec![
+            PathPart::Key("layers".into()),
+            PathPart::Index(0.0),
+            PathPart::Key("d".into()),
+            PathPart::Key("paths".into()),
+            PathPart::Index(0.0),
+            PathPart::Key("p".into()),
+            PathPart::Key("path".into()),
+        ];
+        let marked = Patch::set(at.clone(), path(Some("legacyVertices")));
+        h.push(
+            "a path".into(),
+            Origin::Interface,
+            vec![Op::Leaf(marked.clone())],
+            vec![Op::Leaf(marked)],
+            None,
+            1,
+        );
+        let saved = h.snapshot().to_saved();
+        let text = pm_model::json::to_canonical_string(&saved);
+        assert!(!text.contains("legacyVertices"), "{text}");
+        assert!(text.contains(r#""kf":[]"#), "the channel itself is written");
+        let snapshot = h.snapshot();
+        let step = &snapshot.records[0];
+        assert!(
+            !step.saved_text().text().contains("legacyVertices"),
+            "the text a save streams carries no marker"
+        );
+        assert!(!step.digest().is_empty(), "a step keeps its digest");
     }
 
     #[test]
