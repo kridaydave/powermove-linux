@@ -32,6 +32,7 @@ fn fixture_provider_launches_receive_user_servers_without_starting_them() {
 import json, os, sys
 args=sys.argv[1:]
 path=os.environ['CAPTURE']
+with open(path+'.env','w') as f: f.write(os.environ.get('POWERMOVE_MCP_GRANT',''))
 if 'app-server' not in args:
     with open(path,'w') as f: json.dump(args,f)
     for line in sys.stdin:
@@ -113,11 +114,15 @@ for line in sys.stdin:
             server_args[2].as_str().unwrap(),
             env.profile.to_string_lossy()
         );
-        assert_eq!(server_args[3], "--agent-run");
-        let grant = server_args[4].as_str().unwrap();
+        assert_eq!(server_args.len(), 3);
+        assert!(!server_args.iter().any(|arg| arg.as_str().is_some_and(
+            |arg| arg.len() == 64 && arg.bytes().all(|byte| byte.is_ascii_hexdigit())
+        )));
+        assert!(powermove.get("env").is_none());
+        let grant = fs::read_to_string(format!("{}.env", capture.display())).unwrap();
         assert_eq!(grant.len(), 64);
         assert!(grant.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(server_args.len(), 5);
+        assert!(!value.to_string().contains(&grant));
         if provider == Provider::Claude {
             let args = value.as_array().unwrap();
             let pos = args.iter().position(|v| v == "--mcp-config").unwrap();

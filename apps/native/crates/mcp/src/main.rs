@@ -24,7 +24,9 @@ fn run() -> pm_mcp::Result<()> {
         )
     })?;
     if args.iter().any(|a| a == "--powermove-mcp") {
-        let run = value("--agent-run").map(|p| p.to_string_lossy().into_owned());
+        let run = value("--agent-run")
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(pm_agents::mcp_grant_env);
         return transport::proxy_stdio(&profile, run);
     }
     let exports = value("--exports").unwrap_or_else(|| profile.join("exports"));

@@ -321,6 +321,9 @@ fn main() -> Result<()> {
         }
         i += 1;
     }
+    if mcp_mode && agent_run.is_none() {
+        agent_run = pm_agents::mcp_grant_env();
+    }
     if eval_host {
         anyhow::ensure!(!mcp_mode, "Choose one MCP host mode");
         let profile = profile.context("Supply --profile with an isolated eval profile")?;

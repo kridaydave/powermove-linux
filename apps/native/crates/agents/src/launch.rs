@@ -262,17 +262,15 @@ impl Environment {
                 .is_some_and(|c| c.saved().is_some()),
         }
     }
-    /// The run's tool server: the running app, given the run's grant token so
-    /// its tools act as that run (main's per-run tool session).
-    fn mcp(&self, token: &str) -> (String, Vec<String>) {
+    /// The run's tool server: the running app. Its per-run grant travels in
+    /// the provider environment, never in this argv.
+    fn mcp(&self) -> (String, Vec<String>) {
         (
             self.executable.to_string_lossy().into_owned(),
             vec![
                 "--powermove-mcp".into(),
                 "--profile".into(),
                 self.profile.to_string_lossy().into_owned(),
-                "--agent-run".into(),
-                token.into(),
             ],
         )
     }
@@ -578,7 +576,9 @@ fn compatible(env: &Environment, request: Request, token: &str) -> Result<Handle
         .clone()
         .filter(|host| host.saved().is_some())
         .ok_or("Connect an API or local model in Settings to start chatting.")?;
-    let (command, args) = env.mcp(token);
+    let (command, args) = env.mcp();
+    let mut tool_env = env.vars.clone();
+    tool_env.insert(crate::MCP_GRANT_ENV.into(), token.into());
     let allowed = if request.access == Access::Editor {
         env.composition_tools.clone()
     } else {
@@ -593,7 +593,7 @@ fn compatible(env: &Environment, request: Request, token: &str) -> Result<Handle
         access: request.access,
         images: request.images,
         tools: (command.into(), args),
-        tool_env: env.vars.clone(),
+        tool_env,
         allowed,
     };
     Ok(compatible::start(host, run))
@@ -612,6 +612,7 @@ fn claude(
         .binary(Runtime::Claude)
         .ok_or_else(|| missing("Claude"))?;
     let mut vars = env.claude_vars()?;
+    vars.insert(crate::MCP_GRANT_ENV.into(), token.into());
     // Settings › Providers' Anthropic key runs Claude Code only when Claude
     // Code says plainly that it is signed out: a status that times out or
     // fails never bills the key (P1-5). Switch off: nothing is read.
@@ -639,7 +640,7 @@ fn claude(
     {
         vars.insert("ANTHROPIC_API_KEY".into(), key.to_string());
     }
-    let (command, args) = env.mcp(token);
+    let (command, args) = env.mcp();
     let additional = request.additional();
     let prefix = |tools: &[String]| {
         tools
@@ -692,13 +693,15 @@ fn codex_app(
     let executable = env
         .binary(Runtime::Codex)
         .ok_or_else(|| missing("ChatGPT"))?;
-    let (command, args) = env.mcp(token);
+    let (command, args) = env.mcp();
     let additional = request.additional();
+    let mut vars = env.codex_vars()?;
+    vars.insert(crate::MCP_GRANT_ENV.into(), token.into());
     let spec = ProcessSpec {
         executable,
         args: vec!["app-server".into()],
         cwd: request.workspace.clone(),
-        env: env.codex_vars()?,
+        env: vars,
     };
     let mut config = editor_config(&command, &args, &env.composition_tools);
     let servers = config["mcp_servers"]
@@ -742,7 +745,7 @@ fn codex_project(
     let executable = env
         .binary(Runtime::Codex)
         .ok_or_else(|| missing("ChatGPT"))?;
-    let (command, args) = env.mcp(token);
+    let (command, args) = env.mcp();
     let instructions = format!("{INSTRUCTIONS}\n\n{}", request.additional());
     let powermove = json!({
         "command":command,"args":args,"required":true,"startup_timeout_sec":30,
@@ -755,11 +758,13 @@ fn codex_project(
             .entry(name.clone())
             .or_insert_with(|| server.clone());
     }
+    let mut vars = env.codex_vars()?;
+    vars.insert(crate::MCP_GRANT_ENV.into(), token.into());
     let spec = ProcessSpec {
         executable,
         args: vec!["app-server".into()],
         cwd: request.workspace.clone(),
-        env: env.codex_vars()?,
+        env: vars,
     };
     let run = codex::Run {
         id: request.run.clone(),

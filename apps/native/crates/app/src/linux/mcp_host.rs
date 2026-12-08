@@ -46,6 +46,9 @@ pub(crate) fn parse(args: &[std::ffi::OsString]) -> Result<Option<Launch>> {
             bail!("--powermove-mcp accepts only --profile and --agent-run");
         }
     }
+    if agent_run.is_none() {
+        agent_run = pm_agents::mcp_grant_env();
+    }
     let profile = super::project::resolve(profile)?;
     ensure!(
         profile.is_absolute(),

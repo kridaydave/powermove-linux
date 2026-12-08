@@ -68,6 +68,18 @@ impl Provider {
     }
 }
 
+/// Environment variable carrying a provider run's MCP grant to its tool-server child.
+/// It is deliberately not part of argv, which process listings expose.
+pub const MCP_GRANT_ENV: &str = "POWERMOVE_MCP_GRANT";
+
+/// Read a grant supplied to this MCP stdio process by its provider parent.
+/// Launchers put the grant in the environment instead of argv.
+pub fn mcp_grant_env() -> Option<String> {
+    std::env::var(MCP_GRANT_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 /// Lifecycle fallback when a runtime has no specific exit diagnostic.
 pub const RUNTIME_STOPPED: &str = "Agent runtime stopped.";
 
