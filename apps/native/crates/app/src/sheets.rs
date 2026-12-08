@@ -2,6 +2,11 @@
 //! the caller reads values and validates on its own turn, so no control callback
 //! ever does work. One presenter serves every form on the sheet_layout recipe.
 use crate::dialogs::sheet_layout::native::Sheet;
+use crate::seams::sheet::{
+    EditPolicy, OpenSheetHandle, SheetBlueprint, SheetError, SheetEvent, SheetEventAdapter,
+    SheetHost, SheetId, SheetNoteKind, SheetRowNote, SheetRowSpec,
+};
+use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::{NativePiece, Surface};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -10,16 +15,34 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSColorWell, NSControl, NSControlTextEditingDelegate, NSEventModifierFlags, NSPopUpButton,
-    NSTextDelegate, NSTextField, NSTextFieldDelegate, NSTextView, NSTextViewDelegate,
-    NSUserInterfaceItemIdentification, NSWindow,
+    NSAccessibility, NSButton, NSButtonType, NSColorWell, NSControl, NSControlTextEditingDelegate,
+    NSEventModifierFlags, NSImage, NSPopUpButton, NSTextDelegate, NSTextField, NSTextFieldDelegate,
+    NSTextView, NSTextViewDelegate, NSUserInterfaceItemIdentification, NSWindow,
 };
 use objc2_foundation::{NSNotification, NSRect, NSString};
-use std::{cell::Cell, collections::BTreeMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+};
 
 pub struct TargetState {
-    tx: async_channel::Sender<String>,
+    legacy: async_channel::Sender<String>,
+    events: async_channel::Sender<SheetEvent>,
+    edit_policies: BTreeMap<String, EditPolicy>,
+    adapter: RefCell<SheetEventAdapter>,
     sheet_keys: Cell<bool>,
+}
+
+fn control_edit(notification: &NSNotification) -> Option<(String, String)> {
+    let control = notification.object()?.downcast::<NSControl>().ok()?;
+    let id = control.identifier()?.to_string();
+    Some((id, control.stringValue().to_string()))
+}
+
+fn text_edit(notification: &NSNotification) -> Option<(String, String)> {
+    let view = notification.object()?.downcast::<NSTextView>().ok()?;
+    let id = view.identifier()?.to_string();
+    Some((id, view.string().to_string()))
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -29,14 +52,32 @@ define_class!(
     struct Target;
     unsafe impl NSObjectProtocol for Target {}
     unsafe impl NSControlTextEditingDelegate for Target {
+        #[unsafe(method(controlTextDidBeginEditing:))]
+        fn begin_editing(&self, _: &NSNotification) {
+            self.ivars().adapter.borrow_mut().begin_edit();
+        }
         #[unsafe(method(controlTextDidChange:))]
         fn changed(&self, notification: &NSNotification) {
-            let id = notification
-                .object()
-                .and_then(|o| o.downcast::<NSControl>().ok())
-                .and_then(|c| c.identifier());
-            if let Some(id) = id {
-                let _ = self.ivars().tx.try_send(format!("changed:{id}"));
+            if let Some((id, value)) = control_edit(notification) {
+                let state = self.ivars();
+                let _ = state.legacy.try_send(format!("changed:{id}"));
+                let policy = state
+                    .edit_policies
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(EditPolicy::CONTINUOUS);
+                if let Some(event) = state.adapter.borrow_mut().changed(&id, value, policy) {
+                    let _ = state.events.try_send(event);
+                }
+            }
+        }
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn end_editing(&self, notification: &NSNotification) {
+            if let Some((id, value)) = control_edit(notification) {
+                let state = self.ivars();
+                if let Some(event) = state.adapter.borrow_mut().committed(&id, value) {
+                    let _ = state.events.try_send(event);
+                }
             }
         }
         #[unsafe(method(control:textView:doCommandBySelector:))]
@@ -51,21 +92,43 @@ define_class!(
                 None
             };
             if let Some(action) = action {
-                let _ = self.ivars().tx.try_send(action.into());
+                let _ = self.ivars().legacy.try_send(action.into());
+                let _ = self
+                    .ivars()
+                    .events
+                    .try_send(SheetEvent::Action(action.into()));
             }
             action.is_some()
         }
     }
     unsafe impl NSTextFieldDelegate for Target {}
     unsafe impl NSTextDelegate for Target {
+        #[unsafe(method(textDidBeginEditing:))]
+        fn text_begin_editing(&self, _: &NSNotification) {
+            self.ivars().adapter.borrow_mut().begin_edit();
+        }
         #[unsafe(method(textDidChange:))]
         fn text_changed(&self, notification: &NSNotification) {
-            let id = notification
-                .object()
-                .and_then(|o| o.downcast::<NSTextView>().ok())
-                .and_then(|v| v.identifier());
-            if let Some(id) = id {
-                let _ = self.ivars().tx.try_send(format!("changed:{id}"));
+            if let Some((id, value)) = text_edit(notification) {
+                let state = self.ivars();
+                let _ = state.legacy.try_send(format!("changed:{id}"));
+                let policy = state
+                    .edit_policies
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(EditPolicy::CONTINUOUS);
+                if let Some(event) = state.adapter.borrow_mut().changed(&id, value, policy) {
+                    let _ = state.events.try_send(event);
+                }
+            }
+        }
+        #[unsafe(method(textDidEndEditing:))]
+        fn text_end_editing(&self, notification: &NSNotification) {
+            if let Some((id, value)) = text_edit(notification) {
+                let state = self.ivars();
+                if let Some(event) = state.adapter.borrow_mut().committed(&id, value) {
+                    let _ = state.events.try_send(event);
+                }
             }
         }
     }
@@ -74,7 +137,14 @@ define_class!(
         #[unsafe(method(control:))]
         fn control(&self, sender: &NSControl) {
             if let Some(id) = sender.identifier() {
-                let _ = self.ivars().tx.try_send(id.to_string());
+                let id = id.to_string();
+                let state = self.ivars();
+                let _ = state.legacy.try_send(id.clone());
+                let editable = state.edit_policies.contains_key(&id);
+                let value = sender.stringValue().to_string();
+                if let Some(event) = state.adapter.borrow_mut().action(&id, value, editable) {
+                    let _ = state.events.try_send(event);
+                }
             }
         }
     }
@@ -91,6 +161,9 @@ pub struct OpenSheet {
     /// Each field's description line, which can change while the sheet is open.
     descriptions: BTreeMap<String, Retained<NSTextField>>,
     pub actions: async_channel::Receiver<String>,
+    /// Typed contract events. The legacy `actions` stream remains bit-for-bit
+    /// for existing macOS callers during the mechanical adapter extraction.
+    pub events: async_channel::Receiver<SheetEvent>,
 }
 impl OpenSheet {
     pub fn present(
@@ -99,11 +172,20 @@ impl OpenSheet {
         first: Option<&str>,
     ) -> Self {
         let mtm = MainThreadMarker::new().unwrap();
-        let (tx, actions) = async_channel::unbounded();
-        let cancelled = tx.clone();
+        let (legacy, actions) = async_channel::unbounded();
+        let (events_tx, events) = async_channel::unbounded();
+        let cancelled_legacy = legacy.clone();
+        let cancelled_events = events_tx.clone();
+        let edit_policies = sheet.edit_policies.clone();
         let target: Retained<Target> = unsafe {
             msg_send![
-                super(Target::alloc(mtm).set_ivars(TargetState { tx, sheet_keys: Cell::new(false) })),
+                super(Target::alloc(mtm).set_ivars(TargetState {
+                    legacy,
+                    events: events_tx,
+                    edit_policies,
+                    adapter: RefCell::new(SheetEventAdapter::default()),
+                    sheet_keys: Cell::new(false),
+                })),
                 init
             ]
         };
@@ -118,7 +200,8 @@ impl OpenSheet {
         }
         // Never begun (held, then dropped): the loop hears Cancel.
         sheet.present(owner, first, move || {
-            let _ = cancelled.try_send("cancel".into());
+            let _ = cancelled_legacy.try_send("cancel".into());
+            let _ = cancelled_events.try_send(SheetEvent::Cancelled);
         });
         let seeded = sheet
             .controls
@@ -132,6 +215,7 @@ impl OpenSheet {
             seeded,
             descriptions,
             actions,
+            events,
         }
     }
     /// Sends the sheet's Return and Escape actions from its text editor.
@@ -234,6 +318,265 @@ impl OpenSheet {
         self.sheet.window.orderOut(None);
     }
 }
+
+/// The macOS `SheetHost`: a small registry over the existing `OpenSheet`
+/// presenter. Every method below delegates to the presenter without changing
+/// its legacy behavior or stream.
+pub struct AppKitSheetHost {
+    tokens: pm_design::Tokens,
+    sheets: BTreeMap<SheetId, OpenSheet>,
+    next: u64,
+}
+impl AppKitSheetHost {
+    pub fn new(tokens: pm_design::Tokens) -> Self {
+        Self {
+            tokens,
+            sheets: BTreeMap::new(),
+            next: 0,
+        }
+    }
+    fn open_parts(
+        &mut self,
+        parts: SheetParts,
+        owner: &WindowRef,
+        first: Option<&str>,
+    ) -> Result<OpenSheetHandle, SheetError> {
+        let window = owner.ns_window();
+        if window.attachedSheet().is_some() {
+            return Err(SheetError::OwnerBusy);
+        }
+        self.next += 1;
+        let id = SheetId(self.next);
+        let open = OpenSheet::present(parts, window, first);
+        let events = open.events.clone();
+        self.sheets.insert(id, open);
+        Ok(OpenSheetHandle { id, events })
+    }
+}
+impl SheetHost for AppKitSheetHost {
+    fn open_surface(
+        &mut self,
+        owner: &WindowRef,
+        surface: Surface,
+        first: Option<&str>,
+    ) -> Result<OpenSheetHandle, SheetError> {
+        let parts = from_surface(&surface, &self.tokens);
+        self.open_parts(parts, owner, first)
+    }
+
+    fn open_blueprint(
+        &mut self,
+        owner: &WindowRef,
+        sheet: SheetBlueprint,
+        first: Option<&str>,
+    ) -> Result<OpenSheetHandle, SheetError> {
+        let parts = blueprint_parts(&sheet, &self.tokens)?;
+        self.open_parts(parts, owner, first)
+    }
+
+    fn text(&self, sheet: SheetId, id: &str) -> String {
+        self.sheets
+            .get(&sheet)
+            .map_or_else(String::new, |sheet| sheet.text(id))
+    }
+    fn popup(&self, sheet: SheetId, id: &str) -> Option<usize> {
+        self.sheets.get(&sheet)?.popup(id)
+    }
+    fn select(&mut self, sheet: SheetId, id: &str, index: usize) {
+        if let Some(sheet) = self.sheets.get(&sheet) {
+            sheet.select(id, index);
+        }
+    }
+    fn set_text(&mut self, sheet: SheetId, id: &str, value: &str) {
+        if let Some(sheet) = self.sheets.get(&sheet) {
+            sheet.set_text(id, value);
+        }
+    }
+    fn enable(&mut self, sheet: SheetId, id: &str, enabled: bool) {
+        if let Some(sheet) = self.sheets.get(&sheet) {
+            sheet.enable(id, enabled);
+        }
+    }
+    fn describe(&mut self, sheet: SheetId, id: &str, text: &str, rgb: u32) {
+        if let Some(sheet) = self.sheets.get(&sheet) {
+            sheet.describe(id, text, rgb);
+        }
+    }
+    fn mark(&mut self, sheet: SheetId, id: &str, utf16_offset: Option<usize>, rgb: u32) {
+        if let Some(sheet) = self.sheets.get(&sheet) {
+            sheet.mark(id, utf16_offset, rgb);
+        }
+    }
+    fn changed_colour(&self, sheet: SheetId, id: &str) -> Option<String> {
+        self.sheets.get(&sheet)?.changed_colour(id)
+    }
+    fn close(&mut self, sheet: SheetId) {
+        if let Some(sheet) = self.sheets.remove(&sheet) {
+            sheet.close();
+        }
+    }
+}
+
+fn note_rgb(kind: &SheetNoteKind, tokens: &pm_design::Tokens) -> u32 {
+    match kind {
+        SheetNoteKind::Muted => tokens.colors.muted,
+        SheetNoteKind::Warning => tokens.colors.warning,
+        SheetNoteKind::Danger => tokens.colors.danger,
+    }
+}
+
+fn blueprint_note(
+    sheet: &mut Sheet,
+    descriptions: &mut BTreeMap<String, Retained<NSTextField>>,
+    id: &str,
+    note: Option<&SheetRowNote>,
+    tokens: &pm_design::Tokens,
+) {
+    if let Some(note) = note {
+        let reserve = note.reserve.as_deref().unwrap_or(&note.text);
+        let label = sheet.note(&note.text, reserve, note_rgb(&note.kind, tokens));
+        descriptions.insert(id.into(), label);
+    }
+}
+
+fn configure_blueprint_button(spec: &crate::seams::sheet::SheetButtonSpec, button: &NSButton) {
+    if let Some(label) = &spec.accessibility_label {
+        button.setAccessibilityLabel(Some(&NSString::from_str(label)));
+    }
+    if let Some(tip) = &spec.tooltip {
+        button.setToolTip(Some(&NSString::from_str(tip)));
+    }
+    if spec.toggle {
+        button.setBordered(false);
+        button.setButtonType(NSButtonType::PushOnPushOff);
+        button.setState(if spec.selected {
+            objc2_app_kit::NSControlStateValueOn
+        } else {
+            objc2_app_kit::NSControlStateValueOff
+        });
+    }
+    if let Some(image) = &spec.image {
+        button.setImage(
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(image),
+                None,
+            )
+            .as_deref(),
+        );
+    }
+}
+
+/// Lowers the portable row blueprint to the same `Sheet` recipe. This is new
+/// adapter construction only; existing macOS sheets keep their hand-written
+/// `from_surface`/bespoke control creation unchanged.
+fn blueprint_parts(
+    blueprint: &SheetBlueprint,
+    tokens: &pm_design::Tokens,
+) -> Result<SheetParts, SheetError> {
+    blueprint.validate()?;
+    let mtm = MainThreadMarker::new().unwrap();
+    let mut sheet = Sheet::new(&blueprint.title, tokens, blueprint.wide, mtm);
+    let mut descriptions = BTreeMap::new();
+    for row in &blueprint.rows {
+        let note_id = match row {
+            SheetRowSpec::Text(row) => {
+                sheet.text(&row.id, &row.label, &row.value, row.secure, row.enabled);
+                sheet.set_edit_policy(&row.id, row.edit);
+                Some(row.id.as_str())
+            }
+            SheetRowSpec::Number(row) => {
+                sheet.number(&row.id, &row.label, &row.value, &row.unit, row.enabled);
+                sheet.set_edit_policy(&row.id, row.edit);
+                Some(row.id.as_str())
+            }
+            SheetRowSpec::Pair(row) => {
+                sheet.pair(
+                    &row.label,
+                    [
+                        (
+                            row.first.id.as_str(),
+                            row.first.label.as_str(),
+                            row.first.value.as_str(),
+                        ),
+                        (
+                            row.second.id.as_str(),
+                            row.second.label.as_str(),
+                            row.second.value.as_str(),
+                        ),
+                    ],
+                    &row.unit,
+                    row.enabled,
+                );
+                sheet.set_edit_policy(&row.first.id, row.edit);
+                sheet.set_edit_policy(&row.second.id, row.edit);
+                if let Some(button) = &row.trailing_button {
+                    sheet.button(&button.id, &button.label, button.enabled, false, false);
+                    let control = sheet.buttons[&button.id].clone();
+                    configure_blueprint_button(button, &control);
+                    sheet.trailing(&control);
+                }
+                Some(row.first.id.as_str())
+            }
+            SheetRowSpec::Editor(row) => {
+                sheet.editor(&row.id, &row.label, &row.value, row.lines);
+                sheet.set_edit_policy(&row.id, row.edit);
+                Some(row.id.as_str())
+            }
+            SheetRowSpec::Popup(row) => {
+                let popup = NSPopUpButton::initWithFrame_pullsDown(
+                    NSPopUpButton::alloc(mtm),
+                    NSRect::ZERO,
+                    false,
+                );
+                for item in &row.items {
+                    popup.addItemWithTitle(&NSString::from_str(item));
+                }
+                popup.selectItemAtIndex(row.selected as isize);
+                popup.setEnabled(row.enabled);
+                sheet.control(&row.id, &row.label, popup.into_super().into_super());
+                Some(row.id.as_str())
+            }
+            SheetRowSpec::Swatch(row) => {
+                let well = NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::ZERO);
+                well.setEnabled(row.enabled);
+                if let Some(rgb) = hex_colour(&row.value) {
+                    well.setColor(&crate::dialogs::sheet_layout::native::colour(rgb));
+                }
+                sheet.swatch(&row.id, &row.label, well);
+                Some(row.id.as_str())
+            }
+            SheetRowSpec::Button(_) => None,
+        };
+        if let Some(id) = note_id {
+            let note = match row {
+                SheetRowSpec::Text(row) => row.note.as_ref(),
+                SheetRowSpec::Number(row) => row.note.as_ref(),
+                SheetRowSpec::Pair(row) => row.note.as_ref(),
+                SheetRowSpec::Editor(row) => row.note.as_ref(),
+                SheetRowSpec::Popup(row) => row.note.as_ref(),
+                SheetRowSpec::Swatch(row) => row.note.as_ref(),
+                SheetRowSpec::Button(_) => None,
+            };
+            blueprint_note(&mut sheet, &mut descriptions, id, note, tokens);
+        }
+    }
+    for row in &blueprint.rows {
+        if let SheetRowSpec::Button(button) = row {
+            sheet.button(
+                &button.id,
+                &button.label,
+                button.enabled,
+                button.default,
+                button.cancel,
+            );
+            configure_blueprint_button(button, &sheet.buttons[&button.id]);
+        }
+    }
+    let footer: Vec<&str> = blueprint.footer.iter().map(String::as_str).collect();
+    sheet.footer(&footer, blueprint.footer_leading.as_deref());
+    Ok((sheet, descriptions))
+}
+
 fn well_colour(control: &NSControl) -> Option<String> {
     let well = control.downcast_ref::<NSColorWell>()?;
     crate::colour_panel::hex(&well.color())
@@ -318,6 +661,13 @@ pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts
                 sheet.editor(&field.id, &field.label, value, EXPRESSION_LINES)
             }
             _ => sheet.text(&field.id, &field.label, value, field.secure, field.enabled),
+        }
+        if field.piece == NativePiece::NumberField && field.values.len() == 2 {
+            let (a, b) = (format!("{}.0", field.id), format!("{}.1", field.id));
+            sheet.set_edit_policy(&a, field.edit_policy);
+            sheet.set_edit_policy(&b, field.edit_policy);
+        } else {
+            sheet.set_edit_policy(&field.id, field.edit_policy);
         }
         if let (Some(placeholder), Some(control)) = (field.placeholder, sheet.fields.get(&field.id))
         {
