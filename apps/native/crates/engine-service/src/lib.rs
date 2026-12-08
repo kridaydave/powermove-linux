@@ -49,6 +49,27 @@ pub use surface::{SurfaceQueryKind, SurfaceReply};
 pub mod trace;
 pub mod transport;
 
+/// What the viewer shows of the picture: a display mode of the presenter
+/// alone. It never reaches a render, the render cache, a capture, the
+/// scopes or an export (a capture is drawn again without it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Channels {
+    #[default]
+    Rgb = 0,
+    Red = 1,
+    Green = 2,
+    Blue = 3,
+    /// Alpha as grey: white where opaque.
+    Alpha = 4,
+    /// The picture, with what is transparent tinted.
+    AlphaOverlay = 5,
+    /// The picture, with what its delivery cannot hold tinted: light over
+    /// the peak (SDR white, or an HDR project's master) magenta, colour
+    /// outside the delivery's gamut (Rec. 709, or Rec. 2020 for HDR) cyan.
+    RangeOverlay = 6,
+}
+
 thread_local! {
     // Studio captures use a separate renderer, reached through the compositor
     // on this same worker. Exact reads and offscreen jobs keep their own policy.

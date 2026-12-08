@@ -53,6 +53,16 @@ impl Delegate for TimelineHost {
         let _ = self.0.update(cx, |editor, cx| editor.seek(seconds, cx));
     }
 
+    fn scrubbing(&self, on: bool, cx: &mut App) {
+        let _ = self.0.update(cx, |editor, cx| {
+            if editor.scrubbing != on {
+                editor.scrubbing = on;
+                editor.request_preview(cx);
+                editor.publish_panels();
+            }
+        });
+    }
+
     fn skim(&self, seconds: Option<f64>, cx: &mut App) {
         let _ = self.0.update(cx, |editor, cx| editor.skim(seconds, cx));
     }

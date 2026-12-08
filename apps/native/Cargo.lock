@@ -6740,6 +6740,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "blake3",
+ "bytemuck",
  "block",
  "core-graphics-types",
  "foreign-types",

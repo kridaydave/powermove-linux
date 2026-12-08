@@ -8,7 +8,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::{
-    OverlayLine,
+    Channels, OverlayLine,
     linux_viewer::{
         PlaybackQuality,
         overlay::{Primitive, Renderer},
@@ -20,7 +20,12 @@ use pm_panel_viewerchrome::{
     Action, Effect, Navigation, Point as Pan, Size as Extent, ViewModel, Viewport,
 };
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 pub(super) struct Viewer {
     pub canvas: Option<Entity<Canvas>>,
@@ -33,6 +38,9 @@ pub(super) struct Viewer {
     grid: bool,
     safe_areas: bool,
     guides: bool,
+    pub channels: Channels,
+    pub display_clock: Rc<RefCell<DisplayClock>>,
+    presentation_scale: Cell<f32>,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
     /// Auto's measured playback quality.
@@ -52,9 +60,44 @@ impl Default for Viewer {
             grid: false,
             safe_areas: false,
             guides: false,
+            channels: Channels::default(),
+            display_clock: Rc::new(RefCell::new(DisplayClock::default())),
+            presentation_scale: Cell::new(1.0),
             navigation: None,
             save_navigation: None,
             quality: PlaybackQuality::new(policy::Quality::Auto),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DisplayClock {
+    last: Option<Instant>,
+    interval_ms: f64,
+}
+
+impl DisplayClock {
+    fn note_paint(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            let ms = now.duration_since(last).as_secs_f64() * 1000.0;
+            // Ignore hitches and duplicate paints; steady presentation is the
+            // closest public Linux measure of the display refresh interval.
+            if (4.0..=50.0).contains(&ms) {
+                self.interval_ms = if self.interval_ms == 0.0 {
+                    ms
+                } else {
+                    self.interval_ms * 0.8 + ms * 0.2
+                };
+            }
+        }
+        self.last = Some(now);
+    }
+
+    pub fn refresh_ms(&self) -> f64 {
+        if self.interval_ms > 0.0 {
+            self.interval_ms
+        } else {
+            1000.0 / 60.0
         }
     }
 }
@@ -72,19 +115,33 @@ impl Viewer {
         self.quality.set(choice);
     }
     /// The render scale for a frame drawn now.
-    pub(super) fn scale(&self, playing: bool) -> f64 {
+    pub(super) fn scale(&self, playing: bool, scrubbing: bool) -> f64 {
         let moment = if playing {
             policy::Moment::Playing
+        } else if scrubbing {
+            policy::Moment::Scrub
         } else {
             policy::Moment::Paused
         };
         self.quality.scale(moment)
     }
-    /// A playing frame of run `run` drawn at [`Self::scale`]`(true)` took
-    /// `cost_ms` against the composition's `content_ms` frame; whether the
-    /// next one draws at another scale.
-    pub(super) fn measure_play(&mut self, cost_ms: f64, content_ms: f64, run: u64) -> bool {
-        self.quality.measure_play(cost_ms, content_ms, run)
+    /// A playing frame of run `run` drawn at [`Self::scale`]`(true, false)`
+    /// took `cost_ms` (`gpu_ms` of it on the GPU) against the composition's
+    /// `content_ms` frame; whether the next one draws at another scale.
+    pub(super) fn measure_play(
+        &mut self,
+        cost_ms: f64,
+        gpu_ms: f64,
+        content_ms: f64,
+        run: u64,
+    ) -> bool {
+        self.quality
+            .measure_play_gpu(cost_ms, gpu_ms, content_ms, run)
+    }
+    /// A paused or dragged frame drawn at `scale` took `cost_ms` against the
+    /// measured display refresh; whether Auto's dragged scale changed.
+    pub(super) fn measure_still(&mut self, cost_ms: f64, refresh_ms: f64, scale: f64) -> bool {
+        self.quality.measure_still(cost_ms, refresh_ms, scale)
     }
 }
 
@@ -196,22 +253,32 @@ impl Render for Canvas {
             .bg(rgb(pm_shell::scale().colors.viewer))
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, cx| {
                         let Some(editor) = owner.upgrade() else {
                             return None;
                         };
                         let view = editor.read(cx);
                         let needs_stage = view.viewer.stage != bounds;
+                        view.viewer
+                            .display_clock
+                            .borrow_mut()
+                            .note_paint(Instant::now());
+                        let scale = window.scale_factor();
+                        let scale_changed = view.viewer.presentation_scale.get() != scale;
+                        view.viewer.presentation_scale.set(scale);
                         let picture = view.viewer.model.as_ref().and_then(|model| {
                             let frame = view.viewer.frame(model, bounds)?;
                             Some((frame, view.picture.clone(), view.preview_gpu.clone()))
                         });
-                        if needs_stage {
+                        if needs_stage || scale_changed {
                             cx.defer(move |cx| {
-                                editor.update(cx, |editor, _| {
+                                editor.update(cx, |editor, cx| {
                                     if editor.viewer.stage != bounds {
                                         editor.viewer.stage = bounds;
                                         editor.publish_panels();
+                                    }
+                                    if scale_changed || needs_stage {
+                                        editor.request_preview(cx);
                                     }
                                 })
                             });
@@ -658,6 +725,31 @@ impl GizmoHost {
     }
 }
 
+pub(super) fn channel_command(name: &str) -> Option<Channels> {
+    Some(match name {
+        "viewer.showRGB" => Channels::Rgb,
+        "viewer.showRed" => Channels::Red,
+        "viewer.showGreen" => Channels::Green,
+        "viewer.showBlue" => Channels::Blue,
+        "viewer.showAlpha" => Channels::Alpha,
+        "viewer.showAlphaOverlay" => Channels::AlphaOverlay,
+        "viewer.showRangeOverlay" => Channels::RangeOverlay,
+        _ => return None,
+    })
+}
+
+pub(super) fn channel_command_name(channels: Channels) -> &'static str {
+    match channels {
+        Channels::Rgb => "viewer.showRGB",
+        Channels::Red => "viewer.showRed",
+        Channels::Green => "viewer.showGreen",
+        Channels::Blue => "viewer.showBlue",
+        Channels::Alpha => "viewer.showAlpha",
+        Channels::AlphaOverlay => "viewer.showAlphaOverlay",
+        Channels::RangeOverlay => "viewer.showRangeOverlay",
+    }
+}
+
 impl Viewer {
     fn viewport(&self, model: &ViewModel, bounds: Bounds<Pixels>) -> Option<Viewport> {
         let ruler = if self.rulers {
@@ -680,6 +772,19 @@ impl Viewer {
                 },
             )
             .ok()
+    }
+
+    pub(super) fn presentation_size(&self, model: &ViewModel) -> Option<[u32; 2]> {
+        let frame = self.frame(model, self.stage)?;
+        let scale = self.presentation_scale.get().max(0.1);
+        Some([
+            (frame.size[0] * frame.scale * f64::from(scale))
+                .round()
+                .max(1.0) as u32,
+            (frame.size[1] * frame.scale * f64::from(scale))
+                .round()
+                .max(1.0) as u32,
+        ])
     }
 
     fn frame(&self, model: &ViewModel, bounds: Bounds<Pixels>) -> Option<ViewFrame> {
@@ -799,6 +904,13 @@ impl Editor {
                         | "viewer.lockGuides"
                         | "viewer.snapping"
                         | "viewer.guides"
+                        | "viewer.showRGB"
+                        | "viewer.showRed"
+                        | "viewer.showGreen"
+                        | "viewer.showBlue"
+                        | "viewer.showAlpha"
+                        | "viewer.showAlphaOverlay"
+                        | "viewer.showRangeOverlay"
                 ))
     }
 
@@ -831,6 +943,19 @@ impl Editor {
             }
             self.viewer.tool = name.to_owned();
             self.refresh_gizmo(cx);
+            cx.notify();
+            return true;
+        }
+        if let Some(mode) = channel_command(name) {
+            // Asking for the channel already shown goes back to the picture,
+            // as the macOS viewer's Channels menu does.
+            self.viewer.channels = if self.viewer.channels == mode {
+                Channels::Rgb
+            } else {
+                mode
+            };
+            self.request_preview(cx);
+            self.publish_panels();
             cx.notify();
             return true;
         }
@@ -998,9 +1123,27 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Overlay, static_overlay_lines};
+    use super::{Overlay, channel_command, channel_command_name, static_overlay_lines};
     use crate::gizmo::ViewFrame;
     use gpui::{Bounds, point, px, size};
+    use pm_engine_service::Channels;
+
+    #[test]
+    fn channel_commands_round_trip_in_menu_order() {
+        for (mode, name) in [
+            (Channels::Rgb, "viewer.showRGB"),
+            (Channels::Red, "viewer.showRed"),
+            (Channels::Green, "viewer.showGreen"),
+            (Channels::Blue, "viewer.showBlue"),
+            (Channels::Alpha, "viewer.showAlpha"),
+            (Channels::AlphaOverlay, "viewer.showAlphaOverlay"),
+            (Channels::RangeOverlay, "viewer.showRangeOverlay"),
+        ] {
+            assert_eq!(channel_command(name), Some(mode));
+            assert_eq!(channel_command_name(mode), name);
+        }
+        assert_eq!(channel_command("viewer.showCMYK"), None);
+    }
 
     #[test]
     fn guides_enabled_during_playback_draw_from_the_current_frame() {

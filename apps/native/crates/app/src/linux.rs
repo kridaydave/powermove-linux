@@ -253,6 +253,7 @@ struct Editor {
     preview_requested: bool,
     time: f64,
     playing: Option<PlayRun>,
+    scrubbing: bool,
     play_run: u64,
     play_task: Option<Task<()>>,
     audio: audio::Audio,
@@ -583,6 +584,7 @@ impl Editor {
             preview_requested: false,
             time: 0.,
             playing: None,
+            scrubbing: false,
             play_run: 0,
             play_task: None,
             audio,
@@ -2107,7 +2109,7 @@ impl Editor {
                 || old.snapshot.open_comp() != published.snapshot.open_comp()
                 || !old.media.shares_entries_with(&published.media)
         });
-        let old_quality = self.viewer.scale(self.playing.is_some());
+        let old_quality = self.viewer.scale(self.playing.is_some(), self.scrubbing);
         let same_project = self
             .published
             .as_ref()
@@ -2148,7 +2150,8 @@ impl Editor {
         }
         self.viewer.sync_quality();
         self.disabled_commands = disabled_commands(&published);
-        let quality_changed = old_quality != self.viewer.scale(self.playing.is_some());
+        let quality_changed =
+            old_quality != self.viewer.scale(self.playing.is_some(), self.scrubbing);
         self.published = Some(published);
         self.bind_mcp_current();
         if end_nudge_burst {
@@ -2182,12 +2185,23 @@ impl Editor {
         self.preview_requested = false;
         self.preview_running = true;
         let playing = self.playing.is_some();
-        let quality_scale = self.viewer.scale(playing);
+        let scrubbing = self.scrubbing;
+        let quality_scale = self.viewer.scale(playing, scrubbing);
+        let presentation_size = self
+            .viewer
+            .model
+            .as_ref()
+            .and_then(|model| self.viewer.presentation_size(model))
+            .unwrap_or([2, 2]);
+        let channels = self.viewer.channels;
+        let refresh_ms = self.viewer.display_clock.borrow().refresh_ms();
         let stamp = (
             published.snapshot.doc_id,
             published.revision(),
             published.snapshot.open_comp(),
             quality_scale,
+            channels,
+            presentation_size,
         );
         let table = published.media.clone();
         let time = self.preview_time();
@@ -2230,20 +2244,26 @@ impl Editor {
                 engine::ticks(time),
                 playing,
                 quality_scale,
+                channels,
+                presentation_size,
             );
-            let cost_ms = frame
-                .as_ref()
-                .map_or(f64::NAN, |(_, _, cost_ms)| *cost_ms);
+            let cost = frame.as_ref().map_or(
+                pm_engine_service::linux_viewer::FrameCost {
+                    total_ms: f64::NAN,
+                    gpu_ms: f64::NAN,
+                },
+                |(_, _, cost)| *cost,
+            );
             let rendered = frame.map(|(texture, failure, _)| (texture, failure));
             if trace {
                 eprintln!(
                     "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={} new_ms={new_ms:.3} prewarm_ms={prewarm_ms:.3} media_ms={media_ms:.3} total_ms={:.3}",
-                    cost_ms,
+                    cost.total_ms,
                     rendered.is_ok(),
                     phase.elapsed().as_secs_f64() * 1000.
                 );
             }
-            Ok::<_, anyhow::Error>((rendered, media, cost_ms))
+            Ok::<_, anyhow::Error>((rendered, media, cost))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -2257,12 +2277,14 @@ impl Editor {
                             p.snapshot.doc_id,
                             p.revision(),
                             p.snapshot.open_comp(),
-                            editor.viewer.scale(playing),
+                            editor.viewer.scale(playing, editor.scrubbing),
+                            editor.viewer.channels,
+                            presentation_size,
                         ) == stamp
                     });
                 if current && Arc::ptr_eq(&editor.preview, &preview) {
                     match result {
-                        Ok((rendered, media, cost_ms)) => {
+                        Ok((rendered, media, cost)) => {
                             let changed = !editor.media.as_ref().is_some_and(|old| Arc::ptr_eq(old, &media));
                             editor.media = Some(media);
                             if changed {
@@ -2277,20 +2299,29 @@ impl Editor {
                                     Ok((image, failure)) => {
                                         editor.picture = Some(image);
                                         editor.preview_error = failure;
-                                        // Auto's pace: a played frame's cost
-                                        // against the composition's own
-                                        // content frame. A scale it changes
-                                        // draws the next frame at once, and
-                                        // the chrome is told the new fact.
+                                        // Auto's pace, as macOS measures it:
+                                        // a played frame against its content
+                                        // frame, a paused or dragged one
+                                        // against the display refresh. A
+                                        // scale change draws the next frame
+                                        // at once and is told to the chrome.
                                         let content_ms =
                                             1000. / editor.timeline.index.fps.max(1.);
-                                        if playing
-                                            && editor.viewer.measure_play(
-                                                cost_ms,
+                                        let changed = if playing {
+                                            editor.viewer.measure_play(
+                                                cost.total_ms,
+                                                cost.gpu_ms,
                                                 content_ms,
                                                 play_run,
                                             )
-                                        {
+                                        } else {
+                                            editor.viewer.measure_still(
+                                                cost.total_ms,
+                                                refresh_ms,
+                                                quality_scale,
+                                            ) && scrubbing
+                                        };
+                                        if changed {
                                             editor.preview_requested = true;
                                             editor.publish_panels();
                                         }
@@ -3622,6 +3653,7 @@ impl Editor {
         if self.skimming.audio {
             on.insert("toggleAudioSkimming".to_owned());
         }
+        on.insert(viewer::channel_command_name(self.viewer.channels).to_owned());
         if let Some(timeline) = &self.timeline_surface {
             let timeline = timeline.read(cx);
             if timeline.hides_shy() {
@@ -3742,7 +3774,9 @@ impl Editor {
             "save" => {
                 let handle = window.window_handle();
                 if self.finish_colour_edits_then(cx, move |editor, settled, cx| {
-                    if settled && !editor.finish_text_before_save(Destination::Project, handle.clone(), cx) {
+                    if settled
+                        && !editor.finish_text_before_save(Destination::Project, handle.clone(), cx)
+                    {
                         editor.choose_destination(Destination::Project, cx);
                     }
                 }) {
@@ -3753,7 +3787,13 @@ impl Editor {
             "saveAs" => {
                 let handle = window.window_handle();
                 if self.finish_colour_edits_then(cx, move |editor, settled, cx| {
-                    if settled && !editor.finish_text_before_save(Destination::ProjectCopy, handle.clone(), cx) {
+                    if settled
+                        && !editor.finish_text_before_save(
+                            Destination::ProjectCopy,
+                            handle.clone(),
+                            cx,
+                        )
+                    {
                         editor.choose_destination(Destination::ProjectCopy, cx);
                     }
                 }) {

@@ -1,12 +1,13 @@
 //! SDR preview on the window renderer's wgpu device and queue; Auto's
 //! measured playback quality ([`PlaybackQuality`]).
-use crate::{Snapshot, policy};
+use crate::{Channels, Snapshot, policy};
 use anyhow::{Context as _, Result, bail};
+use pm_export::gpu_time::GpuSpan;
 use pm_export::render::{self, MediaPaths};
 use pm_gpu::target::Target;
 use pm_kernel::project_io::{MediaSource, MediaTable};
 use pm_protocol::{color::Precision, common::Ticks};
-use pm_render::{RenderRequest, Renderer, text::host::RenderFonts};
+use pm_render::{CommandBracket, RenderRequest, Renderer, text::host::RenderFonts};
 use std::{
     sync::{
         Arc,
@@ -26,9 +27,10 @@ pub struct Preview {
     installed_fonts: Option<u64>,
     prewarmed: Option<(u64, u64)>,
     targets: Vec<PreviewTarget>,
+    display: Option<display::Renderer>,
 }
 
-fn preview_size(width: u32, height: u32, quality_scale: f64) -> pm_protocol::common::Size {
+pub fn preview_size(width: u32, height: u32, quality_scale: f64) -> pm_protocol::common::Size {
     let size = render::still_size(width, height, 960);
     let quality_scale = quality_scale.clamp(0.25, 1.0);
     if quality_scale >= 1.0 {
@@ -40,9 +42,20 @@ fn preview_size(width: u32, height: u32, quality_scale: f64) -> pm_protocol::com
     )
 }
 
+/// The measured cost of one presented preview frame.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameCost {
+    /// Wall time from the frame's encode to the completion of its preview
+    /// submissions: the cost playback has to fit in its content frame.
+    pub total_ms: f64,
+    /// The GPU's own share, timestamped where the adapter supports it and
+    /// approximated by the post-submit drain where it does not.
+    pub gpu_ms: f64,
+}
+
 /// Auto's measured playback quality on Linux: the shared
 /// [`policy::AutoQuality`] applied to the chrome's choice. The viewer loop
-/// feeds a played frame's cost here and draws the next frame at
+/// feeds a frame's cost here and draws the next frame at
 /// [`PlaybackQuality::scale`].
 #[derive(Debug, Default)]
 pub struct PlaybackQuality {
@@ -69,21 +82,41 @@ impl PlaybackQuality {
     pub fn set(&mut self, choice: policy::Quality) {
         self.choice = choice;
     }
-    /// The render scale for a frame at `moment`: Auto is exact except while
-    /// playback misses its run's content frame.
+    /// The render scale for a frame at `moment`: Auto is exact while paused,
+    /// and reduced only while a slow drag or playback says it must be.
     pub fn scale(&self, moment: policy::Moment) -> f64 {
         self.choice.scale(&self.auto, moment)
     }
+    /// A paused or dragged frame drawn at `scale` took `cost_ms` against a
+    /// refresh of `refresh_ms`: whether Auto's dragged scale changed.
+    pub fn measure_still(&mut self, cost_ms: f64, refresh_ms: f64, scale: f64) -> bool {
+        if !cost_ms.is_finite() || !refresh_ms.is_finite() || refresh_ms <= 0. {
+            return false;
+        }
+        let before = self.scale(policy::Moment::Scrub);
+        self.auto.record_still(cost_ms, refresh_ms, scale);
+        self.scale(policy::Moment::Scrub) != before
+    }
     /// A playing frame drawn at [`Self::scale`]`(Moment::Playing)` took
     /// `cost_ms` against a `content_ms` content frame, the `run`th run of
-    /// playback: whether the next playing frame draws at another scale. The
-    /// GPU's own share of that cost is not timed on this path, so the whole
-    /// cost is given as the part that scales with pixels: a half-resolution
+    /// playback, when the GPU's own share is not known. The whole cost is
+    /// then treated as the part that scales with pixels: a half-resolution
     /// frame is predicted to cost four times as much at full. Auto therefore
-    /// returns to full only when half resolution was under a fifth of the
-    /// content frame — conservative, late, never a cycle between the two, and
-    /// a genuine improvement still returns it.
+    /// returns to full only when half resolution was far enough under the
+    /// content frame — conservative, late, never a cycle between the two.
     pub fn measure_play(&mut self, cost_ms: f64, content_ms: f64, run: u64) -> bool {
+        self.measure_play_gpu(cost_ms, cost_ms, content_ms, run)
+    }
+    /// [`Self::measure_play`] with the GPU's own share of the frame's cost,
+    /// as macOS measures it. The CPU share does not shrink with resolution;
+    /// the GPU share predicts a full-resolution frame by the pixels.
+    pub fn measure_play_gpu(
+        &mut self,
+        cost_ms: f64,
+        gpu_ms: f64,
+        content_ms: f64,
+        run: u64,
+    ) -> bool {
         // The policy drops a sample it cannot use, and this clock must not move
         // for one: six of them would step past the run gap and restart the
         // warm-up in the middle of a run.
@@ -102,7 +135,7 @@ impl PlaybackQuality {
         }
         self.clock += step;
         self.auto
-            .record_play(cost_ms, cost_ms, content_ms, before, self.clock);
+            .record_play(cost_ms, gpu_ms, content_ms, before, self.clock);
         self.scale(policy::Moment::Playing) != before
     }
 }
@@ -120,6 +153,7 @@ impl Preview {
             installed_fonts: None,
             prewarmed: None,
             targets: Vec::new(),
+            display: None,
         }
     }
 
@@ -138,8 +172,6 @@ impl Preview {
         Ok(())
     }
 
-    /// A frame at `time` scaled by `quality_scale`, the cost of this
-    /// submission in milliseconds, and the first failure.
     pub fn frame(
         &mut self,
         snapshot: &Snapshot,
@@ -147,7 +179,9 @@ impl Preview {
         time: Ticks,
         playing: bool,
         quality_scale: f64,
-    ) -> Result<(Arc<wgpu::Texture>, Option<String>, f64)> {
+        channels: Channels,
+        presentation_size: [u32; 2],
+    ) -> Result<(Arc<wgpu::Texture>, Option<String>, FrameCost)> {
         self.prewarm(snapshot)?;
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
@@ -175,7 +209,7 @@ impl Preview {
                     "Powermove SDR preview",
                     size.width,
                     size.height,
-                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureFormat::Rgba16Float,
                     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 );
                 let texture = Arc::new(target.texture.clone());
@@ -184,13 +218,17 @@ impl Preview {
             }
         };
         // The preview draws on the window's device and queue, which GPUI also
-        // submits to, so a device-wide idle would time its frames as well: a
-        // frame is timed from the submit to the queue drain that carries it.
-        // Warming the document, syncing fonts and the watchdog pass inside
-        // the wait are not part of a frame's pace.
+        // submits to. A frame is timed from its encode to the queue drain that
+        // carries both the render and display submissions; the timestamp
+        // resolution afterwards is measurement machinery, not frame cost.
         let started = Instant::now();
         let done = Arc::new(AtomicU64::new(u64::MAX));
         let signal = done.clone();
+        let engine_span = GpuSpan::new(self.renderer.device(), self.renderer.queue()).map(Arc::new);
+        let bracket: Option<Arc<dyn CommandBracket>> = engine_span
+            .clone()
+            .map(|span| span as Arc<dyn CommandBracket>);
+        self.renderer.set_bracket(bracket);
         let result = self.renderer.render_into(
             &snapshot.document,
             &composition,
@@ -200,24 +238,15 @@ impl Preview {
             &slot.target,
             None,
         );
-        // Not a per-submission fence — wgpu has none: the callback hangs on
-        // this frame's submission index and fires once every submission up to
-        // it has finished, so a window frame still executing ahead of it is
-        // inside this number. Never the reverse, which is the direction that
-        // would raise the scale too early.
-        self.renderer.queue().on_submitted_work_done(move || {
-            signal.store(
-                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX - 1),
-                Ordering::Release,
-            );
-        });
+        self.renderer.set_bracket(None);
         // Bound the number of preview submissions in flight and let the engine
-        // check the shader watchdog before handing the surface to GPUI.
+        // check the shader watchdog before handing the surface to GPUI. On
+        // adapters without timestamp queries, this post-submit drain is the
+        // documented approximation of the GPU portion: it excludes encoding,
+        // media resolution and other CPU-side work done before submission.
+        let gpu_started = Instant::now();
         self.renderer.wait_idle();
-        let cost_ms = match done.load(Ordering::Acquire) {
-            u64::MAX => None,
-            micros => Some(micros as f64 / 1000.),
-        };
+        let approximate_engine_us = gpu_started.elapsed().as_secs_f64() * 1_000_000.;
         if let Some(error) = self.renderer.watchdog_stopped() {
             bail!("{error}");
         }
@@ -228,10 +257,63 @@ impl Preview {
             .failures
             .first()
             .map(|failure| format!("{failure:?}"));
+        if self.display.is_none() {
+            self.display = Some(display::Renderer::new(self.renderer.device()));
+        }
+        let display_span = GpuSpan::new(self.renderer.device(), self.renderer.queue());
+        let Some(display) = self.display.as_mut() else {
+            bail!("viewer display pass is unavailable");
+        };
+        let texture = display.render(
+            self.renderer.device(),
+            self.renderer.queue(),
+            &slot.texture,
+            channels,
+            presentation_size[0],
+            presentation_size[1],
+            display_span.as_ref(),
+        );
+        // Not a per-submission fence — wgpu has none: the callback hangs on
+        // this registration's submission index and fires once every submission
+        // up to it has finished, so a window frame still executing ahead of it
+        // is inside this number. Never the reverse, which is the direction
+        // that would raise the scale too early.
+        self.renderer.queue().on_submitted_work_done(move || {
+            signal.store(
+                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX - 1),
+                Ordering::Release,
+            );
+        });
+        let display_gpu_started = Instant::now();
+        self.renderer.wait_idle();
+        let approximate_display_us = display_gpu_started.elapsed().as_secs_f64() * 1_000_000.;
+        let engine_us = engine_span
+            .as_ref()
+            .and_then(|span| span.read_us(self.renderer.device(), self.renderer.queue()));
+        let display_us = display_span
+            .as_ref()
+            .and_then(|span| span.read_us(self.renderer.device(), self.renderer.queue()));
+        let gpu_us = match (engine_us, display_us) {
+            (Some(engine), Some(display)) => engine + display,
+            (Some(engine), None) => engine,
+            (None, Some(display)) => display,
+            (None, None) => approximate_engine_us + approximate_display_us,
+        };
         // A queue waited out to empty always runs this submission's callback;
         // a device that never reported it gives no measurement rather than a
         // made-up one, and Auto leaves the scale where it was.
-        Ok((slot.texture.clone(), failure, cost_ms.unwrap_or(f64::NAN)))
+        let total_ms = match done.load(Ordering::Acquire) {
+            u64::MAX => f64::NAN,
+            micros => micros as f64 / 1000.,
+        };
+        Ok((
+            texture,
+            failure,
+            FrameCost {
+                total_ms,
+                gpu_ms: gpu_us / 1000.,
+            },
+        ))
     }
 }
 
@@ -279,6 +361,8 @@ impl Media {
     }
 }
 
+#[path = "linux_viewer/display.rs"]
+pub mod display;
 #[path = "linux_viewer/overlay.rs"]
 pub mod overlay;
 
@@ -440,6 +524,37 @@ mod tests {
             vec![policy::AUTO_FLOOR],
             "the drop is reported once, and only the drop"
         );
+    }
+
+    /// A measured GPU share predicts the return to full the way macOS does:
+    /// the CPU part does not scale with pixels, so a cheap reduced frame can
+    /// bring playback back even when its total cost alone would not fit.
+    #[test]
+    fn auto_playback_uses_the_gpu_share_to_predict_full_resolution() {
+        let content = 1000. / 24.;
+        let mut quality = PlaybackQuality::new(policy::Quality::Auto);
+        for _ in 0..40 {
+            quality.measure_play_gpu(120., 100., content, 1);
+        }
+        assert_eq!(quality.scale(Moment::Playing), policy::AUTO_FLOOR);
+        for _ in 0..40 {
+            quality.measure_play_gpu(30., 0.5, content, 1);
+        }
+        assert_eq!(
+            quality.scale(Moment::Playing),
+            1.,
+            "the GPU share, not the total cost, predicts the full frame"
+        );
+    }
+
+    /// A slow paused frame teaches Auto about the next drag, as macOS's
+    /// non-playing measurement does; a stopped frame itself remains exact.
+    #[test]
+    fn auto_stills_reduce_a_slow_drag_but_never_a_pause() {
+        let mut quality = PlaybackQuality::new(policy::Quality::Auto);
+        assert!(quality.measure_still(80., 16.67, 1.));
+        assert_eq!(quality.scale(Moment::Scrub), policy::AUTO_FLOOR);
+        assert_eq!(quality.scale(Moment::Paused), 1.);
     }
 
     #[test]
