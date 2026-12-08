@@ -35,16 +35,18 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
     connection::Connection,
+    cookie::Cookie,
     protocol::{
         Event,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply,
+            PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
             SelectionRequestEvent, Time, WindowClass,
         },
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
+    x11_utils::TryParse,
 };
 
 use gpui::{ClipboardItem, Image, ImageFormat, hash};
@@ -228,6 +230,15 @@ trait WireBuffer {
     fn extend_from_wire(&mut self, wire: &mut Vec<u8>);
     fn finish(self) -> Self::Output;
     fn wipe_wire_fragment(_wire: &mut Vec<u8>) {}
+    fn get_property_reply(
+        cookie: Cookie<'_, RustConnection, GetPropertyReply>,
+    ) -> Result<GetPropertyReply>;
+}
+
+fn parse_get_property_reply_wiping(raw: &mut Vec<u8>) -> Result<GetPropertyReply> {
+    let parsed = GetPropertyReply::try_parse(raw).map(|(reply, _)| reply);
+    raw.zeroize();
+    parsed.map_err(into_unknown)
 }
 
 impl WireBuffer for Vec<u8> {
@@ -255,6 +266,12 @@ impl WireBuffer for Vec<u8> {
 
     fn finish(self) -> Self::Output {
         self
+    }
+
+    fn get_property_reply(
+        cookie: Cookie<'_, RustConnection, GetPropertyReply>,
+    ) -> Result<GetPropertyReply> {
+        cookie.reply().map_err(into_unknown)
     }
 }
 
@@ -302,6 +319,13 @@ impl WireBuffer for SecureWireAccumulator {
 
     fn wipe_wire_fragment(wire: &mut Vec<u8>) {
         wire.zeroize();
+    }
+
+    fn get_property_reply(
+        cookie: Cookie<'_, RustConnection, GetPropertyReply>,
+    ) -> Result<GetPropertyReply> {
+        let mut raw = cookie.raw_reply().map_err(into_unknown)?;
+        parse_get_property_reply_wiping(&mut raw)
     }
 }
 
@@ -675,7 +699,7 @@ impl Inner {
         // is provided.
         let property_type = AtomEnum::ANY;
         // request the selection
-        let mut reply = reader
+        let cookie = reader
             .conn
             .get_property(
                 true,
@@ -685,9 +709,8 @@ impl Inner {
                 0,
                 u32::MAX / 4,
             )
-            .map_err(into_unknown)?
-            .reply()
             .map_err(into_unknown)?;
+        let mut reply = B::get_property_reply(cookie)?;
 
         // we found something
         if reply.type_ == self.atoms.INCR {
@@ -696,7 +719,7 @@ impl Inner {
             // property, however deleting only works if the type matches the
             // property type. But the type didn't match in the previous call.
             B::wipe_wire_fragment(&mut reply.value);
-            reply = reader
+            let cookie = reader
                 .conn
                 .get_property(
                     true,
@@ -706,9 +729,8 @@ impl Inner {
                     0,
                     u32::MAX / 4,
                 )
-                .map_err(into_unknown)?
-                .reply()
                 .map_err(into_unknown)?;
+            reply = B::get_property_reply(cookie)?;
             log::trace!("Receiving INCR segments");
             *using_incr = true;
             if reply.value_len == 4 {
@@ -746,7 +768,7 @@ impl Inner {
             // now preparing the data
             return Ok(false);
         }
-        let mut reply = reader
+        let cookie = reader
             .conn
             .get_property(
                 true,
@@ -760,9 +782,8 @@ impl Inner {
                 0,
                 u32::MAX / 4,
             )
-            .map_err(into_unknown)?
-            .reply()
             .map_err(into_unknown)?;
+        let mut reply = B::get_property_reply(cookie)?;
 
         // log::trace!("Received segment. value_len {}", reply.value_len,);
         if reply.value_len == 0 {
@@ -1058,6 +1079,24 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
     }
 }
 
+fn copy_str_zeroizing(text: &str) -> Zeroizing<String> {
+    let mut output = Zeroizing::new(String::with_capacity(text.len()));
+    output.push_str(text);
+    output
+}
+
+fn decode_latin1_zeroizing(bytes: &[u8]) -> Zeroizing<String> {
+    let utf8_len = bytes
+        .iter()
+        .map(|byte| if *byte < 0x80 { 1 } else { 2 })
+        .sum();
+    let mut output = Zeroizing::new(String::with_capacity(utf8_len));
+    for byte in bytes {
+        output.push(*byte as char);
+    }
+    output
+}
+
 pub(crate) struct Clipboard {
     inner: Arc<Inner>,
 }
@@ -1146,12 +1185,10 @@ impl Clipboard {
     fn decode_text_zeroizing(&self, format: Atom, bytes: &[u8]) -> Result<Zeroizing<String>> {
         if format == self.inner.atoms.STRING {
             // ISO Latin-1 maps byte values directly onto Unicode scalar values.
-            Ok(Zeroizing::new(
-                bytes.iter().map(|byte| *byte as char).collect(),
-            ))
+            Ok(decode_latin1_zeroizing(bytes))
         } else {
             let text = std::str::from_utf8(bytes).map_err(|_| Error::ConversionFailure)?;
-            Ok(Zeroizing::new(text.to_owned()))
+            Ok(copy_str_zeroizing(text))
         }
     }
 
@@ -1411,7 +1448,11 @@ impl Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{SecureWireAccumulator, WireBuffer};
+    use super::{
+        SecureWireAccumulator, WireBuffer, copy_str_zeroizing, decode_latin1_zeroizing,
+        parse_get_property_reply_wiping,
+    };
+    use x11rb::{protocol::xproto::GetPropertyReply, x11_utils::Serialize as _};
     use zeroize::Zeroize;
 
     fn assert_zeroed_allocation(bytes: &Vec<u8>) {
@@ -1446,6 +1487,41 @@ mod tests {
         let mut wire = b"fake-key-wire-metadata".to_vec();
         SecureWireAccumulator::wipe_wire_fragment(&mut wire);
         assert_zeroed_allocation(&wire);
+    }
+
+    #[test]
+    fn secure_raw_property_replies_are_wiped_after_parsing() {
+        let reply = GetPropertyReply {
+            format: 8,
+            sequence: 1,
+            length: 1,
+            type_: 33,
+            bytes_after: 0,
+            value_len: 4,
+            value: b"fake".to_vec(),
+        };
+        let mut raw = reply.serialize();
+
+        let parsed = parse_get_property_reply_wiping(&mut raw).unwrap();
+
+        assert_eq!(parsed.value, b"fake");
+        assert_zeroed_allocation(&raw);
+    }
+
+    #[test]
+    fn latin1_decode_allocates_zeroizing_output_without_growth() {
+        let decoded = decode_latin1_zeroizing(b"a\xed");
+
+        assert_eq!(&decoded[..], "a\u{00ed}");
+        assert_eq!(decoded.capacity(), 3);
+    }
+
+    #[test]
+    fn utf8_decode_copies_into_exact_zeroizing_output() {
+        let decoded = copy_str_zeroizing("fake-secret");
+
+        assert_eq!(&decoded[..], "fake-secret");
+        assert_eq!(decoded.capacity(), "fake-secret".len());
     }
 
     #[test]
