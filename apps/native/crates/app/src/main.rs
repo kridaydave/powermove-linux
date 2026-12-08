@@ -18,6 +18,8 @@ mod shape_tool;
 #[cfg(target_os = "linux")]
 mod svg_drop;
 mod v4_compile;
+mod v4_control;
+mod v4_menu;
 
 #[cfg(target_os = "linux")]
 fn node_number(node: &pm_model::Node) -> Option<f64> {

@@ -152,7 +152,6 @@ mod timeline_tests;
 mod transcription;
 mod updates;
 mod whats_new_sheet;
-mod v4_control;
 mod v4_native;
 mod v4_quote;
 mod v4_view;
