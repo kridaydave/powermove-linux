@@ -802,8 +802,7 @@ pub mod linux_adapter {
     const TICKS: f64 = pm_protocol::common::TICKS_PER_SECOND as f64;
 
     pub struct LinuxEngineHost {
-        device: wgpu::Device,
-        queue: wgpu::Queue,
+        gpu: Arc<Mutex<Option<(wgpu::Device, wgpu::Queue)>>>,
         fonts: RenderFonts,
         audio: linux_audio::Audio,
         notifications_send: async_channel::Sender<()>,
@@ -818,16 +817,29 @@ pub mod linux_adapter {
             Self::with_audio(device, queue, fonts, linux_audio::Audio::new()?)
         }
 
+        /// A transport-capable host before a window GPU exists. Drawing is
+        /// refused until `attach_gpu` gives the host the window device.
+        pub fn transport_with_audio(fonts: RenderFonts, audio: linux_audio::Audio) -> Result<Self> {
+            Self::host(None, fonts, audio)
+        }
+
         pub fn with_audio(
             device: wgpu::Device,
             queue: wgpu::Queue,
             fonts: RenderFonts,
             audio: linux_audio::Audio,
         ) -> Result<Self> {
+            Self::host(Some((device, queue)), fonts, audio)
+        }
+
+        fn host(
+            gpu: Option<(wgpu::Device, wgpu::Queue)>,
+            fonts: RenderFonts,
+            audio: linux_audio::Audio,
+        ) -> Result<Self> {
             let (notifications_send, notifications) = async_channel::unbounded();
             Ok(Self {
-                device,
-                queue,
+                gpu: Arc::new(Mutex::new(gpu)),
                 fonts,
                 audio,
                 notifications_send,
@@ -836,6 +848,10 @@ pub mod linux_adapter {
                 viewers: Mutex::new(BTreeMap::new()),
                 activity: ExportActivity::default(),
             })
+        }
+
+        pub fn attach_gpu(&self, device: wgpu::Device, queue: wgpu::Queue) {
+            *self.gpu.lock().unwrap() = Some((device, queue));
         }
 
         pub(crate) fn open(
@@ -848,8 +864,7 @@ pub mod linux_adapter {
             let runtime = LinuxViewerRuntime::new(
                 id,
                 request,
-                self.device.clone(),
-                self.queue.clone(),
+                self.gpu.clone(),
                 self.fonts.sibling(),
                 self.audio.clone(),
                 self.notifications_send.clone(),
@@ -984,8 +999,7 @@ pub mod linux_adapter {
         state: Mutex<State>,
         preview: Mutex<Option<linux_viewer::Preview>>,
         quality_measure: Mutex<linux_viewer::PlaybackQuality>,
-        device: wgpu::Device,
-        queue: wgpu::Queue,
+        gpu: Arc<Mutex<Option<(wgpu::Device, wgpu::Queue)>>>,
         fonts: RenderFonts,
         audio: linux_audio::Audio,
         notifications: async_channel::Sender<()>,
@@ -1216,8 +1230,7 @@ pub mod linux_adapter {
         fn new(
             id: ViewerId,
             request: ViewerRequest,
-            device: wgpu::Device,
-            queue: wgpu::Queue,
+            gpu: Arc<Mutex<Option<(wgpu::Device, wgpu::Queue)>>>,
             fonts: RenderFonts,
             audio: linux_audio::Audio,
             notifications: async_channel::Sender<()>,
@@ -1251,8 +1264,7 @@ pub mod linux_adapter {
                 quality_measure: Mutex::new(linux_viewer::PlaybackQuality::new(
                     policy::Quality::Auto,
                 )),
-                device,
-                queue,
+                gpu,
                 fonts,
                 audio,
                 notifications,
@@ -1426,13 +1438,16 @@ pub mod linux_adapter {
                 let state = self.inner.state.lock().unwrap();
                 Inner::frame_ticks(&state)
             };
+            let (device, queue) = self
+                .inner
+                .gpu
+                .lock()
+                .unwrap()
+                .clone()
+                .context("viewer runtime has no GPU surface device")?;
             let mut preview = self.inner.preview.lock().unwrap();
             let preview = preview.get_or_insert_with(|| {
-                linux_viewer::Preview::new(
-                    self.inner.device.clone(),
-                    self.inner.queue.clone(),
-                    self.inner.fonts.sibling(),
-                )
+                linux_viewer::Preview::new(device, queue, self.inner.fonts.sibling())
             });
             let (texture, failure, cost) = preview.frame(
                 &snapshot,
