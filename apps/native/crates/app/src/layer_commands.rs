@@ -2673,10 +2673,7 @@ const DOCUMENT: &[&str] = &[
 /// A command that acts on the project: asked for while one is still
 /// arriving, it waits for it (`Controller::command`) instead of finding none.
 pub fn waits_for_project(name: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let keyframe_sheet = crate::keyframe_sheets::Kind::of(name).is_some();
-    #[cfg(not(target_os = "macos"))]
-    let keyframe_sheet = false;
+    let keyframe_sheet = crate::dialogs::keyframe_sheet_model::Kind::of(name).is_some();
     DOCUMENT.contains(&name) || name == "export" || keyframe_sheet
 }
 

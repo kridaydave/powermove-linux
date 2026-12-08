@@ -361,3 +361,266 @@ impl super::Editor {
     }
 }
 
+pub(super) struct KeyframeSheet {
+    pub(super) kind: dialogs::keyframe_sheet_model::Kind,
+    pub(super) ids: Vec<String>,
+    pub(super) context: dialogs::kernel::Context,
+    pub(super) seeded: dialogs::keyframe_sheet_model::Fields,
+    pub(super) sheet: SheetId,
+}
+
+impl super::Editor {
+    pub(super) fn show_keyframe_sheet(
+        &mut self,
+        kind: dialogs::keyframe_sheet_model::Kind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner_key = window.window_handle().window_id().as_u64();
+        let ids = self
+            .published
+            .as_ref()
+            .map(|published| published.selection.keys().to_vec())
+            .unwrap_or_default();
+        self.show_keyframe_sheet_for(kind, ids, owner_key, cx);
+    }
+
+    pub(super) fn show_keyframe_sheet_for(
+        &mut self,
+        kind: dialogs::keyframe_sheet_model::Kind,
+        ids: Vec<String>,
+        owner_key: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.keyframe_sheet.is_some() || self.busy {
+            return;
+        }
+        let Some(published) = self.published.clone() else {
+            return;
+        };
+        if ids.is_empty() {
+            self.message("Select keyframes first.", cx);
+            return;
+        }
+        let owner = crate::platform::WindowRef::new(owner_key);
+        if self.sheet_host.modal().active(&owner).is_some() {
+            return;
+        }
+        let Ok(context) = dialogs::kernel::Context::capture(&self.kernel, &published.project)
+        else {
+            return;
+        };
+        let keys = match context.keys(&ids) {
+            Ok(keys) if !keys.is_empty() => keys,
+            _ => return,
+        };
+        use dialogs::keyframe_sheet_model::{Kind, property_label};
+        let id =
+            crate::surfaces::dialog_model::DialogId(format!("keyframes:{}", published.project));
+        let owner_id = WindowId(published.project.clone());
+        let surface = match kind {
+            Kind::Value => {
+                let values: Vec<f64> = keys.iter().filter_map(|key| key.value.as_f64()).collect();
+                dialogs::keyframe_value(
+                    id,
+                    owner_id,
+                    &property_label(&keys[0].track),
+                    &format!("{:.2} s", keys[0].time),
+                    keys.len(),
+                    &[dialogs::MixedNumber::new(&values)],
+                    "",
+                )
+            }
+            Kind::Velocity => {
+                let number = |values: Vec<f64>| dialogs::MixedNumber::new(&values);
+                dialogs::VelocityDraft {
+                    incoming_speed: number(keys.iter().map(|key| key.incoming.speed).collect()),
+                    incoming_influence: number(
+                        keys.iter().map(|key| key.incoming.influence).collect(),
+                    ),
+                    outgoing_speed: number(keys.iter().map(|key| key.outgoing.speed).collect()),
+                    outgoing_influence: number(
+                        keys.iter().map(|key| key.outgoing.influence).collect(),
+                    ),
+                }
+                .surface(id, owner_id, keys.len(), "")
+            }
+            Kind::Scale => dialogs::ScaleDraft::default().surface(id, owner_id),
+        };
+        let first = surface.first_selected.clone();
+        let open = match self.sheet_host.open_blueprint(
+            &owner,
+            surface_blueprint(&surface),
+            first.as_deref(),
+        ) {
+            Ok(open) => open,
+            Err(error) => {
+                self.message(format!("The keyframe sheet could not open: {error}"), cx);
+                return;
+            }
+        };
+        let sheet = open.id;
+        let events = open.events.clone();
+        let seeded =
+            dialogs::keyframe_sheet_model::Fields::read(|id| self.sheet_host.text(sheet, id));
+        self.keyframe_sheet = Some(KeyframeSheet {
+            kind,
+            ids,
+            context,
+            seeded,
+            sheet,
+        });
+        self.sheet_host.notify(cx);
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let done = this.update(cx, |editor, cx| editor.keyframe_action(&event, cx));
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_keyframe_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.keyframe_sheet.take() {
+            self.sheet_host.close(open.sheet);
+            self.sheet_host.notify(cx);
+        }
+    }
+
+    fn keyframe_fields(&self, sheet: SheetId) -> dialogs::keyframe_sheet_model::Fields {
+        dialogs::keyframe_sheet_model::Fields::read(|id| self.sheet_host.text(sheet, id))
+    }
+
+    fn keyframe_valid(
+        kind: dialogs::keyframe_sheet_model::Kind,
+        fields: &dialogs::keyframe_sheet_model::Fields,
+    ) -> bool {
+        use dialogs::keyframe_sheet_model::Kind;
+        match kind {
+            Kind::Value => dialogs::MixedNumber::parsed_input(&fields.value)
+                .parsed()
+                .is_ok(),
+            Kind::Velocity => fields.velocity().valid(),
+            Kind::Scale => {
+                fields
+                    .time
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n > 0.)
+                    && fields
+                        .value
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(|n| n.is_finite())
+            }
+        }
+    }
+
+    pub(super) fn keyframe_action(&mut self, event: &SheetEvent, cx: &mut Context<Self>) -> bool {
+        use dialogs::keyframe_sheet_model::Kind;
+        let Some(open) = self.keyframe_sheet.as_ref() else {
+            return true;
+        };
+        let sheet = open.sheet;
+        if matches!(event, SheetEvent::Cancelled)
+            || matches!(event, SheetEvent::Action(id) if id == "cancel")
+        {
+            self.close_keyframe_sheet(cx);
+            cx.notify();
+            return true;
+        }
+        let fields = self.keyframe_fields(sheet);
+        let valid = Self::keyframe_valid(open.kind, &fields);
+        let danger = pm_shell::scale().colors.danger;
+        match open.kind {
+            Kind::Value => self.sheet_host.describe(
+                sheet,
+                "value",
+                if valid { "" } else { dialogs::NUMBER_ERROR },
+                danger,
+            ),
+            Kind::Velocity => self.sheet_host.describe(
+                sheet,
+                "in.speed",
+                if valid { "" } else { dialogs::VELOCITY_ERROR },
+                danger,
+            ),
+            Kind::Scale => {
+                let time_valid = fields
+                    .time
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n > 0.);
+                self.sheet_host.describe(
+                    sheet,
+                    "time",
+                    if time_valid {
+                        ""
+                    } else {
+                        dialogs::TIME_PERCENT_ERROR
+                    },
+                    danger,
+                );
+                self.sheet_host.describe(
+                    sheet,
+                    "value",
+                    if fields
+                        .value
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(|n| n.is_finite())
+                    {
+                        ""
+                    } else {
+                        dialogs::NUMBER_ERROR
+                    },
+                    danger,
+                );
+            }
+        }
+        self.sheet_host.enable(sheet, "apply", valid);
+        self.sheet_host.notify(cx);
+        if matches!(event, SheetEvent::Action(id) if id == "apply") {
+            if !valid {
+                return false;
+            }
+            if fields == open.seeded {
+                self.close_keyframe_sheet(cx);
+                return true;
+            }
+            let edit = match dialogs::keyframe_sheet_model::prepare(
+                &open.context,
+                open.kind,
+                &open.ids,
+                &fields,
+            ) {
+                Ok(edit) => edit,
+                Err(error) => {
+                    self.close_keyframe_sheet(cx);
+                    self.report_dialog_error(error, cx);
+                    return true;
+                }
+            };
+            let pending = edit.submit(&self.kernel, 0);
+            self.close_keyframe_sheet(cx);
+            cx.spawn(async move |this, cx| {
+                let result = pending.await;
+                let _ = this.update(cx, |editor, cx| match result {
+                    Some(Ok(_)) => editor.refresh(cx),
+                    Some(Err(error)) => editor.report_dialog_error(
+                        dialogs::kernel::DialogError::Kernel(error.to_string()),
+                        cx,
+                    ),
+                    None => editor.report_dialog_error(dialogs::kernel::DialogError::Stale, cx),
+                });
+            })
+            .detach();
+            return true;
+        }
+        false
+    }
+}
+

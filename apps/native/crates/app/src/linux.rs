@@ -285,6 +285,7 @@ struct Editor {
     new_project_sheet: Option<NewProjectSheet>,
     composition_sheet: Option<c12a::CompositionSheet>,
     precompose_sheet: Option<c12a::PrecomposeSheet>,
+    keyframe_sheet: Option<c12a::KeyframeSheet>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
     disabled_commands: BTreeSet<String>,
@@ -675,6 +676,7 @@ impl Editor {
             new_project_sheet: None,
             composition_sheet: None,
             precompose_sheet: None,
+            keyframe_sheet: None,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
             disabled_commands: BTreeSet::new(),
@@ -4030,6 +4032,12 @@ impl Editor {
                         .as_ref()
                         .is_some_and(|published| !published.selection.layers().is_empty())
             }
+            "keyframeValue" | "keyframeVelocity" | "scaleKeyframes" => {
+                self.published.is_some()
+                    && !self.busy
+                    && self.keyframe_sheet.is_none()
+                    && !self.disabled_commands.contains(command)
+            }
             "open" => self.ready && !self.busy,
             "delete" => {
                 !self.busy
@@ -4090,6 +4098,21 @@ impl Editor {
             "newComposition" => self.show_composition_sheet(false, None, window, cx),
             "compositionSettings" => self.show_composition_sheet(true, None, window, cx),
             "precompose" => self.show_precompose_sheet(window, cx),
+            "keyframeValue" => self.show_keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Value,
+                window,
+                cx,
+            ),
+            "keyframeVelocity" => self.show_keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Velocity,
+                window,
+                cx,
+            ),
+            "scaleKeyframes" => self.show_keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Scale,
+                window,
+                cx,
+            ),
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
                 if self.disposition == EditorDisposition::DevelopmentHarness {
@@ -6020,6 +6043,74 @@ mod tests {
                     editor.kernel.published(&project).unwrap().revision(),
                     revision,
                     "cancel writes no composition settings"
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn keyframe_sheet_events_validate_and_cancel_without_writing(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let project = fixture.session.project.clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let context = crate::dialogs::kernel::Context::capture(&editor.kernel, &project)
+                    .expect("open composition context");
+                let surface = crate::dialogs::ScaleDraft::default().surface(
+                    crate::surfaces::dialog_model::DialogId("keyframes:test".into()),
+                    crate::surfaces::dialog_model::WindowId(project.clone()),
+                );
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(
+                        &WindowRef::new(32),
+                        crate::seams::sheet::surface_blueprint(&surface),
+                        surface.first_selected.as_deref(),
+                    )
+                    .unwrap();
+                let sheet = open.id;
+                let seeded = crate::dialogs::keyframe_sheet_model::Fields::read(|id| {
+                    editor.sheet_host.text(sheet, id)
+                });
+                editor.keyframe_sheet = Some(c12a::KeyframeSheet {
+                    kind: crate::dialogs::keyframe_sheet_model::Kind::Scale,
+                    ids: vec!["missing".into()],
+                    context,
+                    seeded,
+                    sheet,
+                });
+                let revision = editor.published.as_ref().unwrap().revision();
+                editor.sheet_host.set_text(sheet, "time", "0");
+                assert!(!editor.keyframe_action(
+                    &SheetEvent::Changed {
+                        id: "time".into(),
+                        value: "0".into(),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    editor.sheet_host.description(sheet, "time").as_deref(),
+                    Some(crate::dialogs::TIME_PERCENT_ERROR)
+                );
+                editor.sheet_host.set_text(sheet, "time", "50");
+                assert!(!editor.keyframe_action(
+                    &SheetEvent::Changed {
+                        id: "time".into(),
+                        value: "50".into(),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    editor.sheet_host.description(sheet, "time").as_deref(),
+                    Some("")
+                );
+                assert!(editor.keyframe_action(&SheetEvent::Cancelled, cx));
+                assert!(editor.keyframe_sheet.is_none());
+                assert_eq!(
+                    editor.kernel.published(&project).unwrap().revision(),
+                    revision,
+                    "cancel writes no keyframe edit"
                 );
             });
         });

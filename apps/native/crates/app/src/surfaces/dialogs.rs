@@ -17,6 +17,8 @@ pub use crate::surfaces::sheet_layout;
 pub mod appkit;
 #[path = "dialogs_kernel.rs"]
 pub mod kernel;
+#[path = "keyframe_sheet_model.rs"]
+pub mod keyframe_sheet_model;
 #[cfg(test)]
 #[path = "dialogs_tests.rs"]
 mod tests;

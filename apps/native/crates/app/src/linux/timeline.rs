@@ -44,6 +44,20 @@ pub(super) fn mount_test(editor: &mut Editor, cx: &mut Context<Editor>) {
 
 struct TimelineHost(WeakEntity<Editor>);
 
+impl TimelineHost {
+    fn keyframe_sheet(
+        &self,
+        kind: crate::dialogs::keyframe_sheet_model::Kind,
+        keys: Vec<String>,
+        cx: &mut App,
+    ) {
+        let _ = self.0.update(cx, |editor, cx| {
+            let owner = editor.window_ref().key();
+            editor.show_keyframe_sheet_for(kind, keys, owner, cx);
+        });
+    }
+}
+
 impl Delegate for TimelineHost {
     fn time(&self, cx: &App) -> f64 {
         self.0.upgrade().map_or(0., |e| e.read(cx).time)
@@ -108,6 +122,21 @@ impl Delegate for TimelineHost {
                     super::LinuxClipboard::Keys(tracks),
                 );
             }
+            HostEffect::EditKeyValues(keys) => self.keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Value,
+                keys,
+                cx,
+            ),
+            HostEffect::EditVelocity(keys) => self.keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Velocity,
+                keys,
+                cx,
+            ),
+            HostEffect::ScaleKeys(keys) => self.keyframe_sheet(
+                crate::dialogs::keyframe_sheet_model::Kind::Scale,
+                keys,
+                cx,
+            ),
             _ => {}
         }
     }
