@@ -312,6 +312,13 @@ fn xim_text_callback_allowed(password_input: bool, text: &mut String) -> bool {
     true
 }
 
+fn key_event_window(event: &Event) -> Option<xproto::Window> {
+    match event {
+        Event::KeyPress(event) | Event::KeyRelease(event) => Some(event.event),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct X11Client(pub(crate) Rc<RefCell<X11ClientState>>);
 
@@ -672,12 +679,7 @@ impl X11Client {
             }
 
             for event in events.into_iter() {
-                let password_key_event = match &event {
-                    Event::KeyPress(event) | Event::KeyRelease(event) => self
-                        .get_window(event.event)
-                        .is_some_and(|window| window.text_input_password()),
-                    _ => false,
-                };
+                let password_key_event = self.is_password_key_event(&event);
                 if password_key_event {
                     self.handle_event(event);
                     continue;
@@ -1450,9 +1452,18 @@ impl X11Client {
         Some(())
     }
 
+    fn is_password_key_event(&self, event: &Event) -> bool {
+        key_event_window(event)
+            .and_then(|window| self.get_window(window))
+            .is_some_and(|window| window.text_input_password())
+    }
+
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
             XimCallbackEvent::XimXEvent(event) => {
+                if self.is_password_key_event(&event) {
+                    return;
+                }
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
@@ -3173,6 +3184,17 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn xim_forwarded_key_events_expose_their_target_window() {
+        let key_event = xproto::KeyPressEvent {
+            event: 42,
+            ..Default::default()
+        };
+
+        assert_eq!(key_event_window(&Event::KeyPress(key_event)), Some(42));
+        assert_eq!(key_event_window(&Event::KeyRelease(key_event)), Some(42));
     }
 
     #[test]
