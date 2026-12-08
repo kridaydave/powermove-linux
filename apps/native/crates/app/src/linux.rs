@@ -3,6 +3,7 @@ mod acceptance;
 mod agent_clients;
 mod agents;
 mod alert;
+mod c11;
 mod c12a;
 mod c12b;
 mod canvas_text;
@@ -348,6 +349,10 @@ struct Editor {
     shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     sheet_host: sheet::LinuxSheetHost,
+    alert_host: alert::LinuxAlertHost,
+    action_toast: Option<Entity<crate::action_toast::ToastView>>,
+    project_preview: Option<c11::ProjectPreview>,
+    sequence_sheet: Option<c11::SequenceSheet>,
     new_project_sheet: Option<NewProjectSheet>,
     composition_sheet: Option<c12a::CompositionSheet>,
     precompose_sheet: Option<c12a::PrecomposeSheet>,
@@ -487,12 +492,12 @@ enum TextLifecycleAction {
 
 const TEXT_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Pick {
     Project,
     Media,
     Sequence,
-    Folder,
+    Folder(Option<String>),
 }
 
 #[derive(Clone, Copy)]
@@ -755,6 +760,9 @@ impl Editor {
             skimming.on = on;
             skimming.audio = audio;
         }
+        let sheet_host = sheet::LinuxSheetHost::new(pm_shell::scale().clone(), cx);
+        let alert_host =
+            alert::LinuxAlertHost::new(sheet_host.modal(), pm_shell::scale().clone(), cx);
         let editor = Self {
             kernel,
             profile,
@@ -804,7 +812,11 @@ impl Editor {
             focus: cx.focus_handle(),
             shell: None,
             menu_bar,
-            sheet_host: sheet::LinuxSheetHost::new(pm_shell::scale().clone(), cx),
+            sheet_host,
+            alert_host,
+            action_toast: None,
+            project_preview: None,
+            sequence_sheet: None,
             new_project_sheet: None,
             composition_sheet: None,
             precompose_sheet: None,
@@ -2166,7 +2178,8 @@ impl Editor {
         if !self.ready || self.busy {
             return;
         }
-        let kind = match pick {
+        let result_pick = pick.clone();
+        let kind = match &pick {
             Pick::Project => PickKind::Project {
                 save: false,
                 suggested_name: "Project.pmv".into(),
@@ -2188,7 +2201,7 @@ impl Editor {
                 multiple: true,
                 folders: false,
             },
-            Pick::Folder => PickKind::Files {
+            Pick::Folder(_) => PickKind::Files {
                 extensions: vec![],
                 multiple: false,
                 folders: true,
@@ -2210,7 +2223,7 @@ impl Editor {
                 editor.busy = false;
                 cx.notify();
                 match result {
-                    Ok(Some(paths)) => match pick {
+                    Ok(Some(paths)) => match result_pick {
                         Pick::Project => {
                             if let Some(path) = paths.into_iter().next() {
                                 editor.open_project_path(path, cx)
@@ -2234,15 +2247,19 @@ impl Editor {
                             true,
                             cx,
                         ),
-                        Pick::Folder => editor.import_files(
-                            paths,
-                            None,
-                            None,
-                            true,
-                            pm_builtins::media_import::SvgPlacement::default(),
-                            false,
-                            cx,
-                        ),
+                        Pick::Folder(folder) => {
+                            if !paths.is_empty() {
+                                editor.run_import_requests(
+                                    vec![pm_builtins::media_import::ImportRequest {
+                                        paths,
+                                        folder,
+                                        keep_folders: true,
+                                        ..Default::default()
+                                    }],
+                                    cx,
+                                );
+                            }
+                        }
                     },
                     Ok(None) => {}
                     Err(error) => editor.failure("File Picker", error.to_string(), cx),
@@ -4677,7 +4694,7 @@ impl Editor {
             }
             "import" => self.pick(Pick::Media, cx),
             "importSequence" => self.pick(Pick::Sequence, cx),
-            "importFolder" => self.pick(Pick::Folder, cx),
+            "importFolder" => self.pick(Pick::Folder(None), cx),
             "errorLog" => crate::error_log::open(crate::error_log::shared(cx), cx),
             "backgroundTasks" => {
                 let queue_runtime = self.panels.queue_runtime.clone();

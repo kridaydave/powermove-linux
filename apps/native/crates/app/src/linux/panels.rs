@@ -4,6 +4,7 @@ use super::{
     export::{ActiveExport, ExportDestination, ExportRetry},
     panel_view::PanelView,
 };
+use crate::seams::file_drop::FileDrops;
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, PlatformRequest};
 use pm_design::Tokens;
@@ -139,117 +140,6 @@ struct PanelUpdate {
     media: Option<Arc<ViewerMedia>>,
     profile: PathBuf,
     settings_facts: Value,
-}
-
-struct DroppedImport {
-    kept: Vec<PathBuf>,
-    files: Vec<PathBuf>,
-    sequence: Option<Vec<PathBuf>>,
-}
-
-/// A small Linux version of the drop planner: folders keep their structure
-/// for Project-panel drops, their media expands for timeline/viewer drops,
-/// and a complete numbered image run becomes one sequence unless Option/Alt
-/// asks for the files to stay apart.
-fn plan_dropped_import(paths: Vec<PathBuf>, alt: bool) -> DroppedImport {
-    let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
-    let mut plan = DroppedImport {
-        kept: vec![],
-        files,
-        sequence: None,
-    };
-    for folder in folders {
-        let frames = pm_builtins::media_import::expand(vec![folder.clone()]);
-        let importable: Vec<_> = frames
-            .iter()
-            .filter(|path| path.is_file() && pm_builtins::media_import::classify(path).is_some())
-            .cloned()
-            .collect();
-        let candidates = sequence_candidates(&importable);
-        if !alt
-            && plan.sequence.is_none()
-            && candidates.len() >= 2
-            && candidates.len() == importable.len()
-            && let Some(sequence) = valid_sequence(&candidates)
-        {
-            plan.sequence = Some(sequence_frames(&sequence));
-        } else {
-            plan.kept.push(folder);
-        }
-    }
-    let candidates = sequence_candidates(&plan.files);
-    if !alt
-        && plan.sequence.is_none()
-        && candidates.len() >= 2
-        && let Some(sequence) = valid_sequence(&candidates)
-    {
-        let frames = sequence_frames(&sequence);
-        plan.sequence = Some(frames.clone());
-        plan.files.retain(|path| !frames.contains(path));
-    }
-    plan
-}
-
-fn valid_sequence(paths: &[PathBuf]) -> Option<pm_media::image::sequence::ImageSequence> {
-    use pm_media::image::sequence::{ImageSequence, Manifest};
-    let parent = paths.first()?.parent()?;
-    if !paths.iter().all(|path| path.parent() == Some(parent)) {
-        return None;
-    }
-    let sequence = ImageSequence::from_paths(paths).ok()?;
-    Manifest::of(&sequence, pm_time::Rate::new(30, 1).ok()?).ok()?;
-    let cancel = AtomicBool::new(false);
-    pm_builtins::media_import::validate_image_sequence(&sequence, &cancel)
-        .ok()?
-        .then_some(sequence)
-}
-
-/// File ▸ Import Image Sequence is explicit: unlike a media drop, choosing
-/// files that are not one readable sequence imports nothing.
-fn explicit_sequence_frames(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    use pm_media::image::sequence::{ImageSequence, Manifest};
-    if paths.len() < 2 {
-        return Err("Choose at least two frames for an image sequence".into());
-    }
-    let parent = paths
-        .first()
-        .and_then(|path| path.parent())
-        .ok_or_else(|| "The chosen frames have no folder".to_owned())?;
-    if !paths.iter().all(|path| path.parent() == Some(parent)) {
-        return Err("Choose every frame of an image sequence from one folder".into());
-    }
-    let sequence = ImageSequence::from_paths(paths)
-        .map_err(|error| format!("The chosen files are not a numbered image sequence: {error}"))?;
-    let rate = pm_time::Rate::new(30, 1).map_err(|error| error.to_string())?;
-    Manifest::of(&sequence, rate)
-        .map_err(|error| format!("The image sequence could not be read: {error}"))?;
-    let cancel = AtomicBool::new(false);
-    match pm_builtins::media_import::validate_image_sequence(&sequence, &cancel) {
-        Ok(true) => Ok(sequence_frames(&sequence)),
-        Ok(false) => Err("Image sequence validation was interrupted".into()),
-        Err(error) => Err(error),
-    }
-}
-
-fn sequence_candidates(paths: &[PathBuf]) -> Vec<PathBuf> {
-    paths
-        .iter()
-        .filter(|path| {
-            path.is_file()
-                && pm_builtins::media_import::classify(path).is_some_and(|(kind, _)| {
-                    kind == "image" && !pm_builtins::media_import::is_svg_path(path)
-                })
-        })
-        .cloned()
-        .collect()
-}
-
-fn sequence_frames(sequence: &pm_media::image::sequence::ImageSequence) -> Vec<PathBuf> {
-    sequence
-        .frames
-        .iter()
-        .map(|(_, path)| path.clone())
-        .collect()
 }
 
 fn linux_ffmpeg() -> Option<PathBuf> {
@@ -934,6 +824,7 @@ impl Editor {
             }
         };
         runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
+        runtime.set_drop_lookup(crate::media_import::lookup_received_drop);
         let (environment, open) = super::agents::environment(self.profile.clone());
         runtime.set_agent_environment(environment, open);
         runtime.set_agent_notices(crate::notifications::sink(self.window_key));
@@ -1170,7 +1061,7 @@ impl Editor {
                     .as_ref()
                     .and_then(|published| published.path.clone())
                 {
-                    cx.reveal_path(&path);
+                    crate::project_actions::reveal(&crate::platform::linux::io(cx), &path);
                 }
                 Ok(Value::Null)
             }
@@ -1326,7 +1217,7 @@ impl Editor {
             }
             "export.showInFinder" => {
                 if let Some(path) = self.panels.export_completed.clone() {
-                    cx.reveal_path(&path);
+                    crate::project_actions::reveal(&crate::platform::linux::io(cx), &path);
                 }
                 Ok(Value::Null)
             }
@@ -1604,127 +1495,55 @@ impl Editor {
         sequence_only: bool,
         cx: &mut Context<Self>,
     ) {
-        let (Some(mounted), Some(published)) = (&self.panels.project, self.published.clone())
-        else {
+        if self.panels.project.is_none() || self.published.is_none() {
             self.message("Open a project before importing media", cx);
             return;
-        };
+        }
         if self.busy || paths.is_empty() {
             return;
         }
-        let runtime = mounted.runtime.clone();
-        self.pause();
-        self.busy = true;
-        self.message("Importing media…", cx);
-        let document = published.snapshot.doc_id;
-        let profile = self.profile.clone();
+        if sequence_only {
+            self.choose_sequence(paths, None, true, place, folder, cx);
+            return;
+        }
         let originals = self
             .media
             .clone()
+            .filter(|media| {
+                // Only reuse resolved paths that belong to the published media
+                // table; a runtime owner that is not the Linux viewer media was
+                // already generation-checked by the runtime before install.
+                self.published.as_ref().is_some_and(|p| {
+                    media
+                        .owner()
+                        .downcast::<pm_engine_service::linux_viewer::Media>()
+                        .map_or(true, |viewer| viewer.matches(&p.media))
+                })
+            })
             .map(|media| media.paths().paths.clone())
             .unwrap_or_default();
-        let fps = published
-            .snapshot
-            .root()
-            .and_then(|root| root.get("fps"))
-            .and_then(|fps| fps.to_value().as_f64())
-            .filter(|fps| fps.is_finite() && *fps > 0.)
-            .unwrap_or(30.);
-        let cancel = Arc::new(AtomicBool::new(false));
+        // Hold a materialized drop for the whole plan/sheet/import path. A
+        // stable filesystem path simply has no lease.
+        let lease = crate::seams::file_drop::system_file_drops().lease_for_paths(&paths);
+        self.busy = true;
+        self.message("Importing media…", cx);
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let lease = lease;
+            let plan = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut requests = Vec::new();
-                    let plan = if sequence_only {
-                        let frames = explicit_sequence_frames(&paths)?;
-                        requests.push(pm_builtins::media_import::ImportRequest {
-                            paths: frames,
-                            folder: folder.clone(),
-                            place_at: place.map(|(at, _)| at),
-                            place_index: place.and_then(|(_, index)| index),
-                            sequence: Some(pm_builtins::media_import::SequenceImport {
-                                fps,
-                                ..Default::default()
-                            }),
-                            originals: originals.clone(),
-                            svg,
-                            ..Default::default()
-                        });
-                        None
-                    } else {
-                        Some(plan_dropped_import(paths, alt))
-                    };
-                    let Some(plan) = plan else {
-                        let mut summaries = Vec::new();
-                        for request in requests {
-                            match runtime.import_media(document, &profile, request, &cancel) {
-                                Ok(outcome) => {
-                                    if !outcome.summary().is_empty() {
-                                        summaries.push(outcome.summary());
-                                    }
-                                }
-                                Err(error) => return Err(error),
-                            }
-                        }
-                        return Ok(summaries.join(" · "));
-                    };
-                    if !plan.kept.is_empty() {
-                        requests.push(pm_builtins::media_import::ImportRequest {
-                            paths: plan.kept,
-                            folder: folder.clone(),
-                            keep_folders: true,
-                            originals: originals.clone(),
-                            ..Default::default()
-                        });
-                    }
-                    if !plan.files.is_empty() {
-                        requests.push(pm_builtins::media_import::ImportRequest {
-                            paths: plan.files,
-                            folder: folder.clone(),
-                            place_at: place.map(|(at, _)| at),
-                            place_index: place.and_then(|(_, index)| index),
-                            originals: originals.clone(),
-                            svg,
-                            ..Default::default()
-                        });
-                    }
-                    if let Some(frames) = plan.sequence {
-                        requests.push(pm_builtins::media_import::ImportRequest {
-                            paths: frames,
-                            folder,
-                            place_at: place.map(|(at, _)| at),
-                            place_index: place.and_then(|(_, index)| index),
-                            sequence: Some(pm_builtins::media_import::SequenceImport {
-                                fps,
-                                ..Default::default()
-                            }),
-                            originals,
-                            svg,
-                            ..Default::default()
-                        });
-                    }
-                    let mut summaries = Vec::new();
-                    for request in requests {
-                        match runtime.import_media(document, &profile, request, &cancel) {
-                            Ok(outcome) => {
-                                if !outcome.summary().is_empty() {
-                                    summaries.push(outcome.summary());
-                                }
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Ok(summaries.join(" · "))
-                })
+                .spawn(async move { crate::media_import::plan_import(paths, alt) })
                 .await;
             let _ = this.update(cx, |editor, cx| {
                 editor.busy = false;
-                match result {
-                    Ok(summary) => editor.message(summary, cx),
-                    Err(error) => editor.failure("Media Import", error, cx),
+                if let Some((frames, picked)) = plan.sequence {
+                    editor.choose_sequence(frames, Some(picked), false, place, folder, cx);
+                    return;
                 }
-                editor.refresh(cx);
+                let received = lease.map(crate::seams::file_drop::lease_as_media);
+                let requests = super::c11::import_requests_for_plan(
+                    plan, place, folder, originals, svg, received,
+                );
+                editor.run_import_requests(requests, cx);
             });
         })
         .detach();
@@ -1764,6 +1583,47 @@ impl Editor {
                     )
                 }
             }
+            pm_panel_media::Effect::Reveal { path, .. } => {
+                crate::project_actions::reveal(&crate::platform::linux::io(cx), Path::new(&path));
+            }
+            pm_panel_media::Effect::PickFiles { replace } => {
+                if let Some(asset) = replace {
+                    self.pick_replacement(asset, cx);
+                } else {
+                    self.pick(super::Pick::Media, cx);
+                }
+            }
+            pm_panel_media::Effect::PickFolder { folder } => {
+                self.pick(super::Pick::Folder(folder), cx);
+            }
+            pm_panel_media::Effect::Deleted { message } => {
+                self.show_delete_toast(request.owner.clone(), message, cx);
+            }
+            pm_panel_media::Effect::ConfirmDelete {
+                token,
+                assets,
+                references,
+            } => self.confirm_delete_media(request.owner.clone(), token, &assets, references, cx),
+            pm_panel_media::Effect::AddAsset(asset) => {
+                self.add_project_items(std::slice::from_ref(&asset), &[], cx);
+            }
+            pm_panel_media::Effect::NestComposition(comp) => {
+                self.add_project_items(&[], std::slice::from_ref(&comp), cx);
+            }
+            pm_panel_media::Effect::NewCompFromAsset(asset) => {
+                self.new_comp_from_asset(&asset, cx);
+            }
+            pm_panel_media::Effect::OpenComposition(comp) => self.open_composition(comp, cx),
+            pm_panel_media::Effect::ShowPreview(id) => {
+                self.toggle_project_preview(id, false, cx);
+            }
+            pm_panel_media::Effect::TogglePreview(id) => {
+                self.toggle_project_preview(id, true, cx);
+            }
+            pm_panel_media::Effect::ClearPreview => {
+                self.project_preview = None;
+                cx.notify();
+            }
             pm_panel_media::Effect::NewComposition => {
                 let owner = self.window_ref().key();
                 self.show_composition_sheet_for(false, None, owner, cx);
@@ -1776,7 +1636,7 @@ impl Editor {
                 let owner = self.window_ref().key();
                 self.show_interpret_asset_sheet(id, owner, cx);
             }
-            pm_panel_media::Effect::Focus(_) | pm_panel_media::Effect::ClearPreview => {}
+            pm_panel_media::Effect::Focus(_) => {}
             _ => {
                 return Err(
                     "This Project panel action is unavailable in the Linux workspace".into(),
@@ -2052,8 +1912,8 @@ mod tests {
     use super::{
         MediaPublication, POSTER_COMPLETIONS_BEFORE_UPDATE, Poster, PosterDone, PosterWorkers,
         PublisherInput, finish_poster_state, media_with_posters, next_input, panel_menu_item,
-        panel_menu_rows, panel_transport, pending_media_publication, plan_dropped_import,
-        publish_media_update, queue_poster_item, settings_navigation,
+        panel_menu_rows, panel_transport, pending_media_publication, publish_media_update,
+        queue_poster_item, settings_navigation,
     };
     use gpui::{Bounds, Context, Pixels, Render, VisualTestContext, prelude::*, px, size};
     use pm_builtins::Builtins;
@@ -2105,69 +1965,39 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         write(&folder.join("frame0001.png"));
         write(&folder.join("frame0002.png"));
-        write(&folder.join("clip.mp4"));
+        write(&folder.join("clip.mov"));
 
-        let plan = plan_dropped_import(vec![folder.clone()], false);
+        let plan = crate::media_import::plan_import(vec![folder.clone()], false);
 
         assert_eq!(plan.kept, vec![folder]);
         assert!(plan.sequence.is_none());
     }
 
     #[test]
-    fn a_folder_whose_importable_files_are_all_frames_becomes_a_sequence() {
+    fn a_folder_of_one_numbered_run_is_offered_to_the_sequence_sheet() {
         let temporary = tempfile::tempdir().unwrap();
         let folder = temporary.path().join("drop");
         std::fs::create_dir(&folder).unwrap();
         write(&folder.join("frame0001.png"));
         write(&folder.join("frame0002.png"));
 
-        let plan = plan_dropped_import(vec![folder.clone()], false);
+        let plan = crate::media_import::plan_import(vec![folder], false);
 
         assert!(plan.kept.is_empty());
-        assert_eq!(plan.sequence.unwrap().len(), 2);
+        let (frames, picked) = plan.sequence.expect("one run is offered as a sequence");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(picked, frames);
     }
 
     #[test]
-    fn frames_in_different_directories_stay_in_the_ordinary_import_batch() {
-        let temporary = tempfile::tempdir().unwrap();
-        let a = temporary.path().join("a");
-        let b = temporary.path().join("b");
-        std::fs::create_dir(&a).unwrap();
-        std::fs::create_dir(&b).unwrap();
-        let first = a.join("frame0001.png");
-        let second = b.join("frame0002.png");
-        write(&first);
-        write(&second);
-
-        let plan = plan_dropped_import(vec![first.clone(), second.clone()], false);
-
-        assert_eq!(plan.files, vec![first, second]);
-        assert!(plan.sequence.is_none());
-    }
-
-    #[test]
-    fn inconsistently_padded_frames_stay_in_the_ordinary_import_batch() {
-        let temporary = tempfile::tempdir().unwrap();
-        let first = temporary.path().join("frame001.png");
-        let second = temporary.path().join("frame0002.png");
-        write(&first);
-        write(&second);
-
-        let plan = plan_dropped_import(vec![first.clone(), second.clone()], false);
-
-        assert_eq!(plan.files, vec![first, second]);
-        assert!(plan.sequence.is_none());
-    }
-
-    #[test]
-    fn differently_sized_frames_stay_in_the_ordinary_import_batch() {
+    fn option_keeps_dropped_frames_as_individual_files() {
         let temporary = tempfile::tempdir().unwrap();
         let first = temporary.path().join("frame0001.png");
         let second = temporary.path().join("frame0002.png");
-        write_png(&first, 4, 4);
-        write_png(&second, 8, 4);
+        write(&first);
+        write(&second);
 
-        let plan = plan_dropped_import(vec![first.clone(), second.clone()], false);
+        let plan = crate::media_import::plan_import(vec![first.clone(), second.clone()], true);
 
         assert_eq!(plan.files, vec![first, second]);
         assert!(plan.sequence.is_none());
@@ -2624,20 +2454,5 @@ mod tests {
         }
         runtime.close();
         actor.shutdown();
-    }
-
-    #[test]
-    fn missing_frames_stay_in_the_ordinary_import_batch() {
-        let temporary = tempfile::tempdir().unwrap();
-        let missing = temporary.path().join("frame0001.png");
-        let second = temporary.path().join("frame0002.png");
-        let third = temporary.path().join("frame0003.png");
-        write(&second);
-        write(&third);
-
-        let plan = plan_dropped_import(vec![missing.clone(), second.clone(), third.clone()], false);
-
-        assert_eq!(plan.files, vec![missing]);
-        assert_eq!(plan.sequence.unwrap(), vec![second, third]);
     }
 }

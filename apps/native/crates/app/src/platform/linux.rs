@@ -1007,8 +1007,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Export.mp4");
         std::fs::write(&file, b"movie").unwrap();
-        io.reveal(&file);
-        io.reveal(&dir.path().join("missing.mp4"));
+        crate::project_actions::reveal(&io, &file);
+        crate::project_actions::reveal(&io, &dir.path().join("missing.mp4"));
         assert_eq!(backend.state().reveals.as_slice(), [file]);
     }
 
