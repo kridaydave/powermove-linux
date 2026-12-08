@@ -18,6 +18,7 @@ mod project;
 mod recovery_prompt;
 mod routing;
 mod session_store;
+mod settings;
 mod sheet;
 pub(crate) mod timeline;
 mod viewer;
@@ -306,6 +307,7 @@ struct Editor {
     mcp: Option<(Arc<crate::mcp::Host>, u64)>,
     shuttle: crate::shuttle::Shuttle,
     skimming: crate::skimming::Skimming,
+    settings: settings::SettingsState,
 }
 
 /// A looped run's wrap, in the direction of travel: forward plays into the
@@ -754,6 +756,7 @@ impl Editor {
             mcp: None,
             shuttle: crate::shuttle::Shuttle::default(),
             skimming,
+            settings: settings::SettingsState::default(),
         };
         // The transport keeps grains behind its own flag: prime it once,
         // before any output exists, so a hover's grain needs no first toggle.
@@ -903,21 +906,7 @@ impl Editor {
     }
 
     fn update_agent_client_facts(&mut self, cx: &mut Context<Self>) {
-        if let Some(application) = &self.panels.application {
-            application.runtime.update_facts(serde_json::json!({
-                "agentClients": agent_clients::fact(cx)
-            }));
-            for (_, ticket) in application.runtime.publish() {
-                cx.spawn(async move |_, _| {
-                    if let Ok(ticket) = ticket
-                        && let Err(error) = ticket.await
-                    {
-                        eprintln!("Settings publication: {error}");
-                    }
-                })
-                .detach();
-            }
-        }
+        self.refresh_settings_facts(cx);
     }
 
     fn attachment_ready(&mut self, cx: &mut Context<Self>) {
@@ -4324,7 +4313,8 @@ impl Editor {
             "nextTab" | "previousTab" | "moveTabToNewWindow" | "mergeAllWindows"
             | "toggleTabOverview:" => false,
             "closeTab" => self.session.is_some(),
-            "toggleSkimming" | "toggleAudioSkimming" => true,
+            "toggleSkimming" | "toggleAudioSkimming" | "skimmingOn" | "skimmingOff" => true,
+            "shortcuts" => self.panels.application.is_some(),
             "openRecent" => self.ready && !self.recent.is_empty(),
             "newProject" => self.ready && !self.busy && self.new_project_sheet.is_none(),
             "newComposition" | "compositionSettings" => {
@@ -4494,8 +4484,23 @@ impl Editor {
             "newShape" => self.add("shape", cx),
             "play" => self.toggle_play(cx),
             "toggleLoop" => self.toggle_loop(cx),
-            "toggleSkimming" => self.skimming_command("toggleSkimming", cx),
+            "toggleSkimming" => {
+                self.skimming_command("toggleSkimming", cx);
+                self.refresh_settings_facts(cx);
+            }
             "toggleAudioSkimming" => self.skimming_command("toggleAudioSkimming", cx),
+            "skimmingOn" | "skimmingOff" => {
+                let on = command == "skimmingOn";
+                if self.skimming.on != on {
+                    self.skimming_command("toggleSkimming", cx);
+                }
+                self.refresh_settings_facts(cx);
+            }
+            "shortcuts" => {
+                if let Some(action) = args.first() {
+                    self.shortcuts_action(action, window, cx);
+                }
+            }
             name if name.starts_with("shuttle") => {
                 return self.shuttle_command(name, args, false, cx);
             }

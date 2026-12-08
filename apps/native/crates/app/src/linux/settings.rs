@@ -1,0 +1,466 @@
+//! Linux Settings host state for the shared v4 Settings panel.
+//!
+//! The panel and its reducer stay in `pm-builtins`; this module is the small
+//! platform host that owns key recording, persistence and truthful facts.
+
+use super::Editor;
+use crate::platform::{PickKind, PlatformIo, WindowRef};
+use crate::seams::settings::{LinuxSettingsHost, SettingsHost};
+use crate::shortcuts::{self, Act, Recorded, SETTING};
+use gpui::{AppContext, Context, KeyDownEvent, Window};
+use pm_shell::keymap::{self, Keymap};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+pub(super) struct SettingsState {
+    host: LinuxSettingsHost,
+    pub shortcuts_page: Value,
+    pub shortcut_recording: Option<String>,
+    pub shortcut_asked: Option<String>,
+    keymap_seen: Option<pm_model::Value>,
+    keymap_revision: Option<u64>,
+}
+
+impl SettingsState {
+    fn rebuild_page(&mut self, map: &Keymap) {
+        let stamp = self.shortcuts_page["stamp"].as_u64().unwrap_or(0) + 1;
+        let mut page = shortcuts::fact(
+            map,
+            self.shortcut_recording.as_deref(),
+            self.shortcut_asked.as_deref(),
+        );
+        page["stamp"] = json!(stamp);
+        self.shortcuts_page = page;
+    }
+}
+
+fn chord(event: &KeyDownEvent) -> String {
+    let stroke = &event.keystroke;
+    let mut chord = String::new();
+    for (on, modifier) in [
+        (stroke.modifiers.secondary(), "cmd+"),
+        (stroke.modifiers.alt, "alt+"),
+        (stroke.modifiers.shift, "shift+"),
+    ] {
+        if on {
+            chord.push_str(modifier);
+        }
+    }
+    chord.push_str(&stroke.key);
+    chord
+}
+
+/// Facts the project-scoped panel runtime publishes for Settings. Project rows
+/// come from that runtime's publication; these facts carry the shell state the
+/// shared backend expects.
+pub(super) fn fact_bundle(editor: &Editor) -> Value {
+    let mut facts = json!({
+        "skimming": editor.skimming.on,
+        "shortcuts": editor.settings.shortcuts_page,
+        "settingsVersion": crate::version::current_version(),
+    });
+    if let Some(published) = &editor.published {
+        let path = published.path.as_ref().map(|path| {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            match home
+                .as_deref()
+                .and_then(|home| path.strip_prefix(home).ok())
+            {
+                Some(rest) => format!("~/{}", rest.display()),
+                None => path.display().to_string(),
+            }
+        });
+        let name = published
+            .snapshot
+            .root()
+            .and_then(|root| root.get("name"))
+            .and_then(|name| name.to_value().as_str().map(str::to_owned))
+            .unwrap_or_else(|| "Untitled".into());
+        facts["settingsHeader"] = json!({
+            "path": path,
+            "poster": Value::Null,
+            "projects": [{"id": published.project, "name": name}],
+        });
+    }
+    facts
+}
+
+impl Editor {
+    pub(super) fn sync_settings_keymap(&mut self) {
+        let state = self.kernel.state();
+        if self.settings.keymap_revision == Some(state.revision)
+            && !self.settings.shortcuts_page.is_null()
+        {
+            return;
+        }
+        self.settings.keymap_revision = Some(state.revision);
+        let value = state.settings.get(SETTING).cloned();
+        if value == self.settings.keymap_seen && !self.settings.shortcuts_page.is_null() {
+            return;
+        }
+        let map = shortcuts::stored(&state);
+        if value != self.settings.keymap_seen {
+            keymap::set_user(&map.bindings);
+            self.settings.host.set_keymap(keymap::effective(&map));
+        }
+        self.settings.keymap_seen = value;
+        self.settings.rebuild_page(&map);
+    }
+
+    fn publish_application_settings(&self, cx: &mut Context<Self>) {
+        let Some(mounted) = &self.panels.application else {
+            return;
+        };
+        let runtime = mounted.runtime.clone();
+        runtime.update_facts(json!({
+            "skimming": self.skimming.on,
+            "shortcuts": self.settings.shortcuts_page,
+            "settingsHeader": Value::Null,
+            "settingsVersion": crate::version::current_version(),
+            "agentClients": super::agent_clients::fact(cx),
+            "agentPopover": false,
+        }));
+        cx.background_spawn(async move {
+            for (id, ticket) in runtime.publish() {
+                if let Ok(ticket) = ticket
+                    && let Err(error) = ticket.await
+                    && error != pm_runtime_v8::Error::Superseded
+                {
+                    eprintln!("Panel {id} settings publish: {error}");
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_settings_facts(&mut self, cx: &mut Context<Self>) {
+        self.sync_settings_keymap();
+        self.publish_application_settings(cx);
+        self.publish_panels();
+    }
+
+    fn store_keymap(&mut self, map: Keymap, cx: &mut Context<Self>) {
+        let Ok(value) = pm_model::json::parse(&keymap::to_value(&map).to_string()) else {
+            return;
+        };
+        let pending = self
+            .kernel
+            .state_transaction(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Setting {
+                    key: SETTING.into(),
+                    value: Some(value),
+                }],
+                ..Default::default()
+            });
+        cx.spawn(async move |this, cx| {
+            let landed = pending.await;
+            let _ = this.update(cx, |editor, cx| {
+                match landed {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        editor.message(format!("Shortcuts were not saved: {error:?}"), cx)
+                    }
+                    None => editor.message("Shortcuts were not saved: the profile closed", cx),
+                }
+                editor.refresh_settings_facts(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn shortcuts_action(
+        &mut self,
+        action: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_settings_keymap();
+        let map = shortcuts::stored(&self.kernel.state());
+        self.settings.shortcut_recording = None;
+        self.settings.shortcut_asked = None;
+        self.settings.host.record_next_key(false);
+        match shortcuts::act(map.clone(), action) {
+            Ok(Act::Store(next)) => self.store_keymap(next, cx),
+            Ok(Act::Record(id)) => {
+                self.settings.shortcut_recording = Some(id);
+                self.settings.host.record_next_key(true);
+            }
+            Ok(Act::StopRecording) => {}
+            Ok(Act::Import) => {
+                let owner = WindowRef::new(self.window_key);
+                let rx = crate::platform::linux::io(cx).pick(
+                    &owner,
+                    PickKind::Files {
+                        extensions: vec!["json".into()],
+                        multiple: false,
+                        folders: false,
+                    },
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = rx.recv().await else {
+                        return;
+                    };
+                    let Some(path) = paths.first() else { return };
+                    let read = std::fs::read_to_string(path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|text| shortcuts::import(&text));
+                    let _ = this.update(cx, |editor, cx| match read {
+                        Ok(map) => editor.store_keymap(map, cx),
+                        Err(error) => {
+                            editor.message(error, cx);
+                            editor.refresh_settings_facts(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            Ok(Act::Export) => {
+                let owner = WindowRef::new(self.window_key);
+                let rx = crate::platform::linux::io(cx).pick(
+                    &owner,
+                    PickKind::Project {
+                        save: true,
+                        suggested_name: "Powermove Shortcuts.json".into(),
+                        start: None,
+                    },
+                );
+                let text = shortcuts::export(&map);
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = rx.recv().await else {
+                        return;
+                    };
+                    let Some(path) = paths.first() else { return };
+                    if let Err(error) = std::fs::write(path, text) {
+                        let _ = this.update(cx, |editor, cx| {
+                            editor.message(
+                                format!("The shortcuts file was not written: {error}"),
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(error) => self.message(error, cx),
+        }
+        self.settings.rebuild_page(&map);
+        self.publish_application_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn shortcut_recorded(&mut self, chord: &str, cx: &mut Context<Self>) {
+        self.sync_settings_keymap();
+        let map = shortcuts::stored(&self.kernel.state());
+        self.settings.host.record_next_key(false);
+        let Some(id) = self.settings.shortcut_recording.take() else {
+            return;
+        };
+        let asked = self.settings.shortcut_asked.take();
+        match shortcuts::recorded(map.clone(), &id, chord, asked.as_deref()) {
+            Recorded::Store(next) => self.store_keymap(next, cx),
+            Recorded::Cancel => {}
+            Recorded::Ask { chord } => {
+                self.settings.shortcut_recording = Some(id);
+                self.settings.shortcut_asked = Some(chord);
+                self.settings.host.record_next_key(true);
+            }
+            Recorded::Error(error) => {
+                self.message(error, cx);
+                self.settings.shortcut_recording = Some(id);
+                self.settings.host.record_next_key(true);
+            }
+        }
+        self.settings.rebuild_page(&map);
+        self.publish_application_settings(cx);
+        cx.notify();
+    }
+
+    /// A key press while the shared Shortcuts page records. Returning true
+    /// consumes it before menu, workspace or editor resolution.
+    pub(super) fn capture_shortcut_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.settings.host.recording() || self.settings.shortcut_recording.is_none() {
+            return false;
+        }
+        let chord = chord(event);
+        self.shortcut_recorded(&chord, cx);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_kernel::KernelActor;
+
+    #[test]
+    fn shortcut_page_rows_are_shared_model_rows() {
+        let mut state = SettingsState::default();
+        state.rebuild_page(&Keymap::default());
+        assert!(state.shortcuts_page["rows"].as_array().unwrap().len() > 20);
+        assert_eq!(state.shortcuts_page["stamp"], json!(1));
+        assert!(state.shortcuts_page["presets"].as_array().unwrap().len() >= 4);
+    }
+
+    struct Fixture {
+        actor: KernelActor,
+        kernel: pm_kernel::KernelHandle,
+        editor: gpui::Entity<Editor>,
+        profile: std::path::PathBuf,
+        _temporary: tempfile::TempDir,
+    }
+
+    fn fixture(cx: &mut gpui::TestAppContext) -> Fixture {
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        super::super::project::attachment(&kernel, &profile)
+            .wait()
+            .unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = pm_engine_service::linux_audio::Audio::new().unwrap();
+        let editor = cx.new(|cx| Editor::new(kernel.clone(), profile.clone(), fonts, audio, cx));
+        Fixture {
+            actor,
+            kernel,
+            editor,
+            profile,
+            _temporary: temporary,
+        }
+    }
+
+    fn wait_for_state(
+        cx: &mut gpui::TestAppContext,
+        kernel: &pm_kernel::KernelHandle,
+        mut done: impl FnMut(pm_kernel::state::StateSnapshot) -> bool,
+    ) {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if done((*kernel.state()).clone()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the state transaction did not land");
+    }
+
+    #[gpui::test]
+    fn recording_rebinding_conflict_and_reset_persist_to_a_temp_profile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = fixture(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.settings.shortcut_recording = Some("play".into());
+                editor.settings.host.record_next_key(true);
+                editor.shortcut_recorded("ctrl+shift+9", cx);
+            });
+        });
+        wait_for_state(cx, &fixture.kernel, |state| {
+            shortcuts::stored(&state)
+                .bindings
+                .iter()
+                .any(|binding| binding.command == "play")
+        });
+        let stored = shortcuts::stored(&fixture.kernel.state());
+        let play = stored
+            .bindings
+            .iter()
+            .find(|binding| binding.command == "play")
+            .expect("the play binding persisted");
+        assert_eq!(play.keys, ["ctrl+shift+9"]);
+
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.settings.shortcut_recording = Some("play".into());
+                editor.settings.host.record_next_key(true);
+                editor.shortcut_recorded("cmd+shift+k", cx);
+                assert_eq!(
+                    editor.settings.shortcut_asked.as_deref(),
+                    Some("cmd+shift+k")
+                );
+                assert_eq!(editor.settings.shortcut_recording.as_deref(), Some("play"));
+                editor.shortcut_recorded("cmd+shift+k", cx);
+            });
+        });
+        wait_for_state(cx, &fixture.kernel, |state| {
+            shortcuts::stored(&state)
+                .bindings
+                .iter()
+                .any(|binding| binding.command == "play" && binding.keys == ["cmd+shift+k"])
+        });
+        let stored = shortcuts::stored(&fixture.kernel.state());
+        let play = stored
+            .bindings
+            .iter()
+            .find(|binding| binding.command == "play")
+            .expect("the conflicted binding persisted");
+        assert_eq!(play.keys, ["cmd+shift+k"]);
+        assert!(
+            shortcuts::fact(&stored, None, None)["conflicts"]
+                .as_array()
+                .unwrap()
+                .len()
+                < 20
+        );
+
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let action = json!({"op":"reset","id":"play"});
+                let map = shortcuts::stored(&editor.kernel.state());
+                let Ok(Act::Store(next)) = shortcuts::act(map, &action) else {
+                    panic!("reset is a store action");
+                };
+                editor.store_keymap(next, cx);
+            });
+        });
+        wait_for_state(cx, &fixture.kernel, |state| {
+            !shortcuts::stored(&state)
+                .bindings
+                .iter()
+                .any(|binding| binding.command == "play")
+        });
+        let stored = shortcuts::stored(&fixture.kernel.state());
+        assert!(
+            !stored
+                .bindings
+                .iter()
+                .any(|binding| binding.command == "play")
+        );
+
+        fixture.actor.shutdown();
+        let actor = KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        super::super::project::attachment(&kernel, &fixture.profile)
+            .wait()
+            .unwrap();
+        let restored = shortcuts::stored(&kernel.state());
+        assert!(
+            !restored
+                .bindings
+                .iter()
+                .any(|binding| binding.command == "play")
+        );
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn skimming_command_writes_the_same_temp_profile_preference(cx: &mut gpui::TestAppContext) {
+        let fixture = fixture(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(editor.skimming.on);
+                editor.skimming_command("toggleSkimming", cx);
+                assert!(!editor.skimming.on);
+            });
+        });
+        assert_eq!(crate::skimming::load(&fixture.profile), Some((false, true)));
+        fixture.actor.shutdown();
+    }
+}

@@ -137,6 +137,7 @@ struct PanelUpdate {
     effective_quality: f64,
     media: Option<Arc<engine::Media>>,
     profile: PathBuf,
+    settings_facts: Value,
 }
 
 struct DroppedImport {
@@ -704,13 +705,21 @@ async fn publish(
         {
             PublisherInput::Update(Ok(update)) => {
                 poster_completions = 0;
-                runtime.update_facts(json!({
+                let mut facts = json!({
                     "time": update.time, "playhead": update.time, "playing": update.playing,
                     "looping": update.looping, "stage": update.stage,
                     "frameLoading": update.frame_loading, "frameFailed": update.frame_failed,
                     "channels": update.channels,
                     "effectiveQuality": update.effective_quality,
-                }));
+                });
+                if let (Some(facts), Some(settings)) =
+                    (facts.as_object_mut(), update.settings_facts.as_object())
+                {
+                    for (key, value) in settings {
+                        facts.insert(key.clone(), value.clone());
+                    }
+                }
+                runtime.update_facts(facts);
                 if let Some(media) = update.media.clone() {
                     let stamp = pm_panel_media::Stamp {
                         project: update.published.project.clone(),
@@ -867,11 +876,14 @@ impl Editor {
             return;
         };
         let (wake, pending) = async_channel::bounded(1);
-        let ids = if project {
-            PROJECT_PANELS
+        let mut ids = if project {
+            PROJECT_PANELS.to_vec()
         } else {
-            APPLICATION_PANELS
+            APPLICATION_PANELS.to_vec()
         };
+        if project {
+            ids.push("settings");
+        }
         let signal = {
             let wake = wake.clone();
             move || {
@@ -898,7 +910,7 @@ impl Editor {
         }
         let (environment, open) = super::agents::environment(self.profile.clone());
         runtime.set_agent_environment(environment, open);
-        for &id in ids {
+        for id in ids {
             match runtime.mount(id) {
                 Ok(ticket) => cx
                     .spawn(async move |_, _| {
@@ -962,6 +974,7 @@ impl Editor {
             self.publish_render_queue();
         } else {
             self.panels.application = Some(mounted);
+            self.refresh_settings_facts(cx);
         }
         if !self.panels.ready {
             self.panels.ready = true;
@@ -976,13 +989,21 @@ impl Editor {
         Some(host.borrow().tokens().clone())
     }
 
-    pub(super) fn panel_view(&self, id: &str) -> Option<Entity<PanelView>> {
-        let panels = if APPLICATION_PANELS.contains(&id) {
+    fn mounted_panel(&self, id: &str) -> Option<&Mounted> {
+        if id == "settings" {
+            self.panels
+                .project
+                .as_ref()
+                .or(self.panels.application.as_ref())
+        } else if APPLICATION_PANELS.contains(&id) {
             self.panels.application.as_ref()
         } else {
             self.panels.project.as_ref()
-        };
-        panels?.views.get(id).cloned()
+        }
+    }
+
+    pub(super) fn panel_view(&self, id: &str) -> Option<Entity<PanelView>> {
+        self.mounted_panel(id)?.views.get(id).cloned()
     }
 
     pub(super) fn publish_panels(&self) {
@@ -1007,6 +1028,7 @@ impl Editor {
                 .clone()
                 .filter(|media| media.matches(&published.media)),
             profile: self.profile.clone(),
+            settings_facts: crate::linux::settings::fact_bundle(self),
         });
     }
 
@@ -1697,11 +1719,7 @@ impl Editor {
         let Some(tokens) = self.panel_tokens() else {
             return;
         };
-        let Some(mounted) = (if APPLICATION_PANELS.contains(&id) {
-            self.panels.application.as_ref()
-        } else {
-            self.panels.project.as_ref()
-        }) else {
+        let Some(mounted) = self.mounted_panel(id) else {
             return;
         };
         let title = pm_builtins::builtin_panel(id)
@@ -1785,12 +1803,11 @@ impl Render for PanelWindow {
             .as_ref()
             .filter(|_| self.id == "settings")
             .and_then(|editor| {
-                editor.read(cx).panels.application.as_ref().map(|mounted| {
+                editor.read(cx).mounted_panel("settings").map(|mounted| {
                     settings_navigation(
                         &editor.read(cx).panels.settings_sidebar,
                         mounted.runtime.clone(),
                         tokens,
-                        cx,
                     )
                 })
             });
@@ -1802,6 +1819,17 @@ impl Render for PanelWindow {
             .size_full()
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.id != "settings" {
+                    return;
+                }
+                let handled = this.owner.upgrade().is_some_and(|editor| {
+                    editor.update(cx, |editor, cx| editor.capture_shortcut_key(event, cx))
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            }))
             .bg(rgb(tokens.colors.window))
             .text_color(rgb(tokens.colors.text))
             .when(client, |root| {
@@ -1863,12 +1891,12 @@ fn settings_navigation(
     sidebar: &Value,
     runtime: Arc<Builtins>,
     tokens: &Tokens,
-    cx: &Context<PanelWindow>,
 ) -> impl IntoElement {
     let active = sidebar["active"].as_str();
     let inset = tokens.settings.sidebar_inset;
     div()
         .id("settings-sections")
+        .debug_selector(|| "settings-sections".into())
         .role(Role::TabList)
         .w(px(tokens.settings.sidebar))
         .flex_none()
@@ -1885,10 +1913,12 @@ fn settings_navigation(
                     let id = section["id"].as_str()?.to_owned();
                     let title = section["title"].as_str()?.to_owned();
                     let selected = active == Some(id.as_str());
+                    let debug_id = id.clone();
                     let runtime = runtime.clone();
                     Some(
                         div()
                             .id(SharedString::from(id.clone()))
+                            .debug_selector(move || debug_id.clone())
                             .role(Role::Tab)
                             .aria_selected(selected)
                             .h(px(tokens.settings.sidebar_row))
@@ -1903,16 +1933,16 @@ fn settings_navigation(
                             .focusable()
                             .tab_stop(true)
                             .child(title)
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(move |_, _, cx| {
                                 if let Ok(ticket) =
                                     runtime.panel_act("settings", &json!({"select":id}))
                                 {
-                                    cx.spawn(async move |_, _| {
+                                    cx.background_spawn(async move {
                                         let _ = ticket.await;
                                     })
                                     .detach();
                                 }
-                            })),
+                            }),
                     )
                 }),
         )
@@ -1924,9 +1954,13 @@ mod tests {
         MediaPublication, POSTER_COMPLETIONS_BEFORE_UPDATE, Poster, PosterDone, PosterWorkers,
         PublisherInput, finish_poster_state, media_with_posters, next_input, panel_menu_item,
         panel_menu_rows, panel_transport, pending_media_publication, plan_dropped_import,
-        publish_media_update, queue_poster_item,
+        publish_media_update, queue_poster_item, settings_navigation,
     };
-    use std::path::Path;
+    use gpui::{Bounds, Context, Pixels, Render, VisualTestContext, prelude::*, px, size};
+    use pm_builtins::Builtins;
+    use pm_kernel::KernelActor;
+    use serde_json::{Value, json};
+    use std::{path::Path, sync::Arc};
 
     fn write_png(path: &Path, width: u32, height: u32) {
         let file = std::fs::File::create(path).unwrap();
@@ -2409,6 +2443,88 @@ mod tests {
             !Path::new(&process).exists(),
             "ffmpeg child survived poster worker teardown"
         );
+    }
+
+    struct NavigationProbe {
+        sidebar: Value,
+        runtime: Arc<Builtins>,
+        tokens: pm_design::Tokens,
+    }
+
+    impl Render for NavigationProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+                .w(px(760.))
+                .h(px(520.))
+                .child(settings_navigation(
+                    &self.sidebar,
+                    self.runtime.clone(),
+                    &self.tokens,
+                ))
+        }
+    }
+
+    fn repaint(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+
+    fn bounds(vcx: &mut VisualTestContext, id: &'static str) -> Bounds<Pixels> {
+        vcx.debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} was not painted"))
+    }
+
+    #[gpui::test]
+    fn settings_host_sidebar_lays_out_sections_headlessly(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let actor = KernelActor::spawn(Default::default());
+        let runtime = Arc::new(Builtins::application(actor.handle(), || {}, None).unwrap());
+        let tokens = pm_shell::scale().clone();
+        let probe = NavigationProbe {
+            sidebar: json!({
+                "active":"general",
+                "sections":[
+                    {"id":"general","title":"General"},
+                    {"id":"shortcuts","title":"Shortcuts"},
+                    {"id":"about","title":"About"}
+                ]
+            }),
+            runtime: runtime.clone(),
+            tokens: tokens.clone(),
+        };
+        let (_view, vcx) = cx.add_window_view(move |_, _| probe);
+        let mut vcx = vcx.clone();
+        vcx.update(|window, _| window.activate());
+        vcx.simulate_resize(size(px(760.), px(520.)));
+        repaint(&mut vcx);
+
+        let sidebar = bounds(&mut vcx, "settings-sections");
+        assert!(
+            (f32::from(sidebar.size.width) - tokens.settings.sidebar).abs() < 1.,
+            "sidebar keeps its settings width: {sidebar:?}"
+        );
+        let general = bounds(&mut vcx, "general");
+        let shortcuts = bounds(&mut vcx, "shortcuts");
+        let about = bounds(&mut vcx, "about");
+        assert!(general.origin.y < shortcuts.origin.y);
+        assert!(shortcuts.origin.y < about.origin.y);
+        for row in [general, shortcuts, about] {
+            assert!(
+                row.origin.x >= sidebar.origin.x,
+                "rows stay inside the sidebar: {row:?} {sidebar:?}"
+            );
+            assert!(
+                f32::from(row.size.height) >= tokens.settings.sidebar_row - 1.,
+                "rows keep their hit target: {row:?}"
+            );
+        }
+        runtime.close();
+        actor.shutdown();
     }
 
     #[test]

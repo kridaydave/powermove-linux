@@ -169,6 +169,9 @@ pub fn run() -> Result<()> {
     )?;
     let actor = bootstrap.actor;
     let kernel = actor.handle();
+    let keymap = crate::shortcuts::stored(&kernel.state());
+    pm_shell::keymap::set_user(&keymap.bindings);
+    pm_shell::keymap::set_current(pm_shell::keymap::effective(&keymap));
     let mcp_host = bootstrap.mcp_host;
     let mcp_tools = bootstrap.tools;
     // The descriptor appears only after the library is attached, as on macOS;

@@ -1529,6 +1529,13 @@ impl Editor {
             self.cancel_gesture(cx);
             return true;
         }
+        if self
+            .integration
+            .as_ref()
+            .is_some_and(|integration| integration.shortcut_key(event, cx))
+        {
+            return true;
+        }
         if host.borrow().menu_key(event, cx) {
             return true;
         }

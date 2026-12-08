@@ -3,7 +3,7 @@ use crate::{
     layout::Rect,
     native::{Command, Host},
 };
-use gpui::{AnyElement, App, Window};
+use gpui::{AnyElement, App, KeyDownEvent, Window};
 use std::{cell::RefCell, rc::Rc};
 /// Ids and names, shared: a list the shell keeps per frame and compares.
 pub type Names = std::sync::Arc<[(String, String)]>;
@@ -23,6 +23,11 @@ pub trait Integration {
     fn observe(&self, cx: &mut gpui::Context<crate::view::Editor>);
     fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool;
     fn key_up(&self, _key: &str, _cx: &mut App) {}
+    /// A key pressed while Settings records a shortcut. The app consumes it
+    /// before menus, focus traversal and command resolution.
+    fn shortcut_key(&self, _event: &KeyDownEvent, _cx: &mut App) -> bool {
+        false
+    }
     /// Escape first belongs to a gesture a panel is capturing (a grade or
     /// easing drag), before shell gestures, menus and key bindings.
     fn cancel_gesture(&self, _cx: &mut App) -> bool {

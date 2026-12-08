@@ -335,6 +335,11 @@ impl Integration for Bridge {
         });
     }
 
+    fn shortcut_key(&self, event: &gpui::KeyDownEvent, cx: &mut App) -> bool {
+        self.0
+            .update(cx, |editor, cx| editor.capture_shortcut_key(event, cx))
+    }
+
     fn cancel_gesture(&self, cx: &mut App) -> bool {
         let views = self.0.read(cx).panels.grade_views();
         views

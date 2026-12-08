@@ -32,6 +32,7 @@ pub struct Host {
     active: bool,
     tokens: Tokens,
     resolver: Resolver,
+    keymap_revision: u64,
     next_key: u64,
     resolved: Option<bool>,
     pub viewer_rect: Rc<Cell<Option<Rect>>>,
@@ -41,6 +42,26 @@ pub struct Host {
     pub canvas_focus: Cell<bool>,
     pub keyboard_control_focus: Cell<bool>,
     pub splitter_focus: bool,
+}
+
+fn linux_keymap_bindings() -> Vec<crate::keyboard::Binding> {
+    let mut bindings = crate::keymap::current();
+    for binding in &mut bindings {
+        binding.chord = canonical_chord(&binding.chord);
+    }
+    let mut seen = std::collections::HashSet::new();
+    bindings.retain(|binding| {
+        seen.insert((
+            binding.chord.clone(),
+            binding.command.clone(),
+            binding.args.clone(),
+            binding.priority,
+            binding.in_fields,
+            binding.repeat,
+            binding.loose,
+        ))
+    });
+    bindings
 }
 
 struct Popup {
@@ -83,22 +104,7 @@ impl Host {
                 bar
             }
         });
-        let mut bindings = crate::keymap::current();
-        for binding in &mut bindings {
-            binding.chord = canonical_chord(&binding.chord);
-        }
-        let mut seen = std::collections::HashSet::new();
-        bindings.retain(|binding| {
-            seen.insert((
-                binding.chord.clone(),
-                binding.command.clone(),
-                binding.args.clone(),
-                binding.priority,
-                binding.in_fields,
-                binding.repeat,
-                binding.loose,
-            ))
-        });
+        let bindings = linux_keymap_bindings();
         Self {
             menu,
             menu_state,
@@ -114,6 +120,7 @@ impl Host {
             active: false,
             tokens,
             resolver: Resolver::with(bindings),
+            keymap_revision: crate::keymap::revision(),
             next_key: 0,
             resolved: None,
             viewer_rect: Rc::default(),
@@ -353,6 +360,11 @@ impl Host {
         event: &KeyDownEvent,
         field: bool,
     ) -> Option<(u64, VecDeque<Effect>)> {
+        let revision = crate::keymap::revision();
+        if revision != self.keymap_revision {
+            self.keymap_revision = revision;
+            self.resolver = Resolver::with(linux_keymap_bindings());
+        }
         let stroke = &event.keystroke;
         if stroke.modifiers.platform || event.prefer_character_input {
             return None;
