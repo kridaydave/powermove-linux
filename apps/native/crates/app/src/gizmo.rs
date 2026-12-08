@@ -562,6 +562,7 @@ pub struct GizmoSurface {
         AnyWindowHandle,
     )>,
     effect_colour_target: Option<effect_handles::ColourTarget>,
+    pending_effect_press: Option<(MouseDownEvent, ViewFrame, AnyWindowHandle)>,
     effect_colour_kernel_open: bool,
     /// The layer a click would select under the pointer, outlined
     /// (viewer.ts hoverTargetId): its id and composition corners.
@@ -1315,6 +1316,7 @@ impl GizmoSurface {
             effect_picker: None,
             effect_colour: None,
             effect_colour_target: None,
+            pending_effect_press: None,
             effect_colour_kernel_open: false,
             hover_box: None,
             hover_out: false,

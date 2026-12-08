@@ -589,17 +589,6 @@ impl GizmoSurface {
             return false;
         }
         let at = self.to_comp(event.position, frame);
-        if self.effect_colour.is_some() {
-            if self
-                .effects_picker_bounds(frame)
-                .is_some_and(|b| b.contains(&event.position))
-            {
-                return true;
-            }
-            if let Some(picker) = self.effect_colour.as_ref().map(|(p, _, _)| p.clone()) {
-                picker.update(cx, |picker, cx| picker.finish(true, cx));
-            }
-        }
         let double = event.click_count >= 2;
         let hit = if double {
             self.effects_stop_hit(at, frame.scale)
@@ -608,6 +597,24 @@ impl GizmoSurface {
         } else {
             self.effects_hit(at, frame.scale)
         };
+        if self.effect_colour.is_some() {
+            if self
+                .effects_picker_bounds(frame)
+                .is_some_and(|b| b.contains(&event.position))
+            {
+                return true;
+            }
+            let replay = hit.is_some() || self.effects_line_hit(at, frame.scale).is_some();
+            if replay {
+                self.pending_effect_press = Some((event.clone(), frame, window.window_handle()));
+            }
+            if let Some(picker) = self.effect_colour.as_ref().map(|(p, _, _)| p.clone()) {
+                picker.update(cx, |picker, cx| picker.finish(true, cx));
+            }
+            if replay {
+                return true;
+            }
+        }
         if let Some((index, part)) = hit {
             if let Some(focus) = &self.focus {
                 window.focus(focus, cx);
@@ -1114,6 +1121,18 @@ impl GizmoSurface {
         self.effect_picker = None;
         self.effect_colour_target = None;
         self.effects_release_drag(commit, cx);
+        if let Some((event, frame, handle)) = self.pending_effect_press.take() {
+            if commit {
+                let surface = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, move |_, window, cx| {
+                        let _ = surface.update(cx, move |surface, cx| {
+                            surface.effects_down(&event, frame, window, cx);
+                        });
+                    });
+                });
+            }
+        }
         cx.notify();
     }
     pub(super) fn effects_picker_element(&self, cx: &App) -> Option<AnyElement> {
