@@ -792,6 +792,45 @@ mod tests {
     }
 
     #[test]
+    fn surface_blueprint_lowers_precompose_choices_and_wide_layout() {
+        let draft = crate::dialogs::PrecomposeDraft {
+            name: "Pre-comp 1".into(),
+            layer_name: Some("Layer".into()),
+            can_leave: true,
+            leave: false,
+            adjust_duration: true,
+            size_to_selection: false,
+            open_after: true,
+        };
+        let surface = draft.surface(
+            crate::surfaces::dialog_model::DialogId("p".into()),
+            crate::surfaces::dialog_model::WindowId("w".into()),
+        );
+        let blueprint = surface_blueprint(&surface);
+        assert!(blueprint.wide);
+        assert!(
+            blueprint.rows.iter().any(|row| matches!(
+                row,
+                SheetRowSpec::Choice(choice)
+                    if choice.id == "leave" && choice.style == SheetChoiceStyle::Radio
+            )),
+            "leave radio: {:?}",
+            blueprint.rows
+        );
+        assert!(
+            blueprint.rows.iter().any(|row| matches!(
+                row,
+                SheetRowSpec::Choice(choice)
+                    if choice.id == "adjust" && choice.style == SheetChoiceStyle::Checkbox && choice.selected
+            )),
+            "adjust checkbox: {:?}",
+            blueprint.rows
+        );
+        assert_eq!(blueprint.footer, ["cancel", "apply"]);
+        blueprint.validate().expect("precompose blueprint validates");
+    }
+
+    #[test]
     fn sheet_keys_dispatch_configured_actions_only_when_enabled() {
         let keys = ("create".to_owned(), "cancel".to_owned());
         assert_eq!(

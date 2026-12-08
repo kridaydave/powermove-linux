@@ -3,14 +3,14 @@
 //! No runModal, JS or kernel wait here.
 use super::sheet_layout::native::Sheet;
 use super::*;
+use crate::sheets::from_surface;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSButton, NSControl, NSControlStateValueOff, NSControlStateValueOn,
-    NSUserInterfaceItemIdentification, NSWindow,
+    NSButton, NSControl, NSControlStateValueOn, NSUserInterfaceItemIdentification, NSWindow,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSObject, NSObjectProtocol};
 use std::cell::RefCell;
 pub struct PrecomposeState {
     draft: PrecomposeDraft,
@@ -57,7 +57,7 @@ impl PrecomposeTarget {
                 sheet.controls["size"].setEnabled(!on("leave"));
                 return;
             }
-            "confirm" => Some(PrecomposeDraft {
+            "apply" => Some(PrecomposeDraft {
                 name: sheet.fields["name"].stringValue().to_string(),
                 leave: on("leave"),
                 adjust_duration: on("adjust"),
@@ -82,53 +82,10 @@ pub fn precompose_sheet(
     owner: &NSWindow,
     draft: &PrecomposeDraft,
     tokens: &pm_design::Tokens,
-    mtm: MainThreadMarker,
+    _mtm: MainThreadMarker,
 ) -> PrecomposeSheet {
     let surface = draft.surface(DialogId("precompose".into()), WindowId("editor".into()));
-    let field = |id: &str| surface.fields.iter().find(|f| f.id == id).expect("field");
-    let mut sheet = Sheet::new(&surface.title, tokens, true, mtm);
-    sheet.text("name", &field("name").label, &draft.name, false, true);
-    let on = |value: bool| {
-        if value {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        }
-    };
-    let radio = |id: &str, value: bool| {
-        let button = unsafe {
-            NSButton::radioButtonWithTitle_target_action(
-                &NSString::from_str(&field(id).label),
-                None,
-                None,
-                mtm,
-            )
-        };
-        button.setState(on(value));
-        button.setEnabled(field(id).enabled);
-        button
-    };
-    let leave = draft.leave && draft.can_leave;
-    for (id, button) in [
-        ("leave", radio("leave", leave)),
-        ("move", radio("move", !leave)),
-    ] {
-        sheet.option(id, button.into_super());
-        if let Some(text) = &field(id).description {
-            sheet.note(text, text, tokens.colors.muted);
-        }
-    }
-    for (id, value) in [
-        ("adjust", draft.adjust_duration),
-        ("size", draft.size_to_selection),
-        ("open", draft.open_after),
-    ] {
-        let field = field(id);
-        sheet.toggle(id, &field.label, value, field.enabled);
-    }
-    sheet.button("cancel", "Cancel", true, false, true);
-    sheet.button("confirm", "Pre-compose", true, true, false);
-    sheet.footer(&["cancel", "confirm"], None);
+    let (mut sheet, _) = from_surface(&surface, tokens);
     let (done, result) = async_channel::bounded(1);
     let cancelled = done.clone();
     let target: Retained<PrecomposeTarget> = unsafe {

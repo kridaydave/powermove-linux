@@ -248,7 +248,7 @@ impl PrecomposeDraft {
             vec![self.adjust_duration.to_string()],
         );
         adjust.enabled = !self.leave || !self.can_leave;
-        Surface::sheet(
+        let mut surface = Surface::sheet(
             id,
             owner,
             "Pre-compose",
@@ -280,7 +280,9 @@ impl PrecomposeDraft {
                 ),
             ],
             "Pre-compose",
-        )
+        );
+        surface.width_token = "metrics.sheet_width_wide";
+        surface
     }
 }
 

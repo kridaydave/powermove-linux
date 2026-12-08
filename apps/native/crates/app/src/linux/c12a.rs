@@ -245,3 +245,119 @@ impl super::Editor {
     }
 }
 
+pub(super) struct PrecomposeSheet {
+    pub(super) seed: dialogs::PrecomposeDraft,
+    pub(super) sheet: SheetId,
+}
+
+impl super::Editor {
+    pub(super) fn show_precompose_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner_key = window.window_handle().window_id().as_u64();
+        if self.precompose_sheet.is_some() || self.busy {
+            return;
+        }
+        let owner = crate::platform::WindowRef::new(owner_key);
+        if self.sheet_host.modal().active(&owner).is_some() {
+            return;
+        }
+        let Some(published) = self.published.as_ref() else {
+            return;
+        };
+        let Some(seed) = crate::layer_commands::precompose_draft(published) else {
+            return;
+        };
+        let surface = seed.surface(
+            crate::surfaces::dialog_model::DialogId("precompose".into()),
+            WindowId(published.project.clone()),
+        );
+        let first = surface.first_selected.clone();
+        let open = match self.sheet_host.open_blueprint(
+            &owner,
+            surface_blueprint(&surface),
+            first.as_deref(),
+        ) {
+            Ok(open) => open,
+            Err(error) => {
+                self.message(format!("The Pre-compose sheet could not open: {error}"), cx);
+                return;
+            }
+        };
+        let sheet = open.id;
+        let events = open.events.clone();
+        self.precompose_sheet = Some(PrecomposeSheet { seed, sheet });
+        self.sheet_host.notify(cx);
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let done = this.update(cx, |editor, cx| editor.precompose_action(&event, cx));
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_precompose_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.precompose_sheet.take() {
+            self.sheet_host.close(open.sheet);
+            self.sheet_host.notify(cx);
+        }
+    }
+
+    fn read_precompose(
+        &self,
+        sheet: SheetId,
+        seed: &dialogs::PrecomposeDraft,
+    ) -> dialogs::PrecomposeDraft {
+        dialogs::PrecomposeDraft {
+            name: self.sheet_host.text(sheet, "name"),
+            leave: self.sheet_host.choice(sheet, "leave"),
+            adjust_duration: self.sheet_host.choice(sheet, "adjust"),
+            size_to_selection: self.sheet_host.choice(sheet, "size"),
+            open_after: self.sheet_host.choice(sheet, "open"),
+            ..seed.clone()
+        }
+    }
+
+    pub(super) fn precompose_action(&mut self, event: &SheetEvent, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.precompose_sheet.as_ref() else {
+            return true;
+        };
+        let sheet = open.sheet;
+        if matches!(event, SheetEvent::Cancelled)
+            || matches!(event, SheetEvent::Action(id) if id == "cancel")
+        {
+            self.close_precompose_sheet(cx);
+            cx.notify();
+            return true;
+        }
+        if matches!(event, SheetEvent::Action(id) if id == "apply") {
+            let draft = self.read_precompose(sheet, &open.seed);
+            self.close_precompose_sheet(cx);
+            if let Some(published) = self.published.clone() {
+                let plan = crate::layer_commands::precompose_plan(&published, &draft, self.time);
+                if let Some(request) = super::layer_plan_request(&plan, &published) {
+                    self.submit(request, None, cx);
+                }
+            }
+            return true;
+        }
+        if matches!(event, SheetEvent::Action(id) if id == "leave" || id == "move") {
+            let leave = self.sheet_host.choice(sheet, "leave");
+            let move_all = self.sheet_host.choice(sheet, "move");
+            if matches!(event, SheetEvent::Action(id) if id == "leave") && leave {
+                self.sheet_host.set_choice(sheet, "move", false);
+            }
+            if matches!(event, SheetEvent::Action(id) if id == "move") && move_all {
+                self.sheet_host.set_choice(sheet, "leave", false);
+            }
+            let leave = self.sheet_host.choice(sheet, "leave") && open.seed.can_leave;
+            self.sheet_host.enable(sheet, "adjust", !leave);
+            self.sheet_host.enable(sheet, "size", !leave);
+        }
+        self.sheet_host.notify(cx);
+        false
+    }
+}
+

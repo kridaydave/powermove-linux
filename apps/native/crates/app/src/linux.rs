@@ -284,6 +284,7 @@ struct Editor {
     sheet_host: sheet::LinuxSheetHost,
     new_project_sheet: Option<NewProjectSheet>,
     composition_sheet: Option<c12a::CompositionSheet>,
+    precompose_sheet: Option<c12a::PrecomposeSheet>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
     disabled_commands: BTreeSet<String>,
@@ -673,6 +674,7 @@ impl Editor {
             sheet_host: sheet::LinuxSheetHost::new(pm_shell::scale().clone(), cx),
             new_project_sheet: None,
             composition_sheet: None,
+            precompose_sheet: None,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
             disabled_commands: BTreeSet::new(),
@@ -4019,6 +4021,15 @@ impl Editor {
             "newComposition" | "compositionSettings" => {
                 self.published.is_some() && !self.busy && self.composition_sheet.is_none()
             }
+            "precompose" => {
+                self.published.is_some()
+                    && !self.busy
+                    && self.precompose_sheet.is_none()
+                    && self
+                        .published
+                        .as_ref()
+                        .is_some_and(|published| !published.selection.layers().is_empty())
+            }
             "open" => self.ready && !self.busy,
             "delete" => {
                 !self.busy
@@ -4078,6 +4089,7 @@ impl Editor {
             "newProject" => self.show_new_project(window, cx),
             "newComposition" => self.show_composition_sheet(false, None, window, cx),
             "compositionSettings" => self.show_composition_sheet(true, None, window, cx),
+            "precompose" => self.show_precompose_sheet(window, cx),
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
                 if self.disposition == EditorDisposition::DevelopmentHarness {
@@ -6008,6 +6020,58 @@ mod tests {
                     editor.kernel.published(&project).unwrap().revision(),
                     revision,
                     "cancel writes no composition settings"
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn precompose_sheet_radio_events_are_exclusive_and_cancel_writes_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = opened_editor(cx);
+        let project = fixture.session.project.clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let seed = crate::dialogs::PrecomposeDraft {
+                    name: "Pre-comp 1".into(),
+                    layer_name: Some("Layer".into()),
+                    can_leave: true,
+                    leave: false,
+                    adjust_duration: false,
+                    size_to_selection: false,
+                    open_after: false,
+                };
+                let surface = seed.surface(
+                    crate::surfaces::dialog_model::DialogId("precompose:test".into()),
+                    crate::surfaces::dialog_model::WindowId(project.clone()),
+                );
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(
+                        &WindowRef::new(33),
+                        crate::seams::sheet::surface_blueprint(&surface),
+                        surface.first_selected.as_deref(),
+                    )
+                    .unwrap();
+                let sheet = open.id;
+                editor.precompose_sheet = Some(c12a::PrecomposeSheet { seed, sheet });
+                let revision = editor.published.as_ref().unwrap().revision();
+                editor.sheet_host.set_choice(sheet, "leave", true);
+                assert!(!editor.precompose_action(&SheetEvent::Action("leave".into()), cx));
+                assert!(editor.sheet_host.choice(sheet, "leave"));
+                assert!(!editor.sheet_host.choice(sheet, "move"));
+                editor.sheet_host.set_choice(sheet, "move", true);
+                assert!(!editor.precompose_action(&SheetEvent::Action("move".into()), cx));
+                assert!(editor.sheet_host.choice(sheet, "move"));
+                assert!(!editor.sheet_host.choice(sheet, "leave"));
+                assert!(editor.precompose_action(&SheetEvent::Cancelled, cx));
+                assert!(editor.precompose_sheet.is_none());
+                assert_eq!(
+                    editor.kernel.published(&project).unwrap().revision(),
+                    revision,
+                    "cancel writes no precompose"
                 );
             });
         });

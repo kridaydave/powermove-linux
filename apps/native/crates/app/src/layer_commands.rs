@@ -1,19 +1,16 @@
 //! Menu commands over the selected layers: plain plans over a publication, so
 //! they run and test without a window. The kernel validates at execution.
-#[cfg(target_os = "macos")]
 use crate::dialogs::PrecomposeDraft;
 pub(crate) use crate::layer_placement::{
     comp_number, expanded_layer_selection, place_on_top, shows_tracks, text_layer_duration,
     transform_roots,
 };
-#[cfg(target_os = "macos")]
 use pm_kernel::commands::comps::PrecomposeMode;
 use pm_kernel::commands::content::ContentCommand;
 use pm_kernel::commands::groups::GroupCommand;
 use pm_kernel::commands::keyframes::{KeyframeCommand, SimplifyScope};
 use pm_kernel::commands::layers::{AddLayer, LayerPatch, ParentChange, Restack};
 use pm_kernel::commands::media::{CopiedMedia, MediaCommand};
-#[cfg(target_os = "macos")]
 use pm_kernel::commands::precompose::{can_leave_attributes, next_name};
 use pm_kernel::commands::properties::SetProperty;
 use pm_kernel::commands::text::{SplitMode, TextCommand};
@@ -2684,7 +2681,6 @@ pub fn waits_for_project(name: &str) -> bool {
 }
 
 /// The sheet's starting state; Leave All Attributes needs one layer with a source.
-#[cfg(target_os = "macos")]
 pub fn precompose_draft(published: &Published) -> Option<PrecomposeDraft> {
     let selected = published.selection.layers();
     let first = layer(published, selected.first()?)?;
@@ -2700,7 +2696,6 @@ pub fn precompose_draft(published: &Published) -> Option<PrecomposeDraft> {
     })
 }
 
-#[cfg(target_os = "macos")]
 pub fn precompose_plan(published: &Published, draft: &PrecomposeDraft, time: f64) -> Plan {
     let leave = draft.leave && draft.can_leave;
     let layer_ids = published.selection.layers().to_vec();
