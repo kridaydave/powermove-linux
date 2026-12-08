@@ -3,16 +3,23 @@
 //! with progress, Pause/Resume and Cancel. Right-click sets a task's
 //! priority (an NSMenu), as plan section 1 asks; the row order stays the
 //! queue's, so priority never reorders what a person is reading.
+#[cfg(target_os = "macos")]
 use crate::pro_media::{ProMedia, TaskAction};
 use gpui::{prelude::*, *};
 use pm_promedia::tasks::{BackgroundTasks, ProgressUnit, Task, TaskProgress, TaskState};
+#[cfg(target_os = "macos")]
+use pm_shell::tokens;
 use pm_shell::{
     kit::{Kit, Recipes},
     motion::Motion,
-    tokens,
 };
+#[cfg(target_os = "linux")]
+fn tokens() -> pm_design::Tokens {
+    pm_shell::scale().clone()
+}
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "macos")]
 pub struct TasksWindow {
     motion: Motion<u64>,
     pro: Arc<ProMedia>,
@@ -31,6 +38,25 @@ fn units(unit: Option<ProgressUnit>) -> &'static str {
         Some(ProgressUnit::Items) => "items",
         Some(ProgressUnit::Seconds) => "seconds",
         Some(ProgressUnit::Bytes) | None => "",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn byte_size(n: u64) -> String {
+    crate::pro_media::bytes(n)
+}
+
+#[cfg(target_os = "linux")]
+fn byte_size(n: u64) -> String {
+    let n = n as f64;
+    if n >= 1e9 {
+        format!("{:.1} GB", n / 1e9)
+    } else if n >= 1e6 {
+        format!("{:.0} MB", n / 1e6)
+    } else if n >= 1e3 {
+        format!("{:.0} KB", n / 1e3)
+    } else {
+        format!("{n} bytes")
     }
 }
 
@@ -58,11 +84,7 @@ pub fn detail(task: &Task) -> String {
                 completed,
                 total,
                 unit: Some(ProgressUnit::Bytes),
-            } => format!(
-                "{} of {}",
-                crate::pro_media::bytes(completed),
-                crate::pro_media::bytes(total)
-            ),
+            } => format!("{} of {}", byte_size(completed), byte_size(total)),
             TaskProgress::Determinate {
                 completed,
                 total,
@@ -72,6 +94,7 @@ pub fn detail(task: &Task) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl TasksWindow {
     fn motion(&mut self) -> &mut Motion<u64> {
         &mut self.motion
@@ -224,6 +247,7 @@ impl TasksWindow {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Render for TasksWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
@@ -256,6 +280,7 @@ impl Render for TasksWindow {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl crate::session::Controller {
     /// Window ▸ Background Tasks.
     pub(crate) fn open_tasks_window(&mut self, cx: &mut Context<Self>) {
@@ -316,6 +341,244 @@ impl crate::session::Controller {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq)]
+struct LinuxTaskRow {
+    id: u64,
+    name: String,
+    status: String,
+    progress: f64,
+    error: String,
+    path: String,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_rows(projection: &serde_json::Value) -> Vec<LinuxTaskRow> {
+    projection
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(LinuxTaskRow {
+                id: row.get("id")?.as_u64()?,
+                name: row
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_owned(),
+                status: row
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Pending")
+                    .to_owned(),
+                progress: row
+                    .get("progress")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.)
+                    .clamp(0., 1.),
+                error: row
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                path: row
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_detail(row: &LinuxTaskRow) -> String {
+    match row.status.as_str() {
+        "Pending" => "Waiting…".into(),
+        "Rendering" => format!("Exporting · {:.0}%", row.progress * 100.),
+        "Interrupted" => "Interrupted".into(),
+        "Done" => "Exported".into(),
+        "Cancelled" => "Cancelled".into(),
+        "Failed" if !row.error.is_empty() => row.error.clone(),
+        "Failed" => "Export failed".into(),
+        _ => "Working…".into(),
+    }
+}
+
+/// Linux's Background Tasks window. Export work is projected from the same
+/// durable render queue the export panel uses. Pro-media generation is not yet
+/// a Linux service, so no synthetic proxy rows are claimed here.
+#[cfg(target_os = "linux")]
+pub struct LinuxTasksWindow {
+    motion: Motion<u64>,
+    store: crate::render_queue::Store,
+    rows: Vec<LinuxTaskRow>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxTasksWindow {
+    fn motion(&mut self) -> &mut Motion<u64> {
+        &mut self.motion
+    }
+
+    fn cancel(&self, id: u64, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        cx.spawn(async move |_, _| {
+            let _ = store.run(move |queue| queue.action(id, "cancel")).await;
+        })
+        .detach();
+    }
+
+    fn watch(store: crate::render_queue::Store, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut shown = None;
+            loop {
+                let projection = store
+                    .run(|queue| Ok(queue.projection()))
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!([]));
+                let rows = linux_rows(&projection);
+                if shown.as_ref() != Some(&rows) {
+                    shown = Some(rows.clone());
+                    if this
+                        .update(cx, |view, cx| {
+                            view.rows = rows;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Render for LinuxTasksWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.motion.frame(window);
+        let t = tokens();
+        let kit = Kit::new(&t, &self.motion, Self::motion, window, cx);
+        let (c, m) = (&t.colors, &t.metrics);
+        let mut rows = Vec::new();
+        for task in &self.rows {
+            let id = task.id;
+            let active = matches!(task.status.as_str(), "Pending" | "Rendering");
+            let failed = task.status == "Failed";
+            let mut trailing = div().flex().flex_none().gap(px(m.gap));
+            if active {
+                trailing = trailing.child(
+                    kit.icon_button(
+                        format!("cancel-task-{id}"),
+                        "xmark.circle.fill",
+                        "Cancel",
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.cancel(id, cx);
+                    })),
+                );
+            }
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("linux-task-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(m.inset))
+                    .py(px(m.gap))
+                    .child(kit.symbol(
+                        "film",
+                        m.symbol_panel,
+                        pm_shell::symbol::Weight::Regular,
+                        c.secondary,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(m.gap / 2.))
+                            .child(div().truncate().child(task.name.clone()))
+                            .when(active, |d| {
+                                d.child(kit.progress(Some(task.progress as f32)))
+                            })
+                            .child(
+                                div()
+                                    .text_role(&t, pm_design::Text::Caption)
+                                    .text_color(rgb(if failed { c.danger } else { c.secondary }))
+                                    .child(if task.status == "Done" && !task.path.is_empty() {
+                                        format!("{} · {}", linux_detail(task), task.path)
+                                    } else {
+                                        linux_detail(task)
+                                    }),
+                            ),
+                    )
+                    .child(trailing)
+                    .into_any_element(),
+            );
+        }
+        let body = div()
+            .id("background-tasks")
+            .debug_selector(|| "background-tasks".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .when(rows.is_empty(), |d| {
+                d.items_center().justify_center().child(kit.empty_state(
+                    "checkmark.circle",
+                    EMPTY_TITLE,
+                    EMPTY_LINE,
+                ))
+            })
+            .children(rows);
+        kit.utility_window(TITLE, None, vec![], body.into_any_element(), vec![])
+    }
+}
+
+/// Window ▸ Background Tasks on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_linux(profile: &std::path::Path, cx: &mut App) {
+    if let Some(window) = cx
+        .windows()
+        .into_iter()
+        .find(|w| w.downcast::<LinuxTasksWindow>().is_some())
+    {
+        let _ = window.update(cx, |_, w, _| w.activate());
+        return;
+    }
+    let t = tokens();
+    let store = crate::render_queue::store(profile);
+    let _ = cx.open_window(
+        WindowOptions::new()
+            .titlebar(Some(TitlebarOptions {
+                title: Some(TITLE.into()),
+                ..Default::default()
+            }))
+            .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
+                point(px(t.metrics.toolbar), px(t.metrics.toolbar)),
+                size(px(t.metrics.palette_width), px(t.metrics.palette_height)),
+            )))),
+        move |_, cx| {
+            cx.new(|cx| {
+                LinuxTasksWindow::watch(store.clone(), cx);
+                LinuxTasksWindow {
+                    motion: Motion::default(),
+                    store,
+                    rows: vec![],
+                }
+            })
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::detail;
@@ -351,8 +614,59 @@ mod tests {
         q.finish(ticket, Ok(())).unwrap();
         assert_eq!(detail(q.get(id).unwrap()), "Created");
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_projection_rows_keep_queue_state_and_progress() {
+        let rows = super::linux_rows(&serde_json::json!([
+            {"id": 7, "name": "Opening", "status": "Rendering", "progress": 0.42,
+             "path": "/tmp/opening.mp4", "error": ""},
+            {"id": 8, "name": "Broken", "status": "Failed", "progress": 0.5,
+             "path": "/tmp/broken.mp4", "error": "encoder stopped"}
+        ]));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, 7);
+        assert_eq!(super::linux_detail(&rows[0]), "Exporting · 42%");
+        assert_eq!(super::linux_detail(&rows[1]), "encoder stopped");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn linux_tasks_window_presents_projection_rows_headlessly(cx: &mut gpui::TestAppContext) {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = crate::render_queue::store(temporary.path());
+        let input = serde_json::json!({
+            "name": "Opening Sequence",
+            "destination": temporary.path().join("opening.mp4"),
+            "options": {"format": "mp4"}
+        });
+        let id = pollster::block_on(store.run(move |queue| queue.add(input))).unwrap();
+        pollster::block_on(store.run(move |queue| {
+            queue.progress(id, 0.5);
+            Ok(())
+        }))
+        .unwrap();
+        let projection = pollster::block_on(store.run(|queue| Ok(queue.projection()))).unwrap();
+        let rows = super::linux_rows(&projection);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Opening Sequence");
+        assert_eq!(rows[0].progress, 0.5);
+        let (_view, vcx) = cx.add_window_view(|_, _| super::LinuxTasksWindow {
+            motion: Default::default(),
+            store,
+            rows,
+        });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(420.)));
+        vcx.simulate_frame();
+        assert!(
+            vcx.debug_bounds("background-tasks").is_some(),
+            "background tasks surface was not painted"
+        );
+    }
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_utility_tasks() {
