@@ -86,6 +86,11 @@ enum ScrubOp {
     Finish(bool),
 }
 
+fn queued_colour_begin(ops: &VecDeque<ScrubOp>) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, ScrubOp::Begin(_, ScrubOwner::Colour)))
+}
+
 impl PanelView {
     pub fn new(
         runtime: Arc<Builtins>,
@@ -513,7 +518,7 @@ impl PanelView {
                 if finish_acknowledged && finishing_gesture == view.scrub_gesture {
                     view.scrub_gesture = None;
                     view.scrub_owner = None;
-                    if owner == Some(ScrubOwner::Colour) {
+                    if owner == Some(ScrubOwner::Colour) && !queued_colour_begin(&view.scrub_ops) {
                         view.colour_kernel_open = false;
                     }
                 }
@@ -1751,6 +1756,16 @@ mod tests {
         }
         runtime.close();
         actor.shutdown();
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_older_colour_finish_does_not_close_a_queued_colour_gesture() {
+        let mut ops = VecDeque::new();
+        assert!(!queued_colour_begin(&ops));
+        ops.push_back(ScrubOp::Begin(None, ScrubOwner::Number));
+        assert!(!queued_colour_begin(&ops));
+        ops.push_back(ScrubOp::Begin(None, ScrubOwner::Colour));
+        assert!(queued_colour_begin(&ops));
     }
 
     #[::core::prelude::v1::test]
