@@ -624,3 +624,244 @@ impl super::Editor {
     }
 }
 
+pub(super) struct InterpretSheet {
+    pub(super) asset: String,
+    pub(super) opened: crate::surfaces::interpret_model::Chosen,
+    pub(super) sheet: SheetId,
+}
+
+fn layer_asset(published: &pm_kernel::Published, layer: &str) -> Option<String> {
+    let root = published.snapshot.root()?;
+    let at = pm_kernel::model::find_layer(root, layer)?;
+    let node = pm_kernel::model::layer_at(root, &at)?;
+    node.get("d")?
+        .get("asset")?
+        .to_value()
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn interpret_asset_command(
+    published: &pm_kernel::Published,
+    asset_id: &str,
+    edit: impl FnOnce(&mut pm_model::Map),
+) -> Result<pm_kernel::Command, String> {
+    let root = published.snapshot.root().ok_or("Project closed")?;
+    let saved = root
+        .get("assets")
+        .and_then(|assets| assets.get(asset_id))
+        .and_then(|asset| asset.get("interpret"))
+        .map(pm_model::Node::to_value);
+    let mut interpret = saved
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_else(pm_model::Map::new);
+    edit(&mut interpret);
+    Ok(pm_kernel::MediaCommand::SetInterpretation {
+        asset_id: asset_id.into(),
+        interpret: (!interpret.is_empty()).then_some(pm_model::Value::Object(interpret)),
+    }
+    .into())
+}
+
+impl super::Editor {
+    pub(super) fn show_interpret_footage_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner_key = window.window_handle().window_id().as_u64();
+        let asset = self.published.as_ref().and_then(|published| {
+            published
+                .selection
+                .layers()
+                .first()
+                .and_then(|layer| layer_asset(published, layer))
+        });
+        let Some(asset) = asset else {
+            self.message("Select a video or image clip to interpret", cx);
+            return;
+        };
+        self.show_interpret_asset_sheet(asset, owner_key, cx);
+    }
+
+    pub(super) fn show_interpret_asset_sheet(
+        &mut self,
+        asset: String,
+        owner_key: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interpret_sheet.is_some() || self.interpret_opening || self.busy {
+            return;
+        }
+        let Some(published) = self.published.clone() else {
+            return;
+        };
+        let record = published.snapshot.root().and_then(|root| {
+            let record = root.get("assets")?.get(&asset)?;
+            let kind = record.get("kind")?.to_value().as_str()?.to_owned();
+            matches!(kind.as_str(), "video" | "image").then(|| {
+                let name = record
+                    .get("name")
+                    .and_then(|n| n.to_value().as_str().map(str::to_owned))
+                    .unwrap_or_else(|| asset.clone());
+                let chosen = pm_render::footage::interpretation(record).unwrap_or_default();
+                let sequence = pm_render::footage::is_sequence(record);
+                (kind == "video", name, chosen, sequence)
+            })
+        });
+        let Some((video, name, chosen, sequence)) = record else {
+            self.message("Only video and images can be interpreted", cx);
+            return;
+        };
+        let entry = published.media.get(&asset).cloned();
+        self.interpret_opening = true;
+        let project = published.project.clone();
+        cx.spawn(async move |this, cx| {
+            let (reading, gain_map) = cx
+                .background_executor()
+                .spawn({
+                    let chosen = chosen.clone();
+                    async move {
+                        let media = entry.and_then(|entry| {
+                            if let pm_kernel::project_io::MediaSource::File { path, .. } =
+                                &entry.source
+                            {
+                                return Some((path.clone(), None));
+                            }
+                            let temporary = tempfile::Builder::new()
+                                .prefix("powermove-interpret-")
+                                .tempdir()
+                                .ok()?;
+                            let path = temporary.path().join("media");
+                            entry.copy_to(&path).ok()?;
+                            Some((path, Some(temporary)))
+                        });
+                        let path = media.as_ref().map(|(path, _)| path.clone());
+                        let reading = path.clone().filter(|_| video).and_then(|path| {
+                            crate::surfaces::interpret_model::video_reading(
+                                &path, &chosen, sequence,
+                            )
+                        });
+                        let gain_map = path.filter(|_| !video && !sequence).is_some_and(|path| {
+                            pm_media::image::has_gain_map(&path).unwrap_or(false)
+                        });
+                        drop(media);
+                        (reading, gain_map)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.interpret_opening = false;
+                editor.open_interpret_sheet(
+                    owner_key, project, asset, name, video, chosen, reading, gain_map, cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_interpret_sheet(
+        &mut self,
+        owner_key: u64,
+        project: String,
+        asset: String,
+        name: String,
+        video: bool,
+        chosen: pm_media::interpret::Interpretation,
+        reading: Option<pm_media::interpret::VideoReading>,
+        gain_map: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interpret_sheet.is_some() {
+            return;
+        }
+        let owner = crate::platform::WindowRef::new(owner_key);
+        if self.sheet_host.modal().active(&owner).is_some() {
+            return;
+        }
+        let surface = crate::surfaces::interpret_model::surface(
+            crate::surfaces::dialog_model::DialogId(format!("interpret:{project}")),
+            WindowId(project),
+            &name,
+            video,
+            &chosen,
+            reading.as_ref(),
+            gain_map,
+        );
+        let opened = crate::surfaces::interpret_model::Chosen::shown(&surface);
+        let open = match self
+            .sheet_host
+            .open_blueprint(&owner, surface_blueprint(&surface), None)
+        {
+            Ok(open) => open,
+            Err(error) => {
+                self.message(
+                    format!("The Interpret Footage sheet could not open: {error}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let sheet = open.id;
+        let events = open.events.clone();
+        self.interpret_sheet = Some(InterpretSheet {
+            asset,
+            opened,
+            sheet,
+        });
+        self.sheet_host.notify(cx);
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let done = this.update(cx, |editor, cx| editor.interpret_action(&event, cx));
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_interpret_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.interpret_sheet.take() {
+            self.sheet_host.close(open.sheet);
+            self.sheet_host.notify(cx);
+        }
+    }
+
+    pub(super) fn interpret_action(&mut self, event: &SheetEvent, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.interpret_sheet.as_ref() else {
+            return true;
+        };
+        let sheet = open.sheet;
+        if matches!(event, SheetEvent::Cancelled)
+            || matches!(event, SheetEvent::Action(id) if id == "cancel")
+        {
+            self.close_interpret_sheet(cx);
+            cx.notify();
+            return true;
+        }
+        if matches!(event, SheetEvent::Action(id) if id == "apply") {
+            let chosen = crate::surfaces::interpret_model::Chosen::read(
+                |id| self.sheet_host.popup(sheet, id),
+                self.sheet_host.changed_colour(sheet, "alphaMatte"),
+            );
+            let opened = open.opened.clone();
+            let asset = open.asset.clone();
+            self.close_interpret_sheet(cx);
+            if chosen.write(&opened, &mut pm_model::Map::new())
+                && let Some(published) = self.published.clone()
+            {
+                match interpret_asset_command(&published, &asset, |interpret| {
+                    chosen.write(&opened, interpret);
+                }) {
+                    Ok(command) => self.commands("Interpret Footage", vec![command], None, cx),
+                    Err(message) => self.message(message, cx),
+                }
+            }
+            return true;
+        }
+        false
+    }
+}

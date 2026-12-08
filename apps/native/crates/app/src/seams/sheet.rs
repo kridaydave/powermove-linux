@@ -831,6 +831,34 @@ mod tests {
     }
 
     #[test]
+    fn surface_blueprint_lowers_interpret_groups_to_headings() {
+        let surface = crate::surfaces::interpret_model::surface(
+            crate::surfaces::dialog_model::DialogId("i".into()),
+            crate::surfaces::dialog_model::WindowId("w".into()),
+            "Clip.mov",
+            true,
+            &pm_media::interpret::Interpretation::default(),
+            None,
+            false,
+        );
+        let blueprint = surface_blueprint(&surface);
+        let headings = blueprint
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                SheetRowSpec::Heading(heading) => Some(heading.title.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            headings,
+            ["Color", "Alpha", "Frame Rate", "Fields", "Pixel Aspect", "HDR"]
+        );
+        assert_eq!(blueprint.line.as_deref(), Some("Clip.mov"));
+        blueprint.validate().expect("interpret blueprint validates");
+    }
+
+    #[test]
     fn sheet_keys_dispatch_configured_actions_only_when_enabled() {
         let keys = ("create".to_owned(), "cancel".to_owned());
         assert_eq!(

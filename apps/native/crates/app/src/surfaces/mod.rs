@@ -4,6 +4,7 @@
 pub mod sheet_layout;
 
 pub mod dialog_model;
+pub mod interpret_model;
 #[cfg(target_os = "linux")]
 pub mod library;
 pub mod library_failure;

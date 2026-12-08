@@ -1669,6 +1669,10 @@ impl Editor {
                 let owner = self.window_ref().key();
                 self.show_composition_sheet_for(true, Some(id), owner, cx);
             }
+            pm_panel_media::Effect::InterpretFootage(id) => {
+                let owner = self.window_ref().key();
+                self.show_interpret_asset_sheet(id, owner, cx);
+            }
             pm_panel_media::Effect::Focus(_) | pm_panel_media::Effect::ClearPreview => {}
             _ => {
                 return Err(

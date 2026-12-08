@@ -286,6 +286,8 @@ struct Editor {
     composition_sheet: Option<c12a::CompositionSheet>,
     precompose_sheet: Option<c12a::PrecomposeSheet>,
     keyframe_sheet: Option<c12a::KeyframeSheet>,
+    interpret_sheet: Option<c12a::InterpretSheet>,
+    interpret_opening: bool,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
     disabled_commands: BTreeSet<String>,
@@ -677,6 +679,8 @@ impl Editor {
             composition_sheet: None,
             precompose_sheet: None,
             keyframe_sheet: None,
+            interpret_sheet: None,
+            interpret_opening: false,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
             disabled_commands: BTreeSet::new(),
@@ -4038,6 +4042,13 @@ impl Editor {
                     && self.keyframe_sheet.is_none()
                     && !self.disabled_commands.contains(command)
             }
+            "interpretFootage" => {
+                self.published.is_some()
+                    && !self.busy
+                    && self.interpret_sheet.is_none()
+                    && !self.interpret_opening
+                    && !self.disabled_commands.contains(command)
+            }
             "open" => self.ready && !self.busy,
             "delete" => {
                 !self.busy
@@ -4113,6 +4124,7 @@ impl Editor {
                 window,
                 cx,
             ),
+            "interpretFootage" => self.show_interpret_footage_sheet(window, cx),
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
                 if self.disposition == EditorDisposition::DevelopmentHarness {
@@ -6163,6 +6175,49 @@ mod tests {
                     editor.kernel.published(&project).unwrap().revision(),
                     revision,
                     "cancel writes no precompose"
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn interpret_sheet_cancel_writes_nothing(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let project = fixture.session.project.clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let chosen = pm_media::interpret::Interpretation::default();
+                let surface = crate::surfaces::interpret_model::surface(
+                    crate::surfaces::dialog_model::DialogId("interpret:test".into()),
+                    crate::surfaces::dialog_model::WindowId(project.clone()),
+                    "Clip.mov",
+                    true,
+                    &chosen,
+                    None,
+                    false,
+                );
+                let opened = crate::surfaces::interpret_model::Chosen::shown(&surface);
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(
+                        &WindowRef::new(34),
+                        crate::seams::sheet::surface_blueprint(&surface),
+                        None,
+                    )
+                    .unwrap();
+                editor.interpret_sheet = Some(c12a::InterpretSheet {
+                    asset: "asset".into(),
+                    opened,
+                    sheet: open.id,
+                });
+                let revision = editor.published.as_ref().unwrap().revision();
+                assert!(editor.interpret_action(&SheetEvent::Cancelled, cx));
+                assert!(editor.interpret_sheet.is_none());
+                assert_eq!(
+                    editor.kernel.published(&project).unwrap().revision(),
+                    revision,
+                    "cancel writes no interpretation"
                 );
             });
         });

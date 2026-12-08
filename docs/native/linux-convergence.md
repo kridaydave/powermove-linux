@@ -710,6 +710,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** SheetHost, TextInput, NativeControl, AlertHost.
 **Tests.** Existing pure draft/validation tests; kernel command construction assertions; direct `Changed`/`Committed` event sequences; parser-error `mark` model test. Expression evaluation remains queued exactly as macOS. **GPU.** No. **macOS risk.** Medium for expression and speed presenters; preserve macOS behavior move-only.
 
+**C12a status.** Composition settings/new composition, precompose, keyframe value/velocity/scale and Interpret Footage share portable drafts and blueprint rows; Linux presents them through SheetHost and routes their commits to the same kernel commands. Speed/Duration and the expression editor remain C12b.
+
 ### C13 — Timeline, playback and window command routing (S3 plus A5x routing leftovers)
 
 **Goal.** Compile shared command routing and timeline interaction modules on Linux: work-area set/reset, edge/event navigation, shuttle J/K/L, skimming, shared layer-planner commands, tab/window commands where a tab model exists. Include the A5x cross-process layer clipboard here by carrying the layer payload in clipboard string metadata while preserving ownership/generation checks; off-thread/permission-gated reads use the async PlatformIo contract. These callers use the C09 runtime rather than reaching the Linux preview/timing implementation.
