@@ -1,0 +1,1535 @@
+//! Portable shell text input contract and the Linux GPUI implementation.
+//!
+//! The contract is platform-neutral; the GPUI implementation keeps the
+//! Wayland/X11 input-method and secure-paste behavior proven by the Linux
+//! panel field. macOS implementation is the delegation adapter at the end of
+//! this file over the existing AppKit-backed `text::TextField`.
+use gpui::{prelude::*, *};
+#[cfg(target_os = "linux")]
+use std::{cell::RefCell, ops::Range, rc::Rc};
+#[cfg(target_os = "linux")]
+use zeroize::{Zeroize, Zeroizing};
+
+/// The shell text control's product shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextInputKind {
+    #[default]
+    Primary,
+    Form,
+    FormNumber,
+    DenseText,
+    DenseNumber,
+    Multiline,
+    Canvas,
+    Composer,
+    Secure,
+}
+
+impl TextInputKind {
+    pub fn multiline(self) -> bool {
+        matches!(self, Self::Multiline | Self::Canvas | Self::Composer)
+    }
+
+    pub fn secure(self) -> bool {
+        self == Self::Secure
+    }
+}
+
+/// Portable editing events. Linux secure fields report masked text in these
+/// events; callers that submit a secret read it through the zeroizing editing
+/// API rather than receiving it in an event payload.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextEvent {
+    Changed(String),
+    Committed(String),
+    Cancelled,
+    /// UTF-16 selection offsets, used by canvas text.
+    Selection {
+        start: usize,
+        end: usize,
+    },
+    Key(&'static str),
+    Blurred,
+    Submitted(String),
+}
+
+/// Compile-time text-input contract. GPUI entities need their context for
+/// notifications, so the mutating methods take `Context<Self>` where the
+/// platform implementation needs one; the seam remains a small compile-time
+/// adapter rather than a dynamic plugin.
+pub trait TextInput: Sized {
+    fn value(&self) -> String;
+    fn editing_text(&self) -> String;
+    fn is_editing(&self) -> bool;
+    fn set_value(&mut self, value: &str);
+    fn replace_from_host(&mut self, value: &str, revision: u64);
+    fn set_placeholder(&mut self, value: &str);
+    fn set_enabled(&mut self, enabled: bool);
+    fn focus(&mut self, window: &mut Window, cx: &mut App);
+    fn blur(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    fn events(&self) -> async_channel::Receiver<TextEvent>;
+    /// Secure fields zeroize every owned copy. For non-secure fields this is
+    /// semantically a clear, with the same owned-buffer wiping.
+    fn wipe(&mut self);
+}
+
+/// Numeric field facts needed by the shell's dense-number implementation.
+/// This mirrors the panel compiler's public semantics without making the
+/// shell depend on panel compilation.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NumberFacts {
+    pub value: f64,
+    pub step: f64,
+    pub speed: f64,
+    pub min: f64,
+    pub max: f64,
+    pub precision: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl NumberFacts {
+    /// The shipped field's reading: the declared precision, else two places
+    /// for fine steps, one under ten and none above; trailing zeros trimmed.
+    pub fn text(self, value: f64) -> String {
+        let mut places = self.precision.map_or(
+            if self.step > 0. && self.step < 1. {
+                2
+            } else if value.abs() < 10. {
+                1
+            } else {
+                0
+            },
+            |digits| digits as usize,
+        );
+        if self.precision.is_none()
+            && value != 0.
+            && value.is_finite()
+            && value.abs() * 10f64.powi(places as i32) < 10.
+        {
+            places = places.max(((-value.abs().log10()).ceil() as usize + 1).min(6));
+        }
+        let mut text = format!("{value:.places$}");
+        if places > 0 && text.contains('.') {
+            text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+        }
+        if text == "-0" {
+            text = "0".into();
+        }
+        text
+    }
+}
+
+/// Horizontal mouse travel for numeric scrubbing. Accumulate each segment at
+/// the speed in effect when it arrives, including the threshold-crossing one.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct NumericMotion {
+    previous_x: f64,
+    travel: f64,
+    active: bool,
+    current: f64,
+}
+
+#[cfg(target_os = "linux")]
+impl NumericMotion {
+    fn new(x: f64, value: f64) -> Self {
+        Self {
+            previous_x: x,
+            travel: 0.,
+            active: false,
+            current: value,
+        }
+    }
+
+    fn sample(
+        &mut self,
+        x: f64,
+        threshold: f64,
+        step: f64,
+        speed: f64,
+        shift: bool,
+        alt: bool,
+        bounds: (f64, f64),
+    ) -> Option<f64> {
+        if !x.is_finite() {
+            return None;
+        }
+        let delta = x - self.previous_x;
+        self.previous_x = x;
+        if !delta.is_finite() {
+            return None;
+        }
+        self.travel += delta;
+        let multiplier = if shift {
+            10.
+        } else if alt {
+            0.1
+        } else {
+            1.
+        };
+        self.current = (self.current + delta * step * speed * multiplier).clamp(bounds.0, bounds.1);
+        self.active |= self.travel.abs() >= threshold;
+        let scaled = self.current * 1000.;
+        self.active.then(|| {
+            if scaled.is_finite() {
+                (scaled.round() / 1000.).clamp(bounds.0, bounds.1)
+            } else {
+                self.current
+            }
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub enum Edit {
+    Input(String),
+    Commit(String),
+    Key(String),
+    Enter,
+    Cancel,
+    Scrub(f64),
+    FinishScrub(f64),
+}
+
+#[cfg(target_os = "linux")]
+struct NumberDrag {
+    facts: NumberFacts,
+    motion: NumericMotion,
+    value: Option<f64>,
+}
+
+/// One restorable editing state. `Zeroizing` means secure snapshots are wiped
+/// when the undo or redo stack drops them.
+#[cfg(target_os = "linux")]
+struct EditSnapshot {
+    text: Zeroizing<String>,
+    anchor: usize,
+    cursor: usize,
+}
+
+#[cfg(target_os = "linux")]
+pub struct TextInputView {
+    pub focus: FocusHandle,
+    pub text: Zeroizing<String>,
+    pub placeholder: String,
+    label: String,
+    kind: TextInputKind,
+    key_events: bool,
+    pub disabled: bool,
+    /// Show a mask instead of the secret being edited.
+    pub secure: bool,
+    pub number: Option<NumberFacts>,
+    drag: Option<NumberDrag>,
+    pub tokens: pm_design::Tokens,
+    saved: Zeroizing<String>,
+    anchor: usize,
+    cursor: usize,
+    marked: Option<Range<usize>>,
+    editing: bool,
+    host_value: u64,
+    undo: Vec<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
+    events_tx: async_channel::Sender<TextEvent>,
+    events_rx: async_channel::Receiver<TextEvent>,
+    measured_width: Rc<std::cell::Cell<f32>>,
+    wrapped_lines: usize,
+    layout: Rc<RefCell<Option<(Bounds<Pixels>, ShapedText)>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl EventEmitter<Edit> for TextInputView {}
+#[cfg(target_os = "linux")]
+impl EventEmitter<TextEvent> for TextInputView {}
+
+#[cfg(target_os = "linux")]
+impl TextInputView {
+    /// Back-compatible dense panel field constructor.
+    pub fn new(text: String, tokens: pm_design::Tokens, cx: &mut Context<Self>) -> Self {
+        Self::with_kind(TextInputKind::DenseText, "", text, tokens, cx)
+    }
+
+    /// A portable shell input. `Secure` starts in secure mode; number kinds do
+    /// not invent numeric limits—the host supplies `NumberFacts` when it has them.
+    pub fn with_kind(
+        kind: TextInputKind,
+        label: &str,
+        text: String,
+        tokens: pm_design::Tokens,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let len = text.len();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        Self {
+            focus: cx.focus_handle().tab_stop(true),
+            saved: Zeroizing::new(text.clone()),
+            text: Zeroizing::new(text),
+            placeholder: String::new(),
+            label: label.to_owned(),
+            kind,
+            key_events: false,
+            disabled: false,
+            secure: kind.secure(),
+            number: None,
+            drag: None,
+            tokens,
+            anchor: len,
+            cursor: len,
+            marked: None,
+            editing: false,
+            host_value: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            events_tx,
+            events_rx,
+            measured_width: Rc::default(),
+            wrapped_lines: 1,
+            layout: Rc::default(),
+        }
+    }
+
+    pub fn kind(&self) -> TextInputKind {
+        self.kind
+    }
+
+    pub fn editing_text(&self) -> String {
+        self.text.as_str().to_owned()
+    }
+
+    /// A zeroizing copy of the edit, for secure submission paths.
+    pub fn editing_text_zeroizing(&self) -> Zeroizing<String> {
+        self.text.clone()
+    }
+
+    /// A zeroizing copy with surrounding whitespace removed, without first
+    /// putting the secret in an unprotected owned `String`.
+    pub fn trimmed_zeroizing(&self) -> Zeroizing<String> {
+        let trimmed = self.text.trim();
+        let mut out = Zeroizing::new(String::with_capacity(trimmed.len()));
+        out.push_str(trimmed);
+        out
+    }
+
+    pub fn set_label(&mut self, label: &str) {
+        self.label = label.to_owned();
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: &str) {
+        self.placeholder = placeholder.to_owned();
+    }
+
+    /// Emit uncommitted navigation keys for embedding in a composite control.
+    /// Ordinary panel fields leave them bubbling to the panel.
+    pub fn set_key_events(&mut self, key_events: bool) {
+        self.key_events = key_events;
+    }
+
+    pub fn set_value(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.set(text.to_owned());
+        self.saved = self.text.clone();
+        self.clear_history();
+        cx.notify();
+    }
+
+    /// The committed/model value, as opposed to the in-progress edit.
+    pub fn value(&self) -> String {
+        self.saved.as_str().to_owned()
+    }
+
+    /// Focused state as observed by the most recent render. Prefer
+    /// `is_editing_in` when a window is available.
+    pub fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    pub fn is_editing_in(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) && !self.disabled
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.text.split('\n').count().max(1)
+    }
+
+    /// UTF-8 byte selection, the representation the editing model stores.
+    pub fn selection_bytes(&self) -> Range<usize> {
+        self.selection()
+    }
+
+    /// UTF-16 selection, the representation input methods and the portable
+    /// selection event use.
+    pub fn selection_utf16(&self) -> Range<usize> {
+        self.to_utf16(self.selection())
+    }
+
+    pub fn set_selection_utf16(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let bytes = self.from_utf16(range);
+        self.anchor = bytes.start;
+        self.cursor = bytes.end;
+        let range = self.selection_utf16();
+        self.emit_portable(
+            TextEvent::Selection {
+                start: range.start,
+                end: range.end,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Replace the value from its host. Host revisions are monotonic: a new
+    /// host value wins even while editing; stale answers never replace input.
+    pub fn replace_from_host(&mut self, value: &str, revision: u64, cx: &mut Context<Self>) {
+        if revision > self.host_value {
+            self.host_value = revision;
+            if self.text.as_str() != value {
+                self.set(value.to_owned());
+                self.clear_history();
+                cx.notify();
+            }
+        } else if !self.is_editing() {
+            self.set_value(value, cx);
+        }
+    }
+
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut App) {
+        if !self.disabled {
+            window.focus(&self.focus, cx);
+            self.editing = true;
+        }
+    }
+
+    pub fn blur_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
+            self.commit(cx);
+            window.blur(cx);
+        }
+        self.editing = false;
+        self.emit_portable(TextEvent::Blurred, cx);
+        cx.notify();
+    }
+
+    pub fn begin_editing_selecting_all(&mut self, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+        cx.notify();
+    }
+
+    pub fn sync(&mut self, published: String, focused: bool) {
+        if self.saved.as_str() != published.as_str() && !focused && self.drag.is_none() {
+            self.set(published.clone());
+            self.clear_history();
+        }
+        self.saved = Zeroizing::new(published);
+    }
+
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            text: self.text.clone(),
+            anchor: self.anchor,
+            cursor: self.cursor,
+        }
+    }
+
+    fn clear_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    fn push_undo(&mut self) {
+        const UNDO_LIMIT: usize = 128;
+        self.undo.push(self.snapshot());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn restore(&mut self, snapshot: EditSnapshot) {
+        self.set_zeroizing(snapshot.text);
+        self.anchor = snapshot.anchor.min(self.text.len());
+        self.cursor = snapshot.cursor.min(self.text.len());
+    }
+
+    /// Undo one model edit. Host replacements clear editing history, matching
+    /// the native composer's rule that undo never resurrects text the field no
+    /// longer owns.
+    pub fn undo_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.restore(snapshot);
+        self.edited(cx);
+        true
+    }
+
+    pub fn redo_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.restore(snapshot);
+        self.edited(cx);
+        true
+    }
+
+    fn set(&mut self, text: String) {
+        self.set_zeroizing(Zeroizing::new(text));
+    }
+
+    fn set_zeroizing(&mut self, text: Zeroizing<String>) {
+        self.text = text;
+        self.anchor = self.text.len();
+        self.cursor = self.anchor;
+        self.marked = None;
+    }
+
+    fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+
+    fn from_utf16(&self, range: Range<usize>) -> Range<usize> {
+        utf16_to_utf8_offset(&self.text, range.start)..utf16_to_utf8_offset(&self.text, range.end)
+    }
+
+    fn to_utf16(&self, range: Range<usize>) -> Range<usize> {
+        utf8_to_utf16_offset(&self.text, range.start)..utf8_to_utf16_offset(&self.text, range.end)
+    }
+
+    fn normalize_insert(&self, text: &str) -> String {
+        if self.kind.multiline() {
+            text.to_owned()
+        } else {
+            text.replace(['\r', '\n'], " ")
+        }
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
+        self.push_undo();
+        self.replace_without_undo(range, text)
+    }
+
+    fn replace_without_undo(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
+        let start = range.start;
+        if self.secure {
+            // Never grow the secure allocation in place: reallocation copies the
+            // partial key and frees the old bytes before anything can wipe it.
+            // Normalize straight into the fresh allocation too, so no temporary
+            // plain `String` owns a partial key. Newlines are one byte, so the
+            // normalized insert length is the source length.
+            let len = self.text.len() - (range.end - range.start) + text.len();
+            let mut next = Zeroizing::new(String::with_capacity(len));
+            next.push_str(&self.text[..range.start]);
+            let mut inserted = 0;
+            for ch in text.chars() {
+                let ch = if !self.kind.multiline() && (ch == '\r' || ch == '\n') {
+                    ' '
+                } else {
+                    ch
+                };
+                next.push(ch);
+                inserted += ch.len_utf8();
+            }
+            next.push_str(&self.text[range.end..]);
+            self.text.zeroize();
+            self.text = next;
+            self.cursor = start + inserted;
+        } else {
+            let text = self.normalize_insert(text);
+            self.text.replace_range(range, &text);
+            self.cursor = start + text.len();
+        }
+        self.anchor = self.cursor;
+        start..self.cursor
+    }
+
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
+        if self.text != self.saved && self.marked.is_none() {
+            self.saved = self.text.clone();
+            let text = self.public_text();
+            cx.emit(Edit::Commit(text.clone()));
+            self.emit_portable(TextEvent::Committed(text), cx);
+        }
+    }
+
+    fn public_text(&self) -> String {
+        if self.secure {
+            "*".repeat(self.text.len())
+        } else {
+            self.text.as_str().to_owned()
+        }
+    }
+
+    pub fn wipe(&mut self) {
+        self.text.zeroize();
+        self.text.clear();
+        self.saved.zeroize();
+        self.saved.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.anchor = 0;
+        self.cursor = 0;
+        self.marked = None;
+    }
+
+    fn emit_portable(&self, event: TextEvent, cx: &mut Context<Self>) {
+        // Compatibility users of the panel field subscribe to `Edit` entity
+        // events, not this channel. Do not accumulate a second unconsumed copy
+        // of every keystroke unless a portable receiver has actually been taken.
+        if self.events_tx.receiver_count() > 1 {
+            let _ = self.events_tx.try_send(event.clone());
+        }
+        cx.emit(event);
+    }
+
+    fn edited(&self, cx: &mut Context<Self>) {
+        let text = self.public_text();
+        cx.emit(Edit::Input(text.clone()));
+        self.emit_portable(TextEvent::Changed(text), cx);
+        cx.notify();
+    }
+
+    fn scrub(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(drag) = &mut self.drag else { return };
+        let n = drag.facts;
+        let Some(value) = drag.motion.sample(
+            event.position.x.into(),
+            self.tokens.metrics.drag_threshold.into(),
+            n.step,
+            n.speed,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            (n.min, n.max),
+        ) else {
+            return;
+        };
+        if drag.value == Some(value) {
+            return;
+        }
+        drag.value = Some(value);
+        self.set(n.text(value));
+        cx.emit(Edit::Scrub(value));
+        cx.notify();
+    }
+
+    fn end_scrub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else { return };
+        if let Some(value) = drag.value {
+            cx.emit(Edit::FinishScrub(value));
+        } else {
+            window.focus(&self.focus, cx);
+            self.anchor = 0;
+            self.cursor = self.text.len();
+        }
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let modifiers = stroke.modifiers;
+        if modifiers.secondary() && !modifiers.alt && !modifiers.shift && self.marked.is_none() {
+            match stroke.key.as_str() {
+                "a" => {
+                    self.anchor = 0;
+                    self.cursor = self.text.len();
+                }
+                "c" | "x" => {
+                    if !self.secure {
+                        let selected = self.selection();
+                        if !selected.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.text[selected.clone()].to_owned(),
+                            ));
+                            if stroke.key == "x" {
+                                self.replace(selected, "");
+                                self.edited(cx);
+                            }
+                        }
+                    }
+                }
+                "v" => {
+                    let text = if self.secure {
+                        cx.read_secure_text_from_clipboard()
+                    } else {
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .map(Zeroizing::new)
+                    };
+                    if let Some(text) = text {
+                        self.replace(self.selection(), &text);
+                        self.edited(cx);
+                    }
+                }
+                "z" => {
+                    self.undo_edit(cx);
+                }
+                "y" => {
+                    self.redo_edit(cx);
+                }
+                _ => return,
+            }
+        } else if !modifiers.secondary()
+            && !modifiers.alt
+            && !modifiers.platform
+            && self.marked.is_none()
+        {
+            let selection = self.selection();
+            let before = self.text[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index);
+            let after = self.text[self.cursor..]
+                .chars()
+                .next()
+                .map_or(self.cursor, |ch| self.cursor + ch.len_utf8());
+            match stroke.key.as_str() {
+                "left" | "right" | "home" | "end" => {
+                    self.cursor = match stroke.key.as_str() {
+                        "home" => 0,
+                        "end" => self.text.len(),
+                        "left" if modifiers.shift || selection.is_empty() => before,
+                        "right" if modifiers.shift || selection.is_empty() => after,
+                        "left" => selection.start,
+                        _ => selection.end,
+                    };
+                    if !modifiers.shift {
+                        self.anchor = self.cursor;
+                    }
+                }
+                "backspace" | "delete" => {
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else if stroke.key == "backspace" {
+                        before..self.cursor
+                    } else {
+                        self.cursor..after
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "enter" => {
+                    if self.kind == TextInputKind::Composer && !modifiers.shift {
+                        self.commit(cx);
+                        let text = self.public_text();
+                        cx.emit(Edit::Enter);
+                        self.emit_portable(TextEvent::Submitted(text), cx);
+                    } else if self.kind.multiline() {
+                        self.replace(self.selection(), "\n");
+                        self.edited(cx);
+                    } else {
+                        self.commit(cx);
+                        let text = self.public_text();
+                        cx.emit(Edit::Enter);
+                        self.emit_portable(TextEvent::Submitted(text), cx);
+                    }
+                }
+                "escape" => {
+                    self.set_zeroizing(self.saved.clone());
+                    cx.emit(Edit::Cancel);
+                    self.emit_portable(TextEvent::Cancelled, cx);
+                }
+                "up" | "down" if self.key_events => {
+                    let key = if modifiers.shift {
+                        format!("shift{}", stroke.key)
+                    } else {
+                        stroke.key.clone()
+                    };
+                    if let Some(portable) = portable_key(&key) {
+                        self.emit_portable(TextEvent::Key(portable), cx);
+                    }
+                    cx.emit(Edit::Key(key));
+                }
+                "tab" if self.key_events => {
+                    let key = if modifiers.shift { "backtab" } else { "tab" };
+                    self.emit_portable(TextEvent::Key(key), cx);
+                    cx.emit(Edit::Key(key.to_owned()));
+                }
+                _ => return,
+            }
+        } else {
+            return;
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TextInput for TextInputView {
+    fn value(&self) -> String {
+        self.value()
+    }
+
+    fn editing_text(&self) -> String {
+        self.editing_text()
+    }
+
+    fn is_editing(&self) -> bool {
+        self.is_editing()
+    }
+
+    fn set_value(&mut self, value: &str) {
+        self.set(value.to_owned());
+        self.saved = self.text.clone();
+        self.clear_history();
+    }
+
+    fn replace_from_host(&mut self, value: &str, revision: u64) {
+        if revision > self.host_value {
+            self.host_value = revision;
+            self.set(value.to_owned());
+            self.clear_history();
+        } else if !self.is_editing() {
+            self.set(value.to_owned());
+            self.saved = self.text.clone();
+            self.clear_history();
+        }
+    }
+
+    fn set_placeholder(&mut self, value: &str) {
+        self.set_placeholder(value);
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.disabled = !enabled;
+    }
+
+    fn focus(&mut self, window: &mut Window, cx: &mut App) {
+        self.focus_input(window, cx);
+    }
+
+    fn blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_input(window, cx);
+    }
+
+    fn events(&self) -> async_channel::Receiver<TextEvent> {
+        self.events_rx.clone()
+    }
+
+    fn wipe(&mut self) {
+        self.wipe();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn portable_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "commit" => "commit",
+        "bold" => "bold",
+        "italic" => "italic",
+        "larger" => "larger",
+        "smaller" => "smaller",
+        "larger10" => "larger10",
+        "smaller10" => "smaller10",
+        "alignLeft" => "alignLeft",
+        "alignCenter" => "alignCenter",
+        "alignRight" => "alignRight",
+        "up" => "up",
+        "down" => "down",
+        "shiftup" | "shiftUp" => "shiftUp",
+        "shiftdown" | "shiftDown" => "shiftDown",
+        "tab" => "tab",
+        "backtab" => "backtab",
+        "escape" => "escape",
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+impl EntityInputHandler for TextInputView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let bytes = self.from_utf16(range);
+        *adjusted = Some(self.to_utf16(bytes.clone()));
+        if self.secure {
+            let mask = self.public_text();
+            let start = bytes.start.min(mask.len());
+            let end = bytes.end.min(mask.len()).max(start);
+            return Some(mask[start..end].to_owned());
+        }
+        self.text.get(bytes).map(str::to_owned)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.to_utf16(self.selection()),
+            reversed: self.cursor < self.anchor,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.clone().map(|range| self.to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            self.edited(cx);
+        }
+    }
+
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        let text = if self.secure {
+            // Secure paste deliberately bypasses clipboard-item caching and
+            // metadata conversion. The item argument is dropped unread.
+            let _ = item;
+            cx.read_secure_text_from_clipboard()
+        } else {
+            item.text().map(Zeroizing::new)
+        };
+        if let Some(text) = text {
+            self.replace_text_in_range(None, &text, window, cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range
+            .map(|range| self.from_utf16(range))
+            .or(self.marked.take())
+            .unwrap_or_else(|| self.selection());
+        self.marked = None;
+        self.replace(range, text);
+        self.edited(cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range
+            .map(|range| self.from_utf16(range))
+            .or(self.marked.take())
+            .unwrap_or_else(|| self.selection());
+        let marked = self.replace(range, text);
+        if let Some(selection) = selection {
+            let slice = &self.text[marked.clone()];
+            self.anchor = marked.start + utf16_to_utf8_offset(slice, selection.start);
+            self.cursor = marked.start + utf16_to_utf8_offset(slice, selection.end);
+        }
+        self.marked = (!marked.is_empty()).then_some(marked);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.borrow();
+        let Some((bounds, text)) = layout.as_ref() else {
+            return Some(bounds);
+        };
+        let range = self.from_utf16(range);
+        let a = text
+            .visual_position_for_byte_index(range.start, px(self.tokens.typography.body * 1.3))?
+            .x;
+        let b = text
+            .visual_position_for_byte_index(range.end, px(self.tokens.typography.body * 1.3))?
+            .x;
+        Some(Bounds::new(
+            bounds.origin + point(a.min(b), px(0.)),
+            size((a - b).abs().max(px(1.)), bounds.size.height),
+        ))
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(utf8_to_utf16_offset(&self.text, self.text.len()))
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        !self.disabled
+    }
+
+    fn text_input_configuration(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> TextInputConfiguration {
+        TextInputConfiguration {
+            password: self.secure,
+            ..Default::default()
+        }
+    }
+
+    fn text_input_editable_range(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        Some(0..utf8_to_utf16_offset(&self.text, self.text.len()))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let layout = self.layout.borrow();
+        let (bounds, text) = layout.as_ref()?;
+        let pos = text
+            .closest_byte_index_for_pixel_point(
+                point - bounds.origin,
+                px(self.tokens.typography.body * 1.3),
+            )
+            .unwrap_or_else(|edge| edge)
+            .min(self.text.len());
+        Some(utf8_to_utf16_offset(&self.text, pos))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bytes = self.from_utf16(range);
+        self.anchor = bytes.start;
+        self.cursor = bytes.end;
+        cx.notify();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Render for TextInputView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let style = window.text_style();
+        let tokens = &self.tokens;
+        let focused = self.focus.is_focused(window) && !self.disabled;
+        self.editing = focused;
+        let multiline = self.kind.multiline();
+        let placeholder = self.text.is_empty() && !focused;
+        let masked;
+        let content = if placeholder {
+            &self.placeholder
+        } else if self.secure {
+            masked = "*".repeat(self.text.len());
+            &masked
+        } else {
+            &self.text
+        };
+        let run = TextRun {
+            len: content.len(),
+            font: style.font(),
+            color: if placeholder {
+                rgb_to_hsla(rgb(tokens.colors.muted))
+            } else {
+                style.color
+            },
+            ..Default::default()
+        };
+        let measured = self.measured_width.get();
+        let wrap_width = (multiline && !self.secure && measured > 0.).then(|| px(measured));
+        let text = window
+            .text_system()
+            .shape_text(
+                content.to_owned(),
+                px(tokens.typography.body),
+                &[run],
+                wrap_width,
+                (!multiline).then_some(1),
+            )
+            .ok();
+        let visual_lines = text.as_ref().map_or(1, |text| text.line_count());
+        if visual_lines != self.wrapped_lines {
+            self.wrapped_lines = visual_lines;
+            cx.notify();
+        }
+        let line_height = px(tokens.typography.body * 1.3);
+        let selected = self.selection();
+        let cursor = self.cursor;
+        let accent = tokens.colors.focus;
+        let selection = tokens.colors.selected_fill;
+        let layout = self.layout.clone();
+        let measured_width = self.measured_width.clone();
+        let focus = self.focus.clone();
+        let field = cx.entity();
+        let width_field = field.clone();
+        let track_scrub = self.drag.is_some();
+        div()
+            .id("panel-field")
+            .role(Role::TextInput)
+            .track_focus(&self.focus)
+            .when(!self.label.is_empty(), |e| e.aria_label(self.label.clone()))
+            .aria_value(self.public_text())
+            .aria_disabled(self.disabled)
+            .w_full()
+            .when(!multiline, |e| e.h(px(tokens.metrics.field)))
+            .when(multiline, |e| {
+                let lines = self.line_count().max(self.wrapped_lines).clamp(1, 6) as f32;
+                e.h(px((lines * tokens.typography.body * 1.3
+                    + tokens.space.xs * 2.)
+                    .max(tokens.metrics.field)))
+            })
+            .relative()
+            .overflow_hidden()
+            .when(!self.disabled, |e| {
+                e.when_else(
+                    self.number.is_some() && !focused,
+                    |element| element.cursor(CursorStyle::ResizeLeftRight),
+                    |element| element.cursor_text(),
+                )
+                .on_key_down(cx.listener(TextInputView::key))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |field, event: &MouseDownEvent, window, cx| {
+                        if let Some(facts) = field.number
+                            && !field.focus.is_focused(window)
+                            && event.click_count == 1
+                        {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            field.drag = Some(NumberDrag {
+                                facts,
+                                motion: NumericMotion::new(event.position.x.into(), facts.value),
+                                value: None,
+                            });
+                            cx.notify();
+                            return;
+                        }
+                        let all = !field.focus.is_focused(window) || event.click_count > 1;
+                        window.focus(&field.focus, cx);
+                        field.editing = true;
+                        if all {
+                            field.anchor = 0;
+                            field.cursor = field.text.len();
+                        } else if let Some(at) =
+                            field.character_index_for_point(event.position, window, cx)
+                        {
+                            field.cursor = utf16_to_utf8_offset(&field.text, at);
+                            if !event.modifiers.shift {
+                                field.anchor = field.cursor;
+                            }
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |mut bounds, (), window, cx| {
+                        if multiline {
+                            let width = f32::from(bounds.size.width);
+                            if (measured_width.get() - width).abs() > 0.5 {
+                                measured_width.set(width);
+                                let _ = width_field.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        if track_scrub {
+                            let source = field.downgrade();
+                            let move_field = source.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ =
+                                        move_field.update(cx, |field, cx| field.scrub(event, cx));
+                                }
+                            });
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && event.button == MouseButton::Left
+                                    {
+                                        let _ = source
+                                            .update(cx, |field, cx| field.end_scrub(window, cx));
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            );
+                        }
+                        if focused {
+                            window.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, field),
+                                cx,
+                            );
+                        }
+                        let Some(text) = text else { return };
+                        let x = |index| {
+                            text.visual_position_for_byte_index(index, line_height)
+                                .map_or(px(0.), |p| p.x)
+                        };
+                        let offset = if focused {
+                            (x(cursor) - bounds.size.width + px(2.)).max(px(0.))
+                        } else {
+                            px(0.)
+                        };
+                        bounds.origin.x -= offset;
+                        if focused {
+                            let a = x(selected.start);
+                            let b = x(selected.end);
+                            let (left, width, ink) = if selected.is_empty() {
+                                (x(cursor), px(1.), accent)
+                            } else {
+                                (a.min(b), (a - b).abs(), selection)
+                            };
+                            let shade = Bounds::new(
+                                bounds.origin + point(left, px(2.)),
+                                size(width, (bounds.size.height - px(4.)).max(px(0.))),
+                            );
+                            window.paint_quad(PaintQuad::new(shade).background(rgb(ink)));
+                        }
+                        let _ = text.paint(
+                            bounds.origin,
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        layout.replace(Some((bounds, text)));
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn ime_replaces_a_utf16_range_and_commits_once() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            TextInputView::new("A😺Z".to_owned(), pm_shell::scale().clone(), cx)
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.replace_and_mark_text_in_range(Some(1..3), "k", Some(1..1), window, cx);
+                field.replace_and_mark_text_in_range(None, "かな", Some(2..2), window, cx);
+                assert_eq!(field.marked_text_range(window, cx), Some(1..3));
+                assert_eq!(field.text.as_str(), "AかなZ");
+                field.replace_text_in_range(None, "仮名", window, cx);
+                assert_eq!(field.marked_text_range(window, cx), None);
+                assert_eq!(field.text.as_str(), "A仮名Z");
+                for character in ["r", "a", "p", "i", "d"] {
+                    field.replace_text_in_range(None, character, window, cx);
+                }
+                assert_eq!(field.text.as_str(), "A仮名rapidZ");
+            })
+            .unwrap();
+    }
+
+    fn ctrl(key: &str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn secure_copy_and_cut_are_refused_but_paste_is_accepted() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field =
+                TextInputView::new("fake-secret-key".to_owned(), pm_shell::scale().clone(), cx);
+            field.secure = true;
+            field
+        });
+        app.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+            "sentinel".into(),
+            "panel-metadata".into(),
+        ));
+        field
+            .update(&mut app, |field, window, cx| {
+                field.key(&ctrl("a"), window, cx);
+                field.key(&ctrl("c"), window, cx);
+                assert_eq!(field.text.as_str(), "fake-secret-key");
+                field.key(&ctrl("x"), window, cx);
+                assert_eq!(field.text.as_str(), "fake-secret-key");
+            })
+            .unwrap();
+        let item = app.read_from_clipboard().expect("sentinel clipboard item");
+        assert_eq!(item.text(), Some("sentinel".into()));
+        assert_eq!(item.metadata().map(String::as_str), Some("panel-metadata"));
+        app.write_to_clipboard(ClipboardItem::new_string("pasted\nkey".into()));
+        field
+            .update(&mut app, |field, window, cx| {
+                field.key(&ctrl("v"), window, cx);
+                assert_eq!(field.text.as_str(), "pasted key");
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn secure_text_queries_do_not_reveal_the_secret() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field =
+                TextInputView::new("fake-secret-key".to_owned(), pm_shell::scale().clone(), cx);
+            field.secure = true;
+            field
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                let mut adjusted = None;
+                let len = "fake-secret-key".len();
+                assert_eq!(
+                    field.text_for_range(0..len, &mut adjusted, window, cx),
+                    Some("*".repeat(len))
+                );
+                assert_eq!(adjusted, Some(0..len));
+                assert!(field.text_input_configuration(window, cx).password);
+                field.secure = false;
+                assert!(!field.text_input_configuration(window, cx).password);
+                assert_eq!(
+                    field.text_for_range(0..len, &mut adjusted, window, cx),
+                    Some("fake-secret-key".into())
+                );
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn wipe_clears_the_committed_copy_as_well_as_the_edit() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field =
+                TextInputView::new("fake-secret-key".to_owned(), pm_shell::scale().clone(), cx);
+            field.secure = true;
+            field
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.commit(cx);
+                field.wipe();
+                assert_eq!(field.text.as_str(), "");
+                field.key(
+                    &KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: "escape".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(field.text.as_str(), "");
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn edit_undo_redo_and_selection_use_the_same_utf16_model() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            TextInputView::new("A😺Z".to_owned(), pm_shell::scale().clone(), cx)
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.set_selection_utf16(0..3, cx);
+                assert_eq!(field.selection_bytes(), 0..5);
+                assert_eq!(field.selection_utf16(), 0..3);
+                field.replace_text_in_range(None, "B", window, cx);
+                assert_eq!(field.text.as_str(), "BZ");
+                assert!(field.undo_edit(cx));
+                assert_eq!(field.text.as_str(), "A😺Z");
+                assert!(field.redo_edit(cx));
+                assert_eq!(field.text.as_str(), "BZ");
+                assert!(field.undo_edit(cx));
+                assert!(!field.undo_edit(cx));
+                assert!(field.redo_edit(cx));
+                assert_eq!(field.text.as_str(), "BZ");
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn headless_focus_edit_commit_and_blur_emit_portable_events() {
+        let mut app = TestAppContext::single();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let install = events.clone();
+        let field = app.add_window(|_, cx| {
+            let field = TextInputView::new(String::new(), pm_shell::scale().clone(), cx);
+            *install.borrow_mut() = Some(field.events());
+            field
+        });
+        let events = events.borrow_mut().take().unwrap();
+        field
+            .update(&mut app, |field, window, cx| {
+                assert!(!field.is_editing_in(window));
+                field.focus_input(window, cx);
+                assert!(field.is_editing_in(window));
+                field.replace_text_in_range(None, "hello", window, cx);
+                field.blur_input(window, cx);
+                assert!(!field.focus.is_focused(window));
+                assert_eq!(field.value(), "hello");
+            })
+            .unwrap();
+        assert_eq!(events.try_recv(), Ok(TextEvent::Changed("hello".into())));
+        assert_eq!(events.try_recv(), Ok(TextEvent::Committed("hello".into())));
+        assert_eq!(events.try_recv(), Ok(TextEvent::Blurred));
+    }
+
+    #[::core::prelude::v1::test]
+    fn multiline_input_preserves_and_counts_lines() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            TextInputView::with_kind(
+                TextInputKind::Multiline,
+                "Notes",
+                String::new(),
+                pm_shell::scale().clone(),
+                cx,
+            )
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.replace_text_in_range(
+                    None,
+                    "one
+two
+
+four",
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    field.text.as_str(),
+                    "one
+two
+
+four"
+                );
+                assert_eq!(field.line_count(), 4);
+            })
+            .unwrap();
+
+        let single = app
+            .add_window(|_, cx| TextInputView::new(String::new(), pm_shell::scale().clone(), cx));
+        single
+            .update(&mut app, |field, window, cx| {
+                field.replace_text_in_range(
+                    None, "one
+two", window, cx,
+                );
+                assert_eq!(field.text.as_str(), "one two");
+                assert_eq!(field.line_count(), 1);
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn secure_wipe_drops_undo_and_redo_copies() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            TextInputView::with_kind(
+                TextInputKind::Secure,
+                "API key",
+                "fake-key-for-zeroize".to_owned(),
+                pm_shell::scale().clone(),
+                cx,
+            )
+        });
+        field
+            .update(&mut app, |field, window, cx| {
+                field.replace_text_in_range(None, "-suffix", window, cx);
+                assert!(!field.undo.is_empty());
+                field.wipe();
+                assert!(field.text.is_empty());
+                assert!(field.saved.is_empty());
+                assert!(field.undo.is_empty());
+                assert!(field.redo.is_empty());
+                assert!(!field.undo_edit(cx));
+                assert!(!field.redo_edit(cx));
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn host_revisions_replace_while_stale_revisions_do_not() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            TextInputView::new("old".to_owned(), pm_shell::scale().clone(), cx)
+        });
+        field
+            .update(&mut app, |field, _, cx| {
+                field.editing = true;
+                field.replace_from_host("newer", 2, cx);
+                assert_eq!(field.text.as_str(), "newer");
+                field.replace_from_host("stale", 1, cx);
+                assert_eq!(field.text.as_str(), "newer");
+                field.replace_from_host("newest", 3, cx);
+                assert_eq!(field.text.as_str(), "newest");
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn portable_from_native(event: &gpui_macos::native_text::TextEvent) -> TextEvent {
+    use gpui_macos::native_text::TextEvent as Native;
+    match event {
+        Native::Changed(value) => TextEvent::Changed(value.clone()),
+        Native::Committed(value) => TextEvent::Committed(value.clone()),
+        Native::Cancelled => TextEvent::Cancelled,
+        Native::Selection { start, end } => TextEvent::Selection {
+            start: *start,
+            end: *end,
+        },
+        Native::Key(key) => TextEvent::Key(*key),
+        Native::Blurred => TextEvent::Blurred,
+        Native::Submitted(value) => TextEvent::Submitted(value.clone()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native_kind(kind: TextInputKind) -> Option<gpui_macos::native_text::TextKind> {
+    use gpui_macos::native_text::TextKind;
+    Some(match kind {
+        TextInputKind::Primary => TextKind::Primary,
+        TextInputKind::Form => TextKind::Form,
+        TextInputKind::FormNumber => TextKind::FormNumber,
+        TextInputKind::DenseText => TextKind::DenseText,
+        TextInputKind::DenseNumber => TextKind::DenseNumber,
+        TextInputKind::Multiline => TextKind::Multiline,
+        TextInputKind::Canvas => TextKind::Canvas,
+        TextInputKind::Composer => TextKind::Composer,
+        // The existing macOS shell text slot has no secure editor. Secure
+        // fields must keep using the explicit NSSecureTextField path until
+        // that native capability is extracted move-only; adapting one to an
+        // echoing field would be a security regression.
+        TextInputKind::Secure => return None,
+    })
+}

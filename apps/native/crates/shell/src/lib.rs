@@ -64,6 +64,7 @@ pub mod symbol;
 pub mod telemetry;
 #[cfg(target_os = "macos")]
 pub mod text;
+pub mod text_input;
 pub mod theme;
 pub mod transient;
 pub mod typing;

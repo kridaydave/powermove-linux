@@ -6740,8 +6740,8 @@ dependencies = [
  "anyhow",
  "async-channel",
  "blake3",
- "bytemuck",
  "block",
+ "bytemuck",
  "core-graphics-types",
  "foreign-types",
  "half",
@@ -7521,6 +7521,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]

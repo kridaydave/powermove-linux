@@ -43,6 +43,10 @@ pub struct TextField {
     /// A press opened it and the keyboard is on its way (it moves at the next
     /// present): keys typed meanwhile wait for it (`typing`, PM-487).
     awaiting_keyboard: bool,
+    /// Contract-only enable state. Existing AppKit interaction paths are not
+    /// changed by the adapter; they retain their historical behavior.
+    contract_enabled: bool,
+    contract_events_rx: async_channel::Receiver<crate::text_input::TextEvent>,
 }
 impl EventEmitter<TextEvent> for TextField {}
 /// Whether `window` can host a native field (an AppKit window, not a
@@ -72,6 +76,8 @@ impl TextField {
         let slot = Rc::new(NativeTextSlot::new(&view, kind, label, value));
         slot.set_font_size(tokens.typography.body as f64);
         let (tx, rx) = async_channel::unbounded();
+        let (contract_events_tx, contract_events_rx) = async_channel::unbounded();
+        let contract_events = contract_events_tx.clone();
         slot.on_event(Rc::new(move || {
             let _ = tx.try_send(());
         }));
@@ -80,6 +86,10 @@ impl TextField {
                 if this
                     .update(cx, |this, cx| {
                         for event in this.slot.take_events() {
+                            if contract_events.receiver_count() > 1 {
+                                let _ = contract_events
+                                    .try_send(crate::text_input::portable_from_native(&event));
+                            }
                             match &event {
                                 TextEvent::Committed(value) => this.value = value.clone(),
                                 TextEvent::Submitted(value) => {
@@ -121,6 +131,8 @@ impl TextField {
             ink: None,
             width: Rc::default(),
             awaiting_keyboard: false,
+            contract_enabled: true,
+            contract_events_rx,
         }
     }
     /// The lines a multi-line field shows: its text as it wraps in the
@@ -805,5 +817,76 @@ impl Render for TextField {
                 .inset_0(),
             )
             .into_any_element()
+    }
+}
+
+/// Portable-contract delegation over the existing AppKit-backed field. This is
+/// intentionally move-only glue: editing, IME, undo, accessibility and event
+/// ordering remain owned by `NativeTextSlot`.
+impl crate::text_input::TextInput for TextField {
+    fn value(&self) -> String {
+        self.value.clone()
+    }
+
+    fn editing_text(&self) -> String {
+        TextField::editing_text(self)
+    }
+
+    fn is_editing(&self) -> bool {
+        self.slot.is_editing()
+    }
+
+    fn set_value(&mut self, value: &str) {
+        self.slot.set_value(value);
+        if !self.slot.is_editing() {
+            self.value = value.into();
+        }
+    }
+
+    fn replace_from_host(&mut self, value: &str, revision: u64) {
+        if revision > self.host_value {
+            self.host_value = revision;
+            if self.slot.is_editing() && self.slot.value() != value {
+                self.slot.replace_value(value);
+                self.value = value.into();
+                return;
+            }
+        }
+        self.slot.set_value(value);
+        if !self.slot.is_editing() {
+            self.value = value.into();
+        }
+    }
+
+    fn set_placeholder(&mut self, value: &str) {
+        TextField::set_placeholder(self, value);
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.contract_enabled = enabled;
+    }
+
+    fn focus(&mut self, _window: &mut Window, cx: &mut App) {
+        if self.contract_enabled {
+            self.slot.begin_editing();
+            self.await_keyboard();
+            let _ = cx;
+        }
+    }
+
+    fn blur(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        TextField::blur(self, cx);
+    }
+
+    fn events(&self) -> async_channel::Receiver<crate::text_input::TextEvent> {
+        self.contract_events_rx.clone()
+    }
+
+    fn wipe(&mut self) {
+        // The macOS slot is not used for secure fields yet (`native_kind`
+        // refuses Secure). Clearing still resets every copy this adapter owns.
+        self.slot.set_value("");
+        self.value.clear();
+        self.submitted = None;
     }
 }
