@@ -68,6 +68,8 @@ mod linux;
 mod mcp;
 #[cfg(target_os = "linux")]
 mod render_queue;
+#[cfg(target_os = "linux")]
+mod surfaces;
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
