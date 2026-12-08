@@ -742,6 +742,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams introduced/used.** SettingsHost, TextInput, NativeControl, PlatformIo, SecretStore where provider rows require it.
 **Tests.** Settings publication/reducer tests; shortcut action routing; row enable/refusal truthfulness; headless layout assertions; fake secret stores/temp profiles only. **GPU.** No. **macOS risk.** Medium. Wrap rather than replace the macOS AppKit form.
 
+**Status (C16 first slice).** Linux uses the already-shipped v4 Settings panel rather than a duplicate GPUI copy of its pages: the shared builtins reducer/catalogue remains the source of truth, while GPUI owns only window chrome, sidebar layout and platform input. `SettingsHost` covers the keyboard machinery the model cannot own (live keymap replacement and next-key recording); macOS wraps the existing AppKit host move-only, and Linux routes recording through the shell before menu/command resolution. General/project rows come from the same backend publication, with project settings mounted on the project-scoped runtime when a project is open. Shortcut recording/rebind/conflict/reset/import/export persists through the profile `keymap` setting, skimming commands reach the Linux skimming state, and rows Linux cannot honour are explicit hidden overrides rather than silent switches.
+
 ### C17 — Error Log, acknowledged notifications and Background Tasks (S9/S12 support)
 
 **Goal.** Compile error log persistence/window, diagnostics routes, freedesktop agent notifications and background tasks/import sequence menu routes.

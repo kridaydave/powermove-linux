@@ -1173,6 +1173,35 @@ impl Backend {
                 );
             }
         }
+        // Linux's first settings host honours the rows it publishes. Rows for
+        // behaviour the Linux shell does not have yet are explicit overrides
+        // the shared catalogue hides, never switches that write into the void.
+        #[cfg(target_os = "linux")]
+        if let Some(rows) = publication["rows"].as_array_mut() {
+            for (id, section) in [
+                ("appearance", "general"),
+                ("preview-memory", "general"),
+                ("cloud-media", "media"),
+                ("share-usage-data", "privacy"),
+                ("what-we-collect", "privacy"),
+                ("open-projects-in", "general"),
+                ("restore-windows", "general"),
+                ("about.check-updates", "about"),
+                ("about.support", "about"),
+            ] {
+                if let Some(row) = rows.iter_mut().find(|row| row["id"] == id) {
+                    row["hidden"] = json!(true);
+                } else {
+                    rows.push(json!({"id":id,"section":section,"hidden":true}));
+                }
+            }
+            if !rows.iter().any(|row| row["section"] == "storage") {
+                rows.push(json!({"id":"storage.unsupported","section":"storage","hidden":true}));
+            }
+            if !rows.iter().any(|row| row["section"] == "transcription") {
+                rows.push(json!({"id":"transcription.unsupported","section":"transcription","hidden":true}));
+            }
+        }
         // Targets stay here: recorded for this revision, not published.
         let mut targets = serde_json::Map::new();
         for row in publication["rows"].as_array_mut().into_iter().flatten() {

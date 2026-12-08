@@ -5568,6 +5568,51 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
     assert_ne!(menu["revision"], latest["revision"]);
     assert_eq!(skim(&menu)["value"], true);
 }
+/// Linux publishes unsupported settings rows as explicit hidden overrides.
+/// The shared reducer then leaves them out rather than offering writes the
+/// shell cannot honour.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_settings_rows_that_are_not_honoured_are_explicitly_hidden() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    backend.native.facts = json!({"settingsVersion":"1.0.0"});
+    let publication = backend.settings_snapshot().unwrap();
+    let rows = publication["rows"].as_array().unwrap();
+    for id in [
+        "appearance",
+        "preview-memory",
+        "cloud-media",
+        "share-usage-data",
+        "what-we-collect",
+        "open-projects-in",
+        "restore-windows",
+        "about.check-updates",
+        "about.support",
+    ] {
+        assert_eq!(
+            rows.iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("{id} row"))["hidden"],
+            json!(true),
+            "{id}"
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row["id"] == "timeline.skimming" && row["hidden"] != true)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["id"] == "about.version" && row["hidden"] != true)
+    );
+}
+
 /// A press from an older Settings publication acts only on the account or
 /// provider that publication showed: provider B replacing A, or another
 /// account signing in, refuses a stale Disconnect / Sign Out / Delete.

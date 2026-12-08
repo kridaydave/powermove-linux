@@ -23,7 +23,7 @@ export const sectionCopy: Record<
   project: { title: "Project", description: "", symbol: "doc.richtext" },
   general: {
     title: "General",
-    description: "How Powermove looks and works on this Mac.",
+    description: "How Powermove looks and works on this computer.",
     symbol: "gearshape",
   },
   shortcuts: {
@@ -35,13 +35,13 @@ export const sectionCopy: Record<
   media: {
     title: "Media",
     description:
-      "Proxies, optimized media, and where Powermove keeps them on this Mac.",
+      "Proxies, optimized media, and where Powermove keeps them on this computer.",
     symbol: "film.stack",
   },
   storage: {
     title: "Storage",
     description:
-      "What Powermove and the app you used before keep on this Mac, and what you can remove.",
+      "What Powermove and the app you used before keep on this computer, and what you can remove.",
     symbol: "internaldrive",
   },
   account: {
@@ -65,7 +65,7 @@ export const sectionCopy: Record<
   transcription: {
     title: "Transcription",
     description:
-      "Turn speech into text for captions and your agent, on this Mac.",
+      "Turn speech into text for captions and your agent, on this computer.",
     symbol: "waveform.and.mic",
   },
   extensions: {
@@ -115,6 +115,8 @@ export interface Row {
   days?: [string, number][];
   /** The period's length in days (the chart's slots). */
   slots?: number;
+  /** True rows are not offered on this platform and are left out entirely. */
+  hidden?: boolean;
 }
 const choices = (values: (string | [Json, string])[]): Option[] =>
   values.map((v) =>

@@ -253,7 +253,8 @@ export class SettingsModel {
     return rows
       .filter(
         (r) =>
-          r.section !== "project" || !!this.publication.project,
+          !r.hidden &&
+          (r.section !== "project" || !!this.publication.project),
       )
       .map((r) => ({
         ...r,
@@ -273,12 +274,20 @@ export class SettingsModel {
       }));
   }
   get availableSections() {
+    const rows = this.rows;
+    const rowful = new Set<Section>(["media", "storage", "privacy", "transcription"]);
+    const explicitlyHidden = new Set(
+      (this.publication.rows ?? [])
+        .filter((row) => row.hidden)
+        .map((row) => row.section),
+    );
     return sections.filter(
       (s) =>
         (s !== "project" || !!this.publication.project) &&
+        (!rowful.has(s) || !explicitlyHidden.has(s) || rows.some((row) => row.section === s)) &&
         // Providers is published by the development switch's Powermove harness.
         (s !== "providers" ||
-          (this.publication.rows ?? []).some((r) => r.section === "providers")),
+          rows.some((r) => r.section === "providers")),
     );
   }
   get visibleSections() {

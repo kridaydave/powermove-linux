@@ -115,6 +115,29 @@ test("invalid, disabled, non-finite and unsupported inputs never reach host", as
     expect(await model.write(id, value)).toBe(false);
   expect(requests).toHaveLength(0);
 });
+test("hidden platform rows are omitted and empty hidden sections leave the sidebar", () => {
+  const hidden = (id: string, section: "media" | "storage" | "privacy") => ({
+    id,
+    section,
+    group: "Fixture",
+    label: id,
+    control: "switch" as const,
+    hidden: true,
+  });
+  const { model } = fixture({
+    rows: [
+      hidden("cloud-media", "media"),
+      hidden("storage.unsupported", "storage"),
+      hidden("share-usage-data", "privacy"),
+      hidden("what-we-collect", "privacy"),
+    ],
+  });
+  expect(model.rows.some((row) => row.id === "cloud-media")).toBe(false);
+  expect(model.rows.some((row) => row.id === "share-usage-data")).toBe(false);
+  expect(model.availableSections).not.toContain("media");
+  expect(model.availableSections).not.toContain("storage");
+  expect(model.availableSections).not.toContain("privacy");
+});
 test("multi-window gate removes the restoration row", () =>
   expect(
     fixture({ multiWindow: false }).model.rows.some(
