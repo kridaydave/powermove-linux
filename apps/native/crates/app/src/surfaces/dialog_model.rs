@@ -15,6 +15,22 @@ pub enum NativePiece {
     Checkbox,
     ColourWell,
 }
+/// Whether an editable control streams intermediate text changes. End-of-edit
+/// commits are part of the sheet contract either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditPolicy {
+    pub continuous: bool,
+}
+impl EditPolicy {
+    pub const CONTINUOUS: Self = Self { continuous: true };
+    pub const END_EDITING: Self = Self { continuous: false };
+}
+impl Default for EditPolicy {
+    fn default() -> Self {
+        Self::CONTINUOUS
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     pub id: String,
@@ -33,6 +49,7 @@ pub struct Field {
     pub error: Option<&'static str>,
     /// A secure text field (`NSSecureTextField`): what is typed never shows.
     pub secure: bool,
+    pub edit_policy: EditPolicy,
 }
 impl Field {
     pub fn new(id: &str, label: &str, piece: NativePiece, values: Vec<String>) -> Self {
@@ -50,6 +67,7 @@ impl Field {
             tooltip: None,
             error: None,
             secure: false,
+            edit_policy: EditPolicy::CONTINUOUS,
         }
     }
     pub fn number(id: &str, label: &str, values: Vec<String>, unit: &str) -> Self {

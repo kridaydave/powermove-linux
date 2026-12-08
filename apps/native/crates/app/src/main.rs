@@ -12,6 +12,7 @@ mod gizmo_layer;
 #[allow(dead_code, unused_imports)]
 mod layer_commands;
 mod layer_placement;
+mod seams;
 #[cfg(target_os = "linux")]
 mod shape_tool;
 #[cfg(target_os = "linux")]
@@ -62,6 +63,9 @@ include!("desktop_modules.rs");
 #[cfg(target_os = "macos")]
 include!("main_macos.rs");
 
+#[cfg(target_os = "linux")]
+#[path = "surfaces/dialogs.rs"]
+mod dialogs;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

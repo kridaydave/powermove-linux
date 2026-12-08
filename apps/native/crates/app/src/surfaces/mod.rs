@@ -1,7 +1,6 @@
 //! App-owned secondary surfaces. Platform adapters never execute JavaScript.
 //! `surface_routes` and `first_run` attach these to menus and windows. What
 //! still waits for its owner is marked here, and listed in docs/native/surfaces.md.
-#[cfg(target_os = "macos")]
 pub mod sheet_layout;
 
 pub mod dialog_model;

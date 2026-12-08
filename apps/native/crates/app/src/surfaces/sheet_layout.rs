@@ -68,6 +68,7 @@ const LABEL_LEAD: f64 = 2.;
 #[cfg(target_os = "macos")]
 pub mod native {
     use super::*;
+    use crate::surfaces::dialog_model::EditPolicy;
     use objc2::{
         MainThreadMarker, MainThreadOnly,
         rc::Retained,
@@ -116,6 +117,8 @@ pub mod native {
         pub editors: BTreeMap<String, Retained<NSTextView>>,
         pub buttons: BTreeMap<String, Retained<NSButton>>,
         pub controls: BTreeMap<String, Retained<NSControl>>,
+        /// Editing policy for text fields/editors, keyed by stable control id.
+        pub edit_policies: BTreeMap<String, EditPolicy>,
         pub layout: SheetLayout,
         items: Vec<Item>,
         footer_message: OnceCell<Retained<NSTextField>>,
@@ -165,6 +168,7 @@ pub mod native {
                 editors: BTreeMap::new(),
                 buttons: BTreeMap::new(),
                 controls: BTreeMap::new(),
+                edit_policies: BTreeMap::new(),
                 layout,
                 items: Vec::new(),
                 footer_message: OnceCell::new(),
@@ -292,6 +296,13 @@ pub mod native {
                 row.unit = Some(view.into());
             }
         }
+        /// Records the contract editing policy for an editable control. This is
+        /// metadata for the sheet adapter; it does not alter AppKit behavior.
+        pub fn set_edit_policy(&mut self, id: &str, policy: EditPolicy) {
+            if self.fields.contains_key(id) || self.editors.contains_key(id) {
+                self.edit_policies.insert(id.into(), policy);
+            }
+        }
         fn field_size(&self, field: &NSTextField, width: f64) -> NSSize {
             NSSize::new(width, fitting(field).height.max(self.layout.field))
         }
@@ -316,6 +327,7 @@ pub mod native {
                 .trailing
                 .push((field.clone().into_super().into_super(), size));
             self.fields.insert(id.into(), field);
+            self.set_edit_policy(id, EditPolicy::CONTINUOUS);
         }
         /// An editor for source text (an expression): a card of its own on
         /// the sheet's width, `lines` high, in the fixed-width face, with
@@ -365,6 +377,7 @@ pub mod native {
                 (lines as f64 * line + 2. * above).ceil(),
             ));
             self.editors.insert(id.into(), view);
+            self.set_edit_policy(id, EditPolicy::CONTINUOUS);
         }
         pub fn number(&mut self, id: &str, label: &str, value: &str, unit: &str, enabled: bool) {
             let field = self.number_field(id, label, value, enabled);
@@ -376,6 +389,7 @@ pub mod native {
             row.trailing
                 .push((field.clone().into_super().into_super(), size));
             self.fields.insert(id.into(), field);
+            self.set_edit_policy(id, EditPolicy::CONTINUOUS);
         }
         /// Two numbers on one row, `a × b` (a size), each its own field and id.
         pub fn pair(
@@ -403,6 +417,8 @@ pub mod native {
                 .push((first.clone().into_super().into_super(), size));
             self.fields.insert(a.into(), first);
             self.fields.insert(b.into(), second);
+            self.set_edit_policy(a, EditPolicy::CONTINUOUS);
+            self.set_edit_policy(b, EditPolicy::CONTINUOUS);
         }
         /// A colour well as a swatch at the trailing edge.
         pub fn swatch(&mut self, id: &str, label: &str, well: Retained<NSColorWell>) {
