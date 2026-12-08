@@ -199,7 +199,19 @@ impl MenuBar {
                     .as_ref()
                     .is_some_and(|checked| checked(item, cx));
                 let key = linux_chord(&item.chord).map_or_else(String::new, shortcut_label);
-                let hint = if item.command == "checkForUpdates" {
+                let hint = if item.command == "checkForUpdates"
+                    || (!enabled
+                        && matches!(
+                            item.command.as_str(),
+                            "newTab"
+                                | "nextTab"
+                                | "previousTab"
+                                | "moveTabToNewWindow"
+                                | "mergeAllWindows"
+                                | "toggleTabOverview:"
+                        )) {
+                    // Disabled because Linux has no tab model yet: the row
+                    // says why, never a silent dead end.
                     "Unavailable on Linux".into()
                 } else {
                     key
