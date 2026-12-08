@@ -142,41 +142,53 @@ fn every_fixture_layer_carries_its_transform_channels() {
         let layers = comp.layers();
         assert!(!layers.is_empty(), "{} has no layers", f.name);
         for layer in layers {
-            if crate::js::layer_type(layer) == "audio" {
-                continue;
-            }
-            let id = crate::js::layer_id(layer);
-            let p = pm_eval::node::member(Some(layer), "p")
-                .filter(|p| matches!(p.kind(), NodeKind::Object(_)));
-            let Some(p) = p else {
-                panic!("{} layer {id}: no `p`; reading any channel throws", f.name);
-            };
-            for (key, expected) in planar(w, h).into_iter().chain(three_d()) {
-                let channel = pm_eval::node::member(Some(p), key)
-                    .unwrap_or_else(|| panic!("{} layer {id}: no `p.{key}`", f.name));
-                let v = pm_eval::node::get(channel, b"v").to_js().to_number();
-                assert_eq!(v, expected, "{} layer {id}: `p.{key}` v", f.name);
-                let keys = pm_eval::node::array(pm_eval::node::member(Some(channel), "kf"));
-                assert!(
-                    keys.is_some_and(|keys| keys.is_empty()),
-                    "{} layer {id}: `p.{key}` is static",
-                    f.name
-                );
-                assert!(
-                    pm_eval::node::member(Some(channel), "expr")
-                        .is_some_and(|e| pm_eval::node::is_nullish(Some(e))),
-                    "{} layer {id}: `p.{key}` carries no expression",
-                    f.name
-                );
-            }
-            assert_eq!(
-                pm_eval::node::for_in_keys(Some(p)).len(),
-                20,
-                "{} layer {id}: channel count",
-                f.name
-            );
+            check_transform_block(layer, w, h, &f.name);
         }
     }
+}
+
+/// The transform block `baseLayer` writes: an audio layer has none of the
+/// channels (`TYPE_META[type].transform` is false for audio) but keeps the block,
+/// empty.
+fn check_transform_block(layer: &pm_model::Node, w: f64, h: f64, name: &str) {
+    let id = crate::js::layer_id(layer);
+    let p =
+        pm_eval::node::member(Some(layer), "p").filter(|p| matches!(p.kind(), NodeKind::Object(_)));
+    if crate::js::layer_type(layer) == "audio" {
+        let Some(p) = p else {
+            panic!("{name} layer {id}: no `p`; the app writes an empty block");
+        };
+        assert_eq!(
+            pm_eval::node::for_in_keys(Some(p)).len(),
+            0,
+            "{name} layer {id}: an audio layer carries no transform channels"
+        );
+        return;
+    }
+    let Some(p) = p else {
+        panic!("{name} layer {id}: no `p`; reading any channel throws");
+    };
+    for (key, expected) in planar(w, h).into_iter().chain(three_d()) {
+        let channel = pm_eval::node::member(Some(p), key)
+            .unwrap_or_else(|| panic!("{name} layer {id}: no `p.{key}`"));
+        let v = pm_eval::node::get(channel, b"v").to_js().to_number();
+        assert_eq!(v, expected, "{name} layer {id}: `p.{key}` v");
+        let keys = pm_eval::node::array(pm_eval::node::member(Some(channel), "kf"));
+        assert!(
+            keys.is_some_and(|keys| keys.is_empty()),
+            "{name} layer {id}: `p.{key}` is static"
+        );
+        assert!(
+            pm_eval::node::member(Some(channel), "expr")
+                .is_some_and(|e| pm_eval::node::is_nullish(Some(e))),
+            "{name} layer {id}: `p.{key}` carries no expression"
+        );
+    }
+    assert_eq!(
+        pm_eval::node::for_in_keys(Some(p)).len(),
+        20,
+        "{name} layer {id}: channel count"
+    );
 }
 
 /// The times the planning test samples: the start, the middle, and one inside
@@ -194,11 +206,13 @@ fn sample_times(f: &Fixture) -> Vec<f64> {
         if !enabled || !(from.is_finite() && dur.is_finite()) || dur <= 0. {
             continue;
         }
-        // Inside the layer's own interval first, then inside the composition:
-        // a layer that starts after the composition ends is never on screen.
-        let mid = (from + dur / 2.).min(from + dur - 1e-3).max(from);
-        if mid < f.duration {
-            times.push(mid.max(0.));
+        // One time inside the layer's own interval and inside the composition:
+        // a layer that starts at or after the composition ends is never on
+        // screen, and one that starts before it but runs past the end is
+        // visible up to the end.
+        if from < f.duration && from + dur > 0. {
+            let mid = (from + dur / 2.).min(from + dur - 1e-3).max(from);
+            times.push(mid.min(f.duration - 1e-3).max(from.max(0.)));
         }
     }
     times.sort_by(f64::total_cmp);
@@ -331,6 +345,89 @@ fn every_fixture_plans_without_a_layer_failure() {
         check_draw_total(&f.name, can, draws).unwrap_or_else(|e| panic!("{e}"));
         println!("{:<18} draws={draws} drawable={can}", f.name);
     }
+}
+
+/// An audio layer's block is present and empty, and the check says so when it
+/// is absent. The shape is what `generate.py` writes (`p: {}`, the reference
+/// `baseLayer`'s empty block for a layer that is not transformable); no
+/// committed fixture has an audio layer, so this is the check a future one
+/// meets first.
+#[test]
+fn an_audio_layer_carries_an_empty_transform_block() {
+    fn node(json: &str) -> pm_model::Node {
+        pm_model::Node::from_value(pm_model::json::parse(json).unwrap(), 0)
+    }
+    check_transform_block(
+        &node(r#"{"id":"A1","type":"audio","from":0,"dur":2,"p":{}}"#),
+        1280.,
+        720.,
+        "synthetic",
+    );
+    let bare = node(r#"{"id":"A1","type":"audio","from":0,"dur":2}"#);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check_transform_block(&bare, 1280., 720., "synthetic");
+    }))
+    .expect_err("an audio layer without `p` passed the check");
+    let message = failed
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| failed.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(message.contains("no `p`"), "{message}");
+}
+
+/// A layer that starts on screen and runs past the composition end is sampled
+/// inside the composition, so its channels are read before it is cut off. The
+/// rule this pins is the one that plans the layer at all: a layer whose midpoint
+/// falls after the end used to be dropped from the sample list entirely.
+#[test]
+fn a_layer_running_past_the_composition_end_is_still_sampled() {
+    let path = fixtures()
+        .into_iter()
+        .find(|path| path.ends_with("chart-plate.pmv"))
+        .expect("chart-plate.pmv");
+    let f = fixture_where(&path, |project| {
+        let layer = project
+            .as_object_mut()
+            .and_then(|project| project.get_mut("layers"))
+            .and_then(|layers| layers.as_array_mut())
+            .and_then(|layers| layers.first_mut());
+        if let Some(layer) = layer.and_then(|layer| layer.as_object_mut()) {
+            layer.insert("from", pm_model::Value::Number(3.));
+            layer.insert("dur", pm_model::Value::Number(30.));
+        }
+    });
+    let times = sample_times(&f);
+    assert!(
+        times.iter().any(|t| *t >= 3. && *t < f.duration),
+        "{}: no sample inside the layer's visible 3..{}s, {times:?}",
+        f.name,
+        f.duration
+    );
+    assert!(
+        times.iter().all(|t| *t >= 0. && *t < f.duration),
+        "{}: a sample outside the composition, {times:?}",
+        f.name
+    );
+    // A layer that starts at or after the composition ends is never on screen
+    // and contributes no sample: the `from < f.duration` half of the guard.
+    let late = fixture_where(&path, |project| {
+        let layer = project
+            .as_object_mut()
+            .and_then(|project| project.get_mut("layers"))
+            .and_then(|layers| layers.as_array_mut())
+            .and_then(|layers| layers.first_mut());
+        if let Some(layer) = layer.and_then(|layer| layer.as_object_mut()) {
+            layer.insert("from", pm_model::Value::Number(100.));
+            layer.insert("dur", pm_model::Value::Number(1.));
+        }
+    });
+    let times = sample_times(&late);
+    assert!(
+        times.iter().all(|t| *t >= 0. && *t < late.duration),
+        "{}: a layer after the end was sampled at {times:?}",
+        late.name
+    );
 }
 
 /// The draw rule fires on a fixture that would otherwise pass: moving the
