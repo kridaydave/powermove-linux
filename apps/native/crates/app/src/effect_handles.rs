@@ -1445,7 +1445,6 @@ mod linux_picker_tests {
         }
     }
 
-
     #[::core::prelude::v1::test]
     fn gradient_stop_picker_closes_instead_of_writing_after_stop_list_changes() {
         for reorder in [false, true] {
@@ -1476,7 +1475,8 @@ mod linux_picker_tests {
             picker.update(vcx, |picker, cx| picker.edit_rgba([1., 0., 0., 1.], cx));
             vcx.run_until_parked();
             assert!(surface.read_with(vcx, |surface, _| surface.effect_colour_entity().is_none()));
-            let stops = surface.read_with(vcx, |surface, _| surface.effect_controls[0].stops.clone());
+            let stops =
+                surface.read_with(vcx, |surface, _| surface.effect_controls[0].stops.clone());
             if reorder {
                 assert_eq!(stops[1].color, [1., 1., 1., 1.]);
                 assert_eq!(stops[2].color, [0.5, 0., 0.5, 1.]);

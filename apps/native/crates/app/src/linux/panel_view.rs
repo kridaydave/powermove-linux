@@ -252,7 +252,8 @@ impl PanelView {
                     };
                     if !slot.gesture_open {
                         slot.gesture_open = true;
-                        self.scrub_ops.push_back(ScrubOp::Begin(None, ScrubOwner::Number));
+                        self.scrub_ops
+                            .push_back(ScrubOp::Begin(None, ScrubOwner::Number));
                     }
                     self.scrub_ops
                         .push_back(ScrubOp::Value(binding, json!(value)));
@@ -412,7 +413,10 @@ impl PanelView {
                                 pm_kernel::Reply::Gesture(id) => Some(id),
                                 _ => None,
                             };
-                            Ok::<(Option<pm_kernel::Ack>, Option<u64>), String>((Some(ack), started))
+                            Ok::<(Option<pm_kernel::Ack>, Option<u64>), String>((
+                                Some(ack),
+                                started,
+                            ))
                         }
                         (ScrubOp::Value(handle, value), Some(gesture)) => {
                             let ack = runtime
@@ -643,7 +647,8 @@ impl PanelView {
                 }
                 colour_picker::Edit::Value(hex) => {
                     if let Some(binding) = target.binding.clone() {
-                        view.scrub_ops.push_back(ScrubOp::Value(binding, json!(hex)));
+                        view.scrub_ops
+                            .push_back(ScrubOp::Value(binding, json!(hex)));
                         view.scrub_pump(cx);
                     } else {
                         view.control_sample_target(id, &target, "change", json!(hex), cx);
@@ -812,9 +817,9 @@ impl PanelView {
             let side = px(tokens.metrics.field - 2. * tokens.space.xs);
             let mut chip = div()
                 .size(side)
-                .rounded(px(
-                    tokens.radius.nested(tokens.metrics.inner_radius, tokens.space.xs)
-                ))
+                .rounded(px(tokens
+                    .radius
+                    .nested(tokens.metrics.inner_radius, tokens.space.xs)))
                 .shadow(vec![BoxShadow {
                     color: pm_shell::kit::ink(*keyline, 1.).into(),
                     offset: point(px(0.), px(0.)),
@@ -1299,9 +1304,7 @@ mod tests {
         });
         vcx.run_until_parked();
         let at = view
-            .read_with(vcx, |view, _| {
-                view.colour_anchors.borrow().get(&1).copied()
-            })
+            .read_with(vcx, |view, _| view.colour_anchors.borrow().get(&1).copied())
             .expect("colour well anchor")
             .center();
         vcx.simulate_click(at, Modifiers::none());
@@ -1329,7 +1332,6 @@ mod tests {
         runtime.close();
         actor.shutdown();
     }
-
 
     #[::core::prelude::v1::test]
     fn colour_popover_revalidates_binding_across_same_generation_rebuild() {
@@ -1432,7 +1434,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             vcx.run_until_parked();
-            if view.read_with(vcx, |view, _| !view.colour_kernel_open && view.colour.is_none()) {
+            if view.read_with(vcx, |view, _| {
+                !view.colour_kernel_open && view.colour.is_none()
+            }) {
                 break;
             }
             assert!(Instant::now() < deadline, "colour gesture did not settle");
@@ -1459,9 +1463,7 @@ mod tests {
         kernel
             .open(
                 project,
-                pm_kernel::OpenSource::Untitled(
-                    pm_model::json::parse(&solid_project()).unwrap(),
-                ),
+                pm_kernel::OpenSource::Untitled(pm_model::json::parse(&solid_project()).unwrap()),
             )
             .wait()
             .unwrap()
@@ -1612,7 +1614,6 @@ mod tests {
         runtime.close();
         actor.shutdown();
     }
-
 
     #[::core::prelude::v1::test]
     fn colour_popover_cancel_then_immediate_drag_serializes_independent_gestures() {

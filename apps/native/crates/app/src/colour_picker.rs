@@ -37,8 +37,7 @@ impl SampleRequest {
     }
 }
 
-pub type SampleSource =
-    std::rc::Rc<dyn Fn(Point<Pixels>, &App) -> Result<SampleRequest, String>>;
+pub type SampleSource = std::rc::Rc<dyn Fn(Point<Pixels>, &App) -> Result<SampleRequest, String>>;
 
 /// Portal-backed screen colour sampler. xdg-desktop-portal's PickColor dialog
 /// owns the compositor interaction on both Wayland and X11, so no pointer or
@@ -70,7 +69,9 @@ async fn portal_pick_colour(
     };
     use std::{collections::HashMap, future::poll_fn, pin::Pin, task::Poll};
 
-    async fn run(cancel: async_channel::Receiver<()>) -> Result<Option<Result<[f32; 4], String>>, String> {
+    async fn run(
+        cancel: async_channel::Receiver<()>,
+    ) -> Result<Option<Result<[f32; 4], String>>, String> {
         let connection = zbus::Connection::session()
             .await
             .map_err(|error| error.to_string())?;
@@ -111,9 +112,8 @@ async fn portal_pick_colour(
             .call_method("PickColor", &("", options))
             .await
             .map_err(|error| error.to_string())?;
-        let response = Box::pin(async move {
-            poll_fn(|cx| Pin::new(&mut responses).poll_next(cx)).await
-        });
+        let response =
+            Box::pin(async move { poll_fn(|cx| Pin::new(&mut responses).poll_next(cx)).await });
         let mut response = response;
         let mut cancelled = Box::pin(async move { cancel.recv().await });
         let picked = poll_fn(|cx| {
@@ -1100,9 +1100,7 @@ impl Picker {
                 .justify_between()
                 .gap(px(t.space.sm))
                 .rounded(px(t.radius.nested(radius, inset)))
-                .when(index == selected, |row| {
-                    row.bg(rgb(t.colors.selected_fill))
-                })
+                .when(index == selected, |row| row.bg(rgb(t.colors.selected_fill)))
                 .cursor_pointer()
                 .hover_style(|style| style.bg(rgb(t.colors.hover)))
                 .child(*name)

@@ -1,5 +1,9 @@
 //! Mount the authored panel bundles in the shared dock host.
-use super::{Editor, engine, export::{ActiveExport, ExportDestination, ExportRetry}, panel_view::PanelView};
+use super::{
+    Editor, engine,
+    export::{ActiveExport, ExportDestination, ExportRetry},
+    panel_view::PanelView,
+};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, PlatformRequest};
 use pm_design::Tokens;
@@ -60,7 +64,10 @@ impl QueueRuntime {
 
 impl Panels {
     pub(super) fn settle_colours(&mut self, cx: &mut App) {
-        for mounted in [self.application.as_mut(), self.project.as_mut()].into_iter().flatten() {
+        for mounted in [self.application.as_mut(), self.project.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             mounted.settle_colours(cx);
         }
     }
@@ -134,9 +141,7 @@ fn plan_dropped_import(paths: Vec<PathBuf>, alt: bool) -> DroppedImport {
         let frames = pm_builtins::media_import::expand(vec![folder.clone()]);
         let importable: Vec<_> = frames
             .iter()
-            .filter(|path| {
-                path.is_file() && pm_builtins::media_import::classify(path).is_some()
-            })
+            .filter(|path| path.is_file() && pm_builtins::media_import::classify(path).is_some())
             .cloned()
             .collect();
         let candidates = sequence_candidates(&importable);
@@ -214,7 +219,11 @@ fn linux_ffmpeg() -> Option<PathBuf> {
                 .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg")))
                 .filter(|path| path.is_file())
         })
-        .or_else(|| PathBuf::from("/usr/bin/ffmpeg").is_file().then(|| PathBuf::from("/usr/bin/ffmpeg")))
+        .or_else(|| {
+            PathBuf::from("/usr/bin/ffmpeg")
+                .is_file()
+                .then(|| PathBuf::from("/usr/bin/ffmpeg"))
+        })
 }
 
 struct PosterJob {
@@ -271,10 +280,7 @@ fn pending_media_publication(
     originals: BTreeMap<String, PathBuf>,
 ) -> MediaPublication {
     MediaPublication {
-        observed: pm_panel_media::readiness::ObservedRuntime::new(
-            stamp.clone(),
-            BTreeMap::new(),
-        ),
+        observed: pm_panel_media::readiness::ObservedRuntime::new(stamp.clone(), BTreeMap::new()),
         stamp,
         originals,
     }
@@ -341,7 +347,9 @@ impl Drop for PosterWorkers {
     }
 }
 
-fn observe_worker(events: async_channel::Sender<PublisherEvent>) -> async_channel::Sender<MediaObserveRequest> {
+fn observe_worker(
+    events: async_channel::Sender<PublisherEvent>,
+) -> async_channel::Sender<MediaObserveRequest> {
     let (requests, pending) = async_channel::bounded::<MediaObserveRequest>(1);
     let spawn = std::thread::Builder::new()
         .name("panel media observe".into())
@@ -462,10 +470,7 @@ fn finish_poster(
     (true, true)
 }
 
-fn pump_poster_jobs(
-    jobs: &async_channel::Sender<PosterJob>,
-    waiting: &mut VecDeque<PosterJob>,
-) {
+fn pump_poster_jobs(jobs: &async_channel::Sender<PosterJob>, waiting: &mut VecDeque<PosterJob>) {
     while let Some(job) = waiting.pop_front() {
         match jobs.try_send(job) {
             Ok(()) => {}
@@ -716,14 +721,14 @@ async fn publish(
                         &mut queued,
                         &mut failed,
                     );
-                    let changed = latest_media.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &media))
+                    let changed = latest_media
+                        .as_ref()
+                        .is_none_or(|old| !Arc::ptr_eq(old, &media))
                         || latest_revision != Some(stamp.revision);
                     if changed {
                         probe_serial += 1;
-                        media_publication = Some(pending_media_publication(
-                            stamp.clone(),
-                            originals.clone(),
-                        ));
+                        media_publication =
+                            Some(pending_media_publication(stamp.clone(), originals.clone()));
                         latest_media = Some(media.clone());
                         latest_revision = Some(stamp.revision);
                         let _ = observe_requests.force_send(MediaObserveRequest {
@@ -1108,7 +1113,13 @@ impl Editor {
                 Ok(Value::Null)
             }
             "export.begin" => {
-                self.begin_export(runtime.clone(), Some(request.input.clone()), false, false, cx);
+                self.begin_export(
+                    runtime.clone(),
+                    Some(request.input.clone()),
+                    false,
+                    false,
+                    cx,
+                );
                 Ok(Value::Null)
             }
             "export.retry" | "export.without" => {
@@ -1677,7 +1688,7 @@ fn settings_navigation(
 #[cfg(test)]
 mod tests {
     use super::{
-        POSTER_COMPLETIONS_BEFORE_UPDATE, MediaPublication, Poster, PosterDone, PosterWorkers,
+        MediaPublication, POSTER_COMPLETIONS_BEFORE_UPDATE, Poster, PosterDone, PosterWorkers,
         PublisherInput, finish_poster_state, media_with_posters, next_input, panel_transport,
         pending_media_publication, plan_dropped_import, publish_media_update, queue_poster_item,
     };
@@ -2061,7 +2072,8 @@ mod tests {
             document: 7,
             revision: 9,
         };
-        let publication = pending_media_publication(stamp.clone(), std::collections::BTreeMap::new());
+        let publication =
+            pending_media_publication(stamp.clone(), std::collections::BTreeMap::new());
         let posters = std::collections::BTreeMap::from([(
             "asset".to_owned(),
             Poster {
@@ -2090,7 +2102,10 @@ mod tests {
         let pid_file = temporary.path().join("ffmpeg.pid");
         std::fs::write(
             &fake_ffmpeg,
-            format!("#!/bin/sh\necho $$ > {}\nexec sleep 30\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();

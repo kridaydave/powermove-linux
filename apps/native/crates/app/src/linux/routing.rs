@@ -365,7 +365,10 @@ pub fn open_from_editor(
             if outcome == super::TextFinishOutcome::Committed {
                 open_from_editor(editor, retry, cx);
             } else {
-                editor.message("The text edit did not finish; the project was not opened", cx);
+                editor.message(
+                    "The text edit did not finish; the project was not opened",
+                    cx,
+                );
             }
         }) {
             return;

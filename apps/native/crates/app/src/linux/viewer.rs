@@ -584,7 +584,6 @@ fn tool(id: &str) -> Option<Tool> {
     })
 }
 
-
 fn static_overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
     let mut lines = Vec::new();
     let mut rect = |scale: f32| {
@@ -750,7 +749,11 @@ impl Editor {
         }
     }
 
-    pub(super) fn edit_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn edit_selected_text(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(canvas) = &self.viewer.canvas else {
             return false;
         };
