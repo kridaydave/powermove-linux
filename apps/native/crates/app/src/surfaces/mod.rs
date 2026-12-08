@@ -4,11 +4,13 @@
 pub mod sheet_layout;
 
 pub mod dialog_model;
+pub mod expression_sheet_model;
 pub mod interpret_model;
 #[cfg(target_os = "linux")]
 pub mod library;
 pub mod library_failure;
 pub mod new_project;
+pub mod speed_sheet_model;
 
 #[cfg(target_os = "macos")]
 pub mod recovery;

@@ -689,6 +689,11 @@ fn blueprint_parts(
                 SheetRowSpec::Heading(_) | SheetRowSpec::Button(_) => None,
             };
             blueprint_note(&mut sheet, &mut descriptions, id, note, tokens);
+            if let SheetRowSpec::Editor(row) = row
+                && let Some(help) = &row.help
+            {
+                sheet.note(&help.text, &help.text, note_rgb(&help.kind, tokens));
+            }
         }
     }
     if let Some(warning) = &blueprint.warning {

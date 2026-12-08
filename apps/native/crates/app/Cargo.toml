@@ -75,6 +75,7 @@ pm-panel-media = { path = "../panel-media" }
 pm-runtime-v8 = { path = "../runtime-v8" }
 pm-engine-service = { path = "../engine-service" }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
+pm-expr = { path = "../../../../engine/crates/pm-expr" }
 pm-color = { path = "../../../../engine/crates/pm-color" }
 pm-promedia = { path = "../promedia" }
 pm-first-launch = { path = "../first-launch" }

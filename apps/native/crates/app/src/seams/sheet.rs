@@ -209,6 +209,7 @@ pub struct SheetEditorRow {
     pub lines: usize,
     pub edit: EditPolicy,
     pub note: Option<SheetRowNote>,
+    pub help: Option<SheetRowNote>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,6 +438,7 @@ pub fn surface_blueprint(surface: &Surface) -> SheetBlueprint {
                 lines: 7,
                 edit: field.edit_policy,
                 note,
+                help: None,
             }),
             _ => SheetRowSpec::Text(SheetTextRow {
                 id: field.id.clone(),
@@ -660,6 +662,7 @@ mod tests {
                     lines: 7,
                     edit: EditPolicy::CONTINUOUS,
                     note: None,
+                    help: None,
                 }),
                 SheetRowSpec::Popup(SheetPopupRow {
                     id: "resolution".into(),
