@@ -76,6 +76,46 @@ impl SetProperty {
     }
 }
 
+/// One gradient stop colour edit. The kernel resolves the current stop list
+/// while planning this command, then changes only the addressed stop before
+/// using the ordinary property write, so a viewer's cached neighbouring stops
+/// cannot overwrite an edit that landed first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetGradientStop {
+    pub layer_id: String,
+    pub channel: String,
+    pub stop: usize,
+    /// The position the viewer edited. A moved, added or deleted stop fails
+    /// validation instead of being overwritten by a stale cache.
+    pub position: f64,
+    pub color: [f64; 4],
+    pub time: f64,
+    pub preserve_hand_edits: bool,
+    pub mark_intent: bool,
+}
+
+impl SetGradientStop {
+    pub fn new(
+        layer_id: impl Into<String>,
+        channel: impl Into<String>,
+        stop: usize,
+        position: f64,
+        color: [f64; 4],
+        time: f64,
+    ) -> Self {
+        Self {
+            layer_id: layer_id.into(),
+            channel: channel.into(),
+            stop,
+            position,
+            color,
+            time,
+            preserve_hand_edits: true,
+            mark_intent: false,
+        }
+    }
+}
+
 /// Property commands.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -85,6 +125,9 @@ pub enum PropertyCommand {
     /// is updated). Changing a video's constant `c.speed` rescales its
     /// duration. Label "Change <Channel label>" (e.g. "Change Opacity").
     Set(SetProperty),
+    /// Update one gradient stop against the stops current inside this same
+    /// kernel operation. Label "Change <Channel label>".
+    SetGradientStop(SetGradientStop),
     /// `set_expression` (`setExpression`): `None` or empty removes it.
     /// Refuses an expression the expression engine rejects. Generated
     /// origins may not overwrite a hand-edited 3D channel. Label "Set
@@ -118,6 +161,9 @@ impl PropertyCommand {
     pub fn label(&self) -> String {
         match self {
             PropertyCommand::Set(c) => format!("Change {}", channel_label(&c.channel)),
+            PropertyCommand::SetGradientStop(c) => {
+                format!("Change {}", channel_label(&c.channel))
+            }
             PropertyCommand::SetExpression {
                 expression: Some(e),
                 ..
@@ -131,6 +177,7 @@ impl PropertyCommand {
     pub(super) fn plan(&self, cx: &mut Cx<'_>) -> Result<(), CommandError> {
         match self {
             PropertyCommand::Set(c) => set_property(cx, c),
+            PropertyCommand::SetGradientStop(c) => set_gradient_stop(cx, c),
             PropertyCommand::SetExpression {
                 layer_id,
                 channel,
@@ -406,6 +453,65 @@ pub(crate) fn plan_set(
 }
 
 /// `setProperty(command)` outside a property batch.
+fn gradient_stops_at(
+    prop: &Value,
+    local: f64,
+) -> Result<Vec<pm_fx_defs::handles::Stop>, CommandError> {
+    let keys = track::keys_of(prop);
+    let value = if keys.is_empty() {
+        prop.get("v")
+    } else {
+        keys.iter()
+            .filter(|key| {
+                key.get("t")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(f64::INFINITY)
+                    <= local
+            })
+            .last()
+            .or_else(|| keys.first())
+            .and_then(|key| key.get("v"))
+    }
+    .ok_or_else(|| CommandError::Invalid("Gradient stops were not found".into()))?;
+    let raw = serde_json::from_str(&pm_model::json::to_canonical_string(value))
+        .map_err(|_| CommandError::Invalid("Gradient stops were not found".into()))?;
+    pm_fx_defs::handles::validate_stops(&raw).map_err(CommandError::Invalid)
+}
+
+fn set_gradient_stop(cx: &mut Cx<'_>, c: &SetGradientStop) -> Result<(), CommandError> {
+    let (_, layer, channel, path) = resolve(cx, &c.layer_id, &c.channel)?;
+    if c.preserve_hand_edits && locked_intent(&layer, &channel) {
+        return Err(hand_edit(&c.layer_id, &channel));
+    }
+    let prop = channels::get(&layer, &path)
+        .cloned()
+        .ok_or_else(|| CommandError::Invalid("Gradient stops were not found".into()))?;
+    let local = track::local_time(&layer, values::finite(c.time, "time")?);
+    let mut stops = gradient_stops_at(&prop, local)?;
+    let stop = stops.get_mut(c.stop).ok_or_else(|| {
+        CommandError::Invalid("The gradient stop changed before the colour edit".into())
+    })?;
+    if (stop.position - c.position).abs() > 0.000_001 {
+        return Err(CommandError::Invalid(
+            "The gradient stop moved before the colour edit".into(),
+        ));
+    }
+    if !c.color.iter().all(|channel| channel.is_finite()) {
+        return Err(CommandError::Invalid(
+            "Gradient stop colour must be finite".into(),
+        ));
+    }
+    stop.color = c.color.map(|channel| channel.clamp(0., 1.));
+    let json = serde_json::to_string(&stops)
+        .map_err(|_| CommandError::Invalid("Gradient stops could not be written".into()))?;
+    let value = pm_model::json::parse(&json)
+        .map_err(|_| CommandError::Invalid("Gradient stops could not be written".into()))?;
+    let mut set = SetProperty::new(&c.layer_id, &c.channel, value, c.time);
+    set.preserve_hand_edits = c.preserve_hand_edits;
+    set.mark_intent = c.mark_intent;
+    set_property_inner(cx, &set, None, true)
+}
+
 pub(crate) fn set_property(cx: &mut Cx<'_>, c: &SetProperty) -> Result<(), CommandError> {
     set_property_inner(cx, c, None, true)
 }
@@ -861,5 +967,100 @@ pub fn channel_label(channel: &str) -> String {
     match chars.next() {
         Some(c) => c.to_uppercase().chain(chars).collect(),
         None => "Property".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocumentStore, Origin};
+
+    fn gradient_store() -> DocumentStore {
+        let ch = |v: serde_json::Value| serde_json::json!({"v": v, "kf": []});
+        let source = serde_json::json!({
+            "id":"P","compId":"C","w":200,"h":100,"fps":30,"dur":2,"bg":"#000000","assets":{},"comps":{},
+            "layers":[{
+                "id":"layer","type":"solid","name":"Gradient","from":0,"dur":2,"on":true,
+                "p":{},
+                "d":{"w":200,"h":100,"color":"#FFFFFF"},
+                "fx":[{"id":"ramp","type":"gradient","version":3,"on":true,"open":true,"p":{
+                    "startX":ch(0.into()),"startY":ch(0.into()),"endX":ch(100.into()),"endY":ch(0.into()),
+                    "stops":ch(serde_json::json!([
+                        {"position":0,"color":[0,0,0,1]},
+                        {"position":0.5,"color":[0.5,0,0.5,1]},
+                        {"position":1,"color":[1,1,1,1]}
+                    ]))
+                }}]
+            }]
+        });
+        DocumentStore::new_untitled(pm_model::json::parse(&source.to_string()).unwrap())
+    }
+
+    fn gradient_stops(store: &DocumentStore) -> serde_json::Value {
+        let root = store.root().map(pm_model::Node::to_value).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&pm_model::json::to_canonical_string(&root)).unwrap();
+        json["comps"]["C"]["layers"][0]["fx"][0]["p"]["stops"]["v"].clone()
+    }
+
+    #[test]
+    fn gradient_stop_colour_uses_the_stops_current_in_the_kernel_operation() {
+        let mut store = gradient_store();
+        let edit = SetGradientStop::new("layer", "ramp.stops", 1, 0.5, [1., 0., 0., 1.], 0.);
+        store
+            .execute(
+                PropertyCommand::SetGradientStop(edit).into(),
+                Origin::Interface,
+            )
+            .unwrap()
+            .expect("gradient colour edit");
+        let stops = gradient_stops(&store);
+        assert_eq!(stops.as_array().unwrap().len(), 3);
+        assert_eq!(stops[0]["color"], serde_json::json!([0, 0, 0, 1]));
+        assert_eq!(stops[1]["color"], serde_json::json!([1, 0, 0, 1]));
+        assert_eq!(stops[2]["color"], serde_json::json!([1, 1, 1, 1]));
+
+        let before = store.root().map(pm_model::Node::to_value);
+        let second = SetGradientStop::new("layer", "ramp.stops", 0, 0., [0., 0., 1., 1.], 0.);
+        store
+            .execute(
+                PropertyCommand::SetGradientStop(second).into(),
+                Origin::Interface,
+            )
+            .unwrap()
+            .expect("second gradient colour edit");
+        let after = store.root().map(pm_model::Node::to_value);
+        store.undo().unwrap();
+        assert_eq!(store.root().map(pm_model::Node::to_value), before);
+        store.redo().unwrap();
+        assert_eq!(store.root().map(pm_model::Node::to_value), after);
+
+        let stops = gradient_stops(&store);
+        let mut moved = stops.as_array().unwrap().clone();
+        moved[1]["position"] = serde_json::json!(0.75);
+        let mut concurrent = SetProperty::new(
+            "layer",
+            "ramp.stops",
+            pm_model::json::parse(&serde_json::Value::Array(moved).to_string()).unwrap(),
+            0.,
+        );
+        concurrent.preserve_hand_edits = false;
+        store
+            .execute(PropertyCommand::Set(concurrent).into(), Origin::Interface)
+            .unwrap();
+        let stale = SetGradientStop::new("layer", "ramp.stops", 1, 0.5, [0., 1., 0., 1.], 0.);
+        assert!(
+            store
+                .execute(
+                    PropertyCommand::SetGradientStop(stale).into(),
+                    Origin::Interface
+                )
+                .is_err(),
+            "a stale viewer position must not overwrite the moved stop list"
+        );
+        assert_eq!(
+            gradient_stops(&store)[1]["position"],
+            serde_json::json!(0.75)
+        );
     }
 }
