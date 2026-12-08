@@ -7,6 +7,10 @@ use pm_shell::keymap::{self, Assign, Keymap};
 use pm_shell::menu;
 use serde_json::{Value, json};
 
+fn same_dispatch_chord(a: &str, b: &str) -> bool {
+    keymap::platform_chord(a) == keymap::platform_chord(b)
+}
+
 /// The profile setting that holds the person's keymap.
 pub const SETTING: &str = "keymap";
 
@@ -316,7 +320,10 @@ pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bo
     let own = target(id);
     let held = table
         .iter()
-        .find(|b| b.chord == chord && (b.command.as_str(), &b.args) != (own.0.as_str(), &own.1))
+        .find(|b| {
+            same_dispatch_chord(&b.chord, chord)
+                && (b.command.as_str(), &b.args) != (own.0.as_str(), &own.1)
+        })
         .map(|b| (b.command.clone(), b.args.clone()))
         // A menu item the person has not changed answers its own key.
         .or_else(|| {
@@ -325,7 +332,8 @@ pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bo
                 .find(|e| {
                     e.command != own.0
                         && !changed(map, &e.command)
-                        && keymap::from_accelerator(&e.accelerator).as_deref() == Some(chord)
+                        && keymap::from_accelerator(&e.accelerator)
+                            .is_some_and(|key| same_dispatch_chord(&key, chord))
                 })
                 .map(|e| (e.command, vec![]))
         });
@@ -335,7 +343,9 @@ pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bo
             .into_iter()
             .flat_map(|(_, items)| items)
             .find(|i| {
-                i.role.is_some() && keymap::from_accelerator(&i.chord).as_deref() == Some(chord)
+                i.role.is_some()
+                    && keymap::from_accelerator(&i.chord)
+                        .is_some_and(|key| same_dispatch_chord(&key, chord))
             })?;
         return Some((role.command, role.label, true));
     };
@@ -423,7 +433,9 @@ pub fn recorded(map: Keymap, id: &str, chord: &str, asked: Option<&str>) -> Reco
         .map(|rest| format!("ctrl+{rest}"));
     let rest: Vec<String> = keymap::effective(&map)
         .into_iter()
-        .filter(|b| b.command == command && b.args == args && b.chord != chord)
+        .filter(|b| {
+            b.command == command && b.args == args && !same_dispatch_chord(&b.chord, &chord)
+        })
         .filter(|b| twin.as_deref() != Some(b.chord.as_str()))
         .map(|b| b.chord)
         .collect();
@@ -616,6 +628,51 @@ mod tests {
         assert_eq!(
             row(&fact(&cleared, None, None), "play")["chords"],
             json!([])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_control_and_command_are_the_same_key_for_conflicts() {
+        // Linux capture writes Control as cmd+: Shuttle Reverse from Stop is
+        // ctrl+j in the shared table, and dispatch treats both as one key.
+        let map = Keymap::default();
+        assert_eq!(
+            recorded(map.clone(), "play", "cmd+j", None),
+            Recorded::Ask {
+                chord: "cmd+j".into()
+            }
+        );
+        let Recorded::Store(moved) = recorded(map, "play", "cmd+j", Some("cmd+j")) else {
+            panic!()
+        };
+        let page = fact(&moved, None, None);
+        assert_eq!(row(&page, "play")["chords"], json!(["cmd+j"]));
+        assert!(!page["rows"].as_array().unwrap().iter().any(|row| {
+            row["id"] == json!("shuttleBackward\u{1f}[true]")
+                && row["chords"].as_array().unwrap().contains(&json!("ctrl+j"))
+        }));
+
+        let manual = Keymap {
+            bindings: vec![
+                Assign {
+                    command: "shuttleBackward".into(),
+                    args: vec![json!(true)],
+                    keys: vec!["ctrl+j".into()],
+                },
+                Assign {
+                    command: "play".into(),
+                    args: vec![],
+                    keys: vec!["cmd+j".into()],
+                },
+            ],
+            ..Keymap::default()
+        };
+        assert!(
+            !fact(&manual, None, None)["conflicts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
     }
 

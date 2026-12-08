@@ -13,6 +13,7 @@
 //! What's New reads its release notes from the development fixture
 //! `<profile>/update-feed.json` and never touches the network.
 use crate::alert::{Alert, Button};
+use crate::version::info_string;
 use gpui::*;
 use objc2::{
     Message, msg_send,

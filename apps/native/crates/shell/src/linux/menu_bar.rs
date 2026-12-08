@@ -11,6 +11,7 @@ type Recent = dyn Fn(&App) -> Vec<(String, String)>;
 
 pub struct MenuBar {
     menus: Vec<(&'static str, Vec<menu::Item>)>,
+    keymap_revision: u64,
     open: Option<usize>,
     available: Rc<Available>,
     checked: Option<Rc<Checked>>,
@@ -70,6 +71,7 @@ impl MenuBar {
     ) -> Self {
         Self {
             menus: menu::menus(),
+            keymap_revision: keymap::revision(),
             open: None,
             available: Rc::new(available),
             checked: None,
@@ -77,6 +79,15 @@ impl MenuBar {
             recent: Rc::new(recent),
             clipboard_state: None,
             clipboard_watch: 0,
+        }
+    }
+
+    /// Re-read menu shortcuts after Settings changes the person's keymap.
+    pub fn refresh_keymap(&mut self) {
+        let revision = keymap::revision();
+        if revision != self.keymap_revision {
+            self.keymap_revision = revision;
+            self.menus = menu::menus();
         }
     }
 
@@ -312,7 +323,7 @@ impl Render for MenuBar {
 
 #[cfg(test)]
 mod tests {
-    use super::{flat_rows, menu_has_paste};
+    use super::{MenuBar, flat_rows, menu_has_paste};
     use crate::menu;
 
     #[test]
@@ -333,6 +344,28 @@ mod tests {
         };
         assert!(menu_has_paste(&[copy.clone(), paste]));
         assert!(!menu_has_paste(&[copy]));
+    }
+
+    #[test]
+    fn refresh_keymap_replaces_cached_menu_shortcuts() {
+        let mut bar = MenuBar::new(|_, _| true, |_, _, _| {});
+        let chord = |bar: &MenuBar| {
+            bar.menus
+                .iter()
+                .flat_map(|(_, items)| items.iter())
+                .find(|item| item.command == "closeWindow")
+                .map(|item| item.chord.clone())
+        };
+        let before = chord(&bar).unwrap();
+        crate::keymap::set_user(&[crate::keymap::Assign {
+            command: "closeWindow".into(),
+            args: vec![],
+            keys: vec!["ctrl+shift+w".into()],
+        }]);
+        bar.refresh_keymap();
+        let after = chord(&bar).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(after, "ctrl+shift+w");
     }
 
     #[test]

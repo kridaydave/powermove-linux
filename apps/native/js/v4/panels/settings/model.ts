@@ -117,6 +117,7 @@ export interface Publication {
   header?: {
     poster?: string | null;
     path?: string | null;
+    revealLabel?: string;
     projects: readonly { id: string; name: string }[];
   } | null;
   multiWindow: boolean;

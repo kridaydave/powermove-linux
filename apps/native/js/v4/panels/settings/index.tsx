@@ -38,7 +38,7 @@ export interface SettingsPanelProps {
     project?: string;
     commandSearch?: string;
   };
-  /** The header's picker chose project `id`; Show in Finder. */
+  /** The header's picker chose project `id`; reveal in the platform file manager. */
   window?: { project(id: string): void; reveal(): void };
 }
 
@@ -1271,7 +1271,10 @@ function ProjectHeader({ model, bindings, window }: SettingsPanelProps) {
         </div>
         {header.path ? (
           <div metadata={{ settingsLayout: "line" }}>
-            <Button label="Show in Finder" onClick={() => window?.reveal()} />
+            <Button
+              label={header.revealLabel ?? "Reveal in File Manager"}
+              onClick={() => window?.reveal()}
+            />
           </div>
         ) : null}
       </div>

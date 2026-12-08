@@ -205,6 +205,23 @@ fn apply(table: &mut Vec<Binding>, entries: &[Assign], tag: &str) {
         }
     }
 }
+
+/// The chord key dispatch compares on this platform. Linux has one primary
+/// accelerator: Control and Command are the same key there. macOS keeps them
+/// distinct.
+pub fn platform_chord(chord: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(rest) = chord.strip_prefix("cmd+") {
+            return format!("cmd+{}", rest.strip_prefix("ctrl+").unwrap_or(rest));
+        }
+        if let Some(rest) = chord.strip_prefix("ctrl+") {
+            return format!("cmd+{rest}");
+        }
+    }
+    chord.to_owned()
+}
+
 /// Two or more commands on one key, in the order the key tries them: the
 /// first that applies runs (Option-Shift-S adds a Scale key with a layer
 /// selected and turns Audio Skimming on otherwise). `menu` is a key the menu
@@ -216,7 +233,18 @@ pub struct Clash {
     pub menu: Option<String>,
 }
 pub fn conflicts(table: &[Binding]) -> Vec<Clash> {
-    let menu_keys = menu_bar_keys();
+    let table: Vec<Binding> = table
+        .iter()
+        .cloned()
+        .map(|mut binding| {
+            binding.chord = platform_chord(&binding.chord);
+            binding
+        })
+        .collect();
+    let menu_keys: Vec<(String, String, String)> = menu_bar_keys()
+        .into_iter()
+        .map(|(chord, command, label)| (platform_chord(&chord), command, label))
+        .collect();
     let mut chords: Vec<&str> = table.iter().map(|b| b.chord.as_str()).collect();
     chords.sort_unstable();
     chords.dedup();
@@ -472,6 +500,27 @@ mod tests {
         assert_eq!(h.menu.as_deref(), Some("Hide Others"));
         // A Control alias of the same command is not a conflict.
         assert!(at("ctrl+s").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_conflicts_compare_control_and_command_menu_keys() {
+        let table = vec![Binding {
+            id: "test.play".into(),
+            chord: "ctrl+,".into(),
+            command: "play".into(),
+            args: vec![],
+            priority: 100,
+            in_fields: false,
+            repeat: false,
+            loose: false,
+        }];
+        let clash = conflicts(&table)
+            .into_iter()
+            .find(|clash| clash.chord == "cmd+,")
+            .expect("Control-comma meets Command-comma on Linux");
+        assert_eq!(clash.commands, [("play".to_owned(), vec![])]);
+        assert_eq!(clash.menu.as_deref(), Some("Settings…"));
     }
 
     /// Shift with comma, period, backslash, semicolon or quote names the key

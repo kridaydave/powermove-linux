@@ -47,7 +47,7 @@ pub struct Host {
 fn linux_keymap_bindings() -> Vec<crate::keyboard::Binding> {
     let mut bindings = crate::keymap::current();
     for binding in &mut bindings {
-        binding.chord = canonical_chord(&binding.chord);
+        binding.chord = crate::keymap::platform_chord(&binding.chord);
     }
     let mut seen = std::collections::HashSet::new();
     bindings.retain(|binding| {
@@ -345,8 +345,9 @@ impl Host {
     pub(crate) fn window_menu_shortcut(
         &self,
         event: &KeyDownEvent,
-        cx: &App,
+        cx: &mut App,
     ) -> Option<crate::menu::Item> {
+        self.menu.update(cx, |menu, _| menu.refresh_keymap());
         self.menu.read(cx).shortcut(event, |item| {
             matches!(
                 item.command.as_str(),
@@ -570,16 +571,6 @@ fn control(t: &Tokens, label: &'static str, glyph: &'static str) -> Stateful<Div
         .h_full()
         .hover_style(|d| d.bg(rgb(t.colors.hover)))
         .child(glyph)
-}
-
-fn canonical_chord(chord: &str) -> String {
-    if let Some(rest) = chord.strip_prefix("cmd+") {
-        return format!("cmd+{}", rest.strip_prefix("ctrl+").unwrap_or(rest));
-    }
-    if let Some(rest) = chord.strip_prefix("ctrl+") {
-        return format!("cmd+{rest}");
-    }
-    chord.to_owned()
 }
 
 pub(crate) fn settings() -> Accessibility {

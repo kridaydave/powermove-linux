@@ -78,6 +78,7 @@ pub(super) fn fact_bundle(editor: &Editor) -> Value {
             .unwrap_or_else(|| "Untitled".into());
         facts["settingsHeader"] = json!({
             "path": path,
+            "revealLabel": "Reveal in File Manager",
             "poster": Value::Null,
             "projects": [{"id": published.project, "name": name}],
         });
@@ -246,6 +247,21 @@ impl Editor {
         }
         self.settings.rebuild_page(&map);
         self.publish_application_settings(cx);
+        self.publish_panels();
+        cx.notify();
+    }
+
+    pub(super) fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
+        if self.settings.shortcut_recording.is_none() {
+            return;
+        }
+        self.settings.shortcut_recording = None;
+        self.settings.shortcut_asked = None;
+        self.settings.host.record_next_key(false);
+        let map = shortcuts::stored(&self.kernel.state());
+        self.settings.rebuild_page(&map);
+        self.publish_application_settings(cx);
+        self.publish_panels();
         cx.notify();
     }
 
@@ -273,6 +289,7 @@ impl Editor {
         }
         self.settings.rebuild_page(&map);
         self.publish_application_settings(cx);
+        self.publish_panels();
         cx.notify();
     }
 
@@ -283,7 +300,15 @@ impl Editor {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.settings.host.recording() || self.settings.shortcut_recording.is_none() {
+        let settings_active = self
+            .panels
+            .windows
+            .get("settings")
+            .is_some_and(|handle| cx.active_window() == Some(*handle));
+        if !settings_active
+            || !self.settings.host.recording()
+            || self.settings.shortcut_recording.is_none()
+        {
             return false;
         }
         let chord = chord(event);
@@ -402,12 +427,12 @@ mod tests {
             .find(|binding| binding.command == "play")
             .expect("the conflicted binding persisted");
         assert_eq!(play.keys, ["cmd+shift+k"]);
+        let page = shortcuts::fact(&stored, None, None);
+        let conflicts = page["conflicts"].as_array().unwrap();
         assert!(
-            shortcuts::fact(&stored, None, None)["conflicts"]
-                .as_array()
-                .unwrap()
-                .len()
-                < 20
+            !conflicts
+                .iter()
+                .any(|clash| clash["chord"] == json!("cmd+shift+k"))
         );
 
         cx.update(|cx| {
@@ -448,6 +473,37 @@ mod tests {
                 .any(|binding| binding.command == "play")
         );
         actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn cancelling_shortcut_recording_disarms_capture(cx: &mut gpui::TestAppContext) {
+        let fixture = fixture(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.settings.shortcut_recording = Some("play".into());
+                editor.settings.shortcut_asked = Some("ctrl+shift+9".into());
+                editor.settings.host.record_next_key(true);
+                assert!(editor.settings.host.recording());
+                let event = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("ctrl-x").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                assert!(!editor.capture_shortcut_key(&event, cx));
+                editor.cancel_shortcut_recording(cx);
+                assert!(!editor.settings.host.recording());
+                assert_eq!(editor.settings.shortcut_recording, None);
+                assert_eq!(editor.settings.shortcut_asked, None);
+                assert!(
+                    editor.settings.shortcuts_page["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|row| row["recording"] != json!(true))
+                );
+            });
+        });
+        fixture.actor.shutdown();
     }
 
     #[gpui::test]

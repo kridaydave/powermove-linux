@@ -272,7 +272,7 @@ impl Controller {
                 None => path.display().to_string(),
             }
         });
-        let header = json!({ "path": path, "poster": Value::Null, "projects": projects });
+        let header = json!({ "path": path, "revealLabel": "Show in Finder", "poster": Value::Null, "projects": projects });
         (header, Some(poster))
     }
     /// The header's picker: Settings shows project `id`, so the editor that

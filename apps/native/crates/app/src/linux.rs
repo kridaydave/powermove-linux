@@ -1789,6 +1789,21 @@ impl Editor {
         self.media = None;
         self.time = 0.;
         self.playing = None;
+        self.panels.project = None;
+        if self.panels.windows.contains_key("settings")
+            && let Some(application) = &self.panels.application
+        {
+            match application.runtime.show("settings") {
+                Ok(ticket) => cx
+                    .spawn(async move |_, _| {
+                        if let Err(error) = ticket.await {
+                            eprintln!("Panel settings show: {error}");
+                        }
+                    })
+                    .detach(),
+                Err(error) => eprintln!("Panel settings show: {error}"),
+            }
+        }
         self.status.clear();
         self.bind_mcp_current();
         if let Some(host) = &self.panels.host {
@@ -3021,6 +3036,7 @@ impl Editor {
         }
         if matches!(name, "toggleSkimming" | "toggleAudioSkimming") {
             self.skimming_command(name, cx);
+            self.refresh_settings_facts(cx);
             return true;
         }
         if self.published.is_none() || self.busy {

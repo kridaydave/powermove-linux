@@ -14,7 +14,7 @@ pub fn current_version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }
 #[cfg(target_os = "macos")]
-fn info_string(key: &str) -> Option<String> {
+pub(crate) fn info_string(key: &str) -> Option<String> {
     NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&NSString::from_str(key))
         .and_then(|v| v.downcast::<NSString>().ok())

@@ -905,9 +905,7 @@ impl Editor {
                 return;
             }
         };
-        if !project {
-            runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
-        }
+        runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
         let (environment, open) = super::agents::environment(self.profile.clone());
         runtime.set_agent_environment(environment, open);
         for id in ids {
@@ -969,7 +967,20 @@ impl Editor {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
             self.panels.export_destinations.clear();
+            let show_settings = self.panels.windows.contains_key("settings");
             self.panels.project = Some(mounted);
+            if show_settings && let Some(mounted) = &self.panels.project {
+                match mounted.runtime.show("settings") {
+                    Ok(ticket) => cx
+                        .spawn(async move |_, _| {
+                            if let Err(error) = ticket.await {
+                                eprintln!("Panel settings show: {error}");
+                            }
+                        })
+                        .detach(),
+                    Err(error) => eprintln!("Panel settings show: {error}"),
+                }
+            }
             self.publish_panels();
             self.publish_render_queue();
         } else {
@@ -1121,8 +1132,19 @@ impl Editor {
         let result = match request.operation.as_str() {
             "settings.present" | "settings.title" => Ok(Value::Null),
             "settings.close" => {
+                self.cancel_shortcut_recording(cx);
                 if let Some(handle) = self.panels.windows.remove("settings") {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                Ok(Value::Null)
+            }
+            "settings.reveal" => {
+                if let Some(path) = self
+                    .published
+                    .as_ref()
+                    .and_then(|published| published.path.clone())
+                {
+                    cx.reveal_path(&path);
                 }
                 Ok(Value::Null)
             }
@@ -1756,6 +1778,15 @@ impl Editor {
         cx.defer(move |cx| {
             let result = cx.open_window(options, |window, cx| {
                 window.set_window_title(&title);
+                if id == "settings" {
+                    let owner = owner.clone();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        let _ = owner.update(cx, |editor, cx| {
+                            editor.cancel_shortcut_recording(cx);
+                        });
+                        true
+                    });
+                }
                 cx.new(|cx| {
                     cx.observe(&owner, |_, _, cx| cx.notify()).detach();
                     PanelWindow {
@@ -1861,7 +1892,16 @@ impl Render for PanelWindow {
                                 .items_center()
                                 .justify_center()
                                 .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
-                                .on_click(|_, window, _| window.remove_window())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.id == "settings"
+                                        && let Some(editor) = this.owner.upgrade()
+                                    {
+                                        let _ = editor.update(cx, |editor, cx| {
+                                            editor.cancel_shortcut_recording(cx);
+                                        });
+                                    }
+                                    window.remove_window();
+                                }))
                                 .child("×"),
                         ),
                 )

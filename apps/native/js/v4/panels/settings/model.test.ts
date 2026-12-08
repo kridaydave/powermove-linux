@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { HostClient } from "../../src/host-api";
 import { SettingsModel, type Publication } from "./model";
 import { fixture, publication, extension, profileFor } from "./fixtures";
+import { withGeneralFieldBindings } from "./mount";
 
 for (const project of [undefined, { id: "p", name: "Fixture" }])
   test(`default section, singleton window intent, continuous section order: ${!!project}`, () => {
@@ -137,6 +138,23 @@ test("hidden platform rows are omitted and empty hidden sections leave the sideb
   expect(model.availableSections).not.toContain("media");
   expect(model.availableSections).not.toContain("storage");
   expect(model.availableSections).not.toContain("privacy");
+});
+
+test("mounted backend overrides keep hidden platform rows hidden", () => {
+  const mounted = withGeneralFieldBindings(
+    publication({
+      rows: [
+        {
+          id: "appearance",
+          section: "general",
+          hidden: true,
+        },
+      ],
+    }),
+    (names) => Object.fromEntries(names.map((name) => [name, `lease:${name}`])),
+  );
+  const { model } = fixture({ rows: mounted.rows });
+  expect(model.rows.some((row) => row.id === "appearance")).toBe(false);
 });
 test("multi-window gate removes the restoration row", () =>
   expect(

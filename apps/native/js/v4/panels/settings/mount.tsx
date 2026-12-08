@@ -9,23 +9,29 @@ function settingsSection(value?: string) {
   return sections.find((section) => section === page);
 }
 
+export function withGeneralFieldBindings(
+  publication: Publication,
+  fields: (names: string[]) => Record<string, unknown>,
+): Publication {
+  const general = generalRows(publication.multiWindow);
+  const leases = fields(
+    general.filter((row) => row.profileKey).map((row) => row.id),
+  );
+  return {
+    ...publication,
+    rows: [
+      ...general
+        .filter((row) => row.profileKey)
+        .map((row) => ({ ...row, binding: leases[row.id] })),
+      ...(publication.rows ?? []),
+    ],
+  };
+}
+
 export async function mount(env: BuiltinEnv): Promise<Mounted> {
   const { platform, host, command, fields, report, root } = env;
-  const settingsPublication = (publication: Publication) => {
-    const general = generalRows(publication.multiWindow);
-    const leases = fields(
-      general.filter((row) => row.profileKey).map((row) => row.id),
-    );
-    return {
-      ...publication,
-      rows: [
-        ...(publication.rows ?? []),
-        ...general
-          .filter((row) => row.profileKey)
-          .map((row) => ({ ...row, binding: leases[row.id] })),
-      ],
-    };
-  };
+  const settingsPublication = (publication: Publication) =>
+    withGeneralFieldBindings(publication, fields);
   const model = new SettingsModel(
     host,
     settingsPublication(
