@@ -337,6 +337,35 @@ fn codex_toml_retains_comments_other_tables_and_custom_server_ownership() {
     }
 }
 #[test]
+fn exact_shape_without_an_ownership_receipt_remains_custom() {
+    let f = Fixture::new();
+    let profile = f
+        .root
+        .join("profile")
+        .to_string_lossy()
+        .replace('\\', "\\\\");
+    let exact = if cfg!(target_os = "linux") {
+        format!(
+            "[mcp_servers.powermove]\ncommand = \"{EXE}\"\nargs = [\"--powermove-mcp\", \"--profile\", \"{profile}\"]\nstartup_timeout_sec = 60\n"
+        )
+    } else {
+        format!(
+            "[mcp_servers.powermove]\ncommand = \"{EXE}\"\nargs = [\"--powermove-mcp\"]\nstartup_timeout_sec = 60\n"
+        )
+    };
+    f.write("codex", exact.as_bytes());
+    assert!(
+        !f.service
+            .prepare("codex", Action::Connect)
+            .unwrap()
+            .review()
+            .changes
+    );
+    assert!(f.service.prepare("codex", Action::Disconnect).is_err());
+    assert_eq!(fs::read_to_string(f.path("codex")).unwrap(), exact);
+}
+
+#[test]
 fn changes_during_consent_refuse_stale_publication() {
     struct Steering {
         path: PathBuf,

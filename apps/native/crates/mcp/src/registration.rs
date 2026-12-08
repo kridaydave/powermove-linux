@@ -259,6 +259,48 @@ fn launch_args(profile: &Path) -> Vec<String> {
     }
 }
 
+fn claude_remove_args() -> Vec<String> {
+    ["remove", "--scope", "user", "powermove"]
+        .map(str::to_owned)
+        .into()
+}
+
+fn claude_add_args(executable: &Path, profile: &Path) -> Vec<String> {
+    let mut command = vec![
+        "add".into(),
+        "--scope".into(),
+        "user".into(),
+        "powermove".into(),
+        "--".into(),
+        executable.to_string_lossy().into_owned(),
+    ];
+    command.extend(launch_args(profile));
+    command
+}
+
+fn validate_claude_add_args(args: &[String], executable: &Path, profile: &Path) -> Result<()> {
+    let fixed = ["add", "--scope", "user", "powermove", "--"];
+    let valid = args.len() == fixed.len() + 1 + launch_args(profile).len()
+        && args[..fixed.len()] == fixed.map(str::to_owned)[..]
+        && args[fixed.len()] == executable.to_string_lossy()
+        && args[fixed.len() + 1..] == launch_args(profile)[..];
+    if !valid {
+        return Err(Error::invalid(
+            "Refusing Claude Code registration: the computed launch arguments do not exactly match the reviewed Powermove launch.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_claude_remove_args(args: &[String]) -> Result<()> {
+    if args != ["remove", "--scope", "user", "powermove"] {
+        return Err(Error::invalid(
+            "Refusing Claude Code registration: the computed removal arguments do not match the reviewed Powermove connection.",
+        ));
+    }
+    Ok(())
+}
+
 impl Registration {
     pub fn new(
         home: PathBuf,
@@ -354,7 +396,7 @@ impl Registration {
     };
     fs::symlink_metadata(file).is_ok()
    });
-   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref(),&self.executable,&self.profile)){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
+   let (state,custom)=if !installed {("not-installed",false)}else{match read(&self.file(s)).and_then(|v|state(s,v.as_deref(),&self.executable,&self.profile,ownership_receipt(&self.profile,s.id))){Ok((true,custom))=>("connected",custom),Ok((false,_))=>("available",false),Err(_)=>("unreadable",false)}};
    json!({"id":s.id,"name":s.name,"detail":s.detail,"state":state,"custom":custom,"configPath":self.file(s)})
   }).collect::<Vec<_>>(),"command":self.executable,"args":launch_args(&self.profile)})
     }
@@ -362,8 +404,14 @@ impl Registration {
         let spec = Self::spec(id)?;
         let path = self.file(spec);
         let before = read(&path).map_err(|_| unreadable(spec, &path))?;
-        let (connected, custom) = state(spec, before.as_deref(), &self.executable, &self.profile)
-            .map_err(|_| unreadable(spec, &path))?;
+        let (connected, custom) = state(
+            spec,
+            before.as_deref(),
+            &self.executable,
+            &self.profile,
+            ownership_receipt(&self.profile, spec.id),
+        )
+        .map_err(|_| unreadable(spec, &path))?;
         if action == Action::Disconnect && custom {
             return Err(Error::invalid(format!(
                 "This connection was set up by hand. Remove it in {}’s settings.",
@@ -444,6 +492,20 @@ impl Registration {
                 "Client settings changed. Review registration again before changing them.",
             ));
         }
+        if spec.format == Format::ClaudeCode {
+            // These exact invocations are validated before the lock, archive or
+            // any CLI exchange: a bad launcher never produces a side effect.
+            if plan.review.action == Action::Disconnect || plan.connected {
+                validate_claude_remove_args(&claude_remove_args())?;
+            }
+            if plan.review.action == Action::Connect {
+                validate_claude_add_args(
+                    &claude_add_args(&self.executable, &self.profile),
+                    &self.executable,
+                    &self.profile,
+                )?;
+            }
+        }
         let lock_parent = directory(&self.profile.join("mcp"), true)?;
         let lock = open_at(
             &lock_parent,
@@ -464,21 +526,16 @@ impl Registration {
                 .ok_or_else(|| Error::unavailable("native Claude Code CLI registration adapter"))?;
             let archive = archive_copy(&self.profile, &plan.before)?;
             if plan.review.action == Action::Disconnect || plan.connected {
-                cli.run_mcp(&["remove", "--scope", "user", "powermove"].map(str::to_owned))?;
-            }
-            if plan.review.action == Action::Connect {
-                let mut command = vec![
-                    "add".into(),
-                    "--scope".into(),
-                    "user".into(),
-                    "powermove".into(),
-                    "--".into(),
-                    self.executable.to_string_lossy().into_owned(),
-                ];
-                command.extend(launch_args(&self.profile));
+                let command = claude_remove_args();
+                validate_claude_remove_args(&command)?;
                 cli.run_mcp(&command)?;
             }
-            let observed = object(read(&plan.review.path)?.as_deref())?;
+            if plan.review.action == Action::Connect {
+                let command = claude_add_args(&self.executable, &self.profile);
+                cli.run_mcp(&command)?;
+            }
+            let observed_bytes = read(&plan.review.path)?;
+            let observed = object(observed_bytes.as_deref())?;
             let entry = &observed["mcpServers"]["powermove"];
             let matches = if plan.review.action == Action::Disconnect {
                 observed["mcpServers"].get("powermove").is_none()
@@ -491,6 +548,15 @@ impl Registration {
                     "Claude Code did not publish the requested Powermove connection.",
                 ));
             }
+            if plan.review.action == Action::Connect {
+                let hash =
+                    managed_entry_hash(spec, observed_bytes.as_deref())?.ok_or_else(|| {
+                        conflict("Claude Code did not publish the requested Powermove connection.")
+                    })?;
+                write_ownership_receipt(&self.profile, spec.id, &self.executable, &hash)?;
+            } else {
+                remove_ownership_receipt(&self.profile, spec.id);
+            }
             return Ok(Applied {
                 changed: true,
                 archive,
@@ -499,6 +565,13 @@ impl Registration {
         }
         let after = plan.after.as_ref().expect("file-format plan");
         let archive = publish(&plan.review.path, plan.before.as_deref(), after)?;
+        if plan.review.action == Action::Connect {
+            let hash = managed_entry_hash(spec, Some(after))?
+                .ok_or_else(|| conflict("Powermove did not publish the requested connection."))?;
+            write_ownership_receipt(&self.profile, spec.id, &self.executable, &hash)?;
+        } else {
+            remove_ownership_receipt(&self.profile, spec.id);
+        }
         if spec.id == "claude-desktop" {
             // Explicit disconnect/connection remains intentional across launch/update.
             let receipt = self.profile.join("mcp/claude-desktop-registration.json");
@@ -549,6 +622,135 @@ fn object(bytes: Option<&[u8]>) -> Result<Value> {
         return Err(Error::invalid("Invalid configuration"));
     }
     Ok(value)
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Object(map) => {
+            let mut entries = map
+                .iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap(),
+                        canonical_json(value)
+                    )
+                })
+                .collect::<Vec<_>>();
+            entries.sort();
+            format!("{{{}}}", entries.join(","))
+        }
+        _ => value.to_string(),
+    }
+}
+
+fn canonical_toml(item: &toml_edit::Item) -> Value {
+    fn toml_value(value: &toml_edit::Value) -> Value {
+        match value {
+            toml_edit::Value::String(value) => json!(value.value()),
+            toml_edit::Value::Integer(value) => json!(value.value()),
+            toml_edit::Value::Float(value) => json!(value.value()),
+            toml_edit::Value::Boolean(value) => json!(value.value()),
+            toml_edit::Value::Datetime(value) => json!(value.value().to_string()),
+            toml_edit::Value::Array(values) => {
+                Value::Array(values.iter().map(toml_value).collect())
+            }
+            toml_edit::Value::InlineTable(table) => Value::Object(
+                table
+                    .iter()
+                    .map(|(key, value)| (key.into(), toml_value(value)))
+                    .collect(),
+            ),
+        }
+    }
+    if let Some(table) = item.as_table_like() {
+        return Value::Object(
+            table
+                .iter()
+                .map(|(key, item)| (key.into(), canonical_toml(item)))
+                .collect(),
+        );
+    }
+    item.as_value().map(toml_value).unwrap_or(Value::Null)
+}
+
+fn managed_entry_hash(spec: &Spec, bytes: Option<&[u8]>) -> Result<Option<String>> {
+    if spec.format == Format::Codex {
+        let text = std::str::from_utf8(bytes.unwrap_or_default())
+            .map_err(|_| Error::invalid("Unsupported configuration"))?;
+        let document: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|_| Error::invalid("Invalid configuration"))?;
+        let Some(servers) = document.get("mcp_servers") else {
+            return Ok(None);
+        };
+        if !servers.is_table_like() {
+            return Err(Error::invalid("Invalid configuration"));
+        }
+        let Some(entry) = servers.get("powermove") else {
+            return Ok(None);
+        };
+        if entry.is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(pm_model::hash::sha256_hex(
+            canonical_json(&canonical_toml(entry)).as_bytes(),
+        )));
+    }
+    let config = object(bytes)?;
+    let Some(servers) = config.get(key(spec.format)) else {
+        return Ok(None);
+    };
+    let servers = servers
+        .as_object()
+        .ok_or_else(|| Error::invalid("Invalid configuration"))?;
+    Ok(servers
+        .get("powermove")
+        .map(|entry| pm_model::hash::sha256_hex(canonical_json(entry).as_bytes())))
+}
+
+fn ownership_identity(executable: &Path, profile: &Path) -> String {
+    pm_model::hash::sha256_hex(
+        format!(
+            "powermove-client-registration-v1\0{}\0{}\0{}",
+            executable.display(),
+            profile.display(),
+            launch_args(profile).join("\0")
+        )
+        .as_bytes(),
+    )
+}
+
+fn ownership_path(profile: &Path, client: &str) -> PathBuf {
+    profile
+        .join("mcp")
+        .join(format!("client-ownership-{client}.json"))
+}
+
+fn hex64(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|text| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn ownership_receipt(profile: &Path, client: &str) -> Option<(String, String)> {
+    let bytes = read(&ownership_path(profile, client)).ok().flatten()?;
+    let receipt: Value = serde_json::from_slice(&bytes).ok()?;
+    if receipt["version"] != 1 || receipt["client"] != client {
+        return None;
+    }
+    Some((
+        hex64(&receipt["identity"])?.to_owned(),
+        hex64(&receipt["managedEntryHash"])?.to_owned(),
+    ))
 }
 fn key(format: Format) -> &'static str {
     match format {
@@ -620,31 +822,17 @@ fn state(
     bytes: Option<&[u8]>,
     executable: &Path,
     profile: &Path,
+    receipt: Option<(String, String)>,
 ) -> Result<(bool, bool)> {
-    if spec.format == Format::Codex {
-        let text = std::str::from_utf8(bytes.unwrap_or_default())
-            .map_err(|_| Error::invalid("Unsupported configuration"))?;
-        let table = codex_table(text);
-        return Ok(if codex_mentioned(text) {
-            (
-                true,
-                table.is_none_or(|(_, _, b)| !codex_own(b, executable, profile)),
-            )
-        } else {
-            (false, false)
-        });
-    }
-    let config = object(bytes)?;
-    let Some(servers) = config.get(key(spec.format)) else {
+    let Some(hash) = managed_entry_hash(spec, bytes)? else {
         return Ok((false, false));
     };
-    let servers = servers
-        .as_object()
-        .ok_or_else(|| Error::invalid("Invalid configuration"))?;
-    Ok(servers.get("powermove").map_or((false, false), |entry| {
-        (true, !own(spec.format, entry, executable, profile))
-    }))
+    let owned = receipt.is_some_and(|(identity, managed)| {
+        identity == ownership_identity(executable, profile) && managed == hash
+    });
+    Ok((true, !owned))
 }
+
 fn transform(
     spec: &Spec,
     before: Option<&[u8]>,
@@ -655,34 +843,41 @@ fn transform(
     if spec.format == Format::Codex {
         let text = std::str::from_utf8(before.unwrap_or_default())
             .map_err(|_| Error::invalid("Unsupported configuration"))?;
-        let without = if let Some((start, end, _)) = codex_table(text) {
-            format!("{}{}", &text[..start], &text[end..])
-        } else {
-            text.into()
-        };
-        let result = if action == Action::Connect {
-            let base = without.trim_end();
-            let args = launch_args(profile)
-                .iter()
-                .map(|arg| serde_json::to_string(arg).unwrap())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "{base}{}[mcp_servers.powermove]\ncommand = {}\nargs = [{}]\n# The hidden editor takes a while to start the first time.\nstartup_timeout_sec = 60\n",
-                if base.is_empty() { "" } else { "\n\n" },
-                serde_json::to_string(&exe.to_string_lossy()).unwrap(),
-                args
-            )
-        } else {
-            format!(
-                "{}\n",
-                regex::Regex::new(r"\n{3,}")
-                    .unwrap()
-                    .replace_all(&without, "\n\n")
-                    .trim_end()
-            )
-        };
-        return Ok(result.into_bytes());
+        let mut document: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|_| Error::invalid("Invalid configuration"))?;
+        if action == Action::Connect {
+            if document
+                .get("mcp_servers")
+                .is_some_and(|servers| !servers.is_table_like())
+            {
+                return Err(Error::invalid("Invalid configuration"));
+            }
+            if document.get("mcp_servers").is_none() {
+                let mut servers = toml_edit::Table::new();
+                servers.set_implicit(true);
+                document["mcp_servers"] = toml_edit::Item::Table(servers);
+            }
+            let mut entry = toml_edit::Table::new();
+            entry["command"] = toml_edit::value(exe.to_string_lossy().as_ref());
+            let mut args = toml_edit::Array::new();
+            for arg in launch_args(profile) {
+                args.push(arg);
+            }
+            entry["args"] = toml_edit::value(args);
+            entry["startup_timeout_sec"] = toml_edit::value(60);
+            if let Some(mut key) = entry.key_mut("startup_timeout_sec") {
+                key.leaf_decor_mut()
+                    .set_prefix("# The hidden editor takes a while to start the first time.\n");
+            }
+            document["mcp_servers"]["powermove"] = toml_edit::Item::Table(entry);
+        } else if let Some(servers) = document
+            .get_mut("mcp_servers")
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            servers.remove("powermove");
+        }
+        return Ok(document.to_string().into_bytes());
     }
     let mut config = object(before)?;
     let name = key(spec.format);
@@ -713,196 +908,86 @@ fn transform(
     out.push(b'\n');
     Ok(out)
 }
-fn codex_header() -> regex::Regex {
-    regex::Regex::new(
-        r#"(?m)^[ \t]*\[mcp_servers\.(?:powermove|"powermove"|'powermove')\][ \t]*(?:#.*)?$"#,
-    )
-    .unwrap()
-}
-fn codex_table(text: &str) -> Option<(usize, usize, &str)> {
-    let found = codex_header().find(text)?;
-    let next = regex::Regex::new(r"(?m)^[ \t]*\[")
-        .unwrap()
-        .find(&text[found.end()..]);
-    let end = next.map_or(text.len(), |m| found.end() + m.start());
-    Some((found.start(), end, &text[found.start()..end]))
-}
-fn codex_mentioned(text: &str) -> bool {
-    codex_header().is_match(text)
-        || regex::Regex::new(r#"mcp_servers\.["']?powermove["']?\."#)
-            .unwrap()
-            .is_match(text)
-        || regex::Regex::new(r#"(?ms)^\s*\[mcp_servers\].*?^\s*["']?powermove["']?\s*="#)
-            .unwrap()
-            .is_match(text)
-}
-#[cfg(target_os = "linux")]
-fn toml_hex(text: &str, digits: usize) -> Option<char> {
-    let value = u32::from_str_radix(text.get(..digits)?, 16).ok()?;
-    char::from_u32(value)
-}
-
-#[cfg(target_os = "linux")]
-fn toml_string_at(text: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = text.as_bytes();
-    let quote = *bytes.get(start)?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    let mut pos = start + 1;
-    let mut out = String::new();
-    while pos < text.len() {
-        let ch = text[pos..].chars().next()?;
-        pos += ch.len_utf8();
-        if quote == b'\'' {
-            if ch == '\'' {
-                return Some((out, pos));
-            }
-            if ch == '\n' || ch == '\r' {
-                return None;
-            }
-            out.push(ch);
-            continue;
+fn write_ownership_receipt(
+    profile: &Path,
+    client: &str,
+    executable: &Path,
+    hash: &str,
+) -> Result<()> {
+    let path = ownership_path(profile, client);
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Error::invalid("Invalid registration receipt path"))?;
+    let parent = directory(parent_path, true)?;
+    let target = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::invalid("Invalid registration receipt filename"))?;
+    let temp = format!(".powermove-receipt-{}", pm_kernel::new_id("ownership"));
+    let mut file = open_at(
+        &parent,
+        &temp,
+        libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+        0o600,
+    )?;
+    let bytes = format!(
+        "{}\n",
+        json!({
+            "version": 1,
+            "client": client,
+            "identity": ownership_identity(executable, profile),
+            "managedEntryHash": hash,
+        })
+    );
+    let outcome = (|| -> Result<()> {
+        file.write_all(bytes.as_bytes())?;
+        file.sync_all()?;
+        let source = std::ffi::CString::new(temp.as_str())
+            .map_err(|_| Error::invalid("Invalid registration receipt filename"))?;
+        let destination = std::ffi::CString::new(target)
+            .map_err(|_| Error::invalid("Invalid registration receipt filename"))?;
+        if unsafe {
+            libc::renameat(
+                parent.as_raw_fd(),
+                source.as_ptr(),
+                parent.as_raw_fd(),
+                destination.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
         }
-        match ch {
-            '"' => return Some((out, pos)),
-            '\n' | '\r' => return None,
-            '\\' => {
-                let escaped = text[pos..].chars().next()?;
-                pos += escaped.len_utf8();
-                match escaped {
-                    'b' => out.push('\u{0008}'),
-                    't' => out.push('\t'),
-                    'n' => out.push('\n'),
-                    'f' => out.push('\u{000c}'),
-                    'r' => out.push('\r'),
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'u' => {
-                        let c = toml_hex(&text[pos..], 4)?;
-                        pos += 4;
-                        out.push(c);
-                    }
-                    'U' => {
-                        let c = toml_hex(&text[pos..], 8)?;
-                        pos += 8;
-                        out.push(c);
-                    }
-                    _ => return None,
-                }
-            }
-            c if c < '\u{20}' => return None,
-            c => out.push(c),
+        parent.sync_all()?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let source = std::ffi::CString::new(temp.as_str()).unwrap();
+        unsafe {
+            libc::unlinkat(parent.as_raw_fd(), source.as_ptr(), 0);
         }
     }
-    None
+    outcome
 }
 
-#[cfg(target_os = "linux")]
-fn toml_space_comments(text: &str, mut pos: usize) -> usize {
-    loop {
-        while text.as_bytes().get(pos).is_some_and(u8::is_ascii_whitespace) {
-            pos += 1;
-        }
-        if text.as_bytes().get(pos) != Some(&b'#') {
-            return pos;
-        }
-        while pos < text.len() && text.as_bytes()[pos] != b'\n' {
-            pos += 1;
-        }
-    }
-}
-
-/// Parse the small TOML string-array form Codex uses for `args`. This is a
-/// real string parser, not whitespace normalization: brackets, spaces, quotes
-/// and escapes inside basic/literal strings round-trip exactly.
-#[cfg(target_os = "linux")]
-fn toml_string_array(text: &str) -> Option<(Vec<String>, usize)> {
-    let mut pos = toml_space_comments(text, 0);
-    if text.as_bytes().get(pos) != Some(&b'[') {
-        return None;
-    }
-    pos += 1;
-    let mut out = Vec::new();
-    loop {
-        pos = toml_space_comments(text, pos);
-        match text.as_bytes().get(pos) {
-            Some(b']') => return Some((out, pos + 1)),
-            Some(b'"') | Some(b'\'') => {
-                let (value, end) = toml_string_at(text, pos)?;
-                out.push(value);
-                pos = toml_space_comments(text, end);
-                match text.as_bytes().get(pos) {
-                    Some(b',') => pos += 1,
-                    Some(b']') => return Some((out, pos + 1)),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn codex_args_assignment(body: &str, profile: &Path) -> Option<std::ops::Range<usize>> {
-    let found = regex::Regex::new(r"(?m)^\s*args\s*=").unwrap().find(body)?;
-    let (args, end) = toml_string_array(&body[found.end()..])?;
-    (args == launch_args(profile)).then_some(found.end()..found.end() + end)
-}
-
-#[cfg(target_os = "linux")]
-fn mask_codex_args_array(body: &str, range: std::ops::Range<usize>) -> String {
-    let mut bytes = body.as_bytes().to_vec();
-    for byte in &mut bytes[range] {
-        if *byte != b'\n' {
-            *byte = b' ';
-        }
-    }
-    String::from_utf8(bytes).expect("ASCII masking keeps TOML UTF-8 valid")
-}
-
-fn codex_own(body: &str, executable: &Path, profile: &Path) -> bool {
-    let Some(command) =
-        regex::Regex::new(r#"(?m)^\s*command\s*=\s*("[^"\\]*(?:\\.[^"\\]*)*")\s*$"#)
-            .unwrap()
-            .captures(body)
-    else {
-        return false;
+fn remove_ownership_receipt(profile: &Path, client: &str) {
+    let path = ownership_path(profile, client);
+    let Some(parent_path) = path.parent() else {
+        return;
     };
-    let Ok(command) = serde_json::from_str::<Value>(&command[1]) else {
-        return false;
+    let Ok(parent) = directory(parent_path, false) else {
+        return;
     };
-    #[cfg(target_os = "macos")]
-    let args_match = {
-        let _ = profile;
-        regex::Regex::new(r#"(?m)^\s*args\s*=\s*\[\s*"--powermove-mcp"\s*,?\s*\]\s*$"#)
-            .unwrap()
-            .is_match(body)
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
     };
-    #[cfg(target_os = "linux")]
-    let (args_match, validation_body) = {
-        let range = codex_args_assignment(body, profile);
-        (
-            range.is_some(),
-            range.map_or_else(|| body.to_owned(), |range| mask_codex_args_array(body, range)),
-        )
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return;
     };
-    #[cfg(not(target_os = "linux"))]
-    let validation_body = body.to_owned();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let args_match = false;
-    command_owned(&command, executable)
-        && args_match
-        && validation_body
-            .lines()
-            .skip(1)
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .all(|l| {
-                ["command", "args", "startup_timeout_sec"]
-                    .contains(&l.split('=').next().unwrap().trim())
-            })
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        let _ = parent.sync_all();
+    }
 }
+
 fn archive_copy(profile: &Path, before: &Option<Vec<u8>>) -> Result<Option<PathBuf>> {
     let Some(bytes) = before else { return Ok(None) };
     let path = profile
@@ -1051,6 +1136,8 @@ fn conflict(message: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     #[test]
     fn late_foreign_configuration_is_displaced_into_a_private_archive_not_lost() {
         let root = std::env::temp_dir().join(pm_kernel::new_id("registration-race"));
@@ -1152,39 +1239,32 @@ mod tests {
         drop(restore);
         let _ = std::fs::remove_dir_all(root);
     }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_codex_args_parse_toml_strings_with_spaces_brackets_and_quotes() {
-        use std::path::Path;
-        let executable = Path::new("/tmp/powermove-synthetic");
-        for (profile, encoded) in [
-            ("/tmp/Edit [A]", "\"/tmp/Edit [A]\""),
-            ("/tmp/Edit [A]", "'/tmp/Edit [A]'"),
-            ("/tmp/quo\"te", "\"/tmp/quo\\\"te\""),
-        ] {
-            let body = format!(
-                "command = \"/tmp/powermove-synthetic\"\nargs = [ \"--powermove-mcp\", \"--profile\", {encoded}, ]\n"
-            );
-            assert!(
-                super::codex_own(&body, executable, Path::new(profile)),
-                "failed for {profile}: {body}"
-            );
-        }
-        for body in [
-            "command = \"/tmp/powermove-synthetic\"\nargs = [\n  \"--powermove-mcp\",\n  \"--profile\",\n  \"/tmp/Edit [A]\",\n]\n",
-            "command = \"/tmp/powermove-synthetic\"\nargs = [\n  \"--powermove-mcp\", \"--profile\",\n  '/tmp/Edit [A]'\n]\n",
-        ] {
-            assert!(
-                super::codex_own(body, executable, Path::new("/tmp/Edit [A]")),
-                "multiline args should classify ownership: {body}"
-            );
-        }
-        let wrong = "command = \"/tmp/powermove-synthetic\"\nargs = [ \"--powermove-mcp\", \"--profile\", \"/tmp/Edit [B]\" ]\n";
-        assert!(!super::codex_own(
-            wrong,
-            executable,
-            Path::new("/tmp/Edit [A]")
-        ));
-    }
 
+    #[test]
+    fn claude_registration_arguments_are_exactly_validated() {
+        let executable = Path::new("/synthetic/Powermove");
+        let profile = Path::new("/synthetic/profile");
+        assert!(
+            super::validate_claude_add_args(
+                &super::claude_add_args(executable, profile),
+                executable,
+                profile,
+            )
+            .is_ok()
+        );
+        assert!(super::validate_claude_remove_args(&super::claude_remove_args()).is_ok());
+
+        let mut wrong = super::claude_add_args(executable, profile);
+        wrong.push("--unexpected".into());
+        let error = super::validate_claude_add_args(&wrong, executable, profile).unwrap_err();
+        assert_eq!(
+            error.message,
+            "Refusing Claude Code registration: the computed launch arguments do not exactly match the reviewed Powermove launch."
+        );
+        let error = super::validate_claude_remove_args(&["mcp".into()]).unwrap_err();
+        assert_eq!(
+            error.message,
+            "Refusing Claude Code registration: the computed removal arguments do not match the reviewed Powermove connection."
+        );
+    }
 }
