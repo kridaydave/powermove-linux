@@ -18,9 +18,24 @@ export const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], {cwd: 
  * main's vitest alias `powermove` (kernel/api.ts) and its workspace packages
  * (`@powermove/*`, through each package's exports map) become relative
  * imports; nothing else in the sources changes. */
+/** Makes `sha` readable in this checkout. A CI clone is shallow, so the pin
+ * is usually absent; origin has it (it is main's own history) and serves it
+ * by id. A fetch that cannot get it fails here, and the caller reports that
+ * rather than a bare "not a tree object". */
+function present(sha) {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], {cwd: repo, stdio: 'ignore'});
+    return;
+  } catch {}
+  // The filter is a cost choice, not a gate: trees arrive now, each file this
+  // script reads arrives on demand.
+  execFileSync('git', ['fetch', '--depth=1', '--filter=blob:none', 'origin', sha], {cwd: repo});
+}
+
 function mainSource() {
   const out = path.join(tmpdir(), `pm-main-src-${MAIN.slice(0, 12)}`);
   if (!existsSync(path.join(out, '.exported'))) {
+    present(MAIN);
     const staging = `${out}.${process.pid}`;
     rmSync(staging, {recursive: true, force: true});
     mkdirSync(staging, {recursive: true});
