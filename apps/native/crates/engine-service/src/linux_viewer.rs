@@ -30,15 +30,28 @@ pub struct Preview {
     display: Option<display::Renderer>,
 }
 
-pub fn preview_size(width: u32, height: u32, quality_scale: f64) -> pm_protocol::common::Size {
+pub fn preview_size(
+    width: u32,
+    height: u32,
+    presentation_width: u32,
+    presentation_height: u32,
+    quality_scale: f64,
+) -> pm_protocol::common::Size {
     let size = render::still_size(width, height, 960);
-    let quality_scale = quality_scale.clamp(0.25, 1.0);
-    if quality_scale >= 1.0 {
+    let presentation = if presentation_width > 0 && presentation_height > 0 {
+        (f64::from(presentation_width) / f64::from(size.width))
+            .min(f64::from(presentation_height) / f64::from(size.height))
+            .min(1.0)
+    } else {
+        1.0
+    };
+    let scale = (presentation * quality_scale.clamp(0.25, 1.0)).min(1.0);
+    if scale >= 1.0 {
         return size;
     }
     pm_protocol::common::Size::new(
-        (f64::from(size.width) * quality_scale).round().max(2.0) as u32,
-        (f64::from(size.height) * quality_scale).round().max(2.0) as u32,
+        (f64::from(size.width) * scale).round().max(2.0) as u32,
+        (f64::from(size.height) * scale).round().max(2.0) as u32,
     )
 }
 
@@ -187,7 +200,13 @@ impl Preview {
             .sync(&mut self.renderer, &mut self.installed_fonts);
         let composition = snapshot.render_comp();
         let (width, height) = render::composition_size(&snapshot.document, &composition)?;
-        let size = preview_size(width, height, quality_scale);
+        let size = preview_size(
+            width,
+            height,
+            presentation_size[0],
+            presentation_size[1],
+            quality_scale,
+        );
         let mut request = RenderRequest::sized(size, Precision::Float16);
         request.read_ahead = playing;
         request.viewer = true;
@@ -559,9 +578,29 @@ mod tests {
 
     #[test]
     fn linux_preview_quality_scales_the_capped_still_size() {
-        assert_eq!(preview_size(1920, 1080, 1.0), Size::new(960, 540));
-        assert_eq!(preview_size(1920, 1080, 0.5), Size::new(480, 270));
-        assert_eq!(preview_size(1920, 1080, 0.25), Size::new(240, 135));
-        assert_eq!(preview_size(8, 8, 0.01), Size::new(2, 2));
+        assert_eq!(
+            preview_size(1920, 1080, 1920, 1080, 1.0),
+            Size::new(960, 540)
+        );
+        assert_eq!(
+            preview_size(1920, 1080, 1920, 1080, 0.5),
+            Size::new(480, 270)
+        );
+        assert_eq!(
+            preview_size(1920, 1080, 1920, 1080, 0.25),
+            Size::new(240, 135)
+        );
+        assert_eq!(preview_size(8, 8, 8, 8, 0.01), Size::new(2, 2));
+    }
+
+    #[test]
+    fn linux_preview_uses_the_presentation_size_below_the_cap() {
+        assert_eq!(preview_size(1920, 1080, 480, 270, 1.0), Size::new(480, 270));
+        assert_eq!(preview_size(1920, 1080, 480, 270, 0.5), Size::new(240, 135));
+        assert_eq!(
+            preview_size(1920, 1080, 0, 0, 1.0),
+            Size::new(960, 540),
+            "a missing presentation falls back to the still cap"
+        );
     }
 }
