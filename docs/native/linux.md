@@ -17,7 +17,7 @@ sudo apt install build-essential pkg-config clang libclang-dev cmake \
   libasound2-dev fontconfig fonts-dejavu-core \
   libwayland-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
   libvulkan1 mesa-vulkan-drivers xdg-desktop-portal xdg-desktop-portal-gtk \
-  libdbus-1-dev xdg-utils
+  libdbus-1-dev xdg-utils curl
 ```
 
 Use the Vulkan driver for your GPU. FFmpeg must include `libx264` for H.264

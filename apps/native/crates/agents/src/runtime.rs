@@ -168,8 +168,21 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = o.open(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::rename(&temporary, path)?;
+    if let Err(err) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
     File::open(parent)?.sync_all()
+}
+fn existing_real_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(()),
+        // System links such as macOS `/var` -> `/private/var` and `/tmp` are owned by
+        // root; a link a user (or another process running as the user) planted is not.
+        Ok(m) if m.file_type().is_symlink() && root_owned_dir_link(path, &m) => Ok(()),
+        Ok(_) => Err(error("Refusing a linked or non-directory parent")),
+        Err(e) => Err(e),
+    }
 }
 pub(crate) fn real_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path
@@ -178,21 +191,20 @@ pub(crate) fn real_dir(path: &Path) -> io::Result<()> {
     {
         real_dir(parent)?;
     }
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(()),
-        // System links such as macOS `/var` -> `/private/var` and `/tmp` are owned by
-        // root; a link a user (or another process running as the user) planted is not.
-        Ok(m) if m.file_type().is_symlink() && root_owned_dir_link(path, &m) => Ok(()),
-        Ok(_) => Err(error("Refusing a linked or non-directory parent")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    match existing_real_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                }
+                Ok(())
             }
-            Ok(())
-        }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => existing_real_dir(path),
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     }
 }
@@ -386,6 +398,12 @@ mod linux_platform_tests {
         assert!(message.contains("CLAUDE_BINARY"));
     }
     #[test]
+    fn missing_curl_is_reported_as_a_runtime_dependency() {
+        let message = curl_spawn_error(io::Error::from_raw_os_error(libc::ENOENT)).to_string();
+        assert!(message.contains("curl"), "{message}");
+        assert!(message.contains("install curl"), "{message}");
+    }
+    #[test]
     fn cross_architecture_archive_verification_does_not_require_its_loader() {
         let Ok(host_arch) = arch_for(std::env::consts::ARCH) else {
             return;
@@ -547,6 +565,9 @@ pub fn install(
     )?;
     sync_tree(&staging)?;
     let _lock = RuntimeLock::acquire(&root)?;
+    if let Some(binary) = candidate_for_pin(&root, pin)? {
+        return Ok(binary);
+    }
     let versions = root.join(".versions");
     real_dir(&versions)?;
     // Never replace a previous version directory, even on same-version retries.
@@ -572,10 +593,10 @@ pub fn install(
     }
     // Legacy metadata remains compatible; discovery validates metadata embedded
     // in the atomically swapped tree, surviving death before this sidecar write.
-    atomic_write(
+    let _ = atomic_write(
         &root.join(format!("{}.json", pin.provider.name())),
         &serde_json::to_vec(&installed)?,
-    )?;
+    );
     Ok(target.join("bin").join(pin.provider.name()))
 }
 /// Read only the managed versions tree. No caller-provided OAuth directory.
@@ -921,6 +942,14 @@ fn curl(url: &str, max_bytes: u64) -> io::Result<std::process::Child> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
+        .map_err(curl_spawn_error)
+}
+fn curl_spawn_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::NotFound {
+        error("Managed runtime downloads require curl at /usr/bin/curl; install curl and try again")
+    } else {
+        err
+    }
 }
 impl Registry for NpmRegistry {
     fn metadata(&mut self, url: &str) -> io::Result<Value> {

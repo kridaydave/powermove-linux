@@ -127,7 +127,7 @@ fn pinned_package_selection_matches_reviewed_archives() {
     }
 }
 #[test]
-fn installer_verifies_then_atomically_activates_and_keeps_previous_versions() {
+fn installer_verifies_then_atomically_activates_and_reuses_a_matching_pin() {
     let t = Temp::new();
     let root = t.0.join("runtimes");
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
@@ -139,9 +139,13 @@ fn installer_verifies_then_atomically_activates_and_keeps_previous_versions() {
         &mut Version("1.2.3 (Claude Code)"),
     )
     .unwrap();
-    let next = runtime::install(&root, "app-1", &p, &mut f, &mut Version("1.2.3")).unwrap();
-    assert_ne!(old, next);
+    let next = runtime::install(&root, "app-2", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    assert_eq!(old, next);
     assert!(old.exists());
+    assert_eq!(
+        runtime::candidate_for_pin(&root, &p).unwrap(),
+        Some(next.clone())
+    );
     assert_eq!(
         runtime::candidate(&root, Runtime::Claude, "app-1").unwrap(),
         Some(next)
@@ -150,8 +154,67 @@ fn installer_verifies_then_atomically_activates_and_keeps_previous_versions() {
         runtime::candidate(&root, Runtime::Claude, "app-2").unwrap(),
         None
     );
+    assert_eq!(
+        fs::read_dir(root.join(".versions")).unwrap().count(),
+        1,
+        "a matching active pin must not be replaced"
+    );
     assert!(f.requests.iter().all(|url| !url.contains("latest")));
     assert_eq!(f.requests[1], p.url);
+}
+#[test]
+fn concurrent_first_installs_share_runtime_directory_creation() {
+    for _ in 0..8 {
+        let t = Temp::new();
+        let root = t.0.join("runtimes");
+        std::thread::scope(|scope| {
+            let claude = scope.spawn(|| {
+                let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+                runtime::install(&root, "app", &p, &mut f, &mut Version("1.2.3"))
+            });
+            let codex = scope.spawn(|| {
+                let (p, mut f) = fake_for(
+                    Runtime::Codex,
+                    "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+                    b'0',
+                    Os::Linux,
+                    Arch::X64,
+                );
+                runtime::install(&root, "app", &p, &mut f, &mut Version("codex-cli 1.2.3"))
+            });
+            assert!(claude.join().unwrap().is_ok());
+            assert!(codex.join().unwrap().is_ok());
+        });
+        assert!(
+            runtime::candidate(&root, Runtime::Claude, "app")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            runtime::candidate(&root, Runtime::Codex, "app")
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+#[test]
+fn failed_legacy_sidecar_write_does_not_undo_activation() {
+    let t = Temp::new();
+    let root = t.0.join("runtimes");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("claude.json")).unwrap();
+    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+    let binary = runtime::install(&root, "app", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    assert!(binary.is_file());
+    assert_eq!(runtime::candidate_for_pin(&root, &p).unwrap(), Some(binary));
+    assert!(root.join("claude.json").is_dir());
+    assert!(!fs::read_dir(&root).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".write-")
+    }));
 }
 #[test]
 fn corrupt_download_cannot_replace_active_runtime() {
@@ -454,14 +517,32 @@ fn pin_keyed_lookup_survives_app_updates_and_prunes_inactive_versions() {
     let root = t.0.join("runtimes");
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
     let first = runtime::install(&root, "app-1", &p, &mut f, &mut Version("1.2.3")).unwrap();
-    let second = runtime::install(&root, "app-2", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    let reused = runtime::install(&root, "app-2", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    assert_eq!(reused, first);
     assert_eq!(
         runtime::candidate_for_pin(&root, &p).unwrap(),
-        Some(second.clone())
+        Some(first.clone())
     );
     let mut different = p.clone();
     different.version = "9.9.9".into();
     assert_eq!(runtime::candidate_for_pin(&root, &different).unwrap(), None);
+
+    let (mut newer_pin, mut newer_registry) = fake(Runtime::Claude, "package/claude", b'0');
+    newer_pin.version = "1.2.4".into();
+    newer_registry.metadata["version"] = json!("1.2.4");
+    let second = runtime::install(
+        &root,
+        "app-2",
+        &newer_pin,
+        &mut newer_registry,
+        &mut Version("1.2.4"),
+    )
+    .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        runtime::candidate_for_pin(&root, &newer_pin).unwrap(),
+        Some(second.clone())
+    );
     let removed = runtime::prune_inactive(&root, Runtime::Claude).unwrap();
     assert_eq!(removed, 1);
     assert!(!first.exists());
