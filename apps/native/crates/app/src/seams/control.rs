@@ -27,93 +27,81 @@ pub trait PlatformControl {
     fn events(&self) -> async_channel::Receiver<Value>;
 }
 
-/// The Linux control: the GPUI control core (`pm_shell::control_gpui`),
-/// the same state machine the rendered entity dispatches through. The
-/// interaction methods (`press`, `toggle`, `choose`, …) mirror what the
-/// entity's pointer and keyboard wiring calls.
+/// The Linux control: the GPUI control handle (`pm_shell::control_gpui`),
+/// the one ownership chain of the control's state machine and event
+/// channel. The handle is driven headless until the surface draws it;
+/// `into_handle` then moves the same core and channel into the
+/// `GpuiControl` entity, so the events this object's receiver reports keep
+/// flowing when the pointer and keyboard drive the rendered control.
 #[cfg(target_os = "linux")]
 pub struct LinuxControl {
-    core: pm_shell::control_gpui::ControlCore,
-    tokens: pm_design::Tokens,
-    sender: async_channel::Sender<Value>,
-    receiver: async_channel::Receiver<Value>,
+    handle: pm_shell::control_gpui::ControlHandle,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxControl {
     pub fn new(spec: pm_shell::control::ControlSpec<'_>, tokens: &pm_design::Tokens) -> Self {
-        let (sender, receiver) = async_channel::bounded(32);
         Self {
-            core: pm_shell::control_gpui::ControlCore::new(spec),
-            tokens: tokens.clone(),
-            sender,
-            receiver,
+            handle: pm_shell::control_gpui::ControlHandle::new(spec, tokens),
         }
+    }
+
+    /// The control's ownership chain, moved into `GpuiControl::new` when
+    /// the surface draws it. The entity is the control from then on; the
+    /// events channel and the state machine carry over unchanged.
+    pub fn into_handle(self) -> pm_shell::control_gpui::ControlHandle {
+        self.handle
     }
 
     pub fn press(&mut self) {
-        let events = self.core.press();
-        self.send(events);
+        self.handle.press();
     }
     pub fn toggle(&mut self) {
-        let events = self.core.toggle();
-        self.send(events);
+        self.handle.toggle();
     }
     pub fn choose(&mut self, index: usize) {
-        let events = self.core.choose(index);
-        self.send(events);
+        self.handle.choose(index);
     }
     pub fn choose_segment(&mut self, index: usize) {
-        let events = self.core.choose_segment(index);
-        self.send(events);
+        self.handle.choose_segment(index);
     }
     pub fn end_slide(&mut self) {
-        let events = self.core.end_slide();
-        self.send(events);
+        self.handle.end_slide();
     }
     pub fn slide_to(&mut self, position: f64) {
-        self.core.slide_to(position);
+        self.handle.slide_to(position);
     }
     pub fn nudge(&mut self, up: bool) {
-        let events = self.core.nudge(up);
-        self.send(events);
+        self.handle.nudge(up);
     }
     pub fn insert_text(&mut self, text: &str) {
-        let events = self.core.insert_text(text);
-        self.send(events);
+        self.handle.insert_text(text);
     }
     pub fn key_down(&mut self, key: &str, typed: Option<&str>) {
-        let events = self.core.key_down(key, typed);
-        self.send(events);
-    }
-
-    fn send(&mut self, events: Vec<Value>) {
-        for event in events {
-            let _ = self.sender.try_send(event);
-        }
+        self.handle.key_down(key, typed);
     }
 }
 
 #[cfg(target_os = "linux")]
 impl PlatformControl for LinuxControl {
     fn spec(&self) -> &ControlSpecData {
-        self.core.spec()
+        self.handle.core.spec()
     }
 
     fn set_value(&mut self, value: Value, options: Vec<Value>) {
-        self.core.set_value(value, options);
+        self.handle.core.set_value(value, options);
     }
 
     fn set_enabled(&mut self, enabled: bool) {
-        self.core.set_enabled(enabled);
+        self.handle.core.set_enabled(enabled);
     }
 
     fn measure(&self) -> (f32, f32) {
-        self.core.measure(&self.tokens)
+        self.handle.core.measure(&self.handle.tokens)
     }
 
     fn events(&self) -> async_channel::Receiver<Value> {
-        self.receiver.clone()
+        self.handle.receiver.clone()
     }
 }
 

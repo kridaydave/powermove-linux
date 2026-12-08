@@ -12,9 +12,6 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// A control built from a [`ControlSpec`]: one focusable, labelled element
-/// that reports the same values the AppKit control reports (a pop-up its
-/// row's value, a switch its state, a search its text and navigation keys).
 /// The control's state machine, independent of GPUI: what value it holds,
 /// whether its menu is open or its knob is held, and which events an
 /// interaction sends. Direct-dispatch tests drive it without a windowing
@@ -26,6 +23,8 @@ pub struct ControlCore {
     open: bool,
     /// A slider drag in progress; its value goes out when the drag ends.
     sliding: Option<f64>,
+    /// The pop-up row the keyboard sits on, while the menu is open.
+    highlight: Option<usize>,
 }
 
 impl ControlCore {
@@ -36,6 +35,7 @@ impl ControlCore {
             enabled: !disabled,
             open: false,
             sliding: None,
+            highlight: None,
         }
     }
 
@@ -108,6 +108,11 @@ impl ControlCore {
         }
         if matches!(self.spec.kind, Kind::Popup) {
             self.open = !self.open;
+            if self.open {
+                self.seat_highlight();
+            } else {
+                self.highlight = None;
+            }
             return Vec::new();
         }
         vec![Value::Null]
@@ -130,12 +135,18 @@ impl ControlCore {
     /// A pop-up row chosen by index: the event is the row's value.
     pub fn choose(&mut self, index: usize) -> Vec<Value> {
         self.open = false;
+        self.highlight = None;
         if !self.enabled {
             return Vec::new();
         }
         let Some(row) = self.spec.options.get(index).cloned() else {
             return Vec::new();
         };
+        if row.get("header") == Some(&Value::Bool(true))
+            || row.get("disabled") == Some(&Value::Bool(true))
+        {
+            return Vec::new();
+        }
         let value = row_value(&row).clone();
         self.spec.value = value.clone();
         vec![value]
@@ -144,6 +155,11 @@ impl ControlCore {
     /// A segment chosen by index: the event is the index.
     pub fn choose_segment(&mut self, index: usize) -> Vec<Value> {
         if !self.enabled || index >= self.spec.options.len() {
+            return Vec::new();
+        }
+        // AppKit disables the segment itself: a disabled row cannot be
+        // chosen by pointer or keyboard.
+        if self.spec.options[index].get("disabled") == Some(&Value::Bool(true)) {
             return Vec::new();
         }
         self.spec.value = json!(index as i64);
@@ -247,6 +263,56 @@ impl ControlCore {
     /// The pop-up's menu dismissed without a choice.
     pub fn dismiss(&mut self) {
         self.open = false;
+        self.highlight = None;
+    }
+
+    /// The pop-up row the keyboard sits on, for the menu's highlight.
+    pub fn highlight(&self) -> Option<usize> {
+        self.highlight
+    }
+
+    /// A row the keyboard can sit on: not a section header, not disabled.
+    fn selectable(&self, index: usize) -> bool {
+        self.spec.options.get(index).is_some_and(|row| {
+            row.get("header") != Some(&Value::Bool(true))
+                && row.get("disabled") != Some(&Value::Bool(true))
+        })
+    }
+
+    /// The highlight seated where a menu opens: the chosen row, or the
+    /// first row a key can land on.
+    fn seat_highlight(&mut self) {
+        let chosen = self
+            .spec
+            .options
+            .iter()
+            .position(|row| row_value(row) == &self.spec.value)
+            .filter(|index| self.selectable(*index));
+        self.highlight =
+            chosen.or_else(|| (0..self.spec.options.len()).find(|i| self.selectable(*i)));
+    }
+
+    /// The highlight stepped through the rows a key can land on, wrapping
+    /// at the menu's ends as a pull-down's arrows do.
+    fn step_highlight(&mut self, forward: bool) {
+        let count = self.spec.options.len();
+        if count == 0 {
+            return;
+        }
+        let start = self
+            .highlight
+            .unwrap_or(if forward { count - 1 } else { 0 });
+        for step in 1..=count {
+            let index = if forward {
+                (start + step) % count
+            } else {
+                (start + count - step) % count
+            };
+            if self.selectable(index) {
+                self.highlight = Some(index);
+                return;
+            }
+        }
     }
 
     /// The control key event mapping, portable across hosts. Returns the
@@ -278,12 +344,25 @@ impl ControlCore {
             Kind::Popup => match key {
                 "enter" | "space" | "down" if !self.open => {
                     self.open = true;
+                    self.seat_highlight();
                     Vec::new()
                 }
                 "escape" => {
                     self.dismiss();
                     Vec::new()
                 }
+                "up" if self.open => {
+                    self.step_highlight(false);
+                    Vec::new()
+                }
+                "down" if self.open => {
+                    self.step_highlight(true);
+                    Vec::new()
+                }
+                "enter" | "space" if self.open => match self.highlight {
+                    Some(index) => self.choose(index),
+                    None => Vec::new(),
+                },
                 _ => Vec::new(),
             },
             Kind::Search | Kind::Text => {
@@ -330,6 +409,81 @@ impl ControlCore {
     }
 }
 
+/// One control before and after it is drawn: the state machine and the
+/// event channel, in one ownership chain. A surface (or the `PlatformControl`
+/// seam) drives the handle headless — tests, measurement, model echoes —
+/// then moves it into [`GpuiControl`], the entity that draws and dispatches
+/// it. The same channel carries every event either way, so a receiver taken
+/// before the entity exists still reports the pointer and keyboard's events.
+pub struct ControlHandle {
+    /// The control's state machine.
+    pub core: ControlCore,
+    /// The design tokens measurement uses.
+    pub tokens: Tokens,
+    /// The event channel's sending half, shared with the entity.
+    pub sender: async_channel::Sender<Value>,
+    /// The control's events: a pop-up's row value, a switch's state, a
+    /// segment's index, a field's text and its `{"key": …}` navigation.
+    pub receiver: async_channel::Receiver<Value>,
+}
+
+impl ControlHandle {
+    pub fn new(spec: ControlSpec<'_>, tokens: &Tokens) -> Self {
+        let (sender, receiver) = async_channel::bounded(32);
+        Self {
+            core: ControlCore::new(spec),
+            tokens: tokens.clone(),
+            sender,
+            receiver,
+        }
+    }
+
+    fn send(&mut self, events: Vec<Value>) {
+        for event in events {
+            let _ = self.sender.try_send(event);
+        }
+    }
+
+    // -- Direct dispatch: the same interactions the entity's pointer and
+    // keyboard wiring performs, for a control not (yet) drawn. --
+
+    pub fn press(&mut self) {
+        let events = self.core.press();
+        self.send(events);
+    }
+    pub fn toggle(&mut self) {
+        let events = self.core.toggle();
+        self.send(events);
+    }
+    pub fn choose(&mut self, index: usize) {
+        let events = self.core.choose(index);
+        self.send(events);
+    }
+    pub fn choose_segment(&mut self, index: usize) {
+        let events = self.core.choose_segment(index);
+        self.send(events);
+    }
+    pub fn slide_to(&mut self, position: f64) {
+        self.core.slide_to(position);
+    }
+    pub fn end_slide(&mut self) {
+        let events = self.core.end_slide();
+        self.send(events);
+    }
+    pub fn nudge(&mut self, up: bool) {
+        let events = self.core.nudge(up);
+        self.send(events);
+    }
+    pub fn insert_text(&mut self, text: &str) {
+        let events = self.core.insert_text(text);
+        self.send(events);
+    }
+    pub fn key_down(&mut self, key: &str, typed: Option<&str>) {
+        let events = self.core.key_down(key, typed);
+        self.send(events);
+    }
+}
+
 /// A control built from a [`ControlSpec`]: one focusable, labelled element
 /// that reports the same values the AppKit control reports (a pop-up its
 /// row's value, a switch its state, a search its text and navigation keys).
@@ -347,14 +501,16 @@ pub struct GpuiControl {
 impl EventEmitter<Value> for GpuiControl {}
 
 impl GpuiControl {
-    pub fn new(spec: ControlSpec<'_>, t: &Tokens, cx: &mut Context<Self>) -> Self {
-        let (sender, receiver) = async_channel::bounded(32);
+    /// The entity over a control handle: the same core and channel the
+    /// handle drove, so events already subscribed keep flowing once the
+    /// control is drawn.
+    pub fn new(handle: ControlHandle, cx: &mut Context<Self>) -> Self {
         Self {
-            core: ControlCore::new(spec),
-            tokens: t.clone(),
+            core: handle.core,
+            tokens: handle.tokens,
             motion: Motion::default(),
-            sender,
-            receiver,
+            sender: handle.sender,
+            receiver: handle.receiver,
             focus: cx.focus_handle().tab_stop(true),
             track: Rc::default(),
         }
@@ -555,12 +711,18 @@ impl GpuiControl {
             .filter(|(_, row)| row.get("header") != Some(&json!(true)))
             .map(|(index, row)| {
                 let checked = row_value(row) == &value;
+                let highlighted = self.core.highlight() == Some(index);
+                let disabled = row.get("disabled") == Some(&json!(true));
                 kit.menu_row(
                     format!("control.{}.row{index}", self.spec().identifier),
                     row_title(row).to_owned(),
                     Some(checked),
                     None,
                 )
+                .when(highlighted, |row| {
+                    row.bg(kit::ink(t.colors.text, t.translucency.hover))
+                })
+                .when(disabled, |row| row.opacity(0.4))
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(index, cx)))
                 .into_any_element()
             })
@@ -682,9 +844,19 @@ impl GpuiControl {
             }),
         )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-            if this.core.sliding.is_some() && event.pressed_button == Some(MouseButton::Left) {
-                let position = this.slider_position(event.position.x);
+            if this.core.sliding.is_none() {
+                return;
+            }
+            if event.pressed_button == Some(MouseButton::Left) {
+                let position = this
+                    .core
+                    .position_at(this.slider_position(event.position.x));
                 this.slide_to(position, cx);
+            } else {
+                // The button came up outside the hitbox: mouse-up never
+                // reaches the control, so the move that first reports the
+                // release ends the drag and commits the value.
+                this.end_slide(cx);
             }
         }))
         .on_mouse_up(

@@ -57,3 +57,23 @@ fn shortcuts_come_from_the_menu_bar_chords() {
     // identity is untouched either way.
     assert_eq!(entries[0].command, "copy");
 }
+
+#[test]
+fn label_only_leaf_rows_carry_their_preorder_receipt() {
+    let entries = entries_from_options(&[
+        json!({"label":"Section","header":true}),
+        json!("Clip"),
+        Value::Null,
+        json!({"label":"Group","children":[json!("Nested")]}),
+        json!({"label":"Trailer","id":"trailer"}),
+    ]);
+    // Every row counts in the preorder, headers and separators included,
+    // so the receipt is the index `v4_menu::menu_item` resolves.
+    assert_eq!(entries[1].command, "#1");
+    assert_eq!(entries[3].children[0].command, "#4");
+    assert_eq!(entries[4].command, "trailer");
+    assert!(
+        entries[3].command.is_empty(),
+        "a submenu's parent is no action"
+    );
+}

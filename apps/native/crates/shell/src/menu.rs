@@ -957,13 +957,26 @@ pub(crate) fn owns_text_edit(is_text_view: bool, class_name: &str) -> bool {
 /// with no action; a label comes from `label` or a plain string row; a row
 /// is disabled by `"disabled":true` or `"enabled":false`; `checked` shows
 /// the mark; `children` nest. The entry's command is the row's `command`
-/// or `id` — rows that name neither carry no command, as before.
+/// or `id`; a selectable leaf row naming neither carries its `#<preorder>`
+/// receipt instead, so its choice still reaches the presenter.
 pub fn entries_from_options(options: &[serde_json::Value]) -> Vec<MenuEntry> {
-    options.iter().map(entry_from_option).collect()
+    let mut next = 0;
+    entries_counting(options, &mut next)
 }
 
-fn entry_from_option(option: &serde_json::Value) -> MenuEntry {
+fn entries_counting(options: &[serde_json::Value], next: &mut usize) -> Vec<MenuEntry> {
+    options
+        .iter()
+        .map(|option| entry_from_option(option, next))
+        .collect()
+}
+
+fn entry_from_option(option: &serde_json::Value, next: &mut usize) -> MenuEntry {
     use serde_json::Value;
+    // The preorder index names rows exactly as `v4_menu::menu_item` does:
+    // every row counts, separators and headers included.
+    let index = *next;
+    *next += 1;
     if option.is_null() || option.get("separator") == Some(&Value::Bool(true)) {
         return MenuEntry::separator();
     }
@@ -978,19 +991,34 @@ fn entry_from_option(option: &serde_json::Value) -> MenuEntry {
     let children = option
         .get("children")
         .and_then(Value::as_array)
-        .map(|rows| entries_from_options(rows))
+        .map(|rows| entries_counting(rows, next))
         .unwrap_or_default();
+    // A row's own command or id is its dispatch name. A selectable leaf
+    // row that names neither still reports its choice: the `#<index>`
+    // receipt is the row's preorder index, which the presenting surface
+    // maps back through `menu_item` — the same `Option<usize>` the AppKit
+    // tracking returns. Without it a label-only row (the colour scope
+    // choices) would reduce to an inert entry.
     let command = option
         .get("command")
         .and_then(Value::as_str)
         .or_else(|| option.get("id").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_owned();
-    let shortcut = if command.is_empty() {
-        None
-    } else {
-        chord_for(&command).map(|chord| accelerator(&chord).0)
-    };
+        .map(str::to_owned)
+        // A submenu's parent is no action, as on AppKit: only leaf rows
+        // report a choice.
+        .unwrap_or_else(|| {
+            if children.is_empty() {
+                format!("#{index}")
+            } else {
+                String::new()
+            }
+        });
+    let shortcut = option
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .and_then(chord_for)
+        .map(|chord| accelerator(&chord).0);
     MenuEntry {
         label: label.to_owned(),
         command,

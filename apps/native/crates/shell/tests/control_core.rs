@@ -180,3 +180,79 @@ fn a_owned_spec_is_the_contract_the_core_is_built_from() {
     let control = core(data.clone());
     assert_eq!(control.spec(), &data);
 }
+
+#[test]
+fn a_disabled_segment_cannot_be_chosen() {
+    let mut data = spec(Kind::Segmented, json!(0));
+    data.options = vec![
+        json!({"label":"One"}),
+        json!({"label":"Two","disabled":true}),
+    ];
+    let mut control = core(data);
+    assert!(
+        control.choose_segment(1).is_empty(),
+        "AppKit disables the segment itself: no choice, no event"
+    );
+    assert_eq!(control.spec().value, json!(0));
+    assert_eq!(control.choose_segment(0), vec![json!(0)]);
+}
+
+#[test]
+fn the_keyboard_drives_an_open_popup() {
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.options = vec![
+        json!({"label":"Alpha","v":"a"}),
+        json!({"label":"Beta","v":"b","disabled":true}),
+        json!({"label":"Gamma","v":"c"}),
+    ];
+    let mut control = core(data);
+    assert!(control.key_down("down", None).is_empty());
+    assert!(control.is_open(), "down opens the menu");
+    assert_eq!(control.highlight(), Some(0), "the chosen row is seated");
+    control.key_down("down", None);
+    assert_eq!(
+        control.highlight(),
+        Some(2),
+        "the step skips the disabled row"
+    );
+    control.key_down("down", None);
+    assert_eq!(control.highlight(), Some(0), "the menu wraps at its end");
+    control.key_down("up", None);
+    assert_eq!(control.highlight(), Some(2));
+    assert_eq!(
+        control.key_down("enter", None),
+        vec![json!("c")],
+        "enter chooses the highlighted row"
+    );
+    assert!(!control.is_open());
+    assert_eq!(control.spec().value, json!("c"));
+}
+
+#[test]
+fn escape_dismisses_an_open_popup_without_a_choice() {
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.options = vec![
+        json!({"label":"Alpha","v":"a"}),
+        json!({"label":"Beta","v":"b"}),
+    ];
+    let mut control = core(data);
+    control.key_down("down", None);
+    control.key_down("down", None);
+    assert!(control.key_down("escape", None).is_empty());
+    assert!(!control.is_open());
+    assert_eq!(control.highlight(), None);
+    assert_eq!(control.spec().value, json!("a"));
+}
+
+#[test]
+fn a_disabled_popup_row_sends_nothing() {
+    let mut data = spec(Kind::Popup, json!("a"));
+    data.options = vec![
+        json!({"label":"Alpha","v":"a"}),
+        json!({"label":"Beta","v":"b","disabled":true}),
+    ];
+    let mut control = core(data);
+    control.press();
+    assert!(control.choose(1).is_empty());
+    assert_eq!(control.spec().value, json!("a"));
+}
