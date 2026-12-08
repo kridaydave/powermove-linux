@@ -4,6 +4,8 @@
 use crate::session::Controller;
 use gpui::{AppContext, Context, Entity, prelude::*};
 use pm_kernel::{Command, Published};
+#[cfg(test)]
+use pm_model::{Map, Value};
 use pm_render::scopes::{ScopeConfig, ScopeFrame, ScopeMatrix, ScopeSignal, ScopeStage};
 use pm_shell::scopes::{
     Counts, INVALID_FRAME, Kind, Menu, READ_FAILED, ScopesView, raster, reading,
