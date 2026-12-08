@@ -119,6 +119,9 @@ for line in sys.stdin:
             |arg| arg.len() == 64 && arg.bytes().all(|byte| byte.is_ascii_hexdigit())
         )));
         assert!(powermove.get("env").is_none());
+        if provider == Provider::Chatgpt {
+            assert_eq!(powermove["env_vars"], json!([pm_agents::MCP_GRANT_ENV]));
+        }
         let grant = fs::read_to_string(format!("{}.env", capture.display())).unwrap();
         assert_eq!(grant.len(), 64);
         assert!(grant.bytes().all(|byte| byte.is_ascii_hexdigit()));

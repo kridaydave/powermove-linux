@@ -678,7 +678,7 @@ fn editor_config(command: &str, args: &[String], tools: &[String]) -> Value {
         "features":{"shell_tool":false,"view_image":false},
         "web_search":"disabled",
         "mcp_servers":{"powermove":{
-            "command":command,"args":args,"required":true,"startup_timeout_sec":30,
+            "command":command,"args":args,"env_vars":[crate::MCP_GRANT_ENV],"required":true,"startup_timeout_sec":30,
             "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"enabled_tools":tools,
             "default_tools_approval_mode":"approve"
         }}
@@ -748,7 +748,7 @@ fn codex_project(
     let (command, args) = env.mcp();
     let instructions = format!("{INSTRUCTIONS}\n\n{}", request.additional());
     let powermove = json!({
-        "command":command,"args":args,"required":true,"startup_timeout_sec":30,
+        "command":command,"args":args,"env_vars":[crate::MCP_GRANT_ENV],"required":true,"startup_timeout_sec":30,
         "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"default_tools_approval_mode":"approve"
     });
     let mut servers = serde_json::Map::new();
