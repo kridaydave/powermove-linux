@@ -6,8 +6,9 @@ use crate::colour_model::Color;
 use crate::colour_picker::{self, Picker};
 use crate::seams::modal::{ModalContentFactory, ModalHost, ModalId, ModalPlacement};
 use crate::seams::sheet::{
-    EditPolicy, OpenSheetHandle, SheetBlueprint, SheetError, SheetEvent, SheetHost, SheetId,
-    SheetKeyCommand, SheetNoteKind, SheetRowNote, SheetRowSpec, sheet_key_action,
+    EditPolicy, OpenSheetHandle, SheetBlueprint, SheetChoiceStyle, SheetError, SheetEvent,
+    SheetHost, SheetId, SheetKeyCommand, SheetNoteKind, SheetRowNote, SheetRowSpec,
+    sheet_key_action, surface_blueprint,
 };
 use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::Surface;
@@ -85,6 +86,11 @@ impl SheetState {
                     swatches.insert(row.id.clone(), row.value.clone());
                     enabled.insert(row.id.clone(), row.enabled);
                 }
+                SheetRowSpec::Choice(row) => {
+                    toggles.insert(row.id.clone(), row.selected);
+                    enabled.insert(row.id.clone(), row.enabled);
+                }
+                SheetRowSpec::Heading(_) => {}
                 SheetRowSpec::Button(button) => {
                     enabled.insert(button.id.clone(), button.enabled);
                     toggles.insert(button.id.clone(), button.selected);
@@ -387,11 +393,11 @@ impl LinuxSheetHost {
 impl SheetHost for LinuxSheetHost {
     fn open_surface(
         &mut self,
-        _owner: &WindowRef,
-        _surface: Surface,
-        _first: Option<&str>,
+        owner: &WindowRef,
+        surface: Surface,
+        first: Option<&str>,
     ) -> Result<OpenSheetHandle, SheetError> {
-        Err(SheetError::UnsupportedRow("surface"))
+        self.open_blueprint(owner, surface_blueprint(&surface), first)
     }
 
     fn open_blueprint(
@@ -449,6 +455,18 @@ impl SheetHost for LinuxSheetHost {
     fn select(&mut self, sheet: SheetId, id: &str, index: usize) {
         if let Some(state) = self.state(sheet) {
             state.borrow_mut().popups.insert(id.into(), index);
+        }
+    }
+
+    fn choice(&self, sheet: SheetId, id: &str) -> bool {
+        self.state(sheet)
+            .and_then(|state| state.borrow().toggles.get(id).copied())
+            .unwrap_or(false)
+    }
+
+    fn set_choice(&mut self, sheet: SheetId, id: &str, selected: bool) {
+        if let Some(state) = self.state(sheet) {
+            state.borrow_mut().toggles.insert(id.into(), selected);
         }
     }
 
@@ -1341,6 +1359,88 @@ impl SheetPresenter {
                         .into_any_element(),
                     );
                 }
+                SheetRowSpec::Choice(row) => {
+                    let row_id = row.id.clone();
+                    let row_label = row.label.clone();
+                    let row_selected = row.selected;
+                    let row_note = row.note.clone();
+                    let selected = state.toggles.get(&row_id).copied().unwrap_or(row_selected);
+                    let enabled = state.enabled.get(&row_id).copied().unwrap_or(row.enabled);
+                    let (control_size, secondary, muted, accent) = {
+                        let tokens = &self.tokens;
+                        (
+                            tokens.metrics.control,
+                            tokens.colors.secondary,
+                            tokens.colors.muted,
+                            tokens.colors.accent,
+                        )
+                    };
+                    let choice_id = row_id.clone();
+                    let action_id = row_id.clone();
+                    let style = row.style;
+                    let control = div()
+                        .id(format!("sheet-choice-{row_id}"))
+                        .debug_selector(|| format!("sheet-choice-{row_id}"))
+                        .role(Role::CheckBox)
+                        .aria_label(row_label.clone())
+                        .w(px(control_size))
+                        .h(px(control_size))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(enabled, |control| {
+                            control
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(state) =
+                                        view.registry.borrow().sheets.get(&sheet).cloned()
+                                    {
+                                        let mut state = state.borrow_mut();
+                                        let now = state
+                                            .toggles
+                                            .get(&choice_id)
+                                            .copied()
+                                            .unwrap_or(row_selected);
+                                        let next = match style {
+                                            SheetChoiceStyle::Radio => true,
+                                            SheetChoiceStyle::Checkbox => !now,
+                                        };
+                                        state.toggles.insert(choice_id.clone(), next);
+                                    }
+                                    Self::send_action(&view.registry, sheet, &action_id);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(
+                            div()
+                                .w(px((control_size * 0.58) as f32))
+                                .h(px((control_size * 0.58) as f32))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(if enabled { secondary } else { muted }))
+                                .when(selected, |mark| {
+                                    mark.bg(rgb(if enabled { accent } else { muted }))
+                                }),
+                        )
+                        .into_any_element();
+                    let note = self.note_text(state, &row_id, row_note.as_ref());
+                    rows.push(
+                        self.row_frame(&row_id, &row_label, control, note, layout)
+                            .into_any_element(),
+                    );
+                }
+                SheetRowSpec::Heading(row) => {
+                    rows.push(
+                        div()
+                            .pt(px(self.tokens.space.xs))
+                            .text_size(px(self.tokens.typography.label))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(self.tokens.colors.secondary))
+                            .child(row.title.clone())
+                            .into_any_element(),
+                    );
+                }
                 SheetRowSpec::Editor(_) | SheetRowSpec::Button(_) => {}
             }
         }
@@ -1443,6 +1543,8 @@ impl Render for SheetPresenter {
             .cloned();
         let key_actions = state.key_actions();
         let registry = self.registry.clone();
+        let max_height = (f32::from(window.viewport_size().height) - tokens.space.xl * 4.)
+            .max(tokens.space.xl * 8.);
         div()
             .id("linux-modal-layer")
             .size_full()
@@ -1459,6 +1561,9 @@ impl Render for SheetPresenter {
                     .aria_label(state.blueprint.title.clone())
                     .mt(px(tokens.space.xl * 2.))
                     .w(px(width))
+                    .max_h(px(max_height))
+                    .flex()
+                    .flex_col()
                     .p(px(layout.inset as f32))
                     .rounded(px(outer_radius))
                     .bg(rgb(tokens.colors.panel_secondary))
@@ -1491,9 +1596,23 @@ impl Render for SheetPresenter {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(state.blueprint.title.clone()),
                     )
+                    .when_some(state.blueprint.line.clone(), |sheet, line| {
+                        sheet.child(
+                            div()
+                                .ml(px(layout.pad as f32))
+                                .mt(px(tokens.space.xs))
+                                .text_size(px(tokens.typography.body))
+                                .text_color(rgb(tokens.colors.secondary))
+                                .child(line),
+                        )
+                    })
                     .child(
                         div()
+                            .id("linux-sheet-body")
                             .mt(px(tokens.space.sm))
+                            .min_h_0()
+                            .flex_1()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .rounded(px(card_radius))
@@ -1501,6 +1620,15 @@ impl Render for SheetPresenter {
                             .p(px(layout.pad as f32))
                             .children(rows),
                     )
+                    .when_some(state.blueprint.warning.clone(), |sheet, warning| {
+                        sheet.child(
+                            div()
+                                .mt(px(tokens.space.xs))
+                                .text_size(px(tokens.typography.body))
+                                .text_color(rgb(tokens.colors.warning))
+                                .child(warning),
+                        )
+                    })
                     .when_some(footer_note, |sheet, (text, rgb)| {
                         sheet.child(
                             div()

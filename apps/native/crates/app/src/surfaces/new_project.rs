@@ -125,6 +125,8 @@ pub fn blueprint(form: &NewProjectForm) -> SheetBlueprint {
     let (image, accessibility, tooltip) = form.link_presentation();
     SheetBlueprint {
         title: SHEET_TITLE.into(),
+        line: None,
+        warning: None,
         wide: false,
         rows: vec![
             SheetRowSpec::Text(SheetTextRow {

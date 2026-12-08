@@ -3,7 +3,7 @@
 //! controls; product code sees only ids and values.
 
 use crate::seams::window::WindowRef;
-use crate::surfaces::dialog_model::Surface;
+use crate::surfaces::dialog_model::{NativePiece, Surface};
 
 pub use crate::surfaces::dialog_model::EditPolicy;
 
@@ -92,6 +92,9 @@ pub trait SheetHost {
     fn text(&self, sheet: SheetId, id: &str) -> String;
     fn popup(&self, sheet: SheetId, id: &str) -> Option<usize>;
     fn select(&mut self, sheet: SheetId, id: &str, index: usize);
+    /// A radio/checkbox row's current state.
+    fn choice(&self, sheet: SheetId, id: &str) -> bool;
+    fn set_choice(&mut self, sheet: SheetId, id: &str, selected: bool);
     fn set_text(&mut self, sheet: SheetId, id: &str, value: &str);
     fn enable(&mut self, sheet: SheetId, id: &str, enabled: bool);
     fn describe(&mut self, sheet: SheetId, id: &str, text: &str, rgb: u32);
@@ -227,6 +230,27 @@ pub struct SheetSwatchRow {
     pub note: Option<SheetRowNote>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetChoiceStyle {
+    Radio,
+    Checkbox,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetChoiceRow {
+    pub id: String,
+    pub label: String,
+    pub selected: bool,
+    pub enabled: bool,
+    pub style: SheetChoiceStyle,
+    pub note: Option<SheetRowNote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetHeadingRow {
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SheetRowSpec {
     Text(SheetTextRow),
@@ -235,6 +259,8 @@ pub enum SheetRowSpec {
     Editor(SheetEditorRow),
     Popup(SheetPopupRow),
     Swatch(SheetSwatchRow),
+    Choice(SheetChoiceRow),
+    Heading(SheetHeadingRow),
     /// Declares a button. Footer buttons are declared here and referenced by
     /// `SheetBlueprint::footer`; they are not separate content rows.
     Button(SheetButtonSpec),
@@ -255,6 +281,8 @@ impl SheetRowSpec {
             Self::Editor(row) => vec![row.id.as_str()],
             Self::Popup(row) => vec![row.id.as_str()],
             Self::Swatch(row) => vec![row.id.as_str()],
+            Self::Choice(row) => vec![row.id.as_str()],
+            Self::Heading(_) => vec![],
             Self::Button(button) => vec![button.id.as_str()],
         }
     }
@@ -263,6 +291,10 @@ impl SheetRowSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetBlueprint {
     pub title: String,
+    /// Explanatory context under the title, when the source surface has one.
+    pub line: Option<String>,
+    /// A sheet-wide warning under its rows.
+    pub warning: Option<String>,
     pub wide: bool,
     pub rows: Vec<SheetRowSpec>,
     /// Stable button ids in display order.
@@ -297,6 +329,152 @@ impl SheetBlueprint {
             }
         }
         Ok(())
+    }
+}
+
+/// Lowers the older portable `Surface` form description to the row blueprint
+/// both platform sheet hosts present. This is a mechanical control mapping:
+/// grouped fields gain heading rows, two-value number fields stay one pair,
+/// choice controls keep their radio/checkbox semantics, and footer buttons keep
+/// their authored order.
+pub fn surface_blueprint(surface: &Surface) -> SheetBlueprint {
+    fn note(field: &crate::surfaces::dialog_model::Field) -> Option<SheetRowNote> {
+        if let Some(error) = field.error {
+            return Some(SheetRowNote {
+                text: error.into(),
+                reserve: Some(error.into()),
+                kind: SheetNoteKind::Danger,
+            });
+        }
+        field.description.as_ref().map(|text| SheetRowNote {
+            text: text.clone(),
+            reserve: Some(if field.id == "duration" {
+                crate::dialogs::cut_many(99)
+            } else {
+                text.clone()
+            }),
+            kind: if field.warning {
+                SheetNoteKind::Warning
+            } else {
+                SheetNoteKind::Muted
+            },
+        })
+    }
+
+    let mut rows = Vec::new();
+    for field in &surface.fields {
+        if let Some(group) = surface
+            .groups
+            .iter()
+            .find(|group| group.fields.first() == Some(&field.id.as_str()))
+        {
+            rows.push(SheetRowSpec::Heading(SheetHeadingRow {
+                title: group.title.into(),
+            }));
+        }
+        let note = note(field);
+        let row = match field.piece {
+            NativePiece::NumberField if field.values.len() == 2 => {
+                SheetRowSpec::Pair(SheetPairRow {
+                    label: field.label.clone(),
+                    first: SheetPairField {
+                        id: format!("{}.0", field.id),
+                        label: "Width".into(),
+                        value: field.values[0].clone(),
+                    },
+                    second: SheetPairField {
+                        id: format!("{}.1", field.id),
+                        label: "Height".into(),
+                        value: field.values[1].clone(),
+                    },
+                    unit: field.unit.clone(),
+                    enabled: field.enabled,
+                    edit: field.edit_policy,
+                    trailing_button: None,
+                    note,
+                })
+            }
+            NativePiece::NumberField => SheetRowSpec::Number(SheetNumberRow {
+                id: field.id.clone(),
+                label: field.label.clone(),
+                value: field.values.first().cloned().unwrap_or_default(),
+                unit: field.unit.clone(),
+                enabled: field.enabled,
+                edit: field.edit_policy,
+                note,
+            }),
+            NativePiece::ColourWell => SheetRowSpec::Swatch(SheetSwatchRow {
+                id: field.id.clone(),
+                label: field.label.clone(),
+                value: field.values.first().cloned().unwrap_or_default(),
+                enabled: field.enabled,
+                note,
+            }),
+            NativePiece::PopUpButton => SheetRowSpec::Popup(SheetPopupRow {
+                id: field.id.clone(),
+                label: field.label.clone(),
+                items: field.values.clone(),
+                selected: field.selected,
+                enabled: field.enabled,
+                note,
+            }),
+            NativePiece::Checkbox | NativePiece::Radio => SheetRowSpec::Choice(SheetChoiceRow {
+                id: field.id.clone(),
+                label: field.label.clone(),
+                selected: field.values.first().is_some_and(|value| value == "true"),
+                enabled: field.enabled,
+                style: if field.piece == NativePiece::Radio {
+                    SheetChoiceStyle::Radio
+                } else {
+                    SheetChoiceStyle::Checkbox
+                },
+                note,
+            }),
+            _ if surface.expression_editor => SheetRowSpec::Editor(SheetEditorRow {
+                id: field.id.clone(),
+                label: field.label.clone(),
+                value: field.values.first().cloned().unwrap_or_default(),
+                lines: 7,
+                edit: field.edit_policy,
+                note,
+            }),
+            _ => SheetRowSpec::Text(SheetTextRow {
+                id: field.id.clone(),
+                label: field.label.clone(),
+                value: field.values.first().cloned().unwrap_or_default(),
+                secure: field.secure,
+                enabled: field.enabled,
+                edit: field.edit_policy,
+                note,
+            }),
+        };
+        rows.push(row);
+    }
+    let mut footer = Vec::new();
+    for button in &surface.buttons {
+        rows.push(SheetRowSpec::Button(SheetButtonSpec {
+            id: button.id.into(),
+            label: button.label.into(),
+            enabled: button.enabled,
+            default: button.default,
+            cancel: button.label == "Cancel",
+            image: None,
+            accessibility_label: None,
+            tooltip: None,
+            toggle: false,
+            selected: false,
+        }));
+        footer.push(button.id.into());
+    }
+    SheetBlueprint {
+        title: surface.title.clone(),
+        line: surface.line.clone(),
+        warning: surface.warning.clone(),
+        wide: surface.expression_editor || surface.width_token == "metrics.sheet_width_wide",
+        rows,
+        footer,
+        footer_leading: None,
+        sheet_keys: surface.sheet_keys,
     }
 }
 
@@ -439,6 +617,8 @@ mod tests {
     fn blueprint() -> SheetBlueprint {
         SheetBlueprint {
             title: "New Project".into(),
+            line: None,
+            warning: None,
             wide: false,
             rows: vec![
                 SheetRowSpec::Text(text("name")),

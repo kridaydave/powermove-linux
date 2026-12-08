@@ -3,6 +3,7 @@ mod acceptance;
 mod agent_clients;
 mod agents;
 mod alert;
+mod c12a;
 mod canvas_text;
 mod engine;
 pub(crate) mod entry;
@@ -282,6 +283,7 @@ struct Editor {
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     sheet_host: sheet::LinuxSheetHost,
     new_project_sheet: Option<NewProjectSheet>,
+    composition_sheet: Option<c12a::CompositionSheet>,
     panels: panels::Panels,
     timeline_bounds: Bounds<gpui::Pixels>,
     disabled_commands: BTreeSet<String>,
@@ -670,6 +672,7 @@ impl Editor {
             menu_bar,
             sheet_host: sheet::LinuxSheetHost::new(pm_shell::scale().clone(), cx),
             new_project_sheet: None,
+            composition_sheet: None,
             panels: panels::Panels::default(),
             timeline_bounds: Bounds::default(),
             disabled_commands: BTreeSet::new(),
@@ -4013,6 +4016,9 @@ impl Editor {
             "toggleSkimming" | "toggleAudioSkimming" => true,
             "openRecent" => self.ready && !self.recent.is_empty(),
             "newProject" => self.ready && !self.busy && self.new_project_sheet.is_none(),
+            "newComposition" | "compositionSettings" => {
+                self.published.is_some() && !self.busy && self.composition_sheet.is_none()
+            }
             "open" => self.ready && !self.busy,
             "delete" => {
                 !self.busy
@@ -4070,6 +4076,8 @@ impl Editor {
         let frame = 1. / self.timeline.index.fps.max(1.);
         match command {
             "newProject" => self.show_new_project(window, cx),
+            "newComposition" => self.show_composition_sheet(false, None, window, cx),
+            "compositionSettings" => self.show_composition_sheet(true, None, window, cx),
             "open" => self.pick(Pick::Project, cx),
             "newWindow" | "newTab" => {
                 if self.disposition == EditorDisposition::DevelopmentHarness {
@@ -5932,6 +5940,74 @@ mod tests {
                 assert!(
                     !editor.transport_command("stepFrames", &[], false, cx),
                     "no argument is not a command"
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn composition_sheet_events_validate_and_cancel_without_writing(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let project = fixture.session.project.clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let context = crate::dialogs::kernel::Context::capture(&editor.kernel, &project)
+                    .expect("open composition context");
+                let seed = context.composition_draft(true).expect("composition draft");
+                let surface = seed.surface(
+                    crate::surfaces::dialog_model::DialogId("composition:test".into()),
+                    crate::surfaces::dialog_model::WindowId(project.clone()),
+                    true,
+                    0,
+                );
+                let open = editor
+                    .sheet_host
+                    .open_blueprint(
+                        &WindowRef::new(31),
+                        crate::seams::sheet::surface_blueprint(&surface),
+                        surface.first_selected.as_deref(),
+                    )
+                    .unwrap();
+                let sheet = open.id;
+                editor.composition_sheet = Some(c12a::CompositionSheet {
+                    context,
+                    seed,
+                    settings: true,
+                    sheet,
+                });
+                let revision = editor.published.as_ref().unwrap().revision();
+                editor.sheet_host.set_text(sheet, "fps", "0");
+                assert!(!editor.composition_action(
+                    &SheetEvent::Committed {
+                        id: "fps".into(),
+                        value: "0".into(),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    editor.sheet_host.description(sheet, "fps").as_deref(),
+                    Some(crate::dialogs::RATE_ERROR)
+                );
+                editor.sheet_host.set_text(sheet, "duration", "0");
+                assert!(!editor.composition_action(
+                    &SheetEvent::Committed {
+                        id: "duration".into(),
+                        value: "0".into(),
+                    },
+                    cx,
+                ));
+                assert_eq!(
+                    editor.sheet_host.description(sheet, "duration").as_deref(),
+                    Some(crate::dialogs::DURATION_ERROR),
+                    "validation must not be overwritten by the duration helper"
+                );
+                assert!(editor.composition_action(&SheetEvent::Cancelled, cx));
+                assert!(editor.composition_sheet.is_none());
+                assert_eq!(
+                    editor.kernel.published(&project).unwrap().revision(),
+                    revision,
+                    "cancel writes no composition settings"
                 );
             });
         });

@@ -3,9 +3,9 @@
 //! ever does work. One presenter serves every form on the sheet_layout recipe.
 use crate::dialogs::sheet_layout::native::Sheet;
 use crate::seams::sheet::{
-    EditPolicy, OpenSheetHandle, SheetBlueprint, SheetError, SheetEvent, SheetEventAdapter,
-    SheetHost, SheetId, SheetKeyCommand, SheetNoteKind, SheetRowNote, SheetRowSpec,
-    sheet_key_action,
+    EditPolicy, OpenSheetHandle, SheetBlueprint, SheetChoiceStyle, SheetError, SheetEvent,
+    SheetEventAdapter, SheetHost, SheetId, SheetKeyCommand, SheetNoteKind, SheetRowNote,
+    SheetRowSpec, sheet_key_action, surface_blueprint,
 };
 use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::{NativePiece, Surface};
@@ -328,6 +328,36 @@ impl OpenSheet {
             button.setEnabled(enabled);
         }
     }
+    pub fn choice(&self, id: &str) -> bool {
+        self.sheet
+            .controls
+            .get(id)
+            .and_then(|control| {
+                control
+                    .downcast_ref::<NSButton>()
+                    .map(NSButton::state)
+                    .or_else(|| {
+                        control
+                            .downcast_ref::<objc2_app_kit::NSSwitch>()
+                            .map(|switch| switch.state())
+                    })
+            })
+            .is_some_and(|state| state == objc2_app_kit::NSControlStateValueOn)
+    }
+    pub fn set_choice(&self, id: &str, selected: bool) {
+        let state = if selected {
+            objc2_app_kit::NSControlStateValueOn
+        } else {
+            objc2_app_kit::NSControlStateValueOff
+        };
+        if let Some(control) = self.sheet.controls.get(id) {
+            if let Some(button) = control.downcast_ref::<NSButton>() {
+                button.setState(state);
+            } else if let Some(switch) = control.downcast_ref::<objc2_app_kit::NSSwitch>() {
+                switch.setState(state);
+            }
+        }
+    }
     /// The well's colour as `#RRGGBB`, only once the person has changed it: an
     /// untouched well never rewrites the authored string it was seeded from.
     pub fn changed_colour(&self, id: &str) -> Option<String> {
@@ -412,6 +442,16 @@ impl SheetHost for AppKitSheetHost {
     fn select(&mut self, sheet: SheetId, id: &str, index: usize) {
         if let Some(sheet) = self.sheets.get(&sheet) {
             sheet.select(id, index);
+        }
+    }
+    fn choice(&self, sheet: SheetId, id: &str) -> bool {
+        self.sheets
+            .get(&sheet)
+            .is_some_and(|sheet| sheet.choice(id))
+    }
+    fn set_choice(&mut self, sheet: SheetId, id: &str, selected: bool) {
+        if let Some(sheet) = self.sheets.get(&sheet) {
+            sheet.set_choice(id, selected);
         }
     }
     fn set_text(&mut self, sheet: SheetId, id: &str, value: &str) {
@@ -525,9 +565,8 @@ fn configure_blueprint_button(spec: &crate::seams::sheet::SheetButtonSpec, butto
     }
 }
 
-/// Lowers the portable row blueprint to the same `Sheet` recipe. This is new
-/// adapter construction only; existing macOS sheets keep their hand-written
-/// `from_surface`/bespoke control creation unchanged.
+/// Lowers the portable row blueprint to the same `Sheet` recipe the macOS
+/// presenters use.
 fn blueprint_parts(
     blueprint: &SheetBlueprint,
     tokens: &pm_design::Tokens,
@@ -535,6 +574,9 @@ fn blueprint_parts(
     blueprint.validate()?;
     let mtm = MainThreadMarker::new().unwrap();
     let mut sheet = Sheet::new(&blueprint.title, tokens, blueprint.wide, mtm);
+    if let Some(line) = &blueprint.line {
+        sheet.line(line, tokens.typography.body.into(), tokens.colors.secondary);
+    }
     let mut descriptions = BTreeMap::new();
     for row in &blueprint.rows {
         let note_id = match row {
@@ -604,6 +646,35 @@ fn blueprint_parts(
                 sheet.swatch(&row.id, &row.label, well);
                 Some(row.id.as_str())
             }
+            SheetRowSpec::Choice(row) => {
+                match row.style {
+                    SheetChoiceStyle::Checkbox => {
+                        sheet.toggle(&row.id, &row.label, row.selected, row.enabled)
+                    }
+                    SheetChoiceStyle::Radio => {
+                        let button = unsafe {
+                            NSButton::radioButtonWithTitle_target_action(
+                                &NSString::from_str(&row.label),
+                                None,
+                                None,
+                                mtm,
+                            )
+                        };
+                        button.setState(if row.selected {
+                            objc2_app_kit::NSControlStateValueOn
+                        } else {
+                            objc2_app_kit::NSControlStateValueOff
+                        });
+                        button.setEnabled(row.enabled);
+                        sheet.option(&row.id, button.into_super());
+                    }
+                }
+                Some(row.id.as_str())
+            }
+            SheetRowSpec::Heading(row) => {
+                sheet.heading(&row.title);
+                None
+            }
             SheetRowSpec::Button(_) => None,
         };
         if let Some(id) = note_id {
@@ -614,10 +685,18 @@ fn blueprint_parts(
                 SheetRowSpec::Editor(row) => row.note.as_ref(),
                 SheetRowSpec::Popup(row) => row.note.as_ref(),
                 SheetRowSpec::Swatch(row) => row.note.as_ref(),
-                SheetRowSpec::Button(_) => None,
+                SheetRowSpec::Choice(row) => row.note.as_ref(),
+                SheetRowSpec::Heading(_) | SheetRowSpec::Button(_) => None,
             };
             blueprint_note(&mut sheet, &mut descriptions, id, note, tokens);
         }
+    }
+    if let Some(warning) = &blueprint.warning {
+        sheet.line(
+            warning,
+            tokens.typography.body.into(),
+            tokens.colors.warning,
+        );
     }
     for row in &blueprint.rows {
         if let SheetRowSpec::Button(button) = row {
@@ -659,6 +738,18 @@ const EXPRESSION_LINES: usize = 7;
 /// A multi-value number field makes one well per value: `{id}.0`, `{id}.1`.
 /// Returns the sheet and its fields' description lines.
 pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts {
+    if !surface.expression_editor {
+        let (sheet, descriptions) = blueprint_parts(&surface_blueprint(surface), tokens)
+            .expect("a portable surface lowers to its blueprint");
+        for field in &surface.fields {
+            if let (Some(placeholder), Some(control)) =
+                (field.placeholder, sheet.fields.get(&field.id))
+            {
+                control.setPlaceholderString(Some(&NSString::from_str(placeholder)));
+            }
+        }
+        return (sheet, descriptions);
+    }
     let mtm = MainThreadMarker::new().unwrap();
     let mut descriptions = BTreeMap::new();
     // An expression editor is the wide sheet: its field holds a line of source.

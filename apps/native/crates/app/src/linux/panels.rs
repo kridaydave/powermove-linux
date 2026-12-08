@@ -1126,6 +1126,26 @@ impl Editor {
                 }))
             }
             "project.effect" => self.project_panel_effect(&request.input, cx),
+            "timeline.effect" => match request.input["kind"].as_str() {
+                Some("command") => {
+                    self.panel_command(&request.input);
+                    Ok(Value::Null)
+                }
+                Some("openComposition") => {
+                    if let Some(id) = request.input["id"].as_str() {
+                        self.open_composition(id.into(), cx);
+                    }
+                    Ok(Value::Null)
+                }
+                Some("compositionSettings") => {
+                    if let Some(id) = request.input["id"].as_str() {
+                        let owner = self.window_ref().key();
+                        self.show_composition_sheet_for(true, Some(id.into()), owner, cx);
+                    }
+                    Ok(Value::Null)
+                }
+                _ => Err("This timeline action is unavailable on Linux".into()),
+            },
             "command" => {
                 let name = request.input["name"].as_str().unwrap_or_default();
                 if let Some(id) = name.strip_prefix("agentClientAdd.") {
@@ -1640,6 +1660,14 @@ impl Editor {
                         cx,
                     )
                 }
+            }
+            pm_panel_media::Effect::NewComposition => {
+                let owner = self.window_ref().key();
+                self.show_composition_sheet_for(false, None, owner, cx);
+            }
+            pm_panel_media::Effect::CompositionSettings(id) => {
+                let owner = self.window_ref().key();
+                self.show_composition_sheet_for(true, Some(id), owner, cx);
             }
             pm_panel_media::Effect::Focus(_) | pm_panel_media::Effect::ClearPreview => {}
             _ => {
