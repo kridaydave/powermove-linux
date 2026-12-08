@@ -65,15 +65,8 @@ fn fixture(profile: &Path) -> Option<PathBuf> {
     (cfg!(debug_assertions) && path.is_file()).then_some(path)
 }
 /// The running app's version: the bundle's, else the crate's.
-pub fn current_version() -> String {
-    info_string("CFBundleShortVersionString").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
-}
-fn info_string(key: &str) -> Option<String> {
-    NSBundle::mainBundle()
-        .objectForInfoDictionaryKey(&NSString::from_str(key))
-        .and_then(|v| v.downcast::<NSString>().ok())
-        .map(|v| v.to_string())
-}
+pub(crate) use crate::version::current_version;
+
 fn read_feed(path: &Path) -> std::result::Result<Feed, ServiceErrorCode> {
     let bytes = std::fs::read(path).map_err(|_| ServiceErrorCode::Unavailable)?;
     serde_json::from_slice(&bytes).map_err(|_| ServiceErrorCode::InvalidData)

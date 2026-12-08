@@ -5,5 +5,6 @@ pub mod datetime;
 pub mod extensions;
 pub mod menu;
 pub mod modal;
+pub mod settings;
 pub mod sheet;
 pub mod window;

@@ -12,7 +12,7 @@
 use crate::keyboard::{Binding, shipped};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// One command's keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -283,11 +283,17 @@ pub fn from_accelerator(text: &str) -> Option<String> {
 thread_local! {
     static CURRENT: RefCell<Option<Vec<Binding>>> = const { RefCell::new(None) };
     static USER: RefCell<Vec<Assign>> = const { RefCell::new(Vec::new()) };
+    static REVISION: Cell<u64> = const { Cell::new(0) };
 }
 /// The person's own keys over the preset, for the menu bar: a menu item whose
 /// command they gave keys (or took them from) shows theirs, not its own.
 pub fn set_user(bindings: &[Assign]) {
     USER.with(|u| *u.borrow_mut() = bindings.to_vec());
+    REVISION.with(|r| r.set(r.get() + 1));
+}
+/// Increments when the person's keymap changes; live resolvers rebuild on it.
+pub fn revision() -> u64 {
+    REVISION.with(Cell::get)
 }
 /// The keys the person gave `command` (no arguments), if they changed it.
 pub fn user_keys(command: &str) -> Option<Vec<String>> {
@@ -309,6 +315,7 @@ pub fn current() -> Vec<Binding> {
 /// Makes `table` the one menus, the palette and new resolvers read.
 pub fn set_current(table: Vec<Binding>) {
     CURRENT.with(|c| *c.borrow_mut() = Some(table));
+    REVISION.with(|r| r.set(r.get() + 1));
 }
 
 #[cfg(test)]

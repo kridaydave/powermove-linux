@@ -61,7 +61,18 @@ fn key_only_label(command: &str, args: &[Value]) -> Option<String> {
             match action {
                 "fly" => "Fly Navigation".into(),
                 "look" => "Toggle 2D / 3D View".into(),
-                _ => format!("3D View: {}", view.split('-').map(|word| { let mut c=word.chars(); c.next().map(|first| first.to_uppercase().collect::<String>()+c.as_str()).unwrap_or_default() }).collect::<Vec<_>>().join(" ")),
+                _ => format!(
+                    "3D View: {}",
+                    view.split('-')
+                        .map(|word| {
+                            let mut c = word.chars();
+                            c.next()
+                                .map(|first| first.to_uppercase().collect::<String>() + c.as_str())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
             }
         }
         "nudgeKeyframes" if number(0) < 0. => {
@@ -232,7 +243,7 @@ fn target(id: &str) -> (String, Vec<Value>) {
 pub fn assign(mut map: Keymap, id: &str, keys: Vec<String>) -> Result<Keymap, String> {
     let (command, args) = target(id);
     if menu::is_fixed(&command) {
-        return Err("This key belongs to macOS.".into());
+        return Err("This key belongs to the system.".into());
     }
     map.bindings
         .retain(|a| !(a.command == command && a.args == args));
@@ -290,7 +301,9 @@ pub enum Recorded {
     Store(Keymap),
     /// Another command has the key: the row asks first ("press it again to
     /// move it here"), still recording. `chord` is the key asked about.
-    Ask { chord: String },
+    Ask {
+        chord: String,
+    },
     /// Escape: the row keeps its keys.
     Cancel,
     Error(String),
@@ -388,7 +401,7 @@ pub fn recorded(map: Keymap, id: &str, chord: &str, asked: Option<&str>) -> Reco
     };
     if reserved(&chord) {
         return Recorded::Error(format!(
-            "macOS uses {} itself. Type another.",
+            "The system uses {} itself. Type another.",
             menu::glyphs(&chord)
         ));
     }
@@ -434,161 +447,8 @@ pub fn import(text: &str) -> Result<Keymap, String> {
     keymap::parse(&value)
 }
 
-/// Settings › Shortcuts in a window: its keys follow the profile's keymap,
-/// and the page's actions land here.
-impl crate::session::Controller {
-    /// Keys, menus and the palette follow the stored keymap (the Settings
-    /// page, an import, an extension or the agent may have changed it).
-    /// Cheap when nothing changed: one revision compare.
-    pub(crate) fn sync_keymap(&mut self) {
-        let state = self.kernel.state();
-        if self.keymap_revision == Some(state.revision) && !self.shortcuts_page.is_null() {
-            return;
-        }
-        self.keymap_revision = Some(state.revision);
-        let value = state.settings.get(SETTING).cloned();
-        if value == self.keymap_seen && !self.shortcuts_page.is_null() {
-            return;
-        }
-        let map = stored(&state);
-        if value != self.keymap_seen {
-            keymap::set_user(&map.bindings);
-            self.host.borrow_mut().set_keymap(keymap::effective(&map));
-        }
-        self.keymap_seen = value;
-        self.rebuild_shortcuts_page(&map);
-    }
-    fn rebuild_shortcuts_page(&mut self, map: &Keymap) {
-        let stamp = self.shortcuts_page["stamp"].as_u64().unwrap_or(0) + 1;
-        let mut page = fact(
-            map,
-            self.shortcut_recording.as_deref(),
-            self.shortcut_asked.as_deref(),
-        );
-        page["stamp"] = json!(stamp);
-        self.shortcuts_page = page;
-    }
-    fn store_keymap(&mut self, map: Keymap, cx: &mut gpui::Context<Self>) {
-        let Ok(value) = pm_model::json::parse(&keymap::to_value(&map).to_string()) else {
-            return;
-        };
-        let pending = self
-            .kernel
-            .state_transaction(pm_kernel::state::StateTransaction {
-                ops: vec![pm_kernel::state::StateOp::Setting {
-                    key: SETTING.into(),
-                    value: Some(value),
-                }],
-                ..Default::default()
-            });
-        cx.spawn(async move |this, cx| {
-            let landed = pending.await;
-            let _ = this.update(cx, |c, cx| {
-                match landed {
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => c.message = format!("Shortcuts were not saved: {error:?}"),
-                    None => c.message = "Shortcuts were not saved: the profile closed".into(),
-                }
-                c.sync_keymap();
-                c.update_builtins(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    pub(crate) fn shortcuts_action(
-        &mut self,
-        action: &Value,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) {
-        let map = stored(&self.kernel.state());
-        let recording = self.shortcut_recording.take();
-        self.shortcut_asked = None;
-        self.host.borrow_mut().record_next_key(false);
-        match act(map.clone(), action) {
-            Ok(Act::Store(next)) => self.store_keymap(next, cx),
-            Ok(Act::Record(id)) => {
-                // A second press (a double-click, a click on the listening
-                // capsule) keeps listening: Escape is what stops it.
-                let _ = recording;
-                self.shortcut_recording = Some(id);
-                self.host.borrow_mut().record_next_key(true);
-            }
-            Ok(Act::StopRecording) => {}
-            Ok(Act::Import) => {
-                let rx = crate::platform::paths(&self.host.borrow().window, false);
-                cx.spawn_in(window, async move |this, cx| {
-                    let Ok(Some(path)) = rx.recv().await else {
-                        return;
-                    };
-                    let read = std::fs::read_to_string(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|text| import(&text));
-                    let _ = this.update(cx, |c, cx| match read {
-                        Ok(map) => c.store_keymap(map, cx),
-                        Err(error) => {
-                            c.message = error;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
-            Ok(Act::Export) => {
-                let rx = crate::platform::paths_named(
-                    &self.host.borrow().window,
-                    true,
-                    "Powermove Shortcuts.json",
-                );
-                let text = export(&map);
-                cx.spawn_in(window, async move |this, cx| {
-                    let Ok(Some(path)) = rx.recv().await else {
-                        return;
-                    };
-                    if let Err(error) = std::fs::write(&path, text) {
-                        let _ = this.update(cx, |c, cx| {
-                            c.message = format!("The shortcuts file was not written: {error}");
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            }
-            Err(error) => self.message = error,
-        }
-        self.rebuild_shortcuts_page(&map);
-        self.update_builtins(cx);
-        cx.notify();
-    }
-    /// The key Settings › Shortcuts was waiting for.
-    pub(crate) fn shortcut_recorded(&mut self, chord: &str, cx: &mut gpui::Context<Self>) {
-        let map = stored(&self.kernel.state());
-        let Some(id) = self.shortcut_recording.take() else {
-            return;
-        };
-        let asked = self.shortcut_asked.take();
-        match recorded(map.clone(), &id, chord, asked.as_deref()) {
-            Recorded::Store(next) => self.store_keymap(next, cx),
-            Recorded::Cancel => {}
-            // Still recording: the row says who has the key; pressed again
-            // it moves, Escape keeps the old one.
-            Recorded::Ask { chord } => {
-                self.shortcut_recording = Some(id);
-                self.shortcut_asked = Some(chord);
-                self.host.borrow_mut().record_next_key(true);
-            }
-            Recorded::Error(error) => {
-                self.message = error;
-                self.shortcut_recording = Some(id);
-                self.host.borrow_mut().record_next_key(true);
-            }
-        }
-        self.rebuild_shortcuts_page(&map);
-        self.update_builtins(cx);
-        cx.notify();
-    }
-}
+#[cfg(target_os = "macos")]
+mod macos;
 
 #[cfg(test)]
 mod tests {
@@ -662,7 +522,10 @@ mod tests {
     #[test]
     fn a_recorded_key_assigns_escape_cancels_and_reset_returns_to_the_preset() {
         let map = Keymap::default();
-        assert_eq!(recorded(map.clone(), "rippleTrimIn", "escape", None), Recorded::Cancel);
+        assert_eq!(
+            recorded(map.clone(), "rippleTrimIn", "escape", None),
+            Recorded::Cancel
+        );
         // Q is the Shape tool's: it asks, and pressed again it moves here.
         assert!(matches!(
             recorded(map.clone(), "rippleTrimIn", "q", None),
@@ -705,7 +568,9 @@ mod tests {
         // The first press asks; the row still records and says who has it.
         assert_eq!(
             recorded(map.clone(), "rippleTrimIn", &taken, None),
-            Recorded::Ask { chord: taken.clone() }
+            Recorded::Ask {
+                chord: taken.clone()
+            }
         );
         let page = fact(&map, Some("rippleTrimIn"), Some(&taken));
         assert_eq!(row(&page, "rippleTrimIn")["asked"]["other"], play);
@@ -723,7 +588,12 @@ mod tests {
         };
         let page = fact(&next, None, None);
         assert_eq!(row(&page, "rippleTrimIn")["chords"], json!([taken]));
-        assert!(!row(&page, "play")["chords"].as_array().unwrap().contains(&json!(taken)));
+        assert!(
+            !row(&page, "play")["chords"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(taken))
+        );
         // A menu item's key asks the same way, and moves the same way.
         let page = fact(&map, Some("rippleTrimIn"), Some("cmd+s"));
         assert_eq!(row(&page, "rippleTrimIn")["asked"]["menu"], json!(false));
@@ -743,7 +613,10 @@ mod tests {
         let Recorded::Store(cleared) = recorded(map, "play", "backspace", None) else {
             panic!()
         };
-        assert_eq!(row(&fact(&cleared, None, None), "play")["chords"], json!([]));
+        assert_eq!(
+            row(&fact(&cleared, None, None), "play")["chords"],
+            json!([])
+        );
     }
 
     /// A menu-bar command (New Window, Save) records a key, which the menu
@@ -843,7 +716,29 @@ mod tests {
             serde_json::from_str(&pm_model::json::to_canonical_string(&stored)).unwrap();
         assert_eq!(keymap::parse(&back).unwrap(), map);
         keymap::set_current(keymap::effective(&map));
-        let dispatch = crate::layer_commands::commands_tests::dispatch;
+        fn dispatch(chord: &str) -> (String, Vec<Value>) {
+            use pm_shell::keyboard::{Effect, Key, Resolver};
+            let mut resolver = Resolver::with(keymap::current());
+            let mut effects = resolver.submit(Key {
+                token: 1,
+                chord: chord.into(),
+                field: false,
+                repeat: false,
+                up: false,
+                compat: false,
+            });
+            loop {
+                match effects.into_iter().next() {
+                    Some(Effect::Dispatch { command, args, .. })
+                        if crate::layer_commands::route(&command, &args).is_some() =>
+                    {
+                        return (command, args);
+                    }
+                    Some(Effect::Dispatch { .. }) => effects = resolver.resolve(1, false),
+                    other => panic!("{chord} resolved to {other:?}"),
+                }
+            }
+        }
         assert_eq!(dispatch("q").0, "rippleTrimIn");
         assert_eq!(dispatch("i").0, "workIn");
         let menus = menu::menus();

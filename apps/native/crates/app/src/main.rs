@@ -62,12 +62,17 @@ mod recent_work;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod rows;
 #[cfg(target_os = "linux")]
+#[path = "settings_window/model.rs"]
+mod settings_model;
+#[cfg(target_os = "linux")]
 mod shuttle;
+mod shortcuts;
 #[cfg(target_os = "linux")]
 mod skimming;
 #[cfg(target_os = "linux")]
 mod text_host;
 mod timecode;
+mod version;
 #[cfg(target_os = "linux")]
 mod timeline_surface;
 #[cfg(target_os = "linux")]
