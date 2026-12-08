@@ -37,9 +37,9 @@ It is **not currently a usable macOS compile check on Linux**. It fails before t
 
 Three dependencies are structural, not incidental imports:
 
-1. `pm-engine-service`'s full service is macOS-only today: `lib.rs` includes `macos.rs` only under cfg-macos (`apps/native/crates/engine-service/src/lib.rs:103-104`). Linux compiles only `linux_audio` and `linux_viewer` (`lib.rs:81-84`). The concrete macOS `ViewerConfig` even carries a `metal::MetalLayer` (`macos.rs:269-280`). A Linux `session::Controller` therefore needs an engine runtime seam before it can compile, not merely a GPUI viewer widget.
+1. `pm-engine-service`'s full service is macOS-only today: `lib.rs` includes `macos.rs` only under cfg-macos (`apps/native/crates/engine-service/src/lib.rs:103-104`). Linux already compiles the ungated policy/media/memory/transport modules plus `linux_audio` and `linux_viewer` (`lib.rs:81-84`), but not `EngineService`, `Viewer` or the macOS `ViewerConfig`. That config carries an `Option<metal::MetalLayer>` (`macos.rs:269-280`). A Linux `session::Controller` therefore needs an engine runtime seam before it can compile, not merely a GPUI viewer widget.
 2. Extension state is embedded in the controller (`session.rs:192`) but the implementation imports WebKit host types (`extensions.rs:6-10`). Since M7 is excluded, convergence needs an explicit extension capability gate/unavailable implementation. It must omit/refuse extension UI and mark extension-dependent rendering/export truthfully; it must not silently drop extension data or effects.
-3. Non-extension code uses `pm_compat_runner` utilities: `platform.rs` uses lane policy and text clipboard (`apps/native/crates/app/src/platform.rs:243`, `:310`) and `media_import.rs` uses download/staging/file holds (`media_import.rs:928-1032`). Yet `pm-compat-runner` is only a macOS dependency of the app (`apps/native/crates/app/Cargo.toml:101`). Those file/network/clipboard utilities must be split into a platform-neutral crate or copied behind a narrow service seam before S1/M1 work, or unrelated chunks will inherit the M7 blocker.
+3. `pm-compat-runner` is only a macOS dependency of the app (`apps/native/crates/app/Cargo.toml:101`), but its uses do not all have the same owner. The regular URL opener needs only the lane-launch policy (`apps/native/crates/app/src/platform.rs:243`); the text clipboard callback is installed for the extension host (`apps/native/crates/app/src/extensions.rs:1001`), and the download/staging/file-token callers in `media_import.rs` are extension-only flows (`media_import.rs:928-1032`). The M7-excluded design must extract the small lane-policy dependency for ordinary URL opening, keep extension-only clipboard/network/file-token callers inside the macOS extension adapter, and move a file utility only when a portable non-extension caller actually needs it.
 
 ## 1. Target architecture
 
@@ -75,9 +75,9 @@ The product modules do not know whether the shell is macOS or Linux. They see a 
 
 `Controller` is already the product session owner on macOS: it owns the kernel handle, engine service, host, project session, media state, panels and extension state (`apps/native/crates/app/src/session.rs:190-260`). Its constructor currently takes `KernelHandle`, the concrete macOS `Arc<EngineService>`, profile paths, MCP host, and `Rc<RefCell<pm_shell::Host>>` (`apps/native/crates/app/src/session.rs:1505-1513`). The macOS startup constructs those dependencies and passes them through the shell factory at `apps/native/crates/app/src/main_macos.rs:401-455` and `:476-520`.
 
-Two hard type dependencies mean this is not a constructor-wiring port. First, `EngineService`, `Viewer` and `ViewerConfig` exist only inside the cfg-macos include in `pm-engine-service` (`apps/native/crates/engine-service/src/lib.rs:103-104`; definitions begin at `macos.rs:957` and `:1824`); Linux has the narrower `linux_viewer`/`linux_audio` modules instead (`lib.rs:81-84`). Second, `Controller` stores `extensions::Extensions` (`session.rs:192`), while `extensions.rs` imports `MainThreadMarker` and `MacDomHost` directly (`apps/native/crates/app/src/extensions.rs:6-10`). The target therefore keeps `session::Controller` but changes the types at its edge: the engine becomes an `EngineHost`/`ViewerRuntime` seam, and extension hosting becomes a capability gate with a truthful Linux-unavailable implementation until M7. macOS adapters wrap the existing concrete objects; product behavior is not reimplemented in the seam migration.
+Two hard type dependencies mean this is not a constructor-wiring port. First, `EngineService`, `Viewer` and `ViewerConfig` exist only inside the cfg-macos include in `pm-engine-service` (`apps/native/crates/engine-service/src/lib.rs:103-104`; the `Viewer` struct begins at `macos.rs:956`, its impl at `:971`, and the service implementation is at `:1824`); Linux has the narrower `linux_viewer`/`linux_audio` modules instead (`lib.rs:81-84`). Second, `Controller` stores `extensions::Extensions` (`session.rs:192`), while `extensions.rs` imports `MainThreadMarker` and `MacDomHost` directly (`apps/native/crates/app/src/extensions.rs:6-10`). The target therefore keeps `session::Controller` but changes the types at its edge: the engine becomes an `EngineHost`/`ViewerRuntime` seam, and extension hosting becomes a capability gate with a truthful Linux-unavailable implementation until M7. macOS adapters wrap the existing concrete objects; product behavior is not reimplemented in the seam migration.
 
-Linux already starts important lower halves: its editor owns a `KernelHandle`, preview/export rendering helpers, audio state, panels and MCP attachments (`apps/native/crates/app/src/linux.rs:31-48`, `apps/native/crates/app/src/linux/workspace.rs:11-35`). These become the first Linux `EngineHost` implementation and platform startup glue. The end state is:
+Linux already starts important lower halves: its editor owns a `KernelHandle`, preview/export rendering helpers, audio state, panels and MCP attachments (`apps/native/crates/app/src/linux.rs:221-277`, constructed through `apps/native/crates/app/src/linux/workspace.rs:11-35`). These become the first Linux `EngineHost` implementation and platform startup glue. The end state is:
 
 - `linux::entry` becomes only startup glue: parse arguments, resolve an isolated/product profile, start kernel/engine/MCP, install Linux platform seam implementations, and call the Linux equivalent of the shell's integrated open path.
 - `session::Controller` is compiled on Linux and constructed by the same `integration::Factory` pattern as macOS. The factory receives the conditional `pm_shell::Host` and returns `Bridge(Entity<Controller>)`.
@@ -89,15 +89,18 @@ Linux already starts important lower halves: its editor owns a `KernelHandle`, p
 | Current Linux code | Target disposition |
 |---|---|
 | `linux/entry.rs` | Becomes thin Linux startup glue. Profile safety, kernel/engine startup, MCP startup and instance handoff are shared with the desktop bootstrap where possible. |
-| `linux.rs` (`Editor`) | Retired. Command routing, project open/close/save state, export state and panel mounting are superseded by `session::Controller`. Temporary delegation may exist during the strangler phase, but no new feature is added here. |
+| `linux.rs` (`Editor`) | Retired. Command routing, project open/close/save state, export state and panel mounting are superseded by `session::Controller`. It remains the shipping implementation only until cutover; desktop modules must not compile against it as a compatibility facade, and no new feature is added here. |
 | `linux/workspace.rs` | Retired as the product bridge. Its workspace-store mapping (`workspace_store`/`write_workspace`, `apps/native/crates/app/src/linux/workspace.rs:90-192`) is evidence for the converged implementation and moves into shared session/workspace code if still needed. |
 | `linux/project.rs` | Mostly reusable Linux seam logic. Profile resolution and library attachment (`:18-50`, `:52-90`) remain platform startup logic; file path canonicalization and identity helpers are portable utilities; the hard-coded default project (`:202-206`) is replaced by the New Project form path. |
 | `linux/panels.rs`, `linux/panel_view.rs` | Their `PlatformRequest`/builtins mounting knowledge becomes the Linux implementation of the shared built-in panel host. The separate modal panel-window policy is retired as panels move into the desktop dock model. |
 | `linux/panel_input.rs` | Becomes the initial GPUI implementation behind `TextInput`; secure-field wiping behavior is preserved. |
 | `linux/key_prompt.rs` | Retired as a standalone window once `SheetHost` and secure `TextInput` exist. Its zeroizing submit flow (`linux/key_prompt.rs:121-153`) is the behavior to preserve in the provider-key sheet. |
-| `linux/viewer.rs` and `engine-service/src/linux_viewer.rs` | The wgpu texture presentation path becomes the Linux `ViewerSurface` implementation. `Preview::frame` already returns an `Arc<wgpu::Texture>` (`apps/native/crates/engine-service/src/linux_viewer.rs:143-150`); this is the seam's core. |
+| `linux/viewer.rs` and `engine-service/src/linux_viewer.rs` | The wgpu texture presentation path becomes the Linux `ViewerSurface` implementation. `Preview::frame` returns a `Result` containing the shared `Arc<wgpu::Texture>`, first failure and cost (`apps/native/crates/engine-service/src/linux_viewer.rs:141-150`); this is the seam's core. |
 | `linux/export.rs` | Export coordination belongs in shared export modules. Only Linux file-picker/reveal calls remain as `PlatformIo` uses; it already uses GPUI prompts at `linux/export.rs:348` and `:367`. |
 | `linux/agents.rs`, `linux/agent_clients.rs` | Linux agent runtime/account work is reused. Platform interactions (keys, consent prompts, attachments) move behind `SecretStore`, `AlertHost`, `SheetHost` and notification seams. |
+| `linux/routing.rs` | Retired as an `Editor`-owned router. Window registration, close intents, OS close interception and instance handoff first move behind a controller-facing window interface implemented by the legacy editor during migration and by `Controller` after cutover. |
+| `POWERMOVE_LINUX_SIMPLE_EDITOR` startup | Explicitly a development harness, not a parity target. It either routes through the same window interface during migration or is removed/disabled at cutover; it must not remain a second product architecture. |
+| `linux/acceptance.rs` | The keyboard-acceptance runner is a debug-only legacy harness and is not convergence evidence because it injects GPUI key events. It may remain for diagnosis, but verification uses direct command/model tests and the isolated-profile smoke defined in the migration sequence. |
 
 ## 2. Seam catalogue
 
@@ -130,7 +133,7 @@ pub trait ShellWindow {
 
 macOS adapter: wraps the existing `Host`/`NSWindow` (`apps/native/crates/shell/src/native.rs:4895`). Existing host behavior such as frame, key state, page ids, menu publication, context menus and command sending is at `native.rs:7980`, `:8008`, `:8017`, `:8089`, `:8271` and `:8418`.
 
-Linux adapter: extends the existing GPUI host at `apps/native/crates/shell/src/linux/host.rs:20`. It uses GPUI window handles/ids rather than exposing a platform object; GPUI already provides a window id in the Linux routing code (`apps/native/crates/app/src/linux.rs:628-634`) and the host already tracks frame/active state (`linux/host.rs:115-129`). Missing behavior (window ordering, close veto, modal ownership, tabs/pages) is implemented there, not in product modules. Window geometry uses GPUI screen-coordinate bounds; `pm_shell::layout::Rect` remains dock/workspace geometry and is not reused for screen frames.
+Linux adapter: extends the existing GPUI host at `apps/native/crates/shell/src/linux/host.rs:20`. It uses GPUI window handles/ids rather than exposing a platform object; GPUI already provides a window id in the Linux window construction (`apps/native/crates/app/src/linux/workspace.rs:27`) and the host already tracks frame/active state (`linux/host.rs:115-129`). Missing behavior (window ordering, close veto, modal ownership, tabs/pages) is implemented there, not in product modules. Window geometry uses GPUI screen-coordinate bounds; `pm_shell::layout::Rect` remains dock/workspace geometry and is not reused for screen frames.
 
 Unblocks: `session`, `lifecycle`, `entry`, `builtins`, `surface_routes`, tab/workspace behavior in A5x, error/settings/tasks window ownership in S9/S12.
 
@@ -159,42 +162,69 @@ Unblocks: alerts, sheets, file-picker parenting, consent prompts, close guards.
 
 ### 2.3 `AlertHost`
 
-**Problem.** `alert.rs` mixes a mostly portable alert model with `NSAlert`. The copy/button model is defined at `apps/native/crates/app/src/alert.rs:11-91`; presentation constructs `NSAlert` at `:141-188`.
+**Problem.** `alert.rs` mixes a mostly portable alert model with `NSAlert`. The copy/button model is defined at `apps/native/crates/app/src/alert.rs:11-91`; presentation constructs `NSAlert` at `:141-188`. The existing presenter also has two semantics a smaller interface would lose: `sheet_with` accepts an accessory configuration hook (`alert.rs:125-129`), and `dismiss_notice` returns whether the owner is now free of sheets (`alert.rs:226-237`), which lifecycle uses while deciding whether quit must wait (`apps/native/crates/app/src/lifecycle.rs:1373-1375`).
 
 Split the file into a portable model and platform presenter:
 
 ```rust
+pub enum AlertAccessory {
+    TextInput { id: String, placeholder: String, secure: bool },
+    Checkbox { id: String, label: String, checked: bool },
+}
+
+pub enum AccessoryValue { Text(String), Checked(bool) }
+
+pub struct AlertOutcome<A> {
+    pub action: A,
+    /// Accessory values are committed before the answer is sent; macOS callers
+    /// currently commit/validate text editing before reading accessory fields.
+    pub accessories: BTreeMap<String, AccessoryValue>,
+}
+
+pub struct AlertHandle<A> {
+    pub modal: ModalId,
+    pub answer: async_channel::Receiver<Option<AlertOutcome<A>>>,
+}
+
 pub trait AlertHost {
     fn show<A: Clone + 'static>(
         &mut self,
         owner: &WindowRef,
         alert: Alert<A>,
-    ) -> async_channel::Receiver<Option<A>>;
+        accessories: Vec<AlertAccessory>,
+    ) -> AlertHandle<A>;
 
     fn show_when_front<A: Clone + 'static>(
         &mut self,
         owner: &WindowRef,
         alert: Alert<A>,
-    ) -> async_channel::Receiver<Option<A>>;
+        accessories: Vec<AlertAccessory>,
+    ) -> AlertHandle<A>;
 
-    fn dismiss_notices(&mut self, owner: &WindowRef);
+    /// End notice-only sheets. Returns true only when the owner is now free
+    /// of sheets, because quit/close logic waits on any remaining sheet.
+    fn dismiss_notices(&mut self, owner: &WindowRef) -> bool;
 }
 ```
 
-The semantics are the current ones: closing or aborting answers `None`; Return/Escape/Command-D key equivalents follow `Button::key`; destructive/default styling is preserved; a background question waits until its window can host it or truthfully dismisses in a lane/background run.
+The semantics are the current ones: aborting or closing answers `None`; Return/Escape/Command-D key equivalents follow `Button::key`; a development lane launch in the background answers the mapped Escape action immediately (which may be `Some(action)`, not always `None`), while a normal background question waits until its window can host it; destructive/default styling is preserved. `ModalId` preserves the sheet-tracking use currently satisfied by capturing `alert.window()` for quit coordination, without exposing `NSWindow` or a GPUI object to product code.
 
-macOS implementation: the existing `Alert::sheet`/`sheet_with` path at `alert.rs:92-189`. Linux implementation: GPUI alert rendered through `ModalHost`; no separate top-level windows for ordinary questions.
+macOS implementation: the existing `Alert::sheet`/`sheet_with` path at `alert.rs:92-189`, with the AppKit accessory configuration adapted move-only rather than dropped. Linux implementation: GPUI alert rendered through `ModalHost`; no separate top-level windows for ordinary questions.
 
 Unblocks: `agent_coedit`, `agent_clients`, `cloud`, `entry`, `project_library`, `storage`, export/recovery close flows, provider keys and most S2/S9/S10 surfaces.
 
 ### 2.4 `SheetHost`
 
-**Problem.** The form models are portable but the presenter is AppKit. `surfaces/dialogs.rs` defines `NativePiece`, `Field` and `Surface` at `apps/native/crates/app/src/surfaces/dialogs.rs:45-154`. The AppKit layout implementation is cfg-macos at `surfaces/sheet_layout.rs:68-124`; `sheets.rs` stores `NSWindow`/AppKit controls in `OpenSheet` at `apps/native/crates/app/src/sheets.rs:81-99`. Yet the caller-facing contract is already small and ID-based: actions plus `text`, `popup`, `select`, `set_text`, `enable`, `describe`, `mark`, `changed_colour` and `close` (`sheets.rs:136-234`).
+**Problem.** The form models are portable but the presenter is AppKit. `surfaces/dialogs.rs` defines `NativePiece`, `Field` and `Surface` at `apps/native/crates/app/src/surfaces/dialogs.rs:45-154`. The AppKit layout implementation is cfg-macos at `surfaces/sheet_layout.rs:68-124`; `sheets.rs` stores `NSWindow`/AppKit controls in `OpenSheet` at `apps/native/crates/app/src/sheets.rs:81-99`. Yet the caller-facing contract is already small and ID-based: actions plus `text`, `popup`, `select`, `set_text`, `enable`, `describe`, `mark`, `changed_colour` and `close` (`sheets.rs:136-234`). The dependency direction matters: `SheetHost::open_surface` needs `Surface` from `dialogs.rs`, so that module's compile closure is mandatory for generic sheets; a narrower bespoke form can precede it.
 
 ```rust
 pub enum SheetEvent {
     Action(String),
+    /// Continuous edit; valid for controls whose spec says they stream changes.
     Changed { id: String, value: String },
+    /// End-of-editing commit. Size fields on macOS use this path, so tests
+    /// must distinguish it from continuous `Changed` events.
+    Committed { id: String, value: String },
     Cancelled,
 }
 
@@ -226,11 +256,11 @@ pub trait SheetHost {
     fn close(&mut self, sheet: SheetId);
 }
 
+pub struct SheetId(pub u64);
 pub struct OpenSheetHandle {
     pub id: SheetId,
     pub events: async_channel::Receiver<SheetEvent>,
 }
-
 pub struct SheetBlueprint {
     pub title: String,
     pub wide: bool,
@@ -240,11 +270,13 @@ pub struct SheetBlueprint {
 }
 ```
 
-macOS implementation: adapter over the current `OpenSheet` (`sheets.rs:94-234`) and `from_surface` (`sheets.rs:258` onward), with bespoke sheets such as `new_project_sheet` (`surfaces/library_appkit.rs:28-115`) refactored to emit `SheetBlueprint` before native construction. Its action stream already distinguishes control ids from `changed:<id>` edit notifications (`sheets.rs:31-39`, `:60-68`, `:73-79`), which maps directly onto `SheetEvent`. Linux implementation: new GPUI renderer for the same blueprint rows, validation descriptions, footer buttons, colour wells and expression editor. It uses `TextInput` and `NativeControl` once those seams exist; unsupported row kinds return `SheetError::Unsupported` rather than rendering a partial sheet, and the first chunk may use a narrow internal field implementation that is then replaced.
+`SheetBlueprint` is a portable row tree. Sheet key behavior currently lives in the AppKit sheet target, which sends continuous `changed:<id>` events (`apps/native/crates/app/src/sheets.rs:31-39`, `:60-68`) and optional Return/Escape actions when `use_sheet_keys` is enabled (`sheets.rs:41-55`, `:136-139`); that behavior moves into the contract. Width/height are paired sibling rows with explicit visibility/aspect-link policy; they are not hard-coded in the host. `Field` currently has no event-mode metadata (`apps/native/crates/app/src/surfaces/dialogs.rs:56-73`); the New Project presenter instead configures size fields as non-continuous and sending action on end editing (`apps/native/crates/app/src/surfaces/library_appkit.rs:67-78`). The extraction adds an explicit continuous-edit flag/policy rather than treating every edit alike; end editing emits `Committed` even when continuous events were also emitted.
 
-Important existing evidence: the New Project form is already a platform-independent typed draft with validation (`surfaces/library_form.rs:43-60`, `:113-136`) and its kernel value construction is pure (`surfaces/library_kernel.rs:428-452`). Only `library_appkit.rs` is macOS-specific (`surfaces/library_appkit.rs:25-35`).
+macOS implementation: adapt `OpenSheet` and the New Project `NSStackView` construction without changing behavior. Linux implementation: GPUI rows (label, text/number, secure text, popup, colour well, segmented action, button, validation/description, footer) inside `ModalHost`. The first Linux implementation only needs the New Project row vocabulary; other rows land with the chunks that consume them.
 
-Unblocks: S2 sheets (`speed_sheet`, `keyframe_sheets`, `expression_sheet`, `interpret_sheet`, composition/precompose), New Project/home flows, provider keys, media sequence fps, captions generation, publish/sign-in sheets.
+New Project's pure validation/builder pieces are reusable, but `project_value` allocates a fresh composition ID even though it performs no I/O (`apps/native/crates/app/src/surfaces/library_kernel.rs:428`). Tests therefore compare authored fields and validate ID shape, or inject/supply the ID when deterministic equality is required.
+
+Unblocks: New Project/settings sheets (part of M1), all S2 sheets, provider-key/secret prompts, expression/captions sheets, agent consent/configuration prompts.
 
 ### 2.5 `PlatformIo`
 
@@ -261,6 +293,14 @@ pub enum PickKind {
 
 pub enum PickError { Unavailable, Failed(String) }
 
+pub enum OpenOutcome {
+    /// The request was handed to the desktop/portal. This is not proof that
+    /// another application opened it.
+    HandedOff,
+    Refused,
+    Unavailable,
+}
+
 pub enum ClipboardMedia {
     Files(Vec<PathBuf>),
     Image { data: Vec<u8>, png: bool },
@@ -274,19 +314,25 @@ pub trait PlatformIo {
     fn clipboard_text(&self) -> Option<String>;
     fn write_clipboard_text(&self, text: &str);
     fn clipboard_media(&self) -> Option<ClipboardMedia>;
-    fn open_url(&self, url: &str) -> bool;
+    // Raw entries preserve string metadata/custom JSON payloads. Async reads
+    // are part of the contract because some platforms cannot answer synchronously.
+    fn read_clipboard_async(&self)
+        -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>>;
+    fn write_clipboard_item(&self, item: gpui::ClipboardItem);
+    fn owns_clipboard(&self) -> bool;
+    fn open_url(&self, url: &str) -> OpenOutcome;
     fn reveal(&self, path: &Path);
-    fn open_document(&self, path: &Path) -> bool;
+    fn open_document(&self, path: &Path) -> OpenOutcome;
     fn begin_activity(&self, reason: &'static str) -> Box<dyn ProcessActivity>;
 }
 pub trait ProcessActivity: Send {}
 ```
 
-macOS implementation: the existing functions in `platform.rs`; initially the adapter is a move-only re-export layer.
+macOS implementation: the existing functions in `platform.rs`; initially the adapter is a move-only re-export layer. Only the lane-launch policy used by the ordinary URL opener is extracted from `pm-compat-runner`; clipboard/download/file-token callers that exist for the extension host remain with the macOS extension adapter because M7 is excluded. A file utility moves only when a portable non-extension caller needs it.
 
-Linux implementation: use GPUI's platform methods. GPUI Linux implements portal open-file picking at `apps/native/vendor/gpui-ce/crates/gpui_linux/src/linux/platform.rs:399-457`, save-file picking at `:459-520`, `reveal_path` at `:527-529`, `open_url` at `:390-392`, and explicitly reports that mixed file/folder selection is unsupported by the portal at `:522-525`. The current Linux app already uses those APIs in `linux.rs:1487` and `:1542`, `linux/export.rs:348` and `:367`, and calls `reveal_path` in `linux/panels.rs:1116`. Clipboard text uses GPUI clipboard APIs, as in the Linux bridge's `copyText` route (`linux/workspace.rs:245-249`). Process activity is initially a no-op token on Linux unless a real power/scheduler inhibition mechanism is added; the design must not pretend otherwise.
+Linux implementation: use GPUI's platform methods plus portal-specific code where GPUI is lossy. GPUI Linux implements portal open-file picking at `apps/native/vendor/gpui-ce/crates/gpui_linux/src/linux/platform.rs:399-457`, save-file picking at `:459-520`, `reveal_path` at `:527-529`, `open_url` at `:390-392`, and explicitly reports that mixed file/folder selection is unsupported by the portal at `:522-525`. However `gpui::PathPromptOptions` has no extension-filter field (`apps/native/vendor/gpui-ce/crates/gpui/src/platform.rs:3273-3282`), and `gpui::App::open_url`/`open_with_system` return `()` rather than an acknowledgement (`apps/native/vendor/gpui-ce/crates/gpui/src/app.rs:1609-1612`, `:1718-1721`). The Linux adapter therefore uses the portal API directly or extends the vendored GPUI API to carry filters, and always validates selected types after selection as a backstop. `OpenOutcome::HandedOff` means only that the request was accepted for handoff. The current Linux app already uses these APIs in `linux.rs:1487` and `:1542`, `linux/export.rs:348` and `:367`, and calls `reveal_path` in `linux/panels.rs:1116`. Clipboard text uses GPUI clipboard APIs, as in the Linux bridge's `copyText` route (`linux/workspace.rs:245-249`). Process activity is initially a no-op token on Linux unless a real power/scheduler inhibition mechanism is added; the design must not pretend otherwise.
 
-Unblocks: import/replace/export pickers (S1/S5/S7/S12), LUT/CDL import (S5), cloud/browser URLs (M9), reveal actions, paste import, process activity during open/export.
+Unblocks: import/replace/export pickers (S1/S5/S7/S12), LUT/CDL import (S5), cloud/browser URLs (M9), reveal actions, paste import, process activity during open/export, and the A5x clipboard work. GPUI clipboard strings already carry optional metadata (`apps/native/vendor/gpui-ce/crates/gpui/src/platform.rs:3525-3545`), which is the intended cross-process layer-payload envelope rather than a parallel private clipboard.
 
 ### 2.6 `TextInput`
 
@@ -369,9 +415,9 @@ Unblocks: library deletion/undo feedback, background task completion, agent cons
 
 **Problem.** macOS viewer presentation is native-layer based. `viewer2.rs` says pixels/output transforms are drawn in the engine's final display pass and the file is main-thread AppKit glue (`apps/native/crates/app/src/viewer2.rs:1-6`). Its `OutputMode` and mastering contract are portable data (`:20-90`), while popouts embed a Metal layer (`Popout` at `:709`, `embed` at `:804`). `playback.rs` and `playhead.rs` also use CALayer/display-link behavior.
 
-Linux already has the alternative rendering core: `pm_engine_service::linux_viewer::Preview` owns a wgpu renderer (`apps/native/crates/engine-service/src/linux_viewer.rs:23`) and `frame` returns a shared wgpu texture plus error/cost (`:143-150`). Playback quality measurement is platform-independent policy wrapped at `:47-86`. The app already presents that texture through GPUI `window.paint_surface`/`SurfaceSource::Texture` in `apps/native/crates/app/src/linux/viewer.rs:206-253`; this is the precedent for `ViewerSurface`, not a new rendering theory.
+Linux already has the alternative rendering core: `pm_engine_service::linux_viewer::Preview` owns a wgpu renderer (`apps/native/crates/engine-service/src/linux_viewer.rs:23`) and `frame` returns a `Result` containing the shared `Arc<wgpu::Texture>`, first failure and cost (`:141-150`). Playback quality measurement is platform-independent policy wrapped at `:47-86`. The app already presents that texture through GPUI `window.paint_surface`/`SurfaceSource::Texture` in `apps/native/crates/app/src/linux/viewer.rs:206-253`; this is the precedent for `ViewerSurface`, not a new rendering theory.
 
-`ViewerSurfaceHandle` is the cloneable opaque object passed into an engine viewer request; it replaces the macOS-specific `MetalLayer` in `ViewerConfig`.
+There are deliberately two types. `ViewerSurface` is app-owned main-thread presentation. `ViewerSurfaceHandle` is an engine-facing, cloneable sink created by that surface; it must be `Send + Sync`, contain no `gpui::App`/main-thread-only object, and marshal presentation work back to the app thread without blocking engine workers.
 
 ```rust
 pub struct ViewerFrame {
@@ -381,25 +427,32 @@ pub struct ViewerFrame {
     pub cost_ms: f64,
 }
 
+pub trait ViewerFrameSink: Send + Sync {
+    fn enqueue_present(&self, frame: ViewerFrame);
+    fn set_overlay(&self, lines: Vec<OverlayLine>, geometry: OverlayGeometry);
+}
+pub type ViewerSurfaceHandle = Arc<dyn ViewerFrameSink>;
+
 pub trait ViewerSurface {
     fn bind(&mut self, owner: &WindowRef, cx: &mut gpui::App);
-    fn present(&mut self, frame: ViewerFrame, cx: &mut gpui::App);
-    fn set_overlay(&mut self, lines: Vec<OverlayLine>, geometry: OverlayGeometry);
+    fn engine_handle(&self) -> ViewerSurfaceHandle;
+    fn present_on_main(&mut self, frame: ViewerFrame, cx: &mut gpui::App);
+    fn set_overlay_on_main(&mut self, lines: Vec<OverlayLine>, geometry: OverlayGeometry);
     fn set_output_mode(&mut self, mode: OutputMode) -> Result<(), OutputUnsupported>;
     fn set_visible(&mut self, visible: bool);
     fn snapshot(&mut self) -> gpui::Task<anyhow::Result<image::RgbaImage>>;
 }
 ```
 
-macOS implementation: current Metal layer/output path. Linux implementation: texture-in-GPUI using the existing wgpu texture path and overlay compositor. HDR modes may initially return `OutputUnsupported` on Linux; SDR must be exact. Popout viewers are separate because they need another surface/window, not because the render contract differs.
+macOS implementation: current Metal layer/output path, with the sink delegating to the existing thread-safe presentation path. Linux implementation: texture-in-GPUI using the existing wgpu texture path and overlay compositor; the sink enqueues into GPUI/app state and never paints from the engine worker. A `None` surface is the offscreen mode already represented by `ViewerConfig.layer: None` on macOS. HDR modes may initially return `OutputUnsupported` on Linux; SDR must be exact. Popout viewers are separate because they need another surface/window, not because the render contract differs.
 
 Unblocks: viewer correctness (W0-A4F reconciliation), LUT/CDL/output work (S5), scopes frame taps (M5), popout viewer, playback/posters, HDR investigation (M6).
 
 ### 2.10 `EngineHost` and `ViewerRuntime`
 
-**Problem.** `ViewerSurface` is only the presentation half. `session::Controller` also depends on the concrete macOS engine service and viewer object. That API includes platform types (`ViewerConfig.layer` is a `metal::MetalLayer` at `apps/native/crates/engine-service/src/macos.rs:269-280`) and dozens of playback/editing operations (`Viewer` methods begin at `macos.rs:957`). Linux currently renders frames imperatively through `linux_viewer::Preview` (`linux_viewer.rs:110-150`) while playback state lives in the app's Linux viewer/editor. A direct type substitution is impossible.
+**Problem.** `ViewerSurface` is only the presentation half. `session::Controller` also depends on the concrete macOS engine service and viewer object. That API includes platform types (`ViewerConfig.layer` is an `Option<metal::MetalLayer>` at `apps/native/crates/engine-service/src/macos.rs:269-280`) and dozens of playback/editing operations (`impl Viewer` begins at `macos.rs:971`). macOS session code uses both initial construction and replacement of an existing viewer with the resource feed already attached (`session.rs:4239-4262` calls the service operation implemented around `macos.rs:2043-2051`). Linux currently renders frames imperatively through `linux_viewer::Preview` (`linux_viewer.rs:110-150`) while playback timing lives in the app's Linux viewer/editor. A direct type substitution is impossible, and ownership/threading must be explicit.
 
-**Owner.** `apps/native/crates/engine-service/src/runtime.rs` for the contract and platform-neutral request/status types; macOS and Linux implementations live beside their existing service code.
+**Owner.** `apps/native/crates/engine-service/src/runtime.rs` for the engine-facing contract and platform-neutral request/status types. The app owns `ViewerSurface`; engine-service owns the runtime trait and receives only the opaque `ViewerSurfaceHandle` sink. macOS and Linux implementations live beside their existing service code.
 
 ```rust
 pub struct ViewerRequest {
@@ -407,20 +460,42 @@ pub struct ViewerRequest {
     pub composition: String,
     pub media: MediaCatalog,
     pub output: pm_engine_service::policy::Output,
-    pub surface: ViewerSurfaceHandle, // platform opaque; replaces MetalLayer
+    pub surface: Option<ViewerSurfaceHandle>, // None renders offscreen, as today
     pub rate: pm_time::Rate,
     pub end: Option<i64>,
     pub audio: bool,
 }
 
+pub struct ViewerId(pub u64);
+
 pub trait EngineHost: Send + Sync {
     fn notifications(&self) -> async_channel::Receiver<()>;
-    fn open_viewer(&self, request: ViewerRequest) -> anyhow::Result<Box<dyn ViewerRuntime>>;
+    fn open_viewer_fed(
+        &self,
+        request: ViewerRequest,
+        feed: ResourceFeed,
+    ) -> anyhow::Result<(ViewerId, Box<dyn ViewerRuntime>)>;
+    /// Replace an existing viewer while preserving the already-attached feed.
+    /// On macOS this delegates to the existing replace path; Linux must either
+    /// implement it atomically or expose the gap in ViewerCapabilities.
+    fn replace_viewer_fed(
+        &self,
+        old: ViewerId,
+        request: ViewerRequest,
+        feed: ResourceFeed,
+    ) -> anyhow::Result<(ViewerId, Box<dyn ViewerRuntime>)>;
     fn memory_usage(&self) -> pm_engine_service::memory::CacheUsage;
     fn export_activity(&self) -> ExportActivity; // platform-neutral replacement for jobs::Activity
 }
 
 pub trait ViewerRuntime: Send + Sync {
+    fn id(&self) -> ViewerId;
+    /// Explicitly retire the engine-owned view. Dropping this handle alone is
+    /// not lifetime management, matching the existing macOS Viewer::retire.
+    fn retire(&self) -> anyhow::Result<()>;
+    // Any API naming pm_kernel::Published is behind the crate's `kernel`
+    // feature so the documented standalone engine-service build remains valid.
+    #[cfg(feature = "kernel")]
     fn publish(&self, published: &pm_kernel::Published) -> anyhow::Result<()>;
     fn snapshot(&self, snapshot: Snapshot) -> anyhow::Result<()>;
     fn media(&self, media: MediaCatalog) -> anyhow::Result<()>;
@@ -435,9 +510,11 @@ pub trait ViewerRuntime: Send + Sync {
 }
 ```
 
-This is intentionally the initial core, not a transcription of every macOS method. `MediaCatalog`, `ViewerStatus`, `OverlayGeometry`, stamp/output policy types and the trait grow only when a feature chunk compiles a caller that needs another operation; they move into `runtime.rs` platform-neutrally rather than being duplicated. `ViewerCapabilities` records scopes, HDR/output transforms, studio/free-view navigation, display-link pacing, popout/retargeting and settled-frame capture support. Unsupported operations return an error and feature UI uses the capability bits; no Linux method silently succeeds.
+Ownership is explicit: engine-service owns the render/playback state and its registry; `Box<dyn ViewerRuntime>` is only the caller's thread-safe command/status handle. `retire` mirrors the existing explicit macOS lifetime operation (`apps/native/crates/engine-service/src/macos.rs:1805-1811`), while `replace_viewer_fed` atomically places the successor and retires the predecessor as the current implementation does (`macos.rs:2043-2051`). `ResourceSnapshot` is portable data, but `resources.rs` is currently cfg-macos because `ResourceFeed` stores concrete `crate::Viewer` objects (`apps/native/crates/engine-service/src/resources.rs:95-140`). Split the snapshot/feed data from viewer attachment: the feed becomes a platform-neutral engine-service type parameterized by runtime handles or a small attachment trait, while `TransportCommand` moves into `runtime.rs`. This is intentionally the initial core, not a transcription of every macOS method. `MediaCatalog`, `ViewerStatus`, `OverlayGeometry`, stamp/output policy types and the trait grow only when a feature chunk compiles a caller that needs another operation; they move into `runtime.rs` platform-neutrally rather than being duplicated. `ViewerCapabilities` records atomic viewer replacement, scopes, HDR/output transforms, studio/free-view navigation, display-link pacing, popout/retargeting and settled-frame capture support. Unsupported operations return an error and feature UI uses the capability bits; no Linux method silently succeeds.
 
-macOS implementation: adapter over the existing `EngineService` and `Viewer` (`macos.rs:1824` and `:957`); the adapter is mechanical delegation. Linux implementation: new runtime composition of `linux_viewer::Preview`, `linux_audio`, Linux playback timing currently in `linux/viewer.rs`/`linux.rs`, and later export/render-cache workers. The presentation handle comes from `ViewerSurface`; the runtime must not know whether pixels are presented as a Metal layer or a wgpu texture.
+The Linux implementation initially composes `linux_viewer::Preview`, `linux_audio` and the playback timing code extracted from `linux/viewer.rs`/`linux.rs` inside a runtime adapter. Once this adapter exists, product modules do not own playback clocks or call `Preview` directly; they send runtime commands and consume status. The presentation handle comes from `ViewerSurface`; the runtime must not know whether pixels are presented as a Metal layer or a wgpu texture.
+
+macOS implementation: adapter over the existing `EngineService` and `Viewer` (`macos.rs:1824`; `impl Viewer` begins at `:971`); the adapter is mechanical delegation and preserves `replace_viewer_fed`/feed ownership exactly.
 
 Unblocks: compiling `session::Controller` at all, playback/command routing (S3), viewer/output work (S5), scopes (M5), background render/cache (M4), Studio3D navigation (M10), export/estimate coordination.
 
@@ -482,15 +559,15 @@ Unblocks: provider keys, cloud account sessions (M9), agent account sign-ins, ex
 
 ### 2.13 `Notifications`
 
-**Problem.** macOS notifications use `UNUserNotificationCenter` (`apps/native/crates/app/src/notifications.rs:1-28`), but the policy is already separated in `pm-services`: `Capability`, `Authorization`, `AuthorizationHost`, `NotificationHost`, and `Notifications` are at `apps/native/crates/services/src/surface_backing/authorization.rs:7-37` and `:156-235`.
+**Problem.** macOS notifications use `UNUserNotificationCenter` (`apps/native/crates/app/src/notifications.rs:1-28`), but the policy is already separated in `pm-services`: `Capability`, `Authorization`, `AuthorizationHost`, `NotificationHost`, and `Notifications` are at `apps/native/crates/services/src/surface_backing/authorization.rs:7-37` and `:156-235`. The policy currently records `Sent` after `deliver` succeeds (`authorization.rs:232-234`), so the host contract must expose whether the transport accepted the notification; “posted to a worker” is not delivery acknowledgement.
 
-The seam therefore already exists at the policy boundary. Linux needs a host implementation:
+The seam therefore already exists at the policy boundary. Linux needs a host implementation with these semantics:
 
-- delivery through XDG notifications/D-Bus;
+- delivery through XDG notifications/D-Bus, with a synchronous/asynchronous acknowledgement that the notification server accepted the request;
 - activation responses routed back to the correct window/thread;
 - authorization represented truthfully. XDG notifications generally have no macOS-style pre-authorization prompt, so status is `Authorized` when delivery is available, `Unavailable` when no notification server is present, and `Denied` only if the platform exposes such state.
 
-GPUI Linux already has a notification transport using `notify-rust` at `apps/native/vendor/gpui-ce/crates/gpui_linux/src/linux/system_notifications.rs:1-12`, shows notifications off the UI thread at `:38-87`, and routes activation responses back at `:95-118`. The Powermove adapter should use that platform capability rather than a second D-Bus client unless tag replacement/sound requirements force one.
+GPUI Linux has a notification transport using `notify-rust` at `apps/native/vendor/gpui-ce/crates/gpui_linux/src/linux/system_notifications.rs:1-12`, shows notifications off the UI thread at `:38-87`, and routes activation responses back at `:95-118`. That implementation currently discards/logs show failure inside the worker rather than returning acknowledgement to the caller (`system_notifications.rs:55-62`). The Powermove adapter must therefore either use `notify-rust` directly and consume its result, or extend the vendored GPUI transport to return the acknowledgement/activation channel. Do not record `Sent` merely because the request was queued.
 
 Unblocks: S9 agent notifications, export/background completion notices, error escalation. Sound parity is not guaranteed; the current bundled macOS sound name is not part of the portable contract.
 
@@ -529,155 +606,212 @@ Unblocks: S6 settings facts/actions, M3/M4 settings pages, provider/account sett
 
 ### Execution mechanics
 
-The sequence uses three techniques to avoid a big-bang port:
+The sequence uses four techniques to avoid a big-bang port:
 
 1. **Move-only macOS extraction.** Portable models are moved out of AppKit files first. The macOS adapter calls the same code; no behavioral edit is hidden inside the move.
-2. **Linux compatibility facade.** While the real macOS `session.rs` is still too coupled to compile, Linux may expose a temporary `session::Controller` facade that delegates the subset already implemented by `linux::Editor`. A product module is compiled only when every controller/seam method it calls is real or explicitly refused. The facade is migration scaffolding, not a second long-term architecture, and is removed at the C20 cutover.
-3. **Compile plus behavior gate.** Each chunk lists newly compiled modules, but completion requires the named tests. A module that compiles dead-in-the-water is not counted as feature work.
+2. **Internal Linux compile closure, not a product facade.** From C08 onward a non-shipping Linux compile target/cfg (for example `linux-desktop-closure`) compiles portable desktop module code against the seam and named controller-accessor contracts that the real `session::Controller` will implement. Methods that are currently `impl Controller` but mostly portable are split so the model/presenter core does not require the full Controller type before C26; only thin controller glue remains for the final closure. The compile shell must not delegate mutable editor state back to `linux::Editor`; that would create a second architecture and hide coupling. If a module accesses controller internals directly, the chunk either preserves the exact shared field semantics or introduces a narrowly named accessor/command used on both platforms.
+3. **Shipping strangler.** The existing Linux shell remains the shipping path until C27. A module may be wired into the shipping Linux shell early only when it has no real-controller dependency and uses the production seams; otherwise compiling it in the internal closure is the intermediate evidence.
+4. **Compile plus behavior gate.** Each chunk lists newly compiled modules, but completion requires the named tests. A module that compiles dead-in-the-water is not counted as feature work.
 
 The chunks are ordered. Each is sized as a focused agent-day, but a compile-closure surprise is split at the seam boundary rather than landed half-working. Later chunks correspond to the PLAN ids; feature work becomes compiling and connecting modules through these seams.
 
-### C01 — Modal contracts, GPUI sheet host, and New Project end-to-end
+Common verification gates replace two entries that do not prove this contract on Linux: the repository `--smoke` dispatch is in the cfg-macos entry point (`apps/native/crates/app/src/main_macos.rs:273-275`), and the Linux keyboard acceptance runner is debug-only and injects GPUI key events (`apps/native/crates/app/src/linux/acceptance.rs:322-335`). The Linux gates are:
 
-**Goal.** Introduce `AlertHost`, `SheetHost` and the minimal `ModalHost`; implement the Linux GPUI sheet presenter for the rows New Project needs (text/number pair, resolution popup, aspect-link button, colour swatch, validation notes, footer); use it for New Project creation from the existing Linux welcome flow. This is intentionally narrow: it does not implement the full project library browser or every `Surface` row kind.
-**Files.** New `app/src/seams/{window,modal,alert,sheet}.rs`; split the portable model out of `alert.rs`; adapt `sheets.rs` behind the trait on macOS; extract a portable New Project `SheetBlueprint` from `surfaces/library_appkit.rs:28-115`; compile `surfaces/sheet_layout.rs` geometry, `surfaces/library_form.rs` and the pure `project_value` part of `surfaces/library_kernel.rs` on Linux; wire `linux/workspace.rs`/`linux/project.rs` so welcome “New Project” opens the sheet instead of always using the hard-coded default at `linux/project.rs:202-206`.
-**Seams introduced.** `WindowRef` minimal identity, `ModalHost`, `AlertHost` model/presenter split, `SheetHost`. **Modules newly compiled on Linux.** `surfaces/sheet_layout` geometry, `surfaces/library_form`, the pure part of `surfaces/library_kernel`, portable `alert` model, and the portable New Project blueprint. `surfaces/dialogs` compiles only if its closure is clean; it is not required for the bespoke first sheet. No AppKit presenter modules.
-**Tests without input injection.** Existing pure form validation tests (`surfaces/library_tests.rs` has New Project coverage); unit tests for `project_value`; blueprint equality tests proving name/size/link/resolution/fps/duration/background/footer rows survive the AppKit extraction; headless GPUI render of a sheet snapshot; direct dispatch of `SheetEvent::Changed`/`Action` events into the reducer; kernel test that a valid form creates the expected project value; close/cancel returns `None` and writes nothing. **GPU.** No. **macOS risk.** Low but real because `alert.rs`/`sheets.rs` are touched. Keep macOS presenter code move-only; compile Linux and inspect the cfg split. The unavailable macOS cross-check is recorded as a risk, not treated as pass.
+- standard Linux compile/unit/headless tests for the chunk;
+- an isolated-profile Linux smoke that launches the shipping app, observes the readiness line `shell command=panels:ready`, exercises direct command dispatch or kernel assertions rather than input events, verifies a second-launch handoff where relevant, and terminates the process;
+- GPU chunks add offscreen renderer assertions. A GPUI headless screenshot requires a renderer factory (`apps/native/vendor/gpui-ce/crates/gpui/src/app/headless_app_context.rs:253-260`), so either that prerequisite is present or the chunk uses layout/scene assertions rather than claiming pixel capture;
+- the macOS target compile remains explicitly unverified on this machine unless a working cross-toolchain or Mac runner is added.
 
-### C02 — `PlatformIo` file, URL, reveal and activity adapter
+### C01 — Move-only New Project model extraction
 
-**Goal.** Put pickers, clipboard text/media, URL opening, reveal and process activity behind one contract; move existing Linux picker/reveal users onto it. In the same infrastructure slice, split the non-extension file/network/clipboard utilities used by `platform.rs` and `media_import.rs` out of the macOS-only app dependency edge so later media work does not inherit the M7 blocker.
-**Files.** `app/src/platform.rs` split into portable contract plus cfg-macos implementation; new `platform_linux.rs`; call-site updates in `linux.rs`, `linux/export.rs`, `linux/panels.rs` and import/export preparation code; a small platform-neutral utility crate/module extracted move-only from the `pm_compat_runner::{files,net}` uses named in the hard-closure section.
-**Seams introduced.** `PlatformIo`, `ProcessActivity`. **Modules newly compiled on Linux.** Portable `platform` contract and the neutral utility module. No desktop feature module is required yet; this is deliberate infrastructure and prevents later sheet/feature chunks from conflicting.
-**Tests.** Pure mapping tests for `PickKind` (extensions, multiple, directories); fake portal executor tests that cancellation maps to `Ok(None)` and a missing portal maps to `Err(PickError::Unavailable)`; unit test that mixed file+folder picks are split because GPUI reports `can_select_mixed_files_and_dirs == false`; fake URL log behavior preserved; reveal called only for existing paths; no-op Linux `ProcessActivity` is explicit; file-token hold/release and media-download policy tests run on Linux with loopback fixtures. **GPU.** No. **macOS risk.** Low: adapter/re-export move only. Preserve the lane/development URL-opening guard at `platform.rs:239-267` exactly.
+**Goal.** Extract the New Project draft/validation, number formatting and project-value construction into portable code without adding any UI or host contract. This is deliberately smaller than the original first slice and can start immediately.
+**Files.** `surfaces/dialogs.rs` (`number_text` and portable `Surface`/`Field` definitions), `surfaces/library_form.rs`, `surfaces/library_kernel.rs` pure `project_value` path, existing macOS presenters updated only to import the moved code.
+**Seams introduced.** None. **Modules newly compiled on Linux.** Portable form/model code only; no presenter.
+**Tests without input injection.** Existing pure form validation tests (`surfaces/library_tests.rs`); unit tests for seeded exact fps/duration formatting and validation failures; `project_value` tests compare authored fields and validate generated composition-ID shape because the builder allocates a fresh composition ID (`library_kernel.rs:428` and following); no I/O and no GPU. **macOS risk.** Very low: move-only extraction and import updates. macOS compile remains unverified here.
 
-### C03 — Portable `TextInput`
+### C02 — Narrow `SheetHost` contract and macOS adapter extraction
 
-**Goal.** Introduce the shell-level text input contract and Linux GPUI implementation, including secure wiping; convert the C01 sheet host and provider-key prompt path to it.
-**Files.** New `pm-shell/src/text_input.rs`; macOS adapter over `pm-shell/src/text.rs`; Linux implementation extracted/generalized from `linux/panel_input.rs`; `linux/key_prompt.rs` behavior folded into a sheet-based provider-key path.
-**Seams introduced.** `TextInput`. **Modules newly compiled on Linux.** The text seam itself; no broad panels yet. The key prompt becomes a consumer rather than a standalone implementation.
-**Tests.** Unit tests for edit/undo/selection model where model logic exists; headless GPUI focus and text-event tests driven by API calls rather than key injection; zeroization test with an obviously fake key; multiline line-count tests mirroring `text.rs` behavior; secure fields never write clipboard metadata. **GPU.** No. **macOS risk.** Low: existing native text remains the macOS implementation. Do not alter `NativeTextSlot` behavior.
+**Goal.** Introduce the sheet event/row contract with distinct continuous-change and end-of-edit commit events, plus the existing Return/Escape sheet-key behavior. Convert the existing macOS `OpenSheet` presenter behind the contract mechanically. Do not implement the Linux renderer or convert arbitrary sheets in this chunk.
+**Files.** New `app/src/seams/{window,sheet}.rs` minimal identity types; `sheets.rs` adapter split; portable `SheetBlueprint` row model; `surfaces/sheet_layout.rs` geometry where its closure is clean. `surfaces/dialogs.rs` is mandatory for `open_surface`, so any remaining closure problem is fixed here rather than making the type optional.
+**Seams introduced.** Minimal `WindowRef`, `SheetHost`. **Modules newly compiled on Linux.** Contract/model code and sheet layout geometry, not `sheets.rs` behavior yet.
+**Tests.** Blueprint equality and row-key coverage tests; adapter unit tests proving continuous `Changed` events are separate from end-editing `Committed` events; macOS size-field behavior is specified as commit-on-end-editing and intermediate edits do not trigger aspect rebalancing. **GPU.** No. **macOS risk.** Low-medium because the central presenter is touched, but the conversion is delegation-only.
 
-### C04 — `NativeControl`, `NativeMenu`, and announcer primitives
+### C03 — Linux GPUI sheet presenter and New Project end-to-end
+
+**Goal.** Implement the Linux GPUI modal/sheet presenter for exactly the New Project row vocabulary (text/number pair, resolution popup, aspect-link button, colour swatch, validation notes, footer). Wire welcome “New Project” through the form instead of the hard-coded default at `linux/project.rs:202-206`.
+**Files.** New `seams/modal.rs`; Linux sheet presenter in the shell/app edge; `linux/workspace.rs`/`linux/project.rs`; New Project blueprint wiring. `AlertHost` is not introduced here.
+**Seams introduced.** `ModalHost`; uses `SheetHost` and minimal `WindowRef`. **Modules newly compiled on Linux.** The Linux presenter plus the already-extracted New Project model.
+**Tests.** Headless GPUI layout/scene assertions for required rows, validation-note space and footer order; if a renderer factory exists, offscreen pixel capture is additional rather than prerequisite. Directly dispatch `Changed`, `Committed` and `Action` events into the reducer; kernel test that a valid form creates the expected project value; cancel/close writes nothing. **GPU.** No. **macOS risk.** Low; macOS code is not behaviorally changed after C02.
+
+### C04 — `PlatformIo` file, URL, reveal and activity adapter
+
+**Goal.** Put pickers, clipboard text/media, URL opening, reveal and process activity behind one contract; move existing Linux picker/reveal users onto it. Extract only the lane-launch policy needed by the ordinary URL opener from the macOS-only `pm-compat-runner` edge. Extension-only clipboard/network/file-token helpers remain with the macOS extension adapter.
+**Files.** `app/src/platform.rs` split into portable contract plus cfg-macos implementation; new Linux implementation; call-site updates in `linux.rs`, `linux/export.rs`, `linux/panels.rs`; small lane-policy extraction.
+**Seams introduced.** `PlatformIo`, `ProcessActivity`. **Modules newly compiled on Linux.** Portable `platform` contract and the lane-policy utility.
+**Tests.** `PickKind` mapping tests, including extension filters through a portal API or extended vendored GPUI plus post-selection validation; cancellation maps to `Ok(None)`; missing portal maps to `PickError::Unavailable`; mixed file+folder picks are split because GPUI reports no mixed support; URL/document outcomes mean handoff only; reveal only for existing paths; synchronous-empty/asynchronous-present clipboard behavior and metadata round trips; explicit no-op Linux process activity. **GPU.** No. **macOS risk.** Low: adapter/re-export move only. Preserve the lane/development URL-opening guard exactly.
+
+### C05 — Portable `TextInput`
+
+**Goal.** Introduce the shell-level text input contract and Linux GPUI implementation, including secure wiping; convert the C03 sheet host and provider-key prompt path to it.
+**Files.** New `pm-shell/src/text_input.rs`; macOS adapter over `pm-shell/src/text.rs`; Linux implementation generalized from `linux/panel_input.rs`; `linux/key_prompt.rs` zeroizing behavior folded into a sheet-based provider-key path.
+**Seams introduced.** `TextInput`. **Modules newly compiled on Linux.** The text seam itself; no broad panels yet.
+**Tests.** Edit/undo/selection model unit tests; headless focus and text-event tests driven by API calls rather than key injection; zeroization test with an obviously fake key; multiline line-count tests; secure fields never write clipboard metadata. **GPU.** No. **macOS risk.** Low: existing native text remains the macOS implementation.
+
+### C06 — `NativeControl`, `NativeMenu`, and announcer primitives
 
 **Goal.** Implement GPUI versions of the control vocabulary needed by sheets and panel chrome; hide menu construction/announcement behind adapters.
 **Files.** `pm-shell` control/menu seam modules; Linux host context-menu glue; app `v4_control.rs`/`v4_native.rs` split into portable contract plus cfg-macos implementation.
-**Seams introduced.** `NativeControl`, `NativeMenu`, `AccessibilityAnnouncer`. **Modules newly compiled on Linux.** Portable control spec and menu-entry mapping; `colour_model` can compile immediately because it is pure; control-consuming modules wait for later feature chunks.
-**Tests.** Control-spec-to-Linux-control snapshot/unit tests; menu-entry reduction tests (separators, disabled, checked); direct dispatch of control events; announcer capability test only checks truthful reporting. No accessibility-tree injection. **GPU.** No. **macOS risk.** Medium-low because v4 glue is central. Keep the existing AppKit control creation path byte-for-byte where possible and add only a trait boundary.
+**Seams introduced.** `NativeControl`, `NativeMenu`, `AccessibilityAnnouncer`. **Modules newly compiled on Linux.** Portable control spec and menu-entry mapping; `colour_model` can compile immediately because it is pure.
+**Tests.** Control-spec-to-Linux-control unit/scene tests; menu-entry reduction tests; direct dispatch of control events; announcer capability test only checks truthful reporting. **GPU.** No. **macOS risk.** Medium-low because v4 glue is central. Keep existing AppKit control creation behavior move-only.
 
-### C05 — `ShellWindow` and Linux host parity for core window behavior
+### C07 — `ShellWindow` and controller-facing window routing
 
-**Goal.** Replace product-facing `NSWindow` identity/geometry/key/close operations with `WindowRef`/`ShellWindow`; extend the Linux host with the missing core window behavior.
-**Files.** `seams/window.rs`; `pm-shell/src/linux/host.rs`; `pm-shell/src/native.rs` adapter edge; `session.rs`, `lifecycle.rs`, `entry.rs`, `surface_routes.rs` call-site migration behind the facade/seam.
-**Seams introduced.** Full `ShellWindow` and close/modal ownership integration. **Modules newly compiled on Linux.** `host_contract` independent pieces and portable workspace/menu-state logic; prepare but do not yet compile the full session closure.
-**Tests.** Reducer tests for close veto/close-intent ordering; menu-state equality tests; command-dispatch tests for closeWindow/closeTab/quit using the existing Linux bridge precedent (`linux/workspace.rs:232-249`); headless window-state fake implementing `ShellWindow`. **GPU.** No. **macOS risk.** Medium because direct `host.window` uses are numerous. Migrate mechanically in small patches inside the chunk and do not change close ordering.
+**Goal.** Replace product-facing `NSWindow` identity/geometry/key/close operations with `WindowRef`/`ShellWindow`, including truthful window-geometry restoration and the tab-group capability model required by A5x (a Linux tab model may initially report no OS tab groups rather than pretending macOS tabbing exists). Before any controller cutover, move Linux window registration, close intents, OS close interception and instance handoff in `linux/routing.rs` (`WindowEntry` stores `WeakEntity<Editor>` at `linux/routing.rs:20-25`; the close interceptor takes that editor at `:613-624`) behind a small `ProjectWindow` interface; the legacy `Editor` implements it during migration and `session::Controller` implements it later. Give `POWERMOVE_LINUX_SIMPLE_EDITOR` an explicit disposition: development harness only, either routed through the same interface or removed/disabled at cutover, never a second product architecture.
+**Files.** `seams/window.rs`; `pm-shell/src/linux/host.rs`; `pm-shell/src/native.rs` adapter edge; `linux/routing.rs`; `linux/entry.rs`; `session.rs`, `lifecycle.rs`, `entry.rs`, `surface_routes.rs` call-site preparation.
+**Seams introduced.** Full `ShellWindow`, `ProjectWindow` routing interface. **Modules newly compiled on Linux.** `host_contract` independent pieces and portable workspace/menu-state logic; not the full session closure.
+**Tests.** Close veto/intent ordering reducers; command-dispatch tests for close/quit; second-instance handoff test without input injection; headless fake `ShellWindow`; no product module stores `WeakEntity<Editor>` as routing identity. **GPU.** No. **macOS risk.** Medium because direct `host.window` uses are numerous. Migrate mechanically and do not change close ordering.
 
-### C06 — Shared bootstrap and Linux controller facade skeleton
+### C08 — Shared bootstrap, internal Linux compile shell and extension capability data
 
-**Goal.** Extract shared kernel/engine/MCP startup from `main_macos.rs` where it is already platform-neutral; construct the same dependency set on Linux. Introduce the temporary Linux `session::Controller` facade over the legacy editor so product modules can compile incrementally against one API. Define the extension capability gate here as data plus explicit availability, with the macOS adapter delegating to the existing host and the Linux implementation reporting extensions unavailable; this chunk does not implement any webview or extension runtime.
-**Files.** New `app/src/bootstrap.rs`; `main_macos.rs` extraction; `linux/entry.rs`; new `session_linux.rs` facade; minimal `session` module resolution; new extension-capability seam module and cfg platform adapters.
-**Seams introduced.** Extension capability gate (not an M7 host); uses all previous ones. **Modules newly compiled on Linux.** Pure `after_open`, `action_toast`, `frame_facts` where dependency closure permits, plus shared bootstrap. Exact module list is validated at implementation time; do not force a module in only to satisfy the plan.
-**Tests.** Bootstrap construction with temp profile; kernel attaches library; MCP handoff still works; command-dispatch test through `Integration` reaches the facade; extension-capability tests prove Linux UI/routes are omitted or refuse with a user-visible unavailable error and never alter stored extension entries; legacy Linux smoke remains passing. No input injection. **GPU.** Yes for engine-service startup, but no rendering feature is required; use existing wgpu initialization. **macOS risk.** Medium: startup ordering matters. Extract only code already common and preserve macOS ordering in `main_macos.rs:401-520`. The extension adapter must delegate to the existing host without changing scan, trust or containment behavior.
+**Goal.** Extract shared kernel/engine/MCP startup from `main_macos.rs` where it is already platform-neutral; construct the same dependency set on Linux. Create the non-shipping Linux compile target/cfg that will compile portable desktop modules against the controller-accessor/seam API shape. Define the extension capability gate as data plus explicit availability: the macOS adapter delegates to the existing host, while Linux reports extension hosting unavailable and carries enough bundle/dependency information for later degradation decisions. No webview or extension runtime is implemented.
+**Files.** New `app/src/bootstrap.rs`; `main_macos.rs` extraction; `linux/entry.rs`; internal build target/config; extension-capability seam module and cfg platform adapters.
+**Seams introduced.** Extension capability gate; consolidate the existing provider Secret Service implementation behind the shared `SecretStore` contract here so later settings/agent chunks do not invent another store. Uses all previous seams. **Modules newly compiled on Linux.** Shared bootstrap and pure startup helpers.
+**Tests.** Bootstrap construction with temp profile; kernel attaches library; MCP handoff still works; direct `Integration` command reaches the compile-shell harness; extension-capability tests prove Linux routes are omitted/refuse visibly and never alter stored entries. Isolated-profile smoke passes. **GPU.** Engine-service initialization only. **macOS risk.** Medium: startup ordering matters. Extract only common code and preserve macOS ordering.
 
-### C07 — Home/project library surface (M1)
+### C09 — Minimum engine runtime contract and legacy Linux transport adapter
 
-**Goal.** Compile and wire the library surface on Linux through the facade: recents, search, trash/archive where kernel support exists, rename/reveal, New Project through C01, posters where available.
-**Files.** `surfaces/library*.rs`, `project_library.rs`, `recent_work.rs`, `action_toast.rs`, `document_paths.rs`, Linux home/welcome integration.
-**Seams used.** SheetHost, AlertHost, PlatformIo, TextInput, NativeMenu, AccessibilityAnnouncer. **PLAN mapping.** M1; New Project sheet work also feeds S2.
-**Tests.** Existing library reducer/kernel tests on Linux; command-dispatch tests for rename/trash/reveal/new; fake kernel completions by serial; poster loading tested offscreen when available; no click simulation. **GPU.** Posters only; not required for core pass. **macOS risk.** Low-medium. Most modules are product logic; keep macOS presentation adapters unchanged.
+**Goal.** Land `EngineHost`/`ViewerRuntime` ownership, thread-boundary and replace-with-feed semantics before any caller such as skimming, timeline playback or capture. Implement the minimum Linux runtime adapter by moving existing Linux playback timing out of app call paths and into the adapter over `linux_viewer`/`linux_audio`. This is not the full output-controls feature chunk.
+**Files.** New `engine-service/src/runtime.rs`; platform-neutral `ResourceFeed`/`TransportCommand`/status types; macOS delegation adapter preserving `replace_viewer_fed`; Linux adapter wrapping existing preview/audio/timing; kernel-feature gating for APIs that name `pm_kernel::Published`.
+**Seams introduced.** `EngineHost`, `ViewerRuntime`, minimal `ViewerSurface` and its engine-facing `ViewerSurfaceHandle`. **Modules newly compiled on Linux.** Runtime contract and adapter only; shared caller modules wait.
+**Tests.** Direct runtime state-machine tests; open/replace feed tests proving no feed is dropped; command/status ordering tests; standalone engine-service build still compiles without `kernel`; Linux adapter never invokes GPUI/main-thread objects from engine workers. **GPU.** Yes for wgpu initialization/offscreen frame assertions. **macOS risk.** Medium-low if adapter is pure delegation and replacement/cache behavior is unchanged.
 
-### C08 — Composition and editing sheets (S2)
+### C10 — Home/project library surface (M1)
 
-**Goal.** Compile the sheet modules end-to-end on Linux: composition settings/new composition, precompose/release, speed/duration, keyframe value/velocity, interpret footage, expression editor.
+**Goal.** Compile the library controller/model and Home surface in the internal Linux closure: recents, search, trash/archive where kernel support exists, rename/reveal, New Project through C03 and truthful poster capability. Do not pretend the whole Home surface can be wired into the legacy shipping editor merely because `LibraryController` is independent: `project_library.rs` still names `WeakEntity<crate::session::Controller>` (`project_library.rs:98`) and the macOS poster renderer type (`project_library.rs:31-39`). Introduce `AlertHost` before the first library flow that needs it. Resolve the compile boundary explicitly: move the `NSDateFormatter` edge (`project_library.rs:865-867`) behind a small formatting seam, route library kernel telemetry through injection rather than letting `surfaces/library_kernel.rs` call app telemetry directly (`library_kernel.rs:154`), and put poster frame rendering behind an offscreen-frame capability. The shipping legacy shell keeps its existing Home/welcome behavior except for the already-converged New Project form unless those owner/poster seams are real.
+**Files.** `surfaces/library*.rs`, `project_library.rs`, `recent_work.rs`, `action_toast.rs`, `document_paths.rs`, internal compile-shell Home wiring, `seams/alert.rs` and GPUI alert presenter.
+**Seams introduced/used.** `AlertHost`; SheetHost, PlatformIo, TextInput, NativeMenu, AccessibilityAnnouncer. **PLAN mapping.** M1.
+**Tests.** Library reducer/kernel tests on Linux; direct command dispatch for rename/trash/reveal/new; fake kernel completions by serial; alert result/dismissal tests including the free-of-sheets boolean; poster loading offscreen when available. **GPU.** Posters only. **macOS risk.** Low-medium. Preserve sheet accessory/quit semantics and macOS presentation adapters.
+
+### C11 — Project panel actions and media import parity (S1)
+
+**Goal.** Compile shared project/media actions on Linux: reveal, replace, delete with undo toast, add/nest/new composition from asset, import sequences/folders, in-app preview substitute for Quick Look. Extension-only import/download/file-token paths stay out of scope with M7.
+**Files.** `media_import.rs` ordinary paths, `media_sequence.rs`, `media.rs`, `media_refresh.rs`, `quick_look.rs` substitute path, project panel portions of `builtins`/v4 views, Linux drop planner consolidation.
+**Seams introduced/used.** `FileDrop` is introduced here with the stable-path/no-op lease behavior and materialized-drop owner contract; uses PlatformIo, AlertHost, SheetHost, NativeMenu.
+**Tests.** Import planner unit tests; drop lease tests for stable-path and materialized-drop cases; kernel asset/layer assertions; undo-toast reducer tests; no extension-host fixtures. **GPU.** Thumbnails/previews partly. **macOS risk.** Medium because media import is central. Preserve `ReceivedDrop` ownership semantics exactly on macOS.
+
+### C12 — Composition and editing sheets, split by sheet (S2)
+
+**Goal.** Compile composition settings/new composition, precompose/release, speed/duration, keyframe value/velocity, interpret footage and expression editor as separate landable subchunks. Each presenter compiles only against named controller accessors/commands; direct controller-state access, AppKit sheet access or `Host.window` access is not hidden behind a facade. Speed/Duration is its own subchunk because it currently reaches controller state and platform sheets directly (`speed_sheet.rs:197-204`).
 **Files.** `speed_sheet.rs`, `keyframe_sheets.rs`, `expression_sheet.rs`, `interpret_sheet.rs`, composition sheet call sites in `session`/`surface_routes`, GPUI sheet host expression/multiline support.
 **Seams used.** SheetHost, TextInput, NativeControl, AlertHost.
-**Tests.** Existing pure draft/validation tests; kernel command construction assertions; direct `SheetEvent` sequences; parser-error `mark` model test; no keyboard input. Expression evaluation remains queued exactly as macOS. **GPU.** No. **macOS risk.** Low if presenters are already seam-clean; medium for expression editor because marking/multi-line behavior is easy to regress. Preserve the current macOS presenter.
+**Tests.** Existing pure draft/validation tests; kernel command construction assertions; direct `Changed`/`Committed` event sequences; parser-error `mark` model test. Expression evaluation remains queued exactly as macOS. **GPU.** No. **macOS risk.** Medium for expression and speed presenters; preserve macOS behavior move-only.
 
-### C09 — Project panel actions and media import parity (S1)
+### C13 — Timeline, playback and window command routing (S3 plus A5x routing leftovers)
 
-**Goal.** Compile the shared project/media actions on Linux: reveal, replace, delete with undo toast, add/nest/new composition from asset, import sequences/folders, in-app preview substitute for Quick Look.
-**Files.** `media_import.rs`, `media_sequence.rs`, `media.rs`, `media_refresh.rs`, `quick_look.rs` substitute path, project panel portions of `builtins`/v4 views, Linux drop planner consolidation.
-**Seams used.** PlatformIo, FileDrop, AlertHost, SheetHost, NativeMenu.
-**Tests.** Import planner unit tests (numbered sequence, folder, replace); drop lease tests for stable-path and materialized-drop cases; kernel asset/layer assertions; undo-toast reducer tests; no real user profile or keyring. **GPU.** Thumbnails/previews partly; use offscreen render tests where already available. **macOS risk.** Medium because media import is central. Preserve `ReceivedDrop` ownership semantics exactly on macOS.
+**Goal.** Compile shared command routing and timeline interaction modules on Linux: work-area set/reset, edge/event navigation, shuttle J/K/L, skimming, shared layer-planner commands, tab/window commands where a tab model exists. Include the A5x cross-process layer clipboard here by carrying the layer payload in clipboard string metadata while preserving ownership/generation checks; off-thread/permission-gated reads use the async PlatformIo contract. These callers use the C09 runtime rather than reaching the Linux preview/timing implementation.
+**Files.** `frame_facts.rs`, `after_open.rs`, `play_range.rs`, `shuttle.rs`, `skimming.rs`, `timeline_surface.rs` shared portions, command dispatch in `session.rs`; Linux legacy routing migrated through C07 interfaces.
+**Seams used.** EngineHost/ViewerRuntime, ShellWindow, NativeMenu.
+**Tests.** Command matrix: command name + args reaches expected kernel/runtime call; stale project/document/composition commands cancel; work-area reducers; shuttle state machine; skim calls go through `ViewerRuntime::skim`; clipboard metadata round-trip and stale ownership/generation tests. **GPU.** No new GPU feature. **macOS risk.** Low-medium; guard command availability semantics.
 
-### C10 — Timeline, playback and window command routing (S3 plus A5x routing leftovers)
-
-**Goal.** Compile the shared command routing and timeline interaction modules on Linux: work-area set/reset, edge/event navigation, shuttle J/K/L, skimming, shared layer-planner commands, tab/window commands where a tab model exists.
-**Files.** `frame_facts.rs`, `after_open.rs`, `play_range.rs`, `shuttle.rs`, `skimming.rs`, `timeline_surface.rs` shared portions, command dispatch in `session.rs`; Linux legacy routing is migrated rather than duplicated.
-**Seams used.** ShellWindow, NativeMenu; no new heavy seam.
-**Tests.** Command-dispatch matrix: command name + args reaches expected kernel call; stale project/document/composition commands cancel; work-area reducer tests; shuttle state-machine tests; no synthetic key events. **GPU.** No. **macOS risk.** Low-medium. This is mostly shared product logic; guard against changing command availability semantics.
-
-### C11 — Colour and Easing panels (S4)
+### C14 — Colour and Easing panels (S4)
 
 **Goal.** Compile colour picker/easing panel paths on Linux through GPUI controls/menus. Replace the macOS-system-colour-panel dependency with the GPUI colour popover/picker path on Linux; do not port `colour_panel` literally.
 **Files.** `colour_model.rs`, `colour_picker.rs`, relevant v4 builtins, `colour.rs` LUT/CDL portions that do not require scopes, Linux colour popover integration.
 **Seams used.** NativeControl/Menu, PlatformIo for LUT/CDL, ViewerSurface only for immediate preview refresh.
-**Tests.** Colour arithmetic tests; popup/menu model tests; LUT/CDL picker cancellation; command-dispatch to kernel colour/easing properties; optional offscreen colour swatch render. **GPU.** Optional for picker/render validation, not required for panel compile. **macOS risk.** Low; production colour picker is mostly GPUI already, with capture tests platform-gated.
+**Tests.** Colour arithmetic tests; popup/menu model tests; LUT/CDL picker cancellation and type validation; command dispatch to kernel colour/easing properties; optional offscreen swatch render. **GPU.** Optional. **macOS risk.** Low.
 
-### C12 — Captions panel and import/export (S7)
+### C15 — Captions panel and import/export (S7)
 
 **Goal.** Compile captions panel on Linux: add/split/delete, SRT/WebVTT import/export, Import Captions sheet/routes.
 **Files.** `captions_panel.rs`, captions sheet call sites, shared captions engine crates, FileDrop/PlatformIo integration.
 **Seams used.** TextInput, SheetHost, PlatformIo, FileDrop, NativeControl.
-**Tests.** Caption model/reducer tests; SRT/WebVTT parse-write fixtures; direct text-model edits rather than typing; file-picker cancellation; kernel assertions for caption operations. **GPU.** No. **macOS risk.** Low-medium: replace only platform text/file interactions, keep caption logic unchanged.
+**Tests.** Caption model/reducer tests; SRT/WebVTT fixtures; direct text-model edits; picker cancellation; kernel assertions. **GPU.** No. **macOS risk.** Low-medium.
 
-### C13 — Settings facts/actions and first GPUI settings host slice (S6)
+### C16 — Settings facts/actions and first GPUI settings host slice (S6)
 
 **Goal.** Compile the settings model/actions needed for general/project rows, skimming, shortcuts customization and version/header facts. Implement the first Linux GPUI settings host behind `SettingsHost`; do not rewrite every settings page in one chunk.
 **Files.** `settings_window.rs` app model split, `settings_window/form.rs` portable row/model extraction, new Linux GPUI settings host, `shortcuts.rs`, `storage.rs` model portions.
 **Seams introduced/used.** SettingsHost, TextInput, NativeControl, PlatformIo, SecretStore where provider rows require it.
-**Tests.** Settings publication/reducer tests; shortcut action routing; row enable/refusal truthfulness; headless GPUI settings page render; secrets use fake stores/temp profiles only. **GPU.** No. **macOS risk.** Medium. Do not replace the macOS AppKit settings form in this chunk; wrap it.
+**Tests.** Settings publication/reducer tests; shortcut action routing; row enable/refusal truthfulness; headless layout assertions; fake secret stores/temp profiles only. **GPU.** No. **macOS risk.** Medium. Wrap rather than replace the macOS AppKit form.
 
-### C14 — Error Log, notifications and Background Tasks (S9/S12)
+### C17 — Error Log, acknowledged notifications and Background Tasks (S9/S12 support)
 
 **Goal.** Compile error log persistence/window, diagnostics routes, freedesktop agent notifications and background tasks/import sequence menu routes.
-**Files.** `error_log.rs`, `tasks_window.rs`, `notifications.rs` split, Linux notification adapter, `surface_routes.rs` routes, export/background-task integration.
+**Files.** `error_log.rs`, `tasks_window.rs`, `notifications.rs` split, Linux notification adapter using `notify-rust` directly or an extended GPUI transport with acknowledgement, `surface_routes.rs` routes.
 **Seams used.** Notifications, ShellWindow, AlertHost, PlatformIo.
-**Tests.** Notification policy tests already at the service layer plus adapter fake tests; activation response routes to the correct window/thread by direct callback; persistent diagnostics temp-profile tests; background task projection tests. **GPU.** No. **macOS risk.** Low if UNUserNotificationCenter code remains cfg-macos. Do not weaken authorization semantics.
+**Tests.** Notification service policy tests plus adapter fake tests; `Sent` recorded only after transport acknowledgement; activation response routes to correct window/thread; persistent diagnostics temp-profile tests; background task projection tests. **GPU.** No. **macOS risk.** Low if UNUserNotificationCenter code remains cfg-macos.
 
-### C15 — Agent attachments, consent and region pick (S10)
+### C18 — Transcription runtime and Generate Captions (S8)
 
-**Goal.** Compile agent attachment/preview/consent/pause flows on Linux, including geometry-only region pick.
-**Files.** `agent_coedit.rs`, `agent_clients.rs`, `agent_speech.rs` where applicable, `region_attach.rs`, `pm-shell` region-pick substitute, consent windows in `builtins.rs`.
+**Goal.** Compile the transcription model store/runtime integration, Generate Captions flow and agent speech tools on Linux after the captions panel exists. Treat the Linux `transcribe` runtime as an explicit capability: if no runtime/model is installed, UI and agent calls return the existing model-missing/unavailable failure rather than pretending transcription exists. Do not bundle or download a real model in tests.
+**Files.** `transcription.rs`, `captions_generate.rs`, `agent_speech.rs`, speech-model settings/background-task portions, Linux runtime discovery/packaging glue outside contributor-owned release/CI lanes.
+**Seams used.** SettingsHost, SheetHost, AlertHost, Notifications/background tasks, PlatformIo where model files or media paths are chosen.
+**Tests.** Pure target-selection and word-mapping fixtures already in the captions/generation path; model-language selection unit tests; cancellation and missing-model/missing-runtime refusal tests; background task row projection; no real speech model or user profile. **GPU.** No. **macOS risk.** Medium because transcription is process/thread/runtime adjacent. Keep macOS runtime discovery and model behavior move-only.
+
+### C19 — Agent consent, attachments and geometry-only region selection (S10 first half)
+
+**Goal.** Compile agent attachment/preview/consent/pause flows on Linux, including geometry-only region selection. Do not implement frame capture/readback here.
+**Files.** `agent_coedit.rs`, `agent_clients.rs`, `agent_speech.rs` where applicable, geometry portions of `region_attach.rs`, Linux region-pick substitute, consent windows in `builtins.rs`.
 **Seams used.** AlertHost, SheetHost, TextInput, SecretStore, Notifications, ShellWindow, AccessibilityAnnouncer.
-**Tests.** Fake agent runtime/account tests; consent reducer tests; attachment model tests; region geometry unit tests; no screen recording, no real keyring, no input injection. **GPU.** Attachment preview thumbnails partly; offscreen only. **macOS risk.** Medium because agent flows are security-sensitive. No broadened access or changed consent copy/behavior.
+**Tests.** Fake agent runtime/account tests; consent reducers; attachment model tests; region geometry unit tests; no screen recording, real keyring or input injection. **GPU.** Preview thumbnails partly, offscreen only. **macOS risk.** Medium because agent flows are security-sensitive. No broadened access or changed consent behavior.
 
-### C16 — ViewerSurface in the main editor and output controls (S5 first half)
+### C20 — ViewerSurface output controls and fuller runtime operations (S5 first half)
 
-**Goal.** Implement the first real `EngineHost`/`ViewerRuntime` Linux adapter and compile shared viewer/output controls on Linux using the wgpu texture surface: output mode selection where supported, safe areas/guides overlay, LUT/CDL import/export interactions, composition flowchart shell integration. Playback/transport behavior moves out of the legacy editor only as far as this adapter needs it; unsupported macOS viewer operations stay explicit capability gaps.
-**Files.** New `engine-service/src/runtime.rs` contract/types; macOS delegation adapter; new Linux runtime adapter over `linux_viewer`/`linux_audio` and the playback code extracted from `linux/viewer.rs`/`linux.rs`; `viewer2.rs` split into portable model plus platform presenter, `playback.rs`/`playhead.rs` presentation split, overlay compositor integration, `colour.rs` output portions.
+**Goal.** Expand the C09 runtime into the real output-control path: output mode selection where supported, safe areas/guides overlay, LUT/CDL interactions, composition flowchart shell integration. Unsupported macOS viewer operations stay explicit capability gaps.
+**Files.** `viewer2.rs` split into portable model plus platform presenter, `playback.rs`/`playhead.rs` presentation split, overlay compositor integration, `colour.rs` output portions, engine runtime adapters.
 **Seams used.** EngineHost/ViewerRuntime, ViewerSurface, PlatformIo, NativeMenu, ShellWindow.
-**Tests.** Runtime adapter state-machine tests driven directly; transport command tests; OutputMode parse/mastering tests; overlay-line geometry tests already pure; PlaybackQuality policy tests; offscreen wgpu frame comparison/tolerance tests; direct command dispatch for safe areas/guides/output; capability bits match implemented operations exactly. **GPU.** Yes. Cap parallel work as the plan requires. **macOS risk.** High enough to isolate: do not change Metal layer presentation in this chunk. Linux gets a parallel implementation behind the seam.
+**Tests.** OutputMode parse/mastering tests; overlay geometry tests; PlaybackQuality policy tests; offscreen wgpu frame comparisons with tolerance; direct command dispatch for safe areas/guides/output; capability bits exactly match implemented operations. **GPU.** Yes. **macOS risk.** High enough to isolate: do not change Metal layer presentation in this chunk.
 
-### C17 — Popout viewer and viewer visibility lifecycle (rest of S5)
+### C21 — Popout viewer and visibility lifecycle (rest of S5)
 
 **Goal.** Implement Linux popout viewer windows and visibility lifecycle through `ViewerSurface`; compile popout-related menu/window behavior.
 **Files.** `viewer2.rs` popout split, Linux secondary window host, lifecycle/visibility portions of `session.rs`.
 **Seams used.** ViewerSurface, ShellWindow.
-**Tests.** Offscreen render into main and popout surfaces; visibility state reducer tests; close ordering tests; no pointer/keyboard injection. **GPU.** Yes. **macOS risk.** Medium-high. Keep macOS popout construction at `viewer2.rs:709`/`embed` `:804` unchanged; only abstract the contract.
+**Tests.** Offscreen render into main and popout surfaces; visibility reducers; close ordering; no input injection. **GPU.** Yes. **macOS risk.** Medium-high. Keep macOS popout construction unchanged except seam adaptation.
 
-### C18 — Remaining panels, split per panel (S11)
+### C22 — Readback contract and capture-dependent agent attachments (rest of S10)
+
+**Goal.** Split capture from geometry: introduce an explicit settled-frame/readback contract, implement it on Linux, then compile capture-dependent agent attachment preview/region capture flows.
+**Files.** Engine readback/snapshot portions of runtime, capture portions of `region_attach.rs`, attachment preview rendering, consent interactions.
+**Seams used.** ViewerSurface snapshot/readback capability, EngineHost/ViewerRuntime, AlertHost.
+**Tests.** Offscreen settled-frame readback fixtures; capture reducer tests; refusal when readback capability is absent; no screen-recording access expansion. **GPU.** Yes. **macOS risk.** Medium. Preserve macOS capture timing/ownership semantics.
+
+### C23 — Extension-free render/delivery preflight before cutover
+
+**Goal.** Define and implement the shared rule for projects whose stored extension data cannot execute on Linux. Preserve project extension bundle/document data on load/save; inspect the bundle data available at open (`apps/native/crates/app/src/session.rs:3402-3410`) and document dependency information; mark preview degraded when required extension behavior is absent; and refuse rendered delivery when the result would omit required extension effects. This is not WebKit hosting and does not implement M7.
+**Files.** Extension-capability seam, session open/save preservation points, shared export preflight module used by controller export, queued export and CLI/headless delivery, product copy for degraded/refused states.
+**Seams used.** Extension capability gate, EngineHost/ViewerRuntime metadata as needed.
+**Tests.** Fixture projects with extension entries survive load/save byte-semantic round trips; preflight fixtures cover immediate, queued and CLI export paths; degraded preview is reported; rendered delivery is refused rather than silently wrong. No WebKit host required. **GPU.** Render fixtures may use offscreen rendering, but preflight logic itself does not. **macOS risk.** Low-medium. The rule must be inert where extension hosting is available.
+
+### C24 — Export convergence and Linux queue compatibility (S12)
+
+**Goal.** Before controller cutover, compile the shared export coordinator against the real controller compile closure while reusing the Linux delivery backend and preserving queued Linux jobs. `Controller::new` installs `export_coordinator::tasks` (`apps/native/crates/app/src/session.rs:1624`); the shared `EngineJob` carries macOS job activity/raster overrides (`apps/native/crates/app/src/export_coordinator.rs:945-953`), while the current Linux queue stores pinned media/byte-preserving paths (`apps/native/crates/app/src/linux/export.rs:53-89`) and the shared restore expects `originals`/`proxies`/`resources` (`export_coordinator.rs:1594-1607`). Retain the Linux queue decoder or add a compatibility reader that migrates/restores existing records; never make a previously queued job unrenderable because of the cutover.
+**Files.** `export_coordinator.rs` split/adapters, `linux/export.rs` delivery backend and queue decoder, controller compile closure export glue, the CLI delivery entry at `apps/native/crates/app/src/linux/engine.rs:208-215` and queued delivery at `apps/native/crates/app/src/linux/export.rs:688-700`.
+**Seams used.** PlatformIo, ShellWindow, Notifications, EngineHost/ViewerRuntime, extension preflight.
+**Tests.** Restore a queue fixture written by the current Linux app and prove it renders or fails with the same user-visible reason; shared frozen-job round trip; immediate, queued and CLI export all pass through the same extension preflight; activity projection tests. **GPU.** Yes for render fixtures. **macOS risk.** Medium-high. Do not alter macOS job activity semantics.
+
+### C25 — Remaining panels, split per panel (S11)
 
 **Goal.** Compile Takes, Notes, Perf, Mixer, Shader Lab and Panel Library as separate landable subchunks, smallest first. Each subchunk is its own commit but can be one agent slice inside this sequence item.
 **Files.** `takes_panel.rs`, `notes_panel.rs`, `perf_panel.rs`, `mixer_panel.rs`, `shader_panel.rs`, `panel_library.rs`, `panel_library_preview.rs`, required `builtins.rs`/v4 glue.
 **Seams used.** TextInput, NativeControl/Menu, SheetHost, PlatformIo, ViewerSurface for shader/preview panels.
-**Tests.** Panel reducer/publication tests; command dispatch; headless panel render; Shader Lab compile/validation tests without typing; perf panel uses synthetic measurements. **GPU.** Shader Lab and previews yes; others no. **macOS risk.** Medium in `builtins.rs` glue; panel files themselves are mostly product logic.
+**Tests.** Panel reducer/publication tests; command dispatch; headless layout/scene tests; Shader Lab compile/validation without typing; perf panel uses synthetic measurements. **GPU.** Shader Lab/previews yes; others no. **macOS risk.** Medium in `builtins.rs` glue.
 
-### C19 — Real-controller compile closure behind a non-shipping gate
+### C26 — Real-controller compile closure behind the internal Linux target
 
-**Goal.** Make the real `session::Controller` type-check and link on Linux behind an internal cfg/build gate while the facade remains the shipping path. This is deliberately separate from behavior cutover because the closure includes extension state, pro-media, first-run types, viewer/runtime objects and every remaining `crate::` reference. Extension modules remain gated off; pro-media compiles only far enough to preserve state and report unimplemented generation until M3, unless M3 is pulled earlier.
+**Goal.** Make the real `session::Controller` type-check and link on Linux behind the internal target while the legacy shell remains the shipping path. This is deliberately separate from behavior cutover because the closure includes extension state, pro-media, first-run types, viewer/runtime objects and every remaining `crate::` reference. Build the gated binary, not merely `cargo check`, so link-time platform symbols are caught. Extension modules remain gated off; pro-media compiles only far enough to preserve state and report unimplemented generation until M3 unless M3 is pulled earlier.
 **Files.** `desktop_modules.rs` cfg split, `session.rs` final import/type cleanup, extension gate stubs, `pro_media` dependency/cfg preparation, first-run type extraction, compile-failure inventory fixed at seam boundaries.
 **Seams used.** All core seams; no new user feature.
-**Tests.** `cargo check`/targeted tests for the gated build; a module-reference inventory proves no macOS-only type remains in the Linux closure; extension entries in a fixture project survive a load/save round trip even though extension execution is unavailable. The legacy Linux smoke still passes unchanged. **GPU.** No new GPU behavior. **macOS risk.** Medium-high because shared imports/types move. Keep macOS behavior move-only; do not use this chunk to redesign subsystems.
+**Tests.** Linux compile and gated-binary link pass; module-reference inventory proves no macOS-only type remains in the Linux closure; extension entries in a fixture project survive load/save; legacy isolated-profile smoke passes unchanged. **GPU.** No new behavior. **macOS risk.** Medium-high because shared imports/types move. Keep macOS behavior move-only.
 
-### C20 — Controller cutover and retirement of `linux::Editor` (A5x/core)
+### C27 — Controller cutover and retirement of `linux::Editor` (A5x/core)
 
-**Goal.** Replace the temporary facade with the real converged `session::Controller` on Linux. Linux project windows are constructed through the same factory pattern as macOS. Delete or demote legacy `Editor` code after the converged path passes the parity smoke matrix.
-**Files.** `main.rs`/`linux/entry.rs`, `linux.rs` and `linux/workspace.rs` retirement, final `Integration` implementation selection; removal of the C19 internal gate.
+**Goal.** Replace the legacy shipping editor with the real converged `session::Controller` on Linux. Linux project windows are constructed through the same factory pattern as macOS. Delete or demote legacy `Editor` code after the converged path passes the parity matrix. Because C07 already moved routing behind a controller-facing interface, this chunk is not also a window-router redesign.
+**Files.** `main.rs`/`linux/entry.rs`, `linux.rs` and `linux/workspace.rs` retirement, final `Integration` implementation selection; removal of the internal non-shipping gate.
 **Seams used.** All core seams.
-**Tests.** Linux parity matrix: open new/library/file project; edit layer/timeline; import media; captions; export; close-save/don't-save/cancel; quit with blocked close; second instance handoff. All driven by command dispatch/kernel assertions. Existing shell smoke must still print the required readiness line until the shell contract intentionally changes. **GPU.** Yes, because viewer/editor run in the real path. **macOS risk.** Highest structural risk. Mitigate by making this primarily deletion of the facade and cfg flips after all call sites already use shared APIs. Do not combine with a feature chunk.
+**Tests.** Linux parity matrix: open new/library/file project; edit layer/timeline; import media; captions; export immediate/queued/CLI as applicable; close-save/don't-save/cancel; quit with blocked close; second-instance handoff. All driven by command dispatch/kernel assertions and the isolated-profile smoke. **GPU.** Yes. **macOS risk.** Highest structural risk. Mitigate by making this primarily deletion/cfg flips after all call sites already use shared APIs. Do not combine with a feature chunk.
 
-### C21 — GPU media/caching/scopes sequence (M5, M3, M4, M10, M6)
+### C28 — GPU media/caching/scopes sequence (M5, M3, M4, M10, M6)
 
 **Goal.** Re-express the engine-heavy plan as compile-through-seams work after the editor cutover: scopes frame tap/panel (M5), proxy/optimized media (M3), disk render cache/background render (M4), Studio3D (M10), then HDR investigation/implementation (M6).
 **Files.** `viewer2`/engine-service output readback, `pro_media.rs`, `render_frames.rs`, `storage.rs`, `pm-scene3d`/studio modules, scopes shell module.
@@ -685,21 +819,22 @@ The chunks are ordered. Each is sized as a focused agent-day, but a compile-clos
 
 ### Items intentionally not committed by this sequence
 
-- **M7 extension host/WebKit** remains blocked on webview technology and containment. Non-extension work must split platform-neutral `pm_compat_runner` utilities from WebKit host dependencies so it does not inherit this blocker.
+- **M7 extension host/WebKit** remains blocked on webview technology and containment. C23 only preserves data and prevents silently wrong preview/render/delivery; it is not extension execution.
 - **M8 store**, **M9 cloud account**, **M2 onboarding/account**, **M11 updater**, **T1 telemetry/crash reporting**, and **M12 full accessibility** require product/security/privacy decisions or upstream work. SecretStore/Notifications prepared here do not authorize those features.
-- **A5x leftovers** (cross-process layer clipboard, off-thread clipboard reads, tab groups/window geometry) are scheduled only after ShellWindow and FileDrop are stable; tab groups need a Linux tab model rather than a pretend adaptation of macOS window tabbing.
+- **A5x pointer/warp leftovers** such as infinite-drag raw motion and pointer-button state are not committed here; they need GPUI/compositor evidence. The named clipboard, off-thread-read, tab-group and window-geometry parts are distributed into C04, C07 and C13 rather than deferred as a separate chunk.
+
 
 ## 4. Risks and open questions
 
-1. **Compile closure vs small chunks.** `session.rs` imports much of the desktop surface. The compatibility facade avoids a big-bang compile, but it is scaffolding and can become a shadow architecture if cutover is delayed. Mitigation: no new feature logic in the facade; every method either delegates to existing Linux behavior or calls shared extracted logic; C20 is an explicit deletion/cutover gate.
-2. **macOS cannot be compile-checked here today.** The target check fails in `objc2-exception-helper` before app type-checking because Linux `cc` rejects Apple flags. This is the largest verification limitation. Mitigation: move-only extraction, cfg-macos isolation, review, and eventually a working cross toolchain or macOS CI/agent outside this design.
-3. **Sheet host fidelity.** AppKit sheets provide focus order, key equivalents, validation-reserved layout, colour wells, popup behavior and multiline editing. A GPUI host can match behavior but is a real implementation, not a skin. Mitigation: C01/C03/C04 are sequenced before the sheet-heavy S2 chunk and tests use direct model events.
+1. **Compile closure vs small chunks.** `session.rs` imports much of the desktop surface. The internal Linux compile target can drift into a parallel product shell if it grows runtime delegation rather than compiling real modules. Mitigation: it is non-shipping, appears early at C08, uses named accessors/commands rather than mutable `linux::Editor` delegation, builds a gated binary at C26, and is removed at the C27 cutover.
+2. **macOS cannot be compile-checked here today.** The target check fails in `objc2-exception-helper` before app type-checking because Linux `cc` rejects Apple flags. This is the largest verification limitation. Mitigation: move-only extraction, cfg-macos isolation, review, and eventually a working cross toolchain or macOS CI/agent outside this design. Until then macOS compile status is explicitly unverified, never implied.
+3. **Sheet host fidelity.** AppKit sheets provide focus order, key equivalents, validation-reserved layout, colour wells, popup behavior, continuous edits and end-editing commits. A GPUI host can match behavior but is a real implementation, not a skin. Mitigation: C01-C03 sequence model, contract and one form before the sheet-heavy S2 chunk; tests distinguish `Changed` from `Committed` and use direct model events.
 4. **Text editing parity.** Native macOS text has system IME/undo/accessibility behavior. GPUI Linux text may not match all of it. The seam must expose capability gaps honestly; composer and captions are the riskiest consumers.
-5. **Viewer presentation.** macOS uses Metal layers/display-linked output; Linux uses wgpu textures inside GPUI. Frame pacing, color management, popouts and readback semantics may differ. SDR correctness comes before HDR; unsupported output modes must return explicit errors rather than silently falling back.
+5. **Viewer presentation and runtime threading.** macOS uses Metal layers/display-linked output; Linux uses wgpu textures inside GPUI. Frame pacing, color management, popouts and readback semantics may differ, and engine-worker presentation must never call main-thread GPUI objects directly. SDR correctness comes before HDR; unsupported output modes and non-atomic viewer replacement must be explicit capability gaps rather than silent fallbacks.
 6. **GPUI sheet performance.** Large forms (Settings, shortcuts) can create many entities/widgets. The sheet host should reuse control implementations and measure layout/render cost in headless/offscreen tests before the GPUI settings rewrite is expanded.
 7. **File drop lifetime.** Linux file-manager drops usually reference stable paths, unlike macOS promised-file drops. Copying every drop would be wasteful; not copying materialized payload drops would lose data. The lease design must distinguish producers.
-8. **Notifications differ by platform.** XDG has no exact UNUserNotificationCenter authorization/sound/tag semantics. The service policy can remain shared, but delivery capability is not identical; product copy must not promise macOS-only behavior.
+8. **Notifications differ by platform.** XDG has no exact UNUserNotificationCenter authorization/sound/tag semantics, and the current GPUI helper does not return delivery acknowledgement. The adapter must use or extend an acknowledging transport; product copy must not promise macOS-only behavior.
 9. **Settings rewrite size.** Settings chrome is thousands of lines and AppKit-load-bearing. Treat it as a staged rewrite behind `SettingsHost`; do not let it block the entire convergence, and do not rewrite macOS settings before Linux parity evidence exists.
-10. **Extension/WebKit exclusion.** M7 is out. The extension capability gate is scaffolding for absence, not parity: projects using extension effects/panels cannot be fully rendered or exported on Linux until M7. Detection and user-facing wording for that degradation remain an open product question; stored extension entries must nevertheless survive round trips.
+10. **Extension/WebKit exclusion.** M7 is out. C23 makes degradation explicit and prevents silently wrong immediate, queued or CLI rendered delivery, but projects using extension effects/panels still cannot be fully rendered or exported on Linux until M7. Product wording for degraded preview/refusal remains an open question; stored extension entries must survive round trips.
 11. **Contributor lanes.** Flatpak/CI, decoder/media internals, kernel command-layer tests and capture/screencast code are excluded. Convergence work must route around them or ask the owning lane rather than editing them.
-12. **No-input-injection verification.** Some interactive behaviors (focus restoration, menu key equivalents, drag cancellation) cannot be proven by real input in the automated Linux environment assumed here. The accepted evidence is state-machine/command/API-level tests plus non-interactive smoke; remaining manual QA is outside these chunks and must be explicitly scheduled.
+12. **No-input-injection verification.** Some interactive behaviors (focus restoration, menu key equivalents, drag cancellation) cannot be proven by real input in the automated Linux environment assumed here. The accepted evidence is state-machine/command/API-level tests plus the isolated-profile non-interactive smoke; remaining manual QA is outside these chunks and must be explicitly scheduled.
