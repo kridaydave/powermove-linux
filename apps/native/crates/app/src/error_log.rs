@@ -10,11 +10,16 @@ use pm_services::{
     diagnostics::{CrashRecord, Diagnostics, Level, LogRedactor},
     storage::ServiceStorage,
 };
+#[cfg(target_os = "macos")]
+use pm_shell::tokens;
 use pm_shell::{
     kit::{Button, Kit, Recipes},
     motion::Motion,
-    tokens,
 };
+#[cfg(target_os = "linux")]
+fn tokens() -> pm_design::Tokens {
+    pm_shell::scale().clone()
+}
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -96,7 +101,10 @@ fn code(source: &str) -> String {
 }
 
 enum Persist {
-    Log { code: String, text: String },
+    Log {
+        code: String,
+        text: String,
+    },
     StorageCleanup(u64),
     Clear,
     Bundle(PathBuf, async_channel::Sender<Result<(), String>>),
@@ -119,6 +127,27 @@ pub(crate) fn storage_cleanup(bytes: u64) {
     send(Persist::StorageCleanup(bytes));
 }
 
+/// Decimal byte size for a stored storage-cleanup row. Kept local so the
+/// persistent log does not depend on the desktop media service compiling.
+#[cfg(target_os = "linux")]
+fn byte_size(n: u64) -> String {
+    let n = n as f64;
+    if n >= 1e9 {
+        format!("{:.1} GB", n / 1e9)
+    } else if n >= 1e6 {
+        format!("{:.0} MB", n / 1e6)
+    } else if n >= 1e3 {
+        format!("{:.0} KB", n / 1e3)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn byte_size(n: u64) -> String {
+    crate::pro_media::bytes(n)
+}
+
 fn send(request: Persist) {
     if let Some(worker) = WORKER.get() {
         let _ = worker.send(request);
@@ -139,6 +168,7 @@ pub fn persist(profile: &Path, cx: &mut App) {
     if WORKER.get().is_some() {
         return;
     }
+    #[cfg(target_os = "macos")]
     crate::quit_limit::set_log_dir(profile.join("diagnostics"));
     let marker = profile.join("diagnostics").join(SIGNAL_QUIT);
     LAST_QUIT_BY_SIGNAL.store(std::fs::remove_file(&marker).is_ok(), Ordering::Relaxed);
@@ -202,7 +232,7 @@ fn worker(profile: &Path, rx: mpsc::Receiver<Persist>, rows: async_channel::Send
                 let _ = Diagnostics::log(&mut storage, &mut redactor, Level::Error, &code, &text);
             }
             Persist::StorageCleanup(bytes) => {
-                let text = format!("Storage cleanup freed {}.", crate::pro_media::bytes(bytes));
+                let text = format!("Storage cleanup freed {}.", byte_size(bytes));
                 let _ = Diagnostics::log(
                     &mut storage,
                     &mut redactor,
@@ -272,6 +302,9 @@ fn mark_signal_quit(profile: &Path, signal: bool) {
 /// it (`last_quit_by_signal` at the next launch). A worker that died drops
 /// the reply, so this never waits on it.
 pub async fn session_ended(signal: bool) {
+    if WORKER.get().is_none() {
+        return;
+    }
     let (tx, rx) = async_channel::bounded(1);
     send(Persist::Ended(tx, signal));
     let _ = rx.recv().await;
@@ -301,6 +334,7 @@ impl ErrorLogWindow {
         &mut self.1
     }
     /// A diagnostics bundle: levels, codes and crash kinds, never row text.
+    #[cfg(target_os = "macos")]
     fn save_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ns) = crate::platform::ns_window(window) else {
             return;
@@ -317,6 +351,45 @@ impl ErrorLogWindow {
                     "The diagnostics couldn’t be saved.",
                     "Try again, or choose another location.",
                 );
+            }
+        })
+        .detach();
+    }
+
+    /// Linux's save dialog is the PlatformIo seam. A failed bundle is said in
+    /// the log itself; the freestanding utility window has no sheet host.
+    #[cfg(target_os = "linux")]
+    fn save_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::platform::PlatformIo;
+        let owner = crate::platform::WindowRef::new(window.window_handle().window_id().as_u64());
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            platform.pick(
+                &owner,
+                crate::platform::PickKind::Project {
+                    save: true,
+                    suggested_name: "Powermove Diagnostics.json".into(),
+                    start: None,
+                },
+            )
+        };
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = chosen.recv().await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            send(Persist::Bundle(path, tx));
+            if matches!(rx.recv().await, Ok(Err(_)) | Err(_)) {
+                let _ = cx.update(|cx| {
+                    shared(cx).borrow_mut().push(
+                        "Diagnostics",
+                        "The diagnostics couldn’t be saved. Try again, or choose another location.",
+                    );
+                    cx.refresh_windows();
+                });
             }
         })
         .detach();
@@ -351,6 +424,7 @@ impl Render for ErrorLogWindow {
         }
         let mut body = div()
             .id("error-log")
+            .debug_selector(|| "error-log".into())
             .size_full()
             .flex()
             .flex_col()
@@ -364,29 +438,25 @@ impl Render for ErrorLogWindow {
         }
         for entry in log.entries.iter().rev() {
             body = body.child(
-                div()
-                    .flex()
-                    .gap(px(t.space.md))
-                    .py(px(t.space.md))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(t.space.xs))
-                            .child(
-                                div()
-                                    .text_role(&t, pm_design::Text::Body)
-                                    .child(entry.message.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_role(&t, pm_design::Text::Caption)
-                                    .text_color(rgb(t.colors.muted))
-                                    .child(format!("{} · {}", entry.source, age(entry.at))),
-                            ),
-                    ),
+                div().flex().gap(px(t.space.md)).py(px(t.space.md)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(t.space.xs))
+                        .child(
+                            div()
+                                .text_role(&t, pm_design::Text::Body)
+                                .child(entry.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_role(&t, pm_design::Text::Caption)
+                                .text_color(rgb(t.colors.muted))
+                                .child(format!("{} · {}", entry.source, age(entry.at))),
+                        ),
+                ),
             );
         }
         kit.utility_window(LOG_TITLE, None, vec![], body.into_any_element(), footer)
@@ -419,8 +489,84 @@ pub fn open(log: Shared, cx: &mut App) {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Home, Log, LogRedactor, SIGNAL_QUIT, age, code, mark_signal_quit};
-    use std::time::{Duration, SystemTime};
+    use super::{
+        Home, Log, LogRedactor, Persist, SIGNAL_QUIT, age, code, mark_signal_quit, worker,
+    };
+    use pm_services::{diagnostics::Diagnostics, storage::ServiceStorage};
+    use std::{
+        sync::mpsc,
+        time::{Duration, SystemTime},
+    };
+
+    /// The diagnostics worker writes rows in the temp profile, ends the
+    /// session cleanly, and a later launch restores the row from storage.
+    #[test]
+    fn persisted_rows_survive_a_clean_session_in_the_profile() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (rows_tx, rows_rx) = async_channel::bounded(1);
+        let worker_profile = profile.clone();
+        let first = std::thread::spawn(move || worker(&worker_profile, rx, rows_tx));
+        tx.send(Persist::Log {
+            code: "Media-Offline".into(),
+            text: "Locate the original file.".into(),
+        })
+        .unwrap();
+        let (ended_tx, ended_rx) = async_channel::bounded(1);
+        tx.send(Persist::Ended(ended_tx, false)).unwrap();
+        pollster::block_on(ended_rx.recv()).unwrap();
+        drop(tx);
+        first.join().unwrap();
+        assert!(pollster::block_on(rows_rx.recv()).unwrap().is_empty());
+
+        let storage = ServiceStorage::open(profile.join("diagnostics")).unwrap();
+        let rows = Diagnostics::recent(&storage, 10).unwrap();
+        drop(storage);
+        assert!(
+            rows.iter().any(|row| {
+                row.code == "Media-Offline" && row.text == "Locate the original file."
+            }),
+            "stored rows missing: {rows:?}"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let (rows_tx, rows_rx) = async_channel::bounded(1);
+        let worker_profile = profile.clone();
+        let second = std::thread::spawn(move || worker(&worker_profile, rx, rows_tx));
+        let restored = pollster::block_on(rows_rx.recv()).unwrap();
+        assert!(
+            restored.iter().any(|row| {
+                row.source == "Media Offline" && row.message == "Locate the original file."
+            }),
+            "restored rows missing: {restored:?}"
+        );
+        let (ended_tx, ended_rx) = async_channel::bounded(1);
+        tx.send(Persist::Ended(ended_tx, false)).unwrap();
+        pollster::block_on(ended_rx.recv()).unwrap();
+        drop(tx);
+        second.join().unwrap();
+    }
+
+    /// The Linux GPUI presentation paints the utility surface headlessly.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn error_log_window_paints_rows_headlessly(cx: &mut gpui::TestAppContext) {
+        let log = super::Shared::default();
+        log.borrow_mut()
+            .push("Open", "The project could not be opened.");
+        let (_view, vcx) =
+            cx.add_window_view(move |_, _| super::ErrorLogWindow(log, super::Motion::default()));
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(520.)));
+        vcx.simulate_frame();
+        assert!(
+            vcx.debug_bounds("error-log").is_some(),
+            "error log surface was not painted"
+        );
+    }
+
     /// A quit a signal asked for leaves its marker for the next launch's
     /// recovery offer to read; a plain quit leaves none.
     #[test]
@@ -466,6 +612,7 @@ mod tests {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_utility_error_log() {
