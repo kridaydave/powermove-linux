@@ -9,7 +9,7 @@ use pm_builtins::{Builtins, PlatformRequest};
 use pm_design::Tokens;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -23,16 +23,27 @@ pub(super) const PROJECT_PANELS: &[&str] = &[
     "inspector",
     "layer-effects",
     "fxbrowser",
+    "color",
+    "easing",
     "viewer",
     "export",
 ];
 const APPLICATION_PANELS: &[&str] = &["settings", "agent"];
+
+pub(super) struct PanelContextMenu {
+    pub runtime: Arc<Builtins>,
+    pub request: u64,
+    pub options: Vec<Value>,
+}
 
 #[derive(Default)]
 pub(super) struct Panels {
     pub application: Option<Mounted>,
     pub project: Option<Mounted>,
     pub(super) windows: BTreeMap<&'static str, AnyWindowHandle>,
+    pub(super) open: HashSet<String>,
+    parking: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    pub(super) context_menus: HashMap<String, PanelContextMenu>,
     pub host: Option<std::rc::Rc<std::cell::RefCell<pm_shell::Host>>>,
     project_grid: bool,
     settings_sidebar: Value,
@@ -790,6 +801,59 @@ async fn publish(
     }
 }
 
+fn panel_menu_rows(
+    values: &[Value],
+    token: &str,
+    index: &mut usize,
+) -> Vec<pm_shell::menu::MenuEntry> {
+    values
+        .iter()
+        .filter_map(|row| {
+            let current = *index;
+            *index += 1;
+            if row.is_null() || row.get("separator") == Some(&Value::Bool(true)) {
+                return Some(pm_shell::menu::MenuEntry::separator());
+            }
+            let label = row["label"].as_str()?;
+            if let Some(children) = row["children"].as_array() {
+                return Some(pm_shell::menu::MenuEntry::submenu(
+                    label,
+                    panel_menu_rows(children, token, index),
+                ));
+            }
+            if row["header"] == true {
+                return Some(pm_shell::menu::MenuEntry::header(label));
+            }
+            let mut item = pm_shell::menu::MenuEntry::item(
+                label,
+                format!("linux.panel.menu.{token}.{current}"),
+            )
+            .checked(row["checked"] == true);
+            item.enabled = row["disabled"] != true;
+            Some(item)
+        })
+        .collect()
+}
+
+fn panel_menu_item(options: &[Value], index: usize) -> Option<&Value> {
+    fn find<'a>(options: &'a [Value], index: usize, next: &mut usize) -> Option<&'a Value> {
+        for option in options {
+            let current = *next;
+            *next += 1;
+            if current == index {
+                return Some(option);
+            }
+            if let Some(children) = option.get("children").and_then(Value::as_array)
+                && let Some(found) = find(children, index, next)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    find(options, index, &mut 0)
+}
+
 impl Editor {
     pub(super) fn mount_panels(&mut self, project: bool, cx: &mut Context<Self>) {
         let Some(tokens) = self.panel_tokens() else {
@@ -971,7 +1035,7 @@ impl Editor {
             } else {
                 let split_header = matches!(
                     id.as_str(),
-                    "inspector" | "layer-effects" | "fxbrowser" | "viewer"
+                    "inspector" | "layer-effects" | "fxbrowser" | "color" | "easing" | "viewer"
                 );
                 let view = cx.new(|_| {
                     let mut view =
@@ -1100,6 +1164,10 @@ impl Editor {
                 }
                 Ok(Value::Null)
             }
+            "contextMenu" => {
+                self.panel_context_menu(runtime, &request, cx);
+                return;
+            }
             "export.estimate" => Ok(Value::Null),
             "export.queue.list" => {
                 self.publish_render_queue();
@@ -1172,6 +1240,113 @@ impl Editor {
             operation => Err(format!("{operation} is unavailable in the Linux workspace")),
         };
         runtime.platform_reply(request.id, result);
+    }
+
+    fn panel_context_menu(
+        &mut self,
+        runtime: &Arc<Builtins>,
+        request: &PlatformRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let options = request.input.as_array().cloned().unwrap_or_default();
+        let Some(host) = &self.panels.host else {
+            runtime.platform_reply(request.id, Ok(Value::Null));
+            return;
+        };
+        let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
+        let mut index = 0;
+        let entries = panel_menu_rows(&options, &token, &mut index);
+        self.panels.context_menus.insert(
+            token.clone(),
+            PanelContextMenu {
+                runtime: runtime.clone(),
+                request: request.id,
+                options,
+            },
+        );
+        let (x, y) = host.borrow().mouse_position();
+        let weak_host = std::rc::Rc::downgrade(host);
+        let cancel_command = format!("linux.panel.menu.cancel.{token}");
+        host.borrow().context_menu_with_cancel(
+            &entries,
+            x,
+            y,
+            Some(std::rc::Rc::new(move || {
+                if let Some(host) = weak_host.upgrade() {
+                    host.borrow().send_command(&cancel_command, Vec::new());
+                }
+            })),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn panel_menu_command(&mut self, command: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(token) = command.strip_prefix("linux.panel.menu.cancel.") {
+            if let Some(menu) = self.panels.context_menus.remove(token) {
+                menu.runtime.platform_reply(menu.request, Ok(Value::Null));
+            }
+            return true;
+        }
+        let Some((token, index)) = command
+            .strip_prefix("linux.panel.menu.")
+            .and_then(|rest| rest.rsplit_once('.'))
+            .and_then(|(token, index)| index.parse::<usize>().ok().map(|index| (token, index)))
+        else {
+            return false;
+        };
+        let Some(menu) = self.panels.context_menus.remove(token) else {
+            return true;
+        };
+        let value = panel_menu_item(&menu.options, index)
+            .and_then(|item| item.get("id"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        menu.runtime.platform_reply(menu.request, Ok(value));
+        cx.notify();
+        true
+    }
+
+    pub(super) fn sync_panel_parking(&mut self, open: &[&str], cx: &mut Context<Self>) {
+        self.panels.open = open.iter().map(|id| (*id).to_owned()).collect();
+        let Some(runtime) = self
+            .panels
+            .project
+            .as_ref()
+            .map(|mounted| mounted.runtime.clone())
+        else {
+            return;
+        };
+        for id in [
+            "assets",
+            "inspector",
+            "layer-effects",
+            "fxbrowser",
+            "color",
+            "easing",
+        ] {
+            let shown = open.contains(&id);
+            let parked = runtime.is_parked(id);
+            if shown == parked {
+                let mut parking = self.panels.parking.lock().unwrap();
+                if parking.insert(id.to_owned()) {
+                    let parking_state = self.panels.parking.clone();
+                    let runtime = runtime.clone();
+                    cx.background_spawn(async move {
+                        if shown {
+                            if let Some(Ok(ticket)) = runtime.unpark(id)
+                                && let Err(error) = ticket.await
+                            {
+                                eprintln!("Panel {id} unpark: {error}");
+                            }
+                        } else {
+                            runtime.park(id);
+                        }
+                        parking_state.lock().unwrap().remove(id);
+                    })
+                    .detach();
+                }
+            }
+        }
     }
 
     fn panel_command(&self, value: &Value) {
@@ -1692,8 +1867,9 @@ fn settings_navigation(
 mod tests {
     use super::{
         MediaPublication, POSTER_COMPLETIONS_BEFORE_UPDATE, Poster, PosterDone, PosterWorkers,
-        PublisherInput, finish_poster_state, media_with_posters, next_input, panel_transport,
-        pending_media_publication, plan_dropped_import, publish_media_update, queue_poster_item,
+        PublisherInput, finish_poster_state, media_with_posters, next_input, panel_menu_item,
+        panel_menu_rows, panel_transport, pending_media_publication, plan_dropped_import,
+        publish_media_update, queue_poster_item,
     };
     use std::path::Path;
 
@@ -1711,6 +1887,27 @@ mod tests {
 
     fn write(path: &Path) {
         write_png(path, 1, 1);
+    }
+
+    #[test]
+    fn panel_context_menu_rows_keep_the_macos_preorder_indices() {
+        let options = serde_json::json!([
+            null,
+            {"id":"reset","label":"Reset"},
+            {"id":"group","label":"Group","children":[{"id":"child","label":"Child"}]},
+            {"header":true,"label":"Section"},
+            {"id":"off","label":"Unavailable","disabled":true}
+        ]);
+        let mut index = 0;
+        let rows = panel_menu_rows(&options.as_array().unwrap(), "token", &mut index);
+        assert_eq!(rows[1].command, "linux.panel.menu.token.1");
+        assert_eq!(rows[2].children[0].command, "linux.panel.menu.token.3");
+        assert!(!rows.last().unwrap().enabled);
+        assert_eq!(index, 6);
+        assert_eq!(
+            panel_menu_item(options.as_array().unwrap(), 3).unwrap()["id"],
+            "child"
+        );
     }
 
     #[test]

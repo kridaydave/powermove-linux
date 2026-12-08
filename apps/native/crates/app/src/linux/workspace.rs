@@ -219,7 +219,22 @@ impl Integration for Bridge {
             trace.commands.borrow_mut().push(command.clone());
         }
         self.0.update(cx, |editor, cx| {
-            if editor.vector_command(&command.name, &command.args, cx)
+            if matches!(
+                command.name.as_str(),
+                "viewer.applyLut"
+                    | "color.importCdl"
+                    | "color.exportCdl"
+                    | "color.importCdlFile"
+                    | "color.exportCdlFile"
+            ) {
+                editor.message(
+                    "LUT and CDL import/export are not available in the Linux workspace yet",
+                    cx,
+                );
+                return true;
+            }
+            if editor.panel_menu_command(&command.name, cx)
+                || editor.vector_command(&command.name, &command.args, cx)
                 || editor.viewer_command(&command.name, &command.args, command.token.is_some(), cx)
                 || editor.timeline_effect(&command.name, &command.args, cx)
                 || editor.transport_command(
@@ -417,6 +432,10 @@ impl Integration for Bridge {
 
     fn write_workspace(&self, write: pm_shell::workspace::Write, cx: &mut App) {
         self.0.read(cx).write_workspace(write);
+    }
+
+    fn open_panels(&self, open: &[&str], cx: &mut App) {
+        self.0.update(cx, |editor, cx| editor.sync_panel_parking(open, cx));
     }
 
     fn project_id(&self, cx: &App) -> Option<String> {

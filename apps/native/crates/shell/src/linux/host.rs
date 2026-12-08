@@ -24,6 +24,7 @@ pub struct Host {
     commands: async_channel::Sender<Command>,
     title: RefCell<Option<String>>,
     frame: [f64; 4],
+    mouse: Cell<(f32, f32)>,
     fullscreen: bool,
     active: bool,
     tokens: Tokens,
@@ -42,6 +43,7 @@ pub struct Host {
 struct Popup {
     entries: Vec<MenuEntry>,
     at: Point<Pixels>,
+    on_cancel: Option<Rc<dyn Fn()>>,
 }
 
 impl Host {
@@ -101,6 +103,7 @@ impl Host {
             popup: RefCell::new(None),
             title: RefCell::new(None),
             frame: [0.; 4],
+            mouse: Cell::new((0., 0.)),
             fullscreen: false,
             active: false,
             tokens,
@@ -125,6 +128,8 @@ impl Host {
             b.size.width.into(),
             b.size.height.into(),
         ];
+        let mouse = window.mouse_position();
+        self.mouse.set((mouse.x.into(), mouse.y.into()));
         self.fullscreen = window.is_fullscreen();
         self.active = window.is_window_active();
         if let Some(title) = self.title.borrow().as_deref()
@@ -136,6 +141,9 @@ impl Host {
 
     pub fn frame(&self) -> [f64; 4] {
         self.frame
+    }
+    pub fn mouse_position(&self) -> (f32, f32) {
+        self.mouse.get()
     }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen
@@ -192,14 +200,57 @@ impl Host {
     }
 
     pub fn context_menu(&self, entries: &[MenuEntry], x: f32, y: f32) {
+        self.context_menu_with_cancel(entries, x, y, None);
+    }
+
+    /// A menu whose dismissal without a choice is reported once. Choosing a
+    /// row consumes the menu without calling the cancellation hook.
+    pub fn context_menu_with_cancel(
+        &self,
+        entries: &[MenuEntry],
+        x: f32,
+        y: f32,
+        on_cancel: Option<Rc<dyn Fn()>>,
+    ) {
+        let old = self.popup.replace(Some(Popup {
+            entries: entries.to_owned(),
+            at: point(px(x), px(y)),
+            on_cancel,
+        }));
+        if let Some(popup) = old
+            && let Some(cancel) = popup.on_cancel
+        {
+            cancel();
+        }
+    }
+
+    /// A submenu replaces its parent in place but remains the same logical
+    /// menu interaction, so its cancellation hook carries across.
+    fn submenu_context_menu(&self, entries: &[MenuEntry], x: f32, y: f32) {
+        let on_cancel = self
+            .popup
+            .borrow_mut()
+            .as_mut()
+            .and_then(|popup| popup.on_cancel.take());
         self.popup.replace(Some(Popup {
             entries: entries.to_owned(),
             at: point(px(x), px(y)),
+            on_cancel,
         }));
     }
 
-    pub fn dismiss_transients(&self) {
+    /// A row consumed the menu: no cancellation is reported.
+    pub fn complete_context_menu(&self) {
         self.popup.take();
+    }
+
+    pub fn dismiss_transients(&self) {
+        let popup = self.popup.take();
+        if let Some(popup) = popup
+            && let Some(cancel) = popup.on_cancel
+        {
+            cancel();
+        }
     }
 
     pub fn open_palette(&mut self, _state: &MenuState) {
@@ -229,8 +280,9 @@ impl Host {
         if event.keystroke.key != "escape" {
             return false;
         }
-        let open = self.popup.take().is_some();
+        let open = self.popup.borrow().is_some();
         if open {
+            self.dismiss_transients();
             cx.notify();
         }
         self.menu.update(cx, |menu, cx| menu.dismiss(cx)) || open
@@ -411,10 +463,10 @@ impl Host {
                             .on_click(cx.listener(move |editor, event: &ClickEvent, window, cx| {
                                 if let Some(host) = &editor.host {
                                     if submenu.is_empty() {
-                                        host.borrow().dismiss_transients();
+                                        host.borrow().complete_context_menu();
                                     } else {
                                         let at = event.position();
-                                        host.borrow().context_menu(
+                                        host.borrow().submenu_context_menu(
                                             &submenu,
                                             at.x.into(),
                                             at.y.into(),
