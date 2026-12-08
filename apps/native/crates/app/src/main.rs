@@ -36,6 +36,12 @@ mod interaction_work;
 #[cfg(target_os = "linux")]
 mod media_thumbs;
 #[cfg(target_os = "linux")]
+mod play_range;
+#[cfg(target_os = "linux")]
+mod shuttle;
+#[cfg(target_os = "linux")]
+mod skimming;
+#[cfg(target_os = "linux")]
 mod text_host;
 mod timecode;
 #[cfg(target_os = "linux")]

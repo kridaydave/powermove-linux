@@ -4,7 +4,9 @@
 //! playhead stays where it is. Clicking moves the playhead to the skimmer;
 //! Space plays from it. View ▸ Skimming (⌥S) and Audio Skimming (⌥⇧S)
 //! turn them off; the choice is the person's, kept in the profile.
+#[cfg(target_os = "macos")]
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use gpui::{App, Context};
 use std::path::{Path, PathBuf};
 
@@ -35,19 +37,36 @@ pub fn load(profile: &Path) -> Option<(bool, bool)> {
         serde_json::from_slice(&std::fs::read(prefs_path(profile)).ok()?).ok()?;
     Some((v["skimming"].as_bool()?, v["audioSkimming"].as_bool()?))
 }
-fn save(profile: PathBuf, on: bool, audio: bool) {
-    std::thread::spawn(move || {
-        let path = prefs_path(&profile);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(
-            path,
-            serde_json::json!({ "skimming": on, "audioSkimming": audio }).to_string(),
-        );
-    });
+#[cfg(target_os = "macos")]
+pub(crate) fn save(profile: PathBuf, on: bool, audio: bool) {
+    std::thread::spawn(move || save_now(&profile, on, audio));
+}
+/// The write itself. Linux persists synchronously: two toggles in one
+/// gesture must land in the order they were made.
+#[cfg(target_os = "linux")]
+pub(crate) fn save_now(profile: &Path, on: bool, audio: bool) {
+    let path = prefs_path(profile);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        path,
+        serde_json::json!({ "skimming": on, "audioSkimming": audio }).to_string(),
+    );
+}
+#[cfg(target_os = "macos")]
+fn save_now(profile: &Path, on: bool, audio: bool) {
+    let path = prefs_path(profile);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        path,
+        serde_json::json!({ "skimming": on, "audioSkimming": audio }).to_string(),
+    );
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     /// Reads the saved choice off the main thread and applies it.
     pub fn load_skimming(&mut self, cx: &mut Context<Self>) {
@@ -121,16 +140,19 @@ impl Controller {
 }
 
 /// Whether `cx`'s controller has skimming on (the timeline's delegate asks).
+#[cfg(target_os = "macos")]
 pub fn on(controller: &gpui::WeakEntity<Controller>, cx: &App) -> bool {
     controller.upgrade().is_some_and(|c| c.read(cx).skimming.on)
 }
 
+#[cfg(target_os = "macos")]
 thread_local! {
     /// A review sweep's pointer time (development builds), standing in for
     /// the NSEvent timestamp a real pointer move has.
     static REVIEW_INPUT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 /// The pointer time of the skim being handled.
+#[cfg(target_os = "macos")]
 pub fn input() -> f64 {
     REVIEW_INPUT
         .with(|r| r.get())
@@ -140,7 +162,7 @@ pub fn input() -> f64 {
 /// moves the pointer over the first editor's timeline from one time to
 /// another at 60 Hz (through the timeline's own hover handler), rests 0.5 s
 /// and leaves: background reviews cannot hover the window.
-#[cfg(debug_assertions)]
+#[cfg(all(target_os = "macos", debug_assertions))]
 pub fn review_sweep(editor: gpui::WeakEntity<Controller>, rest: &str, cx: &mut App) {
     let parts: Vec<f64> = rest.split('/').filter_map(|p| p.parse().ok()).collect();
     let [from, to, seconds] = parts[..] else {

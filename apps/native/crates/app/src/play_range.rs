@@ -2,10 +2,14 @@
 //! Playback is on (the shipped app always looped it), once to its end when
 //! off. The loop belongs to a run: a stopped playhead steps and seeks
 //! through the work area's ends like anywhere else.
+#[cfg(target_os = "macos")]
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use gpui::Context;
 use pm_protocol::clock::TransportCommand;
-use pm_protocol::common::{PlaybackRate, TICKS_PER_SECOND, TickRange, Ticks};
+#[cfg(any(test, target_os = "macos"))]
+use pm_protocol::common::PlaybackRate;
+use pm_protocol::common::{TICKS_PER_SECOND, TickRange, Ticks};
 use std::path::{Path, PathBuf};
 
 /// A run started at `from` seconds.
@@ -92,6 +96,7 @@ impl Default for Playback {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     /// Reads the saved choice off the main thread and applies it.
     pub fn load_playback(&mut self, cx: &mut Context<Self>) {
@@ -262,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn space_stop_after_key_add_from_properties_or_timeline_keeps_time() {
         use pm_kernel::{Caller, KernelActor, KernelConfig, OpenSource, Request, SelectionCall};
         use pm_panel_inspector::{
@@ -457,6 +463,7 @@ mod tests {
     /// A new project's duration changed from 10 s to 90 s: the run the next
     /// Space shapes reads the composition as it is now, not as it was bound.
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_run_reads_the_duration_the_composition_has_now() {
         use pm_kernel::{Call, Caller, KernelActor, KernelConfig, OpenSource, Request};
         let actor = KernelActor::spawn(KernelConfig::default());
@@ -497,6 +504,7 @@ mod tests {
     /// reads the rate it has now (the viewer is bound again on it), so a
     /// step is a 24 fps frame, not the rate it was opened with.
     #[test]
+    #[cfg(target_os = "macos")]
     fn the_session_reads_the_frame_rate_the_composition_has_now() {
         use pm_kernel::{Call, Caller, KernelActor, KernelConfig, OpenSource, Request};
         let actor = KernelActor::spawn(KernelConfig::default());
