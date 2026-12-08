@@ -4,7 +4,7 @@
 use super::panel_input::{Edit as FieldEdit, Field};
 use crate::colour_model::Color;
 use crate::colour_picker::{self, Picker};
-use crate::seams::modal::{ModalHost, ModalId, ModalPlacement};
+use crate::seams::modal::{ModalContentFactory, ModalHost, ModalId, ModalPlacement};
 use crate::seams::sheet::{
     EditPolicy, OpenSheetHandle, SheetBlueprint, SheetError, SheetEvent, SheetHost, SheetId,
     SheetKeyCommand, SheetNoteKind, SheetRowNote, SheetRowSpec, sheet_key_action,
@@ -144,97 +144,8 @@ impl SheetState {
     }
 }
 
-type ModalContentFactory = Rc<dyn Fn() -> AnyElement>;
-
-/// GPUI elements are frame-owned. A modal therefore carries a small factory
-/// element: the host keeps the factory and asks it for a fresh tree each frame.
-struct ModalContent {
-    content: ModalContentFactory,
-}
-
-impl ModalContent {
-    fn new(content: impl Fn() -> AnyElement + 'static) -> Self {
-        Self {
-            content: Rc::new(content),
-        }
-    }
-
-    fn factory(&self) -> ModalContentFactory {
-        self.content.clone()
-    }
-}
-
-impl Element for ModalContent {
-    type RequestLayoutState = Option<AnyElement>;
-    type PrepaintState = Option<AnyElement>;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child = (self.content)();
-        let layout = child.request_layout(window, cx);
-        (layout, Some(child))
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let mut child = request_layout.take()?;
-        child.prepaint(window, cx);
-        Some(child)
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(child) = prepaint {
-            child.paint(window, cx);
-        }
-    }
-}
-
-impl IntoElement for ModalContent {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-fn present_modal_content(registry: &mut SheetRegistry, id: ModalId, mut content: AnyElement) {
-    // A frame-owned element cannot be replayed after its frame. This concrete
-    // GPUI host retains the regenerating carrier above; anything else has no
-    // frame content to offer the modal slot.
-    if let Some(content) = content.downcast_mut::<ModalContent>() {
-        registry.modal_content.insert(id, content.factory());
-    } else {
-        registry.modal_content.remove(&id);
-    }
+fn present_modal_content(registry: &mut SheetRegistry, id: ModalId, content: ModalContentFactory) {
+    registry.modal_content.insert(id, content);
     if let Some(placement) = registry.modal_placements.get(&id) {
         let owner = placement.owner().key();
         registry.modal_active.insert(owner, id);
@@ -283,11 +194,11 @@ impl ModalHost for EmbeddedModalHost {
         id
     }
 
-    fn present(&mut self, id: ModalId, content: AnyElement, _cx: &mut App) {
+    fn present(&mut self, id: ModalId, content: ModalContentFactory, _cx: &mut App) {
         present_modal_content(&mut self.registry.borrow_mut(), id, content);
     }
 
-    fn update(&mut self, id: ModalId, content: AnyElement, cx: &mut App) {
+    fn update(&mut self, id: ModalId, content: ModalContentFactory, cx: &mut App) {
         self.present(id, content, cx);
     }
 
@@ -453,13 +364,12 @@ impl SheetHost for LinuxSheetHost {
             .modal_placements
             .insert(modal, ModalPlacement::Sheet(owner.clone()));
         let presenter = self.presenter.downgrade();
-        let content = ModalContent::new(move || {
+        let content: ModalContentFactory = Rc::new(move || {
             presenter.upgrade().map_or_else(
                 || div().into_any_element(),
                 |presenter| div().size_full().child(presenter).into_any_element(),
             )
-        })
-        .into_any_element();
+        });
         present_modal_content(&mut registry, modal, content);
         registry.sheets.insert(id, state);
         registry.owners.insert(owner_key, id);
@@ -1608,21 +1518,13 @@ mod tests {
         let modal = host.reserve(ModalPlacement::Sheet(owner.clone()));
         assert_eq!(host.active(&owner), None);
         cx.update(|cx| {
-            host.present(
-                modal,
-                super::ModalContent::new(|| div().into_any_element()).into_any_element(),
-                cx,
-            );
+            host.present(modal, std::rc::Rc::new(|| div().into_any_element()), cx);
         });
         assert_eq!(host.active(&owner), Some(modal));
         assert_eq!(host.active(&other), None);
         assert!(registry.borrow().modal_content.contains_key(&modal));
         cx.update(|cx| {
-            host.update(
-                modal,
-                super::ModalContent::new(|| div().into_any_element()).into_any_element(),
-                cx,
-            );
+            host.update(modal, std::rc::Rc::new(|| div().into_any_element()), cx);
         });
         assert_eq!(host.active(&owner), Some(modal));
         cx.update(|cx| host.dismiss(modal, cx));
