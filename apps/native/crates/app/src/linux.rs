@@ -280,6 +280,25 @@ struct Editor {
     skimming: crate::skimming::Skimming,
 }
 
+/// A looped run's wrap, in the direction of travel: forward plays into the
+/// work area from before it and wraps past its end; reverse enters from
+/// above and wraps below its start.
+fn wrap_loop(current: f64, start: f64, end: f64, forward: bool) -> f64 {
+    if end <= start {
+        return current;
+    }
+    let past = if forward {
+        current >= end
+    } else {
+        current < start
+    };
+    if past {
+        start + (current - start).rem_euclid(end - start)
+    } else {
+        current
+    }
+}
+
 /// A playback run: its start position, rate and loop, re-anchored to the
 /// audio clock while that answers and to the wall clock when it does not.
 #[derive(Clone, Copy)]
@@ -2259,13 +2278,15 @@ impl Editor {
         };
         let duration = self.timeline.index.duration;
         let shaped = crate::play_range::run(self.work_area(), duration, self.time, self.looping);
-        let [start, end] = shaped.repeat.unwrap_or([0., duration]);
         let frame = 1. / self.timeline.index.fps.max(1.);
-        if rate.num > 0 && self.time >= end - frame / 2. {
-            self.time = start;
+        // The ends of the composition, as the engine's transport enters
+        // them: forward from its end starts over, reverse from its start
+        // enters at the end. Inside it the run plays on from the playhead.
+        if rate.num > 0 && self.time >= duration - frame / 2. {
+            self.time = 0.;
         }
-        if rate.num < 0 && self.time <= start + frame / 2. {
-            self.time = end;
+        if rate.num < 0 && self.time <= frame / 2. {
+            self.time = duration;
         }
         let loop_range = shaped
             .repeat
@@ -2509,11 +2530,8 @@ impl Editor {
         if starting {
             return true;
         }
-        if let Some((start, end)) = run.repeat
-            && end > start
-            && (current >= end || current < start)
-        {
-            current = start + (current - start).rem_euclid(end - start);
+        if let Some((start, end)) = run.repeat {
+            current = wrap_loop(current, start, end, run.rate.num > 0);
         }
         let fps = self.timeline.index.fps.max(1.);
         let previous = self.time;
@@ -4846,6 +4864,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         fixture.actor.shutdown();
+    }
+
+    #[test]
+    fn the_loop_wraps_in_the_direction_of_travel() {
+        // Forward: before the work area plays in, past its end wraps.
+        assert_eq!(wrap_loop(0.5, 1., 3., true), 0.5);
+        assert_eq!(wrap_loop(3., 1., 3., true), 1.);
+        assert_eq!(wrap_loop(3.5, 1., 3., true), 1.5);
+        // Reverse: the end is the entry point, not a wrap; below the start wraps.
+        assert_eq!(wrap_loop(3., 1., 3., false), 3.);
+        assert_eq!(wrap_loop(2., 1., 3., false), 2.);
+        assert_eq!(wrap_loop(0.5, 1., 3., false), 2.5);
     }
 
     /// Playback is rate-aware: a reverse run started near the composition
