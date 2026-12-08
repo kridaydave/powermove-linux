@@ -68,6 +68,7 @@ libc = "0.2"
 base64 = "0.22"
 pm-agents = { path = "../agents" }
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
+pm-color = { path = "../../../../engine/crates/pm-color" }
 pollster = "0.4"
 pm-mcp = { path = "../mcp" }
 pm-services = { path = "../services" }

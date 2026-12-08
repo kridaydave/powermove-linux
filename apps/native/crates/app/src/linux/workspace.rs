@@ -217,18 +217,31 @@ impl Integration for Bridge {
             trace.commands.borrow_mut().push(command.clone());
         }
         self.0.update(cx, |editor, cx| {
+            if command.name == "viewer.applyLut" {
+                editor.apply_lut(cx);
+                return true;
+            }
             if matches!(
                 command.name.as_str(),
-                "viewer.applyLut"
-                    | "color.importCdl"
+                "color.importCdl"
                     | "color.exportCdl"
                     | "color.importCdlFile"
                     | "color.exportCdlFile"
             ) {
-                editor.message(
-                    "LUT and CDL import/export are not available in the Linux workspace yet",
-                    cx,
-                );
+                let path = command
+                    .args
+                    .first()
+                    .and_then(|value| value.as_str())
+                    .map(std::path::PathBuf::from);
+                if command.name.ends_with("File") && path.is_none() {
+                    editor.message("Give the CDL file’s path.", cx);
+                    return false;
+                }
+                if command.name.starts_with("color.import") {
+                    editor.import_cdl(path, cx);
+                } else {
+                    editor.export_cdl(path, cx);
+                }
                 return true;
             }
             if let Some(refusal) = crate::seams::extensions::visible_refusal(&command.name) {

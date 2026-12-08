@@ -21,6 +21,7 @@ mod svg_drop;
 mod v4_compile;
 mod v4_control;
 mod v4_menu;
+mod colour_ops;
 
 #[cfg(target_os = "linux")]
 fn node_number(node: &pm_model::Node) -> Option<f64> {

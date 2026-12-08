@@ -26,6 +26,11 @@ pub enum PickKind {
     Media {
         extensions: Vec<String>,
     },
+    /// A save panel for one ordinary exported file.
+    Save {
+        suggested_name: String,
+        start: Option<PathBuf>,
+    },
     Lut,
     Cdl,
 }

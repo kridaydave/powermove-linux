@@ -644,6 +644,15 @@ impl<'a> super::PlatformIo for MacosPlatformIo<'a> {
                 &suggested_name,
                 start.as_deref(),
             )),
+            super::PickKind::Save {
+                suggested_name,
+                start,
+            } => single_pick(paths_named_in(
+                window,
+                true,
+                &suggested_name,
+                start.as_deref(),
+            )),
             super::PickKind::Files {
                 extensions,
                 multiple,

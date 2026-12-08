@@ -327,6 +327,32 @@ fn wrap_loop(current: f64, start: f64, end: f64, forward: bool) -> f64 {
     }
 }
 
+/// LUT assets whose retained source is absent, so Apply LUT can relink the
+/// layer's open LUT effect instead of adding another one.
+fn missing_lut_assets(p: &Published) -> BTreeSet<String> {
+    let Some(assets) = p
+        .snapshot
+        .root()
+        .and_then(|root| root.get("assets"))
+        .map(|assets| assets.to_value())
+    else {
+        return BTreeSet::new();
+    };
+    assets
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, asset)| {
+            asset.get("kind").and_then(pm_model::Value::as_str) == Some("lut")
+                && asset
+                    .get("sourcePath")
+                    .and_then(pm_model::Value::as_str)
+                    .is_some_and(|path| !std::path::Path::new(path).exists())
+        })
+        .map(|(id, _)| id.to_string())
+        .collect()
+}
+
 /// A playback run: its start position, rate and loop, re-anchored to the
 /// audio clock while that answers and to the wall clock when it does not.
 #[derive(Clone, Copy)]
@@ -2072,6 +2098,234 @@ impl Editor {
                     },
                     Ok(None) => {}
                     Err(error) => editor.message(error.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn selected_layer(&self) -> Option<String> {
+        self.timeline.selection.layers().first().cloned()
+    }
+
+    /// `Apply LUT…`: portal-pick a `.cube`/`.3dl`, validate and retain it,
+    /// then write the same kernel commands as the macOS shell.
+    fn apply_lut(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(layer) = self.selected_layer() else {
+            self.message("Select a layer to apply a LUT", cx);
+            return;
+        };
+        self.busy = true;
+        cx.notify();
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            platform.pick(&self.window_ref(), PickKind::Lut)
+        };
+        let profile = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            let result = chosen.recv().await.unwrap_or_else(|_| {
+                Err(crate::platform::PickError::Failed(
+                    "The file picker closed".into(),
+                ))
+            });
+            let outcome = match result {
+                Ok(Some(paths)) => match paths.into_iter().next() {
+                    Some(path) => {
+                        let name = path
+                            .file_name()
+                            .map_or_else(|| "LUT".into(), |n| n.to_string_lossy().into_owned());
+                        if crate::colour_ops::lut_file(&path).is_none() {
+                            Some((name, Err("Choose a .cube or .3dl LUT.".to_owned())))
+                        } else {
+                            let source = path.clone();
+                            let retained = cx
+                                .background_spawn(async move {
+                                    crate::colour_ops::retain_lut(&profile, &source)
+                                })
+                                .await;
+                            Some((name, retained))
+                        }
+                    }
+                    None => None,
+                },
+                Ok(None) => None,
+                Err(error) => Some(("LUT".into(), Err(error.to_string()))),
+            };
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                let Some((name, retained)) = outcome else {
+                    cx.notify();
+                    return;
+                };
+                match retained {
+                    Ok(retained) => {
+                        let Some(p) = editor.published.clone() else {
+                            return;
+                        };
+                        let asset_id = pm_kernel::new_id("lut");
+                        let missing = missing_lut_assets(&p);
+                        match crate::colour_ops::lut_commands(
+                            &p, &layer, &asset_id, &name, &retained, &missing,
+                        ) {
+                            Ok(commands) => editor.commands("Apply LUT", commands, None, cx),
+                            Err(message) => editor.message(message, cx),
+                        }
+                    }
+                    Err(message) => editor.message(message, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Import CDL…, either through the portal picker or from the path an
+    /// agent named. The portable picker validates cancellation and type; the
+    /// agent path gets the same type refusal here.
+    fn import_cdl(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(layer) = self.selected_layer() else {
+            self.message("Select a layer to import a CDL onto", cx);
+            return;
+        };
+        self.busy = true;
+        cx.notify();
+        let picked = match path {
+            Some(path) => {
+                let (tx, rx) = async_channel::bounded(1);
+                let _ = tx.try_send(Ok(Some(vec![path])));
+                rx
+            }
+            None => {
+                let mut platform = crate::platform::linux::io(cx);
+                platform.pick(&self.window_ref(), PickKind::Cdl)
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let result = picked.recv().await.unwrap_or_else(|_| {
+                Err(crate::platform::PickError::Failed(
+                    "The file picker closed".into(),
+                ))
+            });
+            let outcome = match result {
+                Ok(Some(paths)) => match paths.into_iter().next() {
+                    Some(path) if crate::colour_ops::cdl_file_type(&path) => Some(
+                        cx.background_spawn(async move {
+                            let text = std::fs::read_to_string(&path)
+                                .map_err(|e| format!("The CDL can’t be read: {e}."))?;
+                            pm_color::cdl::parse(&text)
+                        })
+                        .await,
+                    ),
+                    Some(_) => Some(Err("Choose an ASC CDL (.cc, .cdl or .ccc).".into())),
+                    None => None,
+                },
+                Ok(None) => None,
+                Err(error) => Some(Err(error.to_string())),
+            };
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                let Some(read) = outcome else {
+                    cx.notify();
+                    return;
+                };
+                let Some(p) = editor.published.clone() else {
+                    return;
+                };
+                match read
+                    .and_then(|cdl| crate::colour_ops::cdl_commands(&p, &layer, &cdl, editor.time))
+                {
+                    Ok(commands) => editor.commands("Import CDL", commands, None, cx),
+                    Err(message) => editor.message(message, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Export CDL… through the portable save picker (or the agent's explicit
+    /// path), writing the layer's Color Wheels at the playhead.
+    fn export_cdl(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let (Some(layer), Some(p)) = (self.selected_layer(), self.published.clone()) else {
+            self.message("Select a layer to export its CDL", cx);
+            return;
+        };
+        let cdl = match crate::colour_ops::layer_cdl(&p, &layer, self.time) {
+            Ok(cdl) => cdl,
+            Err(message) => {
+                self.message(message, cx);
+                return;
+            }
+        };
+        self.busy = true;
+        cx.notify();
+        let agent = path.is_some();
+        let picked = match path {
+            Some(path) => {
+                let (tx, rx) = async_channel::bounded(1);
+                let _ = tx.try_send(Ok(Some(vec![path])));
+                rx
+            }
+            None => {
+                let name = format!("{}.cc", cdl.id.as_deref().unwrap_or("Grade"));
+                let start = std::env::var_os("HOME").map(PathBuf::from);
+                let mut platform = crate::platform::linux::io(cx);
+                platform.pick(
+                    &self.window_ref(),
+                    PickKind::Save {
+                        suggested_name: name,
+                        start,
+                    },
+                )
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let result = picked.recv().await.unwrap_or_else(|_| {
+                Err(crate::platform::PickError::Failed(
+                    "The save dialog closed".into(),
+                ))
+            });
+            let outcome = match result {
+                Ok(Some(paths)) => match paths.into_iter().next() {
+                    Some(path) => Some(
+                        cx.background_spawn(async move {
+                            if agent && path.exists() {
+                                return Err(
+                                    "A file is already there; choose another name.".to_owned()
+                                );
+                            }
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let text = pm_color::cdl::write(&cdl, pm_color::cdl::Layout::of(&name));
+                            std::fs::write(&path, text)
+                                .map_err(|e| format!("The CDL can’t be written: {e}."))
+                        })
+                        .await,
+                    ),
+                    None => None,
+                },
+                Ok(None) => None,
+                Err(error) => Some(Err(error.to_string())),
+            };
+            let _ = this.update(cx, |editor, cx| {
+                editor.busy = false;
+                if let Some(written) = outcome {
+                    if let Err(message) = written {
+                        editor.message(message, cx);
+                    } else {
+                        cx.notify();
+                    }
+                } else {
+                    cx.notify();
                 }
             });
         })

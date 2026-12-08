@@ -726,6 +726,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** NativeControl/Menu, PlatformIo for LUT/CDL, ViewerSurface only for immediate preview refresh.
 **Tests.** Colour arithmetic tests; popup/menu model tests; LUT/CDL picker cancellation and type validation; command dispatch to kernel colour/easing properties; optional offscreen swatch render. **GPU.** Optional. **macOS risk.** Low.
 
+**Status note (2026-12-08, branch `linux/c14-colour-easing`).** Linux Colour and Easing panels route pop-ups, toggles, switches and colour wells through the C06 GPUI control/menu vocabulary; colour wells open the GPUI colour picker and commit through the kernel-bound colour gesture path. LUT/CDL import/export run through PlatformIo with portal type filters, cancellation and post-selection validation; `fileGrades` is enabled because those paths are real. Scopes remain Linux-unavailable pending C28.
+
 ### C15 — Captions panel and import/export (S7)
 
 **Goal.** Compile captions panel on Linux: add/split/delete, SRT/WebVTT import/export, Import Captions sheet/routes.

@@ -124,6 +124,13 @@ fn pick_spec(kind: &PickKind, mixed_supported: bool) -> PickSpec {
             "Choose",
             normalized_extensions(extensions),
         )]),
+        PickKind::Save {
+            suggested_name,
+            start,
+        } => PickSpec::Save(SavePickSpec {
+            start: start.clone(),
+            suggested_name: suggested_name.clone(),
+        }),
         PickKind::Media { extensions } => {
             let extensions = normalized_extensions(extensions);
             if mixed_supported {
@@ -335,7 +342,7 @@ fn validate_extension(path: &Path, extensions: &[String]) -> bool {
 
 fn validate_picked_paths(kind: &PickKind, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, PickError> {
     let (extensions, multiple, files, folders) = match kind {
-        PickKind::Project { .. } => (vec![], false, true, false),
+        PickKind::Project { .. } | PickKind::Save { .. } => (vec![], false, true, false),
         PickKind::Files {
             extensions,
             multiple,
@@ -728,10 +735,41 @@ mod tests {
         assert_eq!(
             backend.state().save_specs.last().unwrap(),
             &SavePickSpec {
-                start: Some(start),
+                start: Some(start.clone()),
                 suggested_name: "Film.pmv".into(),
             }
         );
+
+        let _ = io.pick(
+            &owner,
+            PickKind::Save {
+                suggested_name: "Grade.cc".into(),
+                start: Some(start.clone()),
+            },
+        );
+        assert_eq!(
+            backend.state().save_specs.last().unwrap(),
+            &SavePickSpec {
+                start: Some(start),
+                suggested_name: "Grade.cc".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_save_pick_may_name_a_file_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Grade.cc");
+        let (mut io, backend) = fake(false);
+        backend.queue_save(Ok(Some(path.clone())));
+        let rx = io.pick(
+            &WindowRef::new(0),
+            PickKind::Save {
+                suggested_name: "Grade.cc".into(),
+                start: Some(dir.path().to_path_buf()),
+            },
+        );
+        assert_eq!(rx.recv_blocking().unwrap(), Ok(Some(vec![path])));
     }
 
     #[test]
@@ -902,6 +940,27 @@ mod tests {
         );
         let error = rx.recv_blocking().unwrap().unwrap_err();
         assert!(matches!(error, PickError::Failed(message) if message.contains("folder")));
+    }
+
+    #[test]
+    fn lut_and_cdl_picks_cancel_and_refuse_wrong_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = dir.path().join("notes.txt");
+        std::fs::write(&wrong, b"notes").unwrap();
+        for kind in [PickKind::Lut, PickKind::Cdl] {
+            let (mut io, backend) = fake(false);
+            backend.queue_open(Ok(None));
+            let rx = io.pick(&WindowRef::new(0), kind.clone());
+            assert_eq!(rx.recv_blocking().unwrap(), Ok(None));
+
+            backend.queue_open(Ok(Some(vec![wrong.clone()])));
+            let rx = io.pick(&WindowRef::new(0), kind);
+            let error = rx.recv_blocking().unwrap().unwrap_err();
+            assert!(
+                matches!(error, PickError::Failed(ref message) if message.contains("supported file type")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
