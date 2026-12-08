@@ -9,10 +9,7 @@ use gpui::{prelude::*, *};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::{
     Channels, OverlayLine,
-    linux_viewer::{
-        PlaybackQuality,
-        overlay::{Primitive, Renderer},
-    },
+    linux_viewer::overlay::{Primitive, Renderer},
     policy,
 };
 use pm_kernel::{Caller, state::StateTransaction};
@@ -43,8 +40,8 @@ pub(super) struct Viewer {
     presentation_scale: Cell<f32>,
     navigation: Option<Navigation>,
     save_navigation: Option<Task<()>>,
-    /// Auto's measured playback quality.
-    quality: PlaybackQuality,
+    /// The chrome's render-resolution choice; Auto's measurement is runtime-owned.
+    quality: policy::Quality,
 }
 
 impl Default for Viewer {
@@ -66,51 +63,25 @@ impl Default for Viewer {
             presentation_scale: Cell::new(1.0),
             navigation: None,
             save_navigation: None,
-            quality: PlaybackQuality::new(policy::Quality::Auto),
+            quality: policy::Quality::Auto,
         }
     }
 }
 
 impl Viewer {
-    /// The chrome's quality choice, as Auto's measurement applies it: choosing
-    /// Auto resets nothing, a fixed choice is always what it says.
+    /// The chrome's quality choice. Auto's measurement itself lives in the
+    /// viewer runtime, which owns frame cost and playback state.
     pub(super) fn sync_quality(&mut self) {
-        let choice = match self.model.as_ref().map(|model| model.chrome.quality) {
+        self.quality = match self.model.as_ref().map(|model| model.chrome.quality) {
             Some(pm_panel_viewerchrome::state::Quality::Full) => policy::Quality::Full,
             Some(pm_panel_viewerchrome::state::Quality::Half) => policy::Quality::Half,
             Some(pm_panel_viewerchrome::state::Quality::Quarter) => policy::Quality::Quarter,
             Some(pm_panel_viewerchrome::state::Quality::Auto) | None => policy::Quality::Auto,
         };
-        self.quality.set(choice);
     }
-    /// The render scale for a frame drawn now.
-    pub(super) fn scale(&self, playing: bool, scrubbing: bool) -> f64 {
-        let moment = if playing {
-            policy::Moment::Playing
-        } else if scrubbing {
-            policy::Moment::Scrub
-        } else {
-            policy::Moment::Paused
-        };
-        self.quality.scale(moment)
-    }
-    /// A playing frame of run `run` drawn at [`Self::scale`]`(true, false)`
-    /// took `cost_ms` (`gpu_ms` of it on the GPU) against the composition's
-    /// `content_ms` frame; whether the next one draws at another scale.
-    pub(super) fn measure_play(
-        &mut self,
-        cost_ms: f64,
-        gpu_ms: f64,
-        content_ms: f64,
-        run: u64,
-    ) -> bool {
+
+    pub(super) fn quality(&self) -> policy::Quality {
         self.quality
-            .measure_play_gpu(cost_ms, gpu_ms, content_ms, run)
-    }
-    /// A paused or dragged frame drawn at `scale` took `cost_ms` against the
-    /// measured display refresh; whether Auto's dragged scale changed.
-    pub(super) fn measure_still(&mut self, cost_ms: f64, refresh_ms: f64, scale: f64) -> bool {
-        self.quality.measure_still(cost_ms, refresh_ms, scale)
     }
 }
 

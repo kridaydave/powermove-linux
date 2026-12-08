@@ -1,6 +1,6 @@
 //! Mount the authored panel bundles in the shared dock host.
 use super::{
-    Editor, engine,
+    Editor,
     export::{ActiveExport, ExportDestination, ExportRetry},
     panel_view::PanelView,
 };
@@ -135,7 +135,7 @@ struct PanelUpdate {
     /// Auto's measured scale: the picture the viewer drew, which the chrome
     /// shows rather than claiming the choice is exact.
     effective_quality: f64,
-    media: Option<Arc<engine::Media>>,
+    media: Option<Arc<pm_export::render::MediaPaths>>,
     profile: PathBuf,
     settings_facts: Value,
 }
@@ -580,7 +580,7 @@ fn queue_poster_item(
 fn queue_posters(
     jobs: &async_channel::Sender<PosterJob>,
     update: &PanelUpdate,
-    media: &Arc<engine::Media>,
+    media: &Arc<pm_export::render::MediaPaths>,
     originals: &BTreeMap<String, PathBuf>,
     generation: u64,
     posters: &mut BTreeMap<String, Poster>,
@@ -718,7 +718,7 @@ async fn publish(
     let mut document = None;
     let mut generation = 0u64;
     let mut probe_serial = 0u64;
-    let mut latest_media: Option<Arc<engine::Media>> = None;
+    let mut latest_media: Option<Arc<pm_export::render::MediaPaths>> = None;
     let mut latest_revision = None;
     let mut poster_completions = 0usize;
     loop {
@@ -765,7 +765,7 @@ async fn publish(
                         latest_media = None;
                         latest_revision = None;
                     }
-                    let originals = &media.paths.paths;
+                    let originals = &media.paths;
                     let posters_changed = queue_posters(
                         &poster_jobs,
                         &update,
@@ -1062,10 +1062,7 @@ impl Editor {
             frame_failed: self.picture.is_none() && self.preview_error.is_some(),
             channels: super::viewer::channel_command_name(self.viewer.channels),
             effective_quality: self.viewer.presented_scale,
-            media: self
-                .media
-                .clone()
-                .filter(|media| media.matches(&published.media)),
+            media: self.media.clone(),
             profile: self.profile.clone(),
             settings_facts: crate::linux::settings::fact_bundle(self),
         });
@@ -1623,8 +1620,7 @@ impl Editor {
         let originals = self
             .media
             .clone()
-            .filter(|media| media.matches(&published.media))
-            .map(|media| media.paths.paths.clone())
+            .map(|media| media.paths.clone())
             .unwrap_or_default();
         let fps = published
             .snapshot

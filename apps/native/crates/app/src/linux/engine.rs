@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use gpui_wgpu::{WgpuDeviceRequirements, wgpu};
-pub use pm_engine_service::linux_viewer::{Media, Preview};
+pub use pm_engine_service::linux_viewer::Media;
 use pm_export::{
     Overwrite,
     render::{self, ExportJob, MediaPaths},

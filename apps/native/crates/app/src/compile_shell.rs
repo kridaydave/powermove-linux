@@ -11,9 +11,23 @@ use gpui::{AnyElement, App, Window};
 use pm_shell::{Command, integration::Integration, layout::Rect};
 use std::{cell::RefCell, rc::Rc};
 
-/// Portable desktop modules compiled into this internal closure in C08.
+/// Portable desktop modules compiled into this internal closure. `runtime`
+/// names the C09 engine contract evidence below rather than a product caller:
+/// shared caller modules still join in their own chunks.
 pub fn inventory() -> &'static [&'static str] {
-    &["frame_facts", "ghost", "rows"]
+    &["frame_facts", "ghost", "rows", "runtime"]
+}
+
+/// Compile evidence that the neutral C09 runtime contract is inside this
+/// closure without GPUI or a platform window object.
+pub fn runtime_contract_compiled() -> bool {
+    use pm_engine_service::runtime::{NullViewerSurface, ViewerCapabilities, ViewerSurfaceHandle};
+    fn surface_handle<T: pm_engine_service::runtime::ViewerFrameSink + ?Sized>(surface: &T) {
+        let _ = surface.as_any();
+    }
+    let surface: ViewerSurfaceHandle = std::sync::Arc::new(NullViewerSurface);
+    surface_handle(&*surface);
+    ViewerCapabilities::default() == ViewerCapabilities::default()
 }
 
 /// The narrow controller surface the compile shell uses. A real controller
@@ -105,9 +119,10 @@ impl CompileController for ProbeController {
             .facts
             .playback_state(false, 0, std::time::Instant::now());
         format!(
-            "compile shell · {} · rows inline ≤ {}",
+            "compile shell · {} · rows inline ≤ {} · runtime {}",
             playback,
-            crate::rows::INLINE_LAYERS
+            crate::rows::INLINE_LAYERS,
+            runtime_contract_compiled()
         )
     }
 
@@ -131,7 +146,8 @@ mod tests {
 
     #[test]
     fn inventory_names_only_modules_that_compile_without_controller_glue() {
-        assert_eq!(inventory(), ["frame_facts", "ghost", "rows"]);
+        assert_eq!(inventory(), ["frame_facts", "ghost", "rows", "runtime"]);
+        assert!(runtime_contract_compiled());
     }
 
     #[gpui::test]

@@ -34,9 +34,13 @@ use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Task, Window};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::linux_audio as audio;
+use pm_engine_service::runtime::{
+    EngineHost, LinuxEngineHost, ViewerDrawRequest, ViewerRequest, ViewerRuntime,
+};
+use pm_engine_service::{policy, resources::ResourceFeed};
 use pm_kernel::{
     Ack, ActorHistoryMark, Call, Caller, Command, HistoryCall, KernelHandle, Published, Reply,
-    Request, SelectionCall, TimingCommand,
+    Request, SelectionCall,
     session::{
         CloseExpectation, SaveExpectation, SessionDestination, SessionHandle, SessionSource,
         ShellCall, ShellReply,
@@ -324,10 +328,12 @@ struct Editor {
     inspector: Option<Inspector>,
     fonts: pm_render::text::host::RenderFonts,
     preview_gpu: Option<WgpuContextHandle>,
-    preview: Arc<Mutex<Option<engine::Preview>>>,
+    runtime_host: Option<Arc<LinuxEngineHost>>,
+    viewer_runtime: Option<Arc<dyn ViewerRuntime>>,
+    viewer_runtime_key: Option<(u64, String, u64, u64)>,
     picture: Option<Arc<wgpu::Texture>>,
     preview_error: Option<String>,
-    media: Option<Arc<engine::Media>>,
+    media: Option<Arc<pm_export::render::MediaPaths>>,
     preview_running: bool,
     preview_requested: bool,
     time: f64,
@@ -778,7 +784,9 @@ impl Editor {
             inspector: None,
             fonts,
             preview_gpu: None,
-            preview: Arc::new(Mutex::new(None)),
+            runtime_host: None,
+            viewer_runtime: None,
+            viewer_runtime_key: None,
             picture: None,
             preview_error: None,
             media: None,
@@ -822,11 +830,6 @@ impl Editor {
             skimming,
             settings: settings::SettingsState::default(),
         };
-        // The transport keeps grains behind its own flag: prime it once,
-        // before any output exists, so a hover's grain needs no first toggle.
-        editor
-            .audio
-            .audio_scrub(editor.skimming.on && editor.skimming.audio);
         editor
     }
 
@@ -2691,18 +2694,8 @@ impl Editor {
         self.message("Exporting composition…", cx);
         let fonts = self.fonts.sibling();
         let time = self.time;
-        let media = self
-            .media
-            .clone()
-            .filter(|media| media.matches(&published.media));
         let work = cx.background_spawn(async move {
-            let media = match media {
-                Some(media) => media,
-                None => Arc::new(engine::Media::resolve(
-                    &published.snapshot,
-                    published.media.clone(),
-                )?),
-            };
+            let media = engine::Media::resolve(&published.snapshot, published.media.clone())?;
             engine::export(published.snapshot.clone(), &media.paths, path, time, fonts)
         });
         cx.spawn(async move |this, cx| {
@@ -2831,7 +2824,7 @@ impl Editor {
                 || old.snapshot.open_comp() != published.snapshot.open_comp()
                 || !old.media.shares_entries_with(&published.media)
         });
-        let old_quality = self.viewer.scale(self.playing.is_some(), self.scrubbing);
+        let old_quality = self.viewer.quality();
         let same_project = self
             .published
             .as_ref()
@@ -2872,9 +2865,12 @@ impl Editor {
         }
         self.viewer.sync_quality();
         self.disabled_commands = disabled_commands(&published);
-        let quality_changed =
-            old_quality != self.viewer.scale(self.playing.is_some(), self.scrubbing);
-        self.published = Some(published);
+        let quality_changed = old_quality != self.viewer.quality();
+        self.published = Some(published.clone());
+        if let Some(runtime) = self.ensure_viewer_runtime() {
+            let _ = runtime.publish(&published);
+            let _ = runtime.quality(self.viewer.quality());
+        }
         self.bind_mcp_current();
         if end_nudge_burst {
             self.request_nudge_close(true, cx);
@@ -2895,20 +2891,94 @@ impl Editor {
         cx.notify();
     }
 
+    /// The editor's one viewer runtime. It is opened lazily because the wgpu
+    /// device belongs to the window; once open, the runtime owns playback
+    /// timing, audio runs, media resolution and measured preview quality.
+    fn ensure_viewer_runtime(&mut self) -> Option<Arc<dyn ViewerRuntime>> {
+        let published = self.published.clone()?;
+        let key = (
+            published.snapshot.doc_id,
+            published.snapshot.render_comp(),
+            self.timeline.index.fps.to_bits(),
+            self.timeline.index.duration.to_bits(),
+        );
+        if self.viewer_runtime_key.as_ref() == Some(&key)
+            && let Some(runtime) = &self.viewer_runtime
+        {
+            return Some(runtime.clone());
+        }
+        let gpu = self.preview_gpu.clone().filter(|gpu| !gpu.device_lost());
+        if self.runtime_host.is_none() {
+            self.runtime_host = match gpu.clone() {
+                Some(gpu) => LinuxEngineHost::with_audio(
+                    gpu.device().clone(),
+                    gpu.queue().clone(),
+                    self.fonts.sibling(),
+                    self.audio.clone(),
+                ),
+                None => {
+                    LinuxEngineHost::transport_with_audio(self.fonts.sibling(), self.audio.clone())
+                }
+            }
+            .ok()
+            .map(Arc::new);
+        }
+        if let (Some(host), Some(gpu)) = (self.runtime_host.clone(), gpu) {
+            host.attach_gpu(gpu.device().clone(), gpu.queue().clone());
+        }
+        let host = self.runtime_host.clone()?;
+        let fps = self.timeline.index.fps.max(1.);
+        let rate = pm_time::snap_float_rate(fps)
+            .map(|rate| rate.rate)
+            .unwrap_or(pm_time::Rate::FPS_30);
+        let request = ViewerRequest {
+            snapshot: published.snapshot.clone(),
+            composition: published.snapshot.render_comp(),
+            media: Default::default(),
+            output: policy::Output {
+                width: 2,
+                height: 2,
+                display: 60,
+                headroom: 1.,
+                crop: None,
+            },
+            surface: None,
+            rate,
+            end: Some(engine::ticks(self.timeline.index.duration).get()),
+            audio: true,
+        };
+        let old = self.viewer_runtime.take();
+        let (id, runtime) = match old {
+            Some(old) => host.replace_viewer_fed(old.id(), request, ResourceFeed::default()),
+            None => host.open_viewer_fed(request, ResourceFeed::default()),
+        }
+        .ok()?;
+        debug_assert_eq!(runtime.id(), id);
+        let _ = runtime.quality(self.viewer.quality());
+        let _ = runtime.command(TransportCommand::AudioScrub {
+            enabled: self.skimming.on && self.skimming.audio,
+        });
+        let _ = runtime.publish(&published);
+        self.viewer_runtime = Some(runtime.clone());
+        self.viewer_runtime_key = Some(key);
+        Some(runtime)
+    }
+
     fn request_preview(&mut self, cx: &mut Context<Self>) {
         self.preview_requested = true;
         if self.preview_running {
             return;
         }
-        let (Some(published), Some(gpu)) = (self.published.clone(), self.preview_gpu.clone())
-        else {
+        let Some(published) = self.published.clone() else {
+            return;
+        };
+        let Some(runtime) = self.ensure_viewer_runtime() else {
             return;
         };
         self.preview_requested = false;
         self.preview_running = true;
         let playing = self.playing.is_some();
         let scrubbing = self.scrubbing;
-        let quality_scale = self.viewer.scale(playing, scrubbing);
         let presentation_size = self
             .viewer
             .model
@@ -2919,77 +2989,30 @@ impl Editor {
             .requested_presentation
             .set(Some(presentation_size));
         let channels = self.viewer.channels;
-        let refresh_ms = 1000. / 60.;
         let stamp = (
             published.snapshot.doc_id,
             published.revision(),
             published.snapshot.open_comp(),
-            quality_scale,
             channels,
             presentation_size,
         );
-        let table = published.media.clone();
         let time = self.preview_time();
         let play_run = self.play_run;
-        let media = self.media.clone().filter(|media| media.matches(&table));
-        let preview = self.preview.clone();
-        let worker = preview.clone();
-        let fonts = self.fonts.sibling();
         let snapshot = self
             .gesture_snapshot
             .clone()
             .filter(|snapshot| snapshot.doc_id == published.snapshot.doc_id)
-            .unwrap_or_else(|| published.snapshot.clone());
+            .or_else(|| Some(published.snapshot.clone()));
         let trace = std::env::var_os("PM_LINUX_PREVIEW_TRACE").is_some();
-        let work = cx.background_spawn(async move {
-            let phase = Instant::now();
-            let mut engine = worker.lock().unwrap_or_else(|error| error.into_inner());
-            let mut new_ms = 0.;
-            let engine = engine.get_or_insert_with(|| {
-                let new_started = Instant::now();
-                let preview = engine::Preview::new(gpu.device().clone(), gpu.queue().clone(), fonts);
-                new_ms = new_started.elapsed().as_secs_f64() * 1000.;
-                preview
-            });
-            let prewarm_started = Instant::now();
-            engine.prewarm(&published.snapshot)?;
-            let prewarm_ms = prewarm_started.elapsed().as_secs_f64() * 1000.;
-            let media_started = Instant::now();
-            let media = match media {
-                Some(media) => media,
-                None => Arc::new(engine::Media::resolve(&published.snapshot, table)?),
-            };
-            let media_ms = media_started.elapsed().as_secs_f64() * 1000.;
-            // What costs time is the queue draining to this frame's
-            // submission: warming the document and syncing fonts are out of
-            // it, a window frame already executing ahead of it is still in it.
-            let frame = engine.frame(
-                &snapshot,
-                &media.paths,
-                engine::ticks(time),
-                playing,
-                quality_scale,
-                channels,
-                presentation_size,
-            );
-            let cost = frame.as_ref().map_or(
-                pm_engine_service::linux_viewer::FrameCost {
-                    total_ms: f64::NAN,
-                    gpu_ms: f64::NAN,
-                },
-                |(_, _, cost)| *cost,
-            );
-            let rendered = frame.map(|(texture, failure, _)| (texture, failure));
-            if trace {
-                eprintln!(
-                    "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} ok={} new_ms={new_ms:.3} prewarm_ms={prewarm_ms:.3} media_ms={media_ms:.3} total_ms={:.3}",
-                    cost.total_ms,
-                    rendered.is_ok(),
-                    phase.elapsed().as_secs_f64() * 1000.
-                );
-            }
-            Ok::<_, anyhow::Error>((rendered, media, cost))
-        });
+        let phase = Instant::now();
+        let request = ViewerDrawRequest {
+            snapshot,
+            presentation_size,
+            channels,
+            scrubbing,
+        };
+        let worker = runtime.clone();
+        let work = cx.background_spawn(async move { worker.draw(request) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |editor, cx| {
@@ -3002,7 +3025,6 @@ impl Editor {
                             p.snapshot.doc_id,
                             p.revision(),
                             p.snapshot.open_comp(),
-                            editor.viewer.scale(playing, editor.scrubbing),
                             editor.viewer.channels,
                             editor
                                 .viewer
@@ -3022,69 +3044,70 @@ impl Editor {
                 {
                     editor.preview_requested = true;
                 }
-                if current && Arc::ptr_eq(&editor.preview, &preview) {
+                if current && editor.viewer_runtime.as_ref().is_some_and(|current| Arc::ptr_eq(current, &runtime)) {
                     match result {
-                        Ok((rendered, media, cost)) => {
-                            let changed = !editor.media.as_ref().is_some_and(|old| Arc::ptr_eq(old, &media));
-                            editor.media = Some(media);
-                            if changed {
-                                editor.update_timeline_media(cx);
-                                editor.publish_panels();
-                            }
-                            let state_current = editor.play_run == play_run
-                                && editor.playing.is_some() == playing;
-                            let display_current = state_current
-                                && (playing || editor.preview_time() == time);
-                            let train = state_current
-                                && (playing || editor.preview_time() == time || scrubbing);
-                            if train {
-                                let content_ms = 1000. / editor.timeline.index.fps.max(1.);
-                                let changed = if playing {
-                                    editor.viewer.measure_play(
-                                        cost.total_ms,
-                                        cost.gpu_ms,
-                                        content_ms,
-                                        play_run,
-                                    )
-                                } else {
-                                    editor.viewer.measure_still(
-                                        cost.total_ms,
-                                        refresh_ms,
-                                        quality_scale,
-                                    ) && scrubbing
-                                };
+                        Ok(draw) => {
+                            if let Some(media) = draw.media {
+                                let changed = !editor
+                                    .media
+                                    .as_ref()
+                                    .is_some_and(|old| Arc::ptr_eq(old, &media));
+                                editor.media = Some(media);
                                 if changed {
-                                    editor.preview_requested = true;
+                                    editor.update_timeline_media(cx);
                                     editor.publish_panels();
                                 }
                             }
+                            if draw.quality_changed {
+                                editor.preview_requested = true;
+                                editor.publish_panels();
+                            }
+                            let state_current = editor.play_run == play_run
+                                && editor.playing.is_some() == playing
+                                && editor.scrubbing == scrubbing;
+                            let display_current = state_current
+                                && (playing || editor.preview_time() == time || scrubbing);
                             if display_current {
-                                match rendered {
-                                    Ok((image, failure)) => {
-                                        editor.picture = Some(image);
-                                        editor.preview_error = failure;
-                                        if editor.viewer.presented_scale != quality_scale {
-                                            editor.viewer.presented_scale = quality_scale;
+                                match draw.frame.texture.get::<wgpu::Texture>() {
+                                    Some(texture) => {
+                                        editor.picture = Some(texture);
+                                        editor.preview_error = draw.frame.failure.clone();
+                                        if editor.viewer.presented_scale
+                                            != draw.frame.quality_scale
+                                        {
+                                            editor.viewer.presented_scale =
+                                                draw.frame.quality_scale;
                                             editor.publish_panels();
                                         }
-
                                         if trace && playing {
                                             let host = pm_audio::clock::host_now_us();
-                                            let audio = match editor.audio.time(play_run) {
-                                                audio::AudioTime::Playing(time) => time,
-                                                _ => f64::NAN,
-                                            };
-                                            eprintln!("PM_PREVIEW_READY time={time:.6} audio={audio:.6} host_us={host}");
+                                            let status = runtime.status();
+                                            eprintln!(
+                                                "PM_PREVIEW_READY time={:.6} runtime={:.6} host_us={host}",
+                                                draw.frame.time.get() as f64
+                                                    / pm_protocol::common::TICKS_PER_SECOND as f64,
+                                                status.time.get() as f64
+                                                    / pm_protocol::common::TICKS_PER_SECOND as f64,
+                                            );
                                         }
                                     }
-                                    Err(error) => {
-                                        editor.preview_error = Some(format!("Preview failed: {error:#}"));
+                                    None => {
+                                        editor.preview_error =
+                                            Some("Preview texture has an unexpected type".into());
                                     }
                                 }
                             }
+                            if trace {
+                                eprintln!(
+                                    "PM_PREVIEW time={time:.6} playing={playing} ms={:.3} gpu_ms={:.3} total_ms={:.3}",
+                                    draw.frame.cost_ms,
+                                    draw.frame.gpu_ms,
+                                    phase.elapsed().as_secs_f64() * 1000.
+                                );
+                            }
                         }
                         Err(error) => {
-                            editor.preview_error = Some(format!("Preview failed: {error:#}"))
+                            editor.preview_error = Some(format!("Preview failed: {error:#}"));
                         }
                     }
                 }
@@ -3119,7 +3142,11 @@ impl Editor {
             );
         }
         self.preview_gpu = Some(gpu);
-        self.preview = Arc::new(Mutex::new(None));
+        if let Some(runtime) = self.viewer_runtime.take() {
+            let _ = runtime.retire();
+        }
+        self.viewer_runtime_key = None;
+        self.runtime_host = None;
         self.request_preview(cx);
     }
 
@@ -3127,7 +3154,7 @@ impl Editor {
         let (Some(timeline), Some(media)) = (self.timeline_surface.clone(), &self.media) else {
             return;
         };
-        let sources = media.paths.paths.clone();
+        let sources = media.paths.clone();
         cx.defer(move |cx| {
             timeline.update(cx, |timeline, cx| timeline.set_audio_sources(sources, cx))
         });
@@ -3192,6 +3219,9 @@ impl Editor {
         let fps = self.timeline.index.fps.max(1.);
         self.time = (time * fps).round() / fps;
         self.clamp_time();
+        if let Some(runtime) = &self.viewer_runtime {
+            let _ = runtime.scrub(engine::ticks(self.time));
+        }
         self.refresh_gizmo(cx);
         self.request_preview(cx);
         self.publish_panels();
@@ -3199,9 +3229,13 @@ impl Editor {
     }
 
     fn pause(&mut self) {
+        if self.playing.is_some()
+            && let Some(runtime) = &self.viewer_runtime
+        {
+            let _ = runtime.command(TransportCommand::Pause);
+        }
         self.playing = None;
         self.play_task = None;
-        self.audio.pause(self.play_run);
     }
 
     /// Loop Playback: the person's choice, kept in the profile; a run in
@@ -3224,30 +3258,15 @@ impl Editor {
         crate::play_range::work_area(self.published.as_deref()?)
     }
 
-    /// The media table for playback: the preview's copy, or one resolved
-    /// here (cheap when the composition references no media files).
-    fn playback_media(&mut self, published: &Arc<Published>) -> Option<Arc<engine::Media>> {
-        if let Some(media) = self
-            .media
-            .clone()
-            .filter(|media| media.matches(&published.media))
-        {
-            return Some(media);
-        }
-        let media =
-            Arc::new(engine::Media::resolve(&published.snapshot, published.media.clone()).ok()?);
-        self.media = Some(media.clone());
-        Some(media)
-    }
-
     /// Starts a run at `rate` (negative reverses), shaped around the work
-    /// area as macOS shapes it. False when nothing can play: the caller's
-    /// command declines, as the macOS transport's does.
+    /// area as macOS shapes it. The runtime owns the resulting clock and
+    /// audio run; the shell keeps only presentation policy (loop/stop) and
+    /// its displayed-time mirror.
     fn start_play(&mut self, rate: PlaybackRate, cx: &mut Context<Self>) -> bool {
-        if rate.num == 0 {
+        if rate.num == 0 || self.published.is_none() || self.busy {
             return false;
         }
-        let Some(published) = self.published.clone().filter(|_| !self.busy) else {
+        let Some(runtime) = self.ensure_viewer_runtime() else {
             return false;
         };
         let now = self
@@ -3256,9 +3275,6 @@ impl Editor {
             .unwrap_or(self.time);
         self.pause();
         self.time = now;
-        let Some(media) = self.playback_media(&published) else {
-            return false;
-        };
         let duration = self.timeline.index.duration;
         let shaped = crate::play_range::run(self.work_area(), duration, self.time, self.looping);
         let frame = 1. / self.timeline.index.fps.max(1.);
@@ -3279,14 +3295,24 @@ impl Editor {
         }
         let loop_range = shaped
             .repeat
-            .map(|[start, end]| (engine::ticks(start), engine::ticks(end)));
-        self.play_run = self.audio.play(
-            published.snapshot.clone(),
-            media,
-            engine::ticks(self.time),
-            rate,
-            loop_range,
-        );
+            .map(|[start, end]| pm_protocol::common::TickRange {
+                start: engine::ticks(start),
+                end: engine::ticks(end),
+            });
+        if runtime
+            .command(TransportCommand::SetLoop { range: loop_range })
+            .and_then(|_| {
+                runtime.command(TransportCommand::Seek {
+                    time: engine::ticks(self.time),
+                    mode: pm_protocol::clock::SeekMode::Exact,
+                })
+            })
+            .and_then(|_| runtime.command(TransportCommand::Play { rate }))
+            .is_err()
+        {
+            return false;
+        }
+        self.play_run = self.play_run.wrapping_add(1).max(1);
         self.playing = Some(PlayRun {
             started: Instant::now(),
             from: self.time,
@@ -3315,39 +3341,15 @@ impl Editor {
     /// answers and to the wall clock when it does not; the bool is the
     /// audio device's pre-roll.
     fn playback_time(&mut self) -> Option<(f64, bool)> {
-        let run = self.playing?;
-        // The loop's wrap is the position's, for every caller: pausing or
-        // turning the shuttle around lands on the displayed frame, not the
-        // unwrapped line the clock runs on.
-        let wrapped = |time: f64| match run.repeat {
-            Some((start, end)) => wrap_loop(time, start, end, run.rate.num > 0),
-            None => time,
-        };
-        match self.audio.time(self.play_run) {
-            audio::AudioTime::Playing(time) => {
-                self.playing = Some(PlayRun {
-                    started: Instant::now(),
-                    from: time,
-                    ..run
-                });
-                Some((wrapped(time), false))
-            }
-            audio::AudioTime::Starting => {
-                self.playing = Some(PlayRun {
-                    started: Instant::now(),
-                    ..run
-                });
-                Some((run.from, true))
-            }
-            audio::AudioTime::Unavailable => Some((
-                wrapped(
-                    run.from
-                        + run.started.elapsed().as_secs_f64() * run.rate.num as f64
-                            / run.rate.den as f64,
-                ),
-                false,
-            )),
+        let runtime = self.viewer_runtime.as_ref()?;
+        let status = runtime.status();
+        if !status.playing {
+            return None;
         }
+        Some((
+            status.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64,
+            status.starting,
+        ))
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -3393,10 +3395,20 @@ impl Editor {
                 if self.published.is_none() || self.busy {
                     return false;
                 }
-                self.seek(
-                    self.time + frames as f64 / self.timeline.index.fps.max(1.),
-                    cx,
-                );
+                let Some(runtime) = self.ensure_viewer_runtime() else {
+                    return false;
+                };
+                if runtime.command(TransportCommand::Step { frames }).is_err() {
+                    return false;
+                }
+                let status = runtime.status();
+                self.time = status.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
+                self.clamp_time();
+                self.pause();
+                self.refresh_gizmo(cx);
+                self.request_preview(cx);
+                self.publish_panels();
+                cx.notify();
                 true
             }
             _ => false,
@@ -3473,8 +3485,11 @@ impl Editor {
         if !self.skimming.on {
             self.skim(None, cx);
         }
-        self.audio
-            .audio_scrub(self.skimming.on && self.skimming.audio);
+        if let Some(runtime) = &self.viewer_runtime {
+            let _ = runtime.command(TransportCommand::AudioScrub {
+                enabled: self.skimming.on && self.skimming.audio,
+            });
+        }
         if let Some(timeline) = self.timeline_surface.clone() {
             cx.defer(move |cx| timeline.update(cx, |timeline, cx| timeline.skimming_changed(cx)));
         }
@@ -3494,17 +3509,9 @@ impl Editor {
             return;
         }
         self.skimming.at = seconds;
-        // A grain is the hover's own: never while a run plays (a scrub seek
-        // would move it), never when Audio Skimming is off, and only of the
-        // composition under the pointer.
-        if let Some(seconds) = seconds
-            && self.playing.is_none()
-            && self.skimming.audio
-            && let Some(published) = self.published.clone()
-            && let Some(media) = self.playback_media(&published)
-        {
-            self.audio
-                .scrub(published.snapshot.clone(), media, engine::ticks(seconds));
+        if let Some(runtime) = &self.viewer_runtime {
+            let input = pm_audio::clock::host_now_us() as f64 / 1_000_000.;
+            let _ = runtime.skim(seconds.map(engine::ticks), input);
         }
         self.request_preview(cx);
         cx.notify();
@@ -3524,21 +3531,15 @@ impl Editor {
         let Some(run) = self.playing else {
             return false;
         };
-        if self.audio.owner() != Some(self.play_run) {
+        let Some((current, starting)) = self.playback_time() else {
             self.playing = None;
             self.play_task = None;
             self.publish_panels();
             cx.notify();
             return false;
-        }
-        let Some((mut current, starting)) = self.playback_time() else {
-            return false;
         };
         if starting {
             return true;
-        }
-        if let Some((start, end)) = run.repeat {
-            current = wrap_loop(current, start, end, run.rate.num > 0);
         }
         let fps = self.timeline.index.fps.max(1.);
         let previous = self.time;
