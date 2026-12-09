@@ -99,6 +99,7 @@ pub(crate) enum CommandRoute {
     },
     Layer(crate::layer_commands::Route),
     Window(WindowRoute),
+    Viewer(crate::viewer_model::Action),
 }
 
 /// The kernel edit `workArea.set` carries, shared by the interactive matrix
@@ -137,6 +138,11 @@ pub(crate) fn route(name: &str, args: &[serde_json::Value], running: bool) -> Op
     }
     if let Some(route) = crate::layer_commands::route(name, args) {
         return Some(CommandRoute::Layer(route));
+    }
+    if let Some(action) = crate::viewer_model::command_action(name)
+        .or_else(|| crate::viewer_model::output_command_action(name, args))
+    {
+        return Some(CommandRoute::Viewer(action));
     }
     window(name).map(CommandRoute::Window)
 }
@@ -235,6 +241,24 @@ mod tests {
         assert_eq!(
             route("nextTab", &[], false),
             Some(CommandRoute::Window(WindowRoute::NextTab))
+        );
+        assert_eq!(
+            route("viewer.safeAreas", &[], false),
+            Some(CommandRoute::Viewer(crate::viewer_model::Action::SafeAreas))
+        );
+        assert_eq!(
+            route("viewer.guides", &[], false),
+            Some(CommandRoute::Viewer(crate::viewer_model::Action::Guides))
+        );
+        assert_eq!(
+            route("viewer.grid", &[], false),
+            Some(CommandRoute::Viewer(crate::viewer_model::Action::Grid))
+        );
+        assert_eq!(
+            route("viewer.output", &[serde_json::json!("sdr")], false),
+            Some(CommandRoute::Viewer(crate::viewer_model::Action::Output(
+                crate::viewer_model::OutputMode::Sdr
+            )))
         );
         assert_eq!(route("notACommand", &[], false), None);
     }

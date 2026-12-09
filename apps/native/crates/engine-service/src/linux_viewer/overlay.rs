@@ -145,7 +145,8 @@ impl Renderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             }));
             self.targets.push(texture.clone());
@@ -237,5 +238,114 @@ impl Primitive {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Primitive, Renderer};
+
+    fn read_rgba(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let size = u64::from(stride) * u64::from(height);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay test readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..size);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = vec![0; (width * height * 4) as usize];
+        for row in 0..height as usize {
+            let from = row * stride as usize;
+            let to = row * width as usize * 4;
+            out[to..to + width as usize * 4]
+                .copy_from_slice(&data[from..from + width as usize * 4]);
+        }
+        drop(data);
+        buffer.unmap();
+        out
+    }
+
+    #[test]
+    fn offscreen_line_overlay_matches_reference_pixels_within_tolerance() {
+        let gpu = match pm_gpu::Gpu::new("viewer overlay test") {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!(
+                    "NOT RUN: no usable headless GPU adapter for viewer overlay test: {error}"
+                );
+                return;
+            }
+        };
+        let (width, height) = (8, 8);
+        let mut renderer = Renderer::new(&gpu.device);
+        let texture = renderer
+            .render(
+                &gpu.device,
+                &gpu.queue,
+                [width, height],
+                [Primitive::Line {
+                    from: [1., 4.],
+                    to: [7., 4.],
+                    width: 2.,
+                    color: [1., 0., 0., 1.],
+                }],
+            )
+            .unwrap();
+        let pixels = read_rgba(&gpu.device, &gpu.queue, &texture, width, height);
+        let at = |x: usize, y: usize| &pixels[(y * width as usize + x) * 4..][..4];
+        let center = at(4, 4);
+        // The mathematical reference is opaque premultiplied red at the line's
+        // centre; allow rasterization and integer rounding tolerance.
+        for (actual, expected) in center.iter().copied().zip([255, 0, 0, 255]) {
+            assert!(
+                actual.abs_diff(expected) <= 8,
+                "centre pixel {center:?}, expected within 8 of [255, 0, 0, 255]"
+            );
+        }
+        let away = at(4, 1);
+        assert!(away[3] <= 8, "away pixel must stay transparent: {away:?}");
     }
 }

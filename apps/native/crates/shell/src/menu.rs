@@ -405,7 +405,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
     let r = |label: &str, command: &str| Item::registered(&keymap, label, command, json!([]));
     let r_args = |label: &str, command: &str, args| Item::registered(&keymap, label, command, args);
     let k = Item::command;
-    vec![
+    let mut menus = vec![
         (
             "Powermove",
             vec![
@@ -746,7 +746,31 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Item::command("Replay Intro", "welcomeIntro", ""),
             ],
         ),
-    ]
+    ];
+    if cfg!(target_os = "linux")
+        && let Some((_, items)) = menus.iter_mut().find(|(title, _)| *title == "View")
+    {
+        // The macOS presenter appends its Viewer section after the shell's
+        // View rows; Linux's flat menu keeps the same end-of-menu placement.
+        items.extend([
+            sep(),
+            Item::command("SDR (Extended Linear P3)", "viewer.output.sdr", ""),
+            Item::command("HDR EDR (Extended Linear P3)", "viewer.output.edr", ""),
+            Item::command("HDR PQ (BT.2100)", "viewer.output.pq", ""),
+            Item::command("HDR HLG (BT.2100)", "viewer.output.hlg", ""),
+            sep(),
+            Item::command("Show Safe Areas", "viewer.safeAreas", ""),
+            Item::command("Show Guides", "viewer.guides", ""),
+            Item::command("Show Rulers", "viewer.rulers", ""),
+            Item::command("Show Grid", "viewer.grid", ""),
+            Item::command("Clear Guides", "viewer.clearGuides", ""),
+            Item::command("Lock/Unlock Guides", "viewer.lockGuides", ""),
+            Item::command("Toggle Viewer Snapping", "viewer.snapping", ""),
+            sep(),
+            Item::command("Apply LUT…", "viewer.applyLut", ""),
+        ]);
+    }
+    menus
 }
 /// Commands with no row in these menus (the viewer's part of the View menu
 /// is built beside them; align and distribute are buttons in Properties):
@@ -1162,6 +1186,35 @@ mod every_menu_tests {
         for e in equivalents() {
             let (key, _) = accelerator(&e.accelerator);
             assert!(!key.is_empty(), "{} ({})", e.command, e.accelerator);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_view_menu_exposes_viewer_output_overlay_and_lut_rows() {
+        let view = menus()
+            .into_iter()
+            .find(|(title, _)| *title == "View")
+            .map(|(_, items)| items)
+            .expect("View menu");
+        for command in [
+            "viewer.output.sdr",
+            "viewer.output.edr",
+            "viewer.output.pq",
+            "viewer.output.hlg",
+            "viewer.safeAreas",
+            "viewer.guides",
+            "viewer.rulers",
+            "viewer.grid",
+            "viewer.clearGuides",
+            "viewer.lockGuides",
+            "viewer.snapping",
+            "viewer.applyLut",
+        ] {
+            assert!(
+                view.iter().any(|item| item.command == command),
+                "View menu lacks {command}"
+            );
         }
     }
 }

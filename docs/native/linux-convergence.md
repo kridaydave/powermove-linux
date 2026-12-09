@@ -790,6 +790,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** EngineHost/ViewerRuntime, ViewerSurface, PlatformIo, NativeMenu, ShellWindow.
 **Tests.** OutputMode parse/mastering tests; overlay geometry tests; PlaybackQuality policy tests; offscreen wgpu frame comparisons with tolerance; direct command dispatch for safe areas/guides/output; capability bits exactly match implemented operations. **GPU.** Yes. **macOS risk.** High enough to isolate: do not change Metal layer presentation in this chunk.
 
+**Status.** Linux owns an app-side `ViewerSurface` for output policy, static overlay lines and the latest presented texture/metadata; the runtime receives only its thread-safe sink handle. The portable viewer model is shared with the macOS presenter as a move-only extraction. Linux exposes and checks SDR output, routes safe areas, guides, rulers, grid, channels and output commands through the command matrix/View menu, and explicitly refuses HDR output while its capability bit stays false. Viewer LUT/CDL actions use the C14 colour-panel document operations. Popout retargeting, scopes, HDR output, display-link pacing and settled-frame capture remain disabled capability gaps. The composition flowchart is not a viewer-adjacent surface: it belongs to the ShellWindow/popover seam and remains outside C20.
+
 ### C21 — Popout viewer and visibility lifecycle (rest of S5)
 
 **Goal.** Implement Linux popout viewer windows and visibility lifecycle through `ViewerSurface`; compile popout-related menu/window behavior.

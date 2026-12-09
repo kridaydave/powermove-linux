@@ -1570,6 +1570,7 @@ pub mod linux_adapter {
 
         fn capabilities(&self) -> ViewerCapabilities {
             ViewerCapabilities {
+                atomic_replace: true,
                 caller_driven_frames: true,
                 ..ViewerCapabilities::default()
             }
@@ -1794,6 +1795,33 @@ pub mod linux_adapter {
             // is still finishing crashes the driver, not the runtime. Let the
             // small offscreen compilation drain before testing teardown too.
             std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+
+        #[test]
+        fn capability_bits_exactly_match_the_implemented_runtime_operations() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            let expected = ViewerCapabilities {
+                atomic_replace: true,
+                caller_driven_frames: true,
+                ..ViewerCapabilities::default()
+            };
+            assert_eq!(runtime.capabilities(), expected);
+
+            // Every asserted bit names an operation this adapter really accepts:
+            // replacement attaches the successor before retiring the predecessor,
+            // and caller-driven frames come back from `draw`. Every gap bit stays
+            // false because the operation truthfully does not exist here.
+            let (_new, successor) = host.replace(id, request(snapshot()), &feed).unwrap();
+            assert!(successor.capabilities().atomic_replace);
+            assert!(successor.capabilities().caller_driven_frames);
+            assert!(!successor.capabilities().scopes);
+            assert!(!successor.capabilities().hdr_output);
+            assert!(!successor.capabilities().studio_navigation);
+            assert!(!successor.capabilities().display_link_pacing);
+            assert!(!successor.capabilities().popout_retargeting);
+            assert!(!successor.capabilities().settled_frame_capture);
         }
 
         #[test]

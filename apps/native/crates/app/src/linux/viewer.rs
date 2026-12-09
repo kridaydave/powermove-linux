@@ -8,9 +8,10 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::{
-    Channels, OverlayLine,
+    Channels, OverlayGeometry, OverlayLine,
     linux_viewer::overlay::{Primitive, Renderer},
     policy,
+    runtime::{ViewerFrame, ViewerFrameSink, ViewerSurfaceHandle, ViewerTexture},
 };
 use pm_kernel::{Caller, state::StateTransaction};
 use pm_panel_viewerchrome::{
@@ -20,8 +21,132 @@ use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+
+/// The Linux viewer's app-owned presentation surface. The runtime receives
+/// only the thread-safe sink handle; output policy, static overlays and the
+/// latest presented frame's metadata stay behind the surface contract.
+#[derive(Clone, Default)]
+pub(super) struct LinuxViewerSurface {
+    state: Arc<Mutex<LinuxSurfaceState>>,
+}
+
+#[derive(Default)]
+struct LinuxSurfaceState {
+    output_mode: crate::viewer_model::OutputMode,
+    static_lines: Vec<OverlayLine>,
+    engine_overlay: Option<(Vec<OverlayLine>, OverlayGeometry)>,
+    presented: Option<Presented>,
+}
+
+#[derive(Clone)]
+struct Presented {
+    frame: PresentedFrame,
+    texture: ViewerTexture,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PresentedFrame {
+    pub time: pm_protocol::common::Ticks,
+    pub size: (u32, u32),
+    pub mastering: pm_engine_service::color::Mastering,
+    pub quality_scale: f64,
+    pub failure: Option<String>,
+}
+
+impl ViewerFrameSink for LinuxViewerSurface {
+    fn enqueue_present(&self, frame: ViewerFrame) {
+        self.state.lock().unwrap().presented = Some(Presented {
+            frame: PresentedFrame {
+                time: frame.time,
+                size: frame.size,
+                mastering: frame.mastering,
+                quality_scale: frame.quality_scale,
+                failure: frame.failure,
+            },
+            texture: frame.texture,
+        });
+    }
+
+    fn set_overlay(&self, lines: Vec<OverlayLine>, geometry: OverlayGeometry) {
+        self.state.lock().unwrap().engine_overlay = Some((lines, geometry));
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl pm_engine_service::runtime::ViewerSurface for LinuxViewerSurface {
+    fn engine_handle(&self) -> ViewerSurfaceHandle {
+        Arc::new(self.clone())
+    }
+}
+
+impl LinuxViewerSurface {
+    pub(super) fn output_mode(&self) -> crate::viewer_model::OutputMode {
+        self.state.lock().unwrap().output_mode
+    }
+
+    /// Returns whether the mode changed. HDR modes are explicit capability
+    /// gaps on Linux's SDR wgpu presentation, never silent no-ops.
+    pub(super) fn set_output_mode(
+        &self,
+        mode: crate::viewer_model::OutputMode,
+    ) -> Result<bool, crate::viewer_model::OutputUnsupported> {
+        if !crate::viewer_model::LINUX_OUTPUT_MODES.contains(&mode) {
+            return Err(crate::viewer_model::OutputUnsupported(mode));
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.output_mode == mode {
+            return Ok(false);
+        }
+        state.output_mode = mode;
+        Ok(true)
+    }
+
+    pub(super) fn set_static_overlay(&self, safe: bool, guides: bool) {
+        self.state.lock().unwrap().static_lines = crate::viewer_model::overlay_lines(safe, guides);
+    }
+
+    pub(super) fn static_lines(&self) -> Vec<OverlayLine> {
+        self.state.lock().unwrap().static_lines.clone()
+    }
+
+    /// The texture and metadata the surface most recently accepted for this
+    /// exact frame. Presentation reads the surface rather than trusting the
+    /// compatibility draw return, so the engine-facing sink is a real path.
+    pub(super) fn presented_texture<T: std::any::Any + Send + Sync>(
+        &self,
+        time: pm_protocol::common::Ticks,
+        size: (u32, u32),
+    ) -> Option<(Arc<T>, PresentedFrame)> {
+        let presented = self.state.lock().unwrap().presented.clone()?;
+        if presented.frame.time != time || presented.frame.size != size {
+            return None;
+        }
+        presented
+            .texture
+            .get::<T>()
+            .map(|texture| (texture, presented.frame))
+    }
+
+    #[cfg(test)]
+    pub(super) fn presented(&self) -> Option<PresentedFrame> {
+        self.state
+            .lock()
+            .unwrap()
+            .presented
+            .clone()
+            .map(|presented| presented.frame)
+    }
+
+    #[cfg(test)]
+    pub(super) fn engine_overlay(&self) -> Option<(Vec<OverlayLine>, OverlayGeometry)> {
+        self.state.lock().unwrap().engine_overlay.clone()
+    }
+}
 
 pub(super) struct Viewer {
     pub canvas: Option<Entity<Canvas>>,
@@ -30,10 +155,10 @@ pub(super) struct Viewer {
     pub stage: Bounds<Pixels>,
     pub tool: String,
     shape_variant: String,
-    rulers: bool,
-    grid: bool,
-    safe_areas: bool,
-    guides: bool,
+    pub(super) rulers: bool,
+    pub(super) grid: bool,
+    pub(super) safe_areas: bool,
+    pub(super) guides: bool,
     pub channels: Channels,
     pub requested_presentation: Cell<Option<[u32; 2]>>,
     pub presented_scale: f64,
@@ -42,6 +167,7 @@ pub(super) struct Viewer {
     save_navigation: Option<Task<()>>,
     /// The chrome's render-resolution choice; Auto's measurement is runtime-owned.
     quality: policy::Quality,
+    pub surface: LinuxViewerSurface,
 }
 
 impl Default for Viewer {
@@ -64,6 +190,7 @@ impl Default for Viewer {
             navigation: None,
             save_navigation: None,
             quality: policy::Quality::Auto,
+            surface: LinuxViewerSurface::default(),
         }
     }
 }
@@ -72,12 +199,11 @@ impl Viewer {
     /// The chrome's quality choice. Auto's measurement itself lives in the
     /// viewer runtime, which owns frame cost and playback state.
     pub(super) fn sync_quality(&mut self) {
-        self.quality = match self.model.as_ref().map(|model| model.chrome.quality) {
-            Some(pm_panel_viewerchrome::state::Quality::Full) => policy::Quality::Full,
-            Some(pm_panel_viewerchrome::state::Quality::Half) => policy::Quality::Half,
-            Some(pm_panel_viewerchrome::state::Quality::Quarter) => policy::Quality::Quarter,
-            Some(pm_panel_viewerchrome::state::Quality::Auto) | None => policy::Quality::Auto,
-        };
+        self.quality = self
+            .model
+            .as_ref()
+            .map(|model| crate::viewer_model::engine_quality(model.chrome.quality))
+            .unwrap_or(policy::Quality::Auto);
     }
 
     pub(super) fn quality(&self) -> policy::Quality {
@@ -711,45 +837,6 @@ fn tool(id: &str) -> Option<Tool> {
     })
 }
 
-fn static_overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
-    let mut lines = Vec::new();
-    let mut rect = |scale: f32| {
-        let (a, b) = ((1. - scale) / 2., (1. + scale) / 2.);
-        for ends in [[a, a, b, a], [b, a, b, b], [b, b, a, b], [a, b, a, a]] {
-            lines.push(OverlayLine {
-                ends,
-                color: [0.75, 0.75, 0.75, 0.7],
-            });
-        }
-    };
-    if safe {
-        rect(0.93);
-        rect(0.90);
-    }
-    if guides {
-        let color = [0.05, 0.35, 1.0, 0.7];
-        for third in [1. / 3., 2. / 3.] {
-            lines.push(OverlayLine {
-                ends: [third, 0., third, 1.],
-                color,
-            });
-            lines.push(OverlayLine {
-                ends: [0., third, 1., third],
-                color,
-            });
-        }
-        lines.push(OverlayLine {
-            ends: [0.48, 0.5, 0.52, 0.5],
-            color,
-        });
-        lines.push(OverlayLine {
-            ends: [0.5, 0.48, 0.5, 0.52],
-            color,
-        });
-    }
-    lines
-}
-
 impl GizmoHost {
     fn focus_owner_editor(owner: &WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
         let Some(entity) = owner.upgrade() else {
@@ -781,21 +868,8 @@ impl GizmoHost {
             return Vec::new();
         };
         let editor = owner.read(cx);
-        static_overlay_lines(editor.viewer.safe_areas, editor.viewer.guides)
+        editor.viewer.surface.static_lines()
     }
-}
-
-pub(super) fn channel_command(name: &str) -> Option<Channels> {
-    Some(match name {
-        "viewer.showRGB" => Channels::Rgb,
-        "viewer.showRed" => Channels::Red,
-        "viewer.showGreen" => Channels::Green,
-        "viewer.showBlue" => Channels::Blue,
-        "viewer.showAlpha" => Channels::Alpha,
-        "viewer.showAlphaOverlay" => Channels::AlphaOverlay,
-        "viewer.showRangeOverlay" => Channels::RangeOverlay,
-        _ => return None,
-    })
 }
 
 pub(super) fn channel_command_name(channels: Channels) -> &'static str {
@@ -961,6 +1035,8 @@ impl Editor {
                         | "viewer.zoom.in"
                         | "viewer.zoom.out"
                         | "toggleLayerControls"
+                        | "viewer.output"
+                        | "viewer.output.sdr"
                         | "viewer.safeAreas"
                         | "viewer.rulers"
                         | "viewer.grid"
@@ -985,7 +1061,23 @@ impl Editor {
         shortcut: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(action) = crate::viewer_model::output_command_action(name, args) {
+            // Unsupported HDR modes are explicit refusals; their menu rows are
+            // disabled because `viewer_available` truthfully excludes them.
+            if matches!(action, crate::viewer_model::Action::Output(mode) if !crate::viewer_model::LINUX_OUTPUT_MODES.contains(&mode))
+            {
+                return self.viewer_action(action, shortcut, cx);
+            }
+        }
         if !self.viewer_available(name) {
+            return false;
+        }
+        if let Some(action) = crate::viewer_model::command_action(name)
+            .or_else(|| crate::viewer_model::output_command_action(name, args))
+        {
+            return self.viewer_action(action, shortcut, cx);
+        }
+        if name == "viewer.output" || name.starts_with("viewer.output.") {
             return false;
         }
         if tool(name).is_some() {
@@ -1009,68 +1101,6 @@ impl Editor {
             self.refresh_gizmo(cx);
             cx.notify();
             return true;
-        }
-        if let Some(mode) = channel_command(name) {
-            // Asking for the channel already shown goes back to the picture,
-            // as the macOS viewer's Channels menu does.
-            self.viewer.channels = if self.viewer.channels == mode {
-                Channels::Rgb
-            } else {
-                mode
-            };
-            self.request_preview(cx);
-            self.publish_panels();
-            cx.notify();
-            return true;
-        }
-        match name {
-            "viewer.safeAreas" | "viewer.guides" => {
-                if name == "viewer.safeAreas" {
-                    self.viewer.safe_areas = !self.viewer.safe_areas;
-                } else {
-                    self.viewer.guides = !self.viewer.guides;
-                }
-                self.refresh_gizmo(cx);
-                cx.notify();
-                return true;
-            }
-            "viewer.rulers" | "viewer.grid" => {
-                if name == "viewer.rulers" {
-                    self.viewer.rulers = !self.viewer.rulers;
-                } else {
-                    self.viewer.grid = !self.viewer.grid;
-                }
-                let (rulers, grid) = (self.viewer.rulers, self.viewer.grid);
-                if let Some(canvas) = &self.viewer.canvas {
-                    let gizmo = canvas.read(cx).gizmo.clone();
-                    cx.defer(move |cx| {
-                        gizmo.update(cx, |gizmo, cx| gizmo.set_rulers(rulers, grid, cx))
-                    });
-                }
-                cx.notify();
-                return true;
-            }
-            "viewer.snapping" | "viewer.lockGuides" | "viewer.clearGuides" => {
-                let Some(canvas) = &self.viewer.canvas else {
-                    return false;
-                };
-                let gizmo = canvas.read(cx).gizmo.clone();
-                let clear = name == "viewer.clearGuides";
-                let lock = name == "viewer.lockGuides";
-                cx.defer(move |cx| {
-                    gizmo.update(cx, |gizmo, cx| {
-                        if clear {
-                            gizmo.clear_guides(cx);
-                        } else if lock {
-                            gizmo.toggle_guides_locked(cx);
-                        } else {
-                            gizmo.toggle_snapping(cx);
-                        }
-                    })
-                });
-                return true;
-            }
-            _ => {}
         }
         let Some(model) = self.viewer.model.as_ref() else {
             return false;
@@ -1099,6 +1129,152 @@ impl Editor {
         }
         self.apply_viewer(action, cx);
         true
+    }
+
+    /// One portable viewer action, as the command matrix and the View menu
+    /// name it. Unsupported macOS viewer operations answer with an explicit
+    /// capability-gap refusal instead of falling through as a dead command.
+    pub(super) fn viewer_action(
+        &mut self,
+        action: crate::viewer_model::Action,
+        _shortcut: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::viewer_model::Action as ViewerAction;
+        let needs_canvas = match action {
+            ViewerAction::Output(mode) => crate::viewer_model::LINUX_OUTPUT_MODES.contains(&mode),
+            ViewerAction::Channels(_)
+            | ViewerAction::Rulers
+            | ViewerAction::Grid
+            | ViewerAction::ClearGuides
+            | ViewerAction::LockGuides
+            | ViewerAction::Snapping
+            | ViewerAction::SafeAreas
+            | ViewerAction::Guides => true,
+            _ => false,
+        };
+        if needs_canvas && self.viewer.canvas.is_none() {
+            return false;
+        }
+        match action {
+            ViewerAction::Output(mode) => match self.viewer.surface.set_output_mode(mode) {
+                Ok(changed) => {
+                    if changed {
+                        self.request_preview(cx);
+                    }
+                    self.publish_panels();
+                    self.message(format!("Viewer output: {}", mode.label()), cx);
+                    true
+                }
+                Err(unsupported) => {
+                    self.message(format!(
+                        "{unsupported}. Linux viewer output is SDR; HDR output is a known capability gap."
+                    ), cx);
+                    true
+                }
+            },
+            ViewerAction::Channels(mode) => {
+                // Asking for the channel already shown goes back to the picture,
+                // as the macOS viewer's Channels menu does.
+                self.viewer.channels = if self.viewer.channels == mode {
+                    Channels::Rgb
+                } else {
+                    mode
+                };
+                self.request_preview(cx);
+                self.publish_panels();
+                cx.notify();
+                true
+            }
+            ViewerAction::SafeAreas | ViewerAction::Guides => {
+                if action == ViewerAction::SafeAreas {
+                    self.viewer.safe_areas = !self.viewer.safe_areas;
+                } else {
+                    self.viewer.guides = !self.viewer.guides;
+                }
+                self.viewer
+                    .surface
+                    .set_static_overlay(self.viewer.safe_areas, self.viewer.guides);
+                self.refresh_gizmo(cx);
+                cx.notify();
+                true
+            }
+            ViewerAction::Rulers | ViewerAction::Grid => {
+                if action == ViewerAction::Rulers {
+                    self.viewer.rulers = !self.viewer.rulers;
+                } else {
+                    self.viewer.grid = !self.viewer.grid;
+                }
+                let (rulers, grid) = (self.viewer.rulers, self.viewer.grid);
+                if let Some(canvas) = &self.viewer.canvas {
+                    let gizmo = canvas.read(cx).gizmo.clone();
+                    cx.defer(move |cx| {
+                        gizmo.update(cx, |gizmo, cx| gizmo.set_rulers(rulers, grid, cx))
+                    });
+                }
+                cx.notify();
+                true
+            }
+            ViewerAction::Snapping | ViewerAction::LockGuides | ViewerAction::ClearGuides => {
+                let Some(canvas) = &self.viewer.canvas else {
+                    return false;
+                };
+                let gizmo = canvas.read(cx).gizmo.clone();
+                cx.defer(move |cx| {
+                    gizmo.update(cx, |gizmo, cx| match action {
+                        ViewerAction::ClearGuides => gizmo.clear_guides(cx),
+                        ViewerAction::LockGuides => gizmo.toggle_guides_locked(cx),
+                        _ => gizmo.toggle_snapping(cx),
+                    })
+                });
+                true
+            }
+            ViewerAction::ApplyLut => {
+                self.apply_lut(cx);
+                true
+            }
+            ViewerAction::Popout => {
+                self.message("The popout viewer is not available on Linux yet.", cx);
+                true
+            }
+            ViewerAction::Media(_) | ViewerAction::ToggleProxies => {
+                self.message(
+                    "Viewer media mode selection is not available on Linux yet.",
+                    cx,
+                );
+                true
+            }
+            ViewerAction::RenderSelection
+            | ViewerAction::KeepRendered
+            | ViewerAction::DeleteRendered => {
+                self.message(
+                    "Viewer render-cache controls are not available on Linux yet.",
+                    cx,
+                );
+                true
+            }
+            ViewerAction::Interpret(_)
+            | ViewerAction::InterpretFootage
+            | ViewerAction::CleanAperture => {
+                self.message(
+                    "Viewer footage interpretation is not available on Linux yet.",
+                    cx,
+                );
+                true
+            }
+            ViewerAction::Skimming | ViewerAction::AudioSkimming => {
+                self.skimming_command(
+                    if action == ViewerAction::Skimming {
+                        "toggleSkimming"
+                    } else {
+                        "toggleAudioSkimming"
+                    },
+                    cx,
+                );
+                self.refresh_settings_facts(cx);
+                true
+            }
+        }
     }
 
     fn navigate_viewer(&mut self, change: Navigate, cx: &mut Context<Self>) {
@@ -1187,7 +1363,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Overlay, channel_command, channel_command_name, static_overlay_lines};
+    use super::{Overlay, channel_command_name};
     use crate::gizmo::ViewFrame;
     use gpui::{Bounds, point, px, size};
     use pm_engine_service::Channels;
@@ -1203,16 +1379,23 @@ mod tests {
             (Channels::AlphaOverlay, "viewer.showAlphaOverlay"),
             (Channels::RangeOverlay, "viewer.showRangeOverlay"),
         ] {
-            assert_eq!(channel_command(name), Some(mode));
+            assert_eq!(
+                crate::viewer_model::command_action(name),
+                Some(crate::viewer_model::Action::Channels(mode))
+            );
             assert_eq!(channel_command_name(mode), name);
         }
-        assert_eq!(channel_command("viewer.showCMYK"), None);
+        assert_eq!(crate::viewer_model::command_action("viewer.showCMYK"), None);
     }
 
     #[test]
     fn guides_enabled_during_playback_draw_from_the_current_frame() {
         let mut overlay = Overlay::default();
-        overlay.set_overlay(vec![], static_overlay_lines(false, true), false);
+        overlay.set_overlay(
+            vec![],
+            crate::viewer_model::overlay_lines(false, true),
+            false,
+        );
         assert_eq!(overlay.rendered_placement, None);
         let frame = ViewFrame {
             origin: point(px(30.), px(40.)),
@@ -1229,10 +1412,81 @@ mod tests {
         assert!(marks.is_empty());
     }
 
+    /// The app-owned surface is the only object the runtime sees: it accepts
+    /// immutable frame metadata and engine overlay geometry through the neutral
+    /// sink contract while keeping output policy in the shell.
+    #[test]
+    fn linux_viewer_surface_accepts_frames_and_overlay_through_the_sink_contract() {
+        use pm_engine_service::runtime::{
+            ViewerFrame, ViewerFrameSink, ViewerSurface, ViewerTexture,
+        };
+        let surface = super::LinuxViewerSurface::default();
+        let handle = surface.engine_handle();
+        let line = pm_engine_service::OverlayLine {
+            ends: [0.25, 0.25, 0.75, 0.25],
+            color: [1., 0., 0., 0.5],
+        };
+        let geometry = pm_engine_service::OverlayGeometry::new(vec![line]).unwrap();
+        handle.set_overlay(vec![line], geometry.clone());
+        assert_eq!(surface.engine_overlay(), Some((vec![line], geometry)));
+
+        let frame = ViewerFrame {
+            time: pm_protocol::common::Ticks::new(30).unwrap(),
+            size: (16, 9),
+            texture: ViewerTexture::new(7_u32),
+            mastering: pm_engine_service::color::Mastering::LinearP3,
+            cost_ms: 4.,
+            gpu_ms: 2.,
+            quality_scale: 0.5,
+            failure: Some("fixture failure".into()),
+        };
+        handle.enqueue_present(frame);
+        assert_eq!(
+            surface.presented(),
+            Some(super::PresentedFrame {
+                time: pm_protocol::common::Ticks::new(30).unwrap(),
+                size: (16, 9),
+                mastering: pm_engine_service::color::Mastering::LinearP3,
+                quality_scale: 0.5,
+                failure: Some("fixture failure".into()),
+            })
+        );
+        let (texture, presented) = surface
+            .presented_texture::<u32>(pm_protocol::common::Ticks::new(30).unwrap(), (16, 9))
+            .expect("the surface kept the frame's opaque texture");
+        assert_eq!(*texture, 7);
+        assert_eq!(presented.size, (16, 9));
+        assert!(
+            surface
+                .presented_texture::<u32>(pm_protocol::common::Ticks::ZERO, (16, 9))
+                .is_none(),
+            "a newer or older frame never masquerades as the presented one"
+        );
+    }
+
+    #[test]
+    fn linux_viewer_surface_accepts_only_sdr_output() {
+        let surface = super::LinuxViewerSurface::default();
+        assert_eq!(surface.output_mode(), crate::viewer_model::OutputMode::Sdr);
+        assert_eq!(
+            surface.set_output_mode(crate::viewer_model::OutputMode::Sdr),
+            Ok(false),
+            "Linux's one implemented output mode is already selected"
+        );
+        for hdr in [
+            crate::viewer_model::OutputMode::Edr,
+            crate::viewer_model::OutputMode::Pq,
+            crate::viewer_model::OutputMode::Hlg,
+        ] {
+            assert!(surface.set_output_mode(hdr).is_err());
+            assert_eq!(surface.output_mode(), crate::viewer_model::OutputMode::Sdr);
+        }
+    }
+
     #[test]
     fn linux_static_overlays_match_the_macos_normalized_geometry() {
-        assert!(static_overlay_lines(false, false).is_empty());
-        let safe = static_overlay_lines(true, false);
+        assert!(crate::viewer_model::overlay_lines(false, false).is_empty());
+        let safe = crate::viewer_model::overlay_lines(true, false);
         assert_eq!(safe.len(), 8);
         for (actual, expected) in [
             (safe[0].ends, [0.035, 0.035, 0.965, 0.035]),
@@ -1242,7 +1496,7 @@ mod tests {
                 assert!((actual - expected).abs() < 1e-6);
             }
         }
-        let guides = static_overlay_lines(false, true);
+        let guides = crate::viewer_model::overlay_lines(false, true);
         assert_eq!(guides.len(), 6);
         assert_eq!(guides[0].ends, [1. / 3., 0., 1. / 3., 1.]);
         assert_eq!(guides[4].ends, [0.48, 0.5, 0.52, 0.5]);

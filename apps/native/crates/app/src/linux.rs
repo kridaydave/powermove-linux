@@ -3363,7 +3363,9 @@ impl Editor {
                 headroom: 1.,
                 crop: None,
             },
-            surface: None,
+            surface: Some(pm_engine_service::runtime::ViewerSurface::engine_handle(
+                &self.viewer.surface,
+            )),
             rate,
             end: Some(self.time_to_ticks(self.timeline.index.duration).get()),
             audio: true,
@@ -3496,8 +3498,11 @@ impl Editor {
                             let display_current = state_current
                                 && (playing || editor.preview_time() == time || scrubbing);
                             if display_current {
-                                match draw.frame.texture.get::<wgpu::Texture>() {
-                                    Some(texture) => {
+                                match editor.viewer.surface.presented_texture::<wgpu::Texture>(
+                                    draw.frame.time,
+                                    draw.frame.size,
+                                ) {
+                                    Some((texture, presented)) => {
                                         if let Some(key) = editor.perf_measurement_key() {
                                             if editor.perf_measurement.as_ref() != Some(&key) {
                                                 editor.perf_presented = 0;
@@ -3508,12 +3513,11 @@ impl Editor {
                                             editor.perf_frame_ms = Some(draw.frame.cost_ms);
                                         }
                                         editor.picture = Some(texture);
-                                        editor.preview_error = draw.frame.failure.clone();
-                                        if editor.viewer.presented_scale
-                                            != draw.frame.quality_scale
+                                        editor.preview_error = presented.failure.clone();
+                                        if editor.viewer.presented_scale != presented.quality_scale
                                         {
                                             editor.viewer.presented_scale =
-                                                draw.frame.quality_scale;
+                                                presented.quality_scale;
                                             editor.publish_panels();
                                         }
                                         if trace && playing {
@@ -4914,6 +4918,21 @@ impl Editor {
             on.insert("toggleAudioSkimming".to_owned());
         }
         on.insert(viewer::channel_command_name(self.viewer.channels).to_owned());
+        if self.viewer.surface.output_mode() == crate::viewer_model::OutputMode::Sdr {
+            on.insert("viewer.output.sdr".to_owned());
+        }
+        if self.viewer.safe_areas {
+            on.insert("viewer.safeAreas".to_owned());
+        }
+        if self.viewer.guides {
+            on.insert("viewer.guides".to_owned());
+        }
+        if self.viewer.rulers {
+            on.insert("viewer.rulers".to_owned());
+        }
+        if self.viewer.grid {
+            on.insert("viewer.grid".to_owned());
+        }
         if let Some(timeline) = &self.timeline_surface {
             let timeline = timeline.read(cx);
             if timeline.hides_shy() {
@@ -5121,6 +5140,9 @@ impl Editor {
                 };
                 self.submit(request, None, cx);
                 return true;
+            }
+            Some(crate::command_matrix::CommandRoute::Viewer(action)) => {
+                return self.viewer_action(action, false, cx);
             }
             Some(crate::command_matrix::CommandRoute::Window(route)) => {
                 use crate::command_matrix::WindowRoute;
@@ -7804,6 +7826,66 @@ mod tests {
                         "{command} must be disabled, not dead"
                     );
                 }
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    /// Viewer's safe areas, guides, grid and output commands dispatch directly
+    /// into the app-owned ViewerSurface; unsupported HDR output is refused
+    /// explicitly and its menu command stays disabled.
+    #[gpui::test]
+    fn c20_viewer_commands_reach_the_linux_viewer_surface(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                viewer::mount_test_real_canvas(editor, cx);
+                assert!(editor.command_available("viewer.safeAreas", cx));
+                assert!(editor.command_available("viewer.guides", cx));
+                assert!(editor.command_available("viewer.grid", cx));
+                assert!(editor.command_available("viewer.output.sdr", cx));
+                assert!(!editor.command_available("viewer.output.pq", cx));
+
+                assert!(editor.viewer_command("viewer.safeAreas", &[], false, cx));
+                assert!(editor.viewer.safe_areas);
+                assert_eq!(editor.viewer.surface.static_lines().len(), 8);
+                assert!(editor.viewer_command("viewer.guides", &[], false, cx));
+                assert!(editor.viewer.guides);
+                assert_eq!(editor.viewer.surface.static_lines().len(), 14);
+                assert!(editor.viewer_command("viewer.grid", &[], false, cx));
+                assert!(editor.viewer.grid);
+                let checked = editor.checked_commands(cx);
+                assert!(checked.contains("viewer.safeAreas"));
+                assert!(checked.contains("viewer.guides"));
+                assert!(checked.contains("viewer.grid"));
+                assert!(checked.contains("viewer.output.sdr"));
+
+                assert!(editor.viewer_command(
+                    "viewer.output",
+                    &[serde_json::json!("sdr")],
+                    false,
+                    cx
+                ));
+                assert_eq!(
+                    editor.viewer.surface.output_mode(),
+                    crate::viewer_model::OutputMode::Sdr
+                );
+                assert!(editor.status.contains("SDR (Extended Linear P3)"));
+
+                assert!(editor.viewer_command(
+                    "viewer.output",
+                    &[serde_json::json!("pq")],
+                    false,
+                    cx
+                ));
+                assert_eq!(
+                    editor.viewer.surface.output_mode(),
+                    crate::viewer_model::OutputMode::Sdr,
+                    "a refused HDR mode never changes Linux's SDR surface"
+                );
+                assert!(editor.status.contains("capability gap"));
+                assert!(editor.viewer_command("viewer.output.hlg", &[], false, cx));
+                assert!(editor.status.contains("capability gap"));
             });
         });
         fixture.actor.shutdown();
