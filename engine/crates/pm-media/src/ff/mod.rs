@@ -619,15 +619,16 @@ pub struct Packet {
 }
 
 /// Restores the 8-byte ProRes frame header (`frame_size`, then `icpf`) that
-/// Matroska does not store. Samples that already carry it are left alone.
-fn restore_prores_frame_header(data: &mut Vec<u8>) {
+/// Matroska does not store, as `matroska_parse_prores` does for every packet
+/// FFmpeg demuxes. Samples that already carry it are left alone.
+pub(crate) fn restore_prores_frame_header(data: &mut Vec<u8>) {
     if data.get(4..8) == Some(&b"icpf"[..]) {
         return;
     }
     let mut framed = Vec::with_capacity(data.len() + 8);
     framed.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
     framed.extend_from_slice(b"icpf");
-    framed.extend_from_slice(data);
+    framed.append(data);
     *data = framed;
 }
 

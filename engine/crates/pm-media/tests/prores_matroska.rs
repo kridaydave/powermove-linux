@@ -16,7 +16,10 @@ mod common;
 use common::ffmpeg_bin;
 use pm_media::decode::Backend;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
+use pm_media::index::Loc;
 use pm_media::vt::DecodePurpose;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -71,6 +74,23 @@ fn matroska_prores_decodes_from_the_first_composition_frame() {
     assert_eq!(src.info.codec, "prores");
     assert_eq!(src.index.frames.len(), FRAMES, "indexed presented frames");
 
+    // The fixture must be the headerless shape this test exists for: if the
+    // muxer ever stored the 8-byte ProRes frame header itself, this would
+    // pass with the restore deleted.
+    let Loc::File { offset, .. } = src.index.samples[0].loc else {
+        panic!("the fixture's samples are not at file offsets");
+    };
+    let mut head = [0u8; 8];
+    File::open(&path)
+        .expect("open the fixture")
+        .read_exact_at(&mut head, offset)
+        .expect("read the first sample's head");
+    assert_ne!(
+        &head[4..8],
+        b"icpf",
+        "the fixture stores ProRes frame headers, so it does not exercise the restore"
+    );
+
     let svc = DecodeService::new(ServiceConfig {
         cache_bytes: 0,
         ..Default::default()
@@ -78,6 +98,11 @@ fn matroska_prores_decodes_from_the_first_composition_frame() {
     let mut session = svc
         .session_with(&src, 1, DecodePurpose::Display, Some(Backend::Ffmpeg))
         .expect("open the software decoder");
+    assert_eq!(
+        session.info().backend,
+        Backend::Ffmpeg,
+        "the software path this test covers did not open"
+    );
     let mut got = vec![];
     for n in 0..FRAMES {
         let frame = session
