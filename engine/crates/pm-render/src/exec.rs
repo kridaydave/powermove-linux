@@ -424,24 +424,10 @@ impl Exec<'_> {
         }
     }
 
-    /// Resolves the sources of `draws` (of `plan`), recording any passes
-    /// they need. Their targets are given back after the frame.
-    pub(crate) fn resolve_draws(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &CompPlan,
-        draws: &[Draw],
-        region: Option<Region>,
-    ) -> Vec<Resolved> {
-        let (resolved, owned) = self.resolve_draws_owned(encoder, plan, draws, region);
-        self.taken.extend(owned);
-        resolved
-    }
-
-    /// [`Self::resolve_draws`], and the group passes it rendered that only
-    /// the pass drawing `resolved` reads: the caller gives them back
-    /// (`release`) once that pass is recorded. Empty without
-    /// [`Exec::recycle`].
+    /// Resolves the sources of `draws` (of `plan`), recording any passes they
+    /// need, and the group passes it rendered that only the pass drawing
+    /// `resolved` reads: the caller gives them back (`release`) once that pass
+    /// is recorded. Empty without [`Exec::recycle`].
     pub(crate) fn resolve_draws_owned(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -536,7 +522,7 @@ impl Exec<'_> {
                 // `fs_solid` reads the box and radius from the UV slot.
                 r.uv = [s.size[0], s.size[1], s.radius, 0.0];
             }
-            // Drawn by `composite::exec` (skipped by `resolve_draws`).
+            // Drawn by `composite::exec` (skipped by `resolve_draws_inner`).
             Content::Composite(_) => {}
             Content::Placed(p) => {
                 r.plane = p.plane;
