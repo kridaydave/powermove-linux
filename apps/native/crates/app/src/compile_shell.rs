@@ -136,12 +136,16 @@ pub fn real_controller_linkage() -> bool {
     let save: fn(&mut Controller) -> Result<(), String> = Controller::compile_save;
     let close: fn(&mut Controller) -> Result<(), String> = Controller::compile_close;
     let bridge: fn(gpui::Entity<Controller>) -> Rc<dyn Integration> = bridge_factory;
+    let workspace_panel = crate::workspaces::panel;
     let addresses = [
         constructor as usize,
         open as usize,
         save as usize,
         close as usize,
         bridge as usize,
+        Controller::checked_commands as usize,
+        Controller::unavailable_commands as usize,
+        workspace_panel as usize,
     ];
     std::hint::black_box(addresses)
         .into_iter()
@@ -153,12 +157,14 @@ pub fn real_controller_linkage() -> bool {
 /// either waits for its own convergence chunk or is capability-gated off here.
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
-        "session macOS product impl blocks: viewer/panel/command behavior remains outside the Linux prefix",
-        "builtins runtime execution: state compiles, runtime startup is not part of C26",
+        "session macOS product impl blocks: the large impl at session.rs still calls missing Controller methods apply_viewer_options, rebuild_popout_viewer, request_close, running, tick_builtins, update_builtins, transport, step_zoom, viewer_action and shell_window_id",
+        "session cross-window waiting: tell_front_waiting stays macOS-only because linux_compile::entry has no Entries registry/editors() and Controller::note is still product-shell behavior",
+        "session playback status: ViewerRuntime::ViewerStatus has no presented-frame counter, so Linux status_trailing reports format facts without measured preview fps",
+        "builtins runtime execution: linux_compile::builtins::Host lacks runtime/timeline/views/gizmos and Controller::tick_builtins/update_builtins/drain_builtins",
         "extensions execution: capability-gated refusal, inert project records preserved",
         "pro-media generation: state compiles, generation reports unimplemented until M3",
-        "viewer/popout presentation: EngineHost/ViewerRuntime objects compile, no product surface binding",
-        "generated panels/project library/store/pages: state shells only, product UI joins later",
+        "viewer/popout presentation: Bridge::panel returns None and product binding is blocked on apply_viewer_options/rebuild_popout_viewer plus a Linux ViewerRequest surface owner",
+        "generated panels/project library/store/pages: linux_compile state shells remain; real modules are blocked on store_window::Services, v4_native, generated_panel host functions and project-library windows",
         "first-run flow: planning types compile, platform drive/presentation joins later",
         "media refresh/render cache workers: state shells only, workers join with viewer/media chunks",
         "studio panes/native control/window lifecycle: platform-native objects remain outside Linux",
@@ -570,6 +576,89 @@ mod tests {
     }
 
     #[gpui::test]
+    fn bridge_undo_reaches_the_kernel_and_republication(cx: &mut TestAppContext) {
+        use pm_kernel::{Call, Caller, CompCommand, Request};
+        fn published_width(published: &pm_kernel::Published) -> f64 {
+            let root = published.snapshot.root().unwrap();
+            let comp =
+                pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp())).unwrap();
+            comp.get("w").and_then(crate::node_number).unwrap()
+        }
+        fn width(controller: &crate::session::Controller) -> f64 {
+            published_width(controller.published.as_ref().unwrap())
+        }
+
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("undo-fixture.pmv");
+        write_fixture_project(&path, None);
+        fixture.entity.update(cx, |controller, _| {
+            controller
+                .compile_open(
+                    "compile-shell-undo",
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                )
+                .unwrap();
+        });
+        let session = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap());
+        assert_eq!(cx.update(|cx| width(fixture.entity.read(cx))), 1920.);
+
+        let edit = Request::new(
+            Caller::native(),
+            Call::Transact {
+                label: Some("Width".into()),
+                body: vec![
+                    CompCommand::Set {
+                        patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                            width: Some(640.),
+                            ..Default::default()
+                        }),
+                    }
+                    .into(),
+                ]
+                .into(),
+                expected_revision: None,
+            },
+        );
+        fixture
+            .kernel
+            .call_blocking(&session.project, edit)
+            .unwrap();
+        let kernel_width = published_width(&fixture.kernel.published(&session.project).unwrap());
+        assert_eq!(kernel_width, 640.);
+
+        let integration = fixture.integration.clone();
+        let accepted = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                integration.command(
+                    &Command {
+                        name: "undo".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(accepted);
+        fixture.kernel.sync().wait().unwrap();
+        cx.run_until_parked();
+
+        let kernel = fixture.kernel.published(&session.project).unwrap();
+        assert_eq!(published_width(&kernel), 1920.);
+        let (controller_width, controller_revision) = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            (
+                width(controller),
+                controller.published.as_ref().unwrap().revision(),
+            )
+        });
+        assert_eq!(controller_width, 1920.);
+        assert_eq!(controller_revision, kernel.revision());
+    }
+
+    #[gpui::test]
     fn extension_entries_round_trip_through_the_real_controller(cx: &mut TestAppContext) {
         use pm_kernel::project_io::{OpenOptions, open_project};
         let fixture = real_controller_fixture(cx);
@@ -661,6 +750,9 @@ mod tests {
                 });
         });
         fixture.kernel.sync().wait().unwrap();
+        fixture.entity.update(cx, |controller, _| {
+            controller.refresh_compile_publication();
+        });
         let project = cx.update(|cx| fixture.entity.read(cx).workspace_store().project.clone());
         assert_eq!(
             project

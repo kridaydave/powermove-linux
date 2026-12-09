@@ -673,15 +673,23 @@ fn earlier_copy_alert(file: &str, copies: &[String]) -> crate::alert::Alert<bool
 }
 
 pub struct Bridge(pub Entity<Controller>);
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 impl pm_shell::integration::Integration for Bridge {
     fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
         cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
         let shell = cx.weak_entity();
         self.0.update(cx, |v, _| v.shell = Some(shell));
     }
+    #[cfg(target_os = "macos")]
     fn command(&self, cmd: &ShellCommand, w: &mut Window, cx: &mut App) -> bool {
         self.0.update(cx, |v, cx| v.command(cmd, w, cx))
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn command(&self, cmd: &ShellCommand, _w: &mut Window, cx: &mut App) -> bool {
+        self.0.update(cx, |v, cx| v.surface_command(&cmd.name, cx))
     }
     fn checked(&self, cx: &App) -> std::collections::BTreeSet<String> {
         self.0.read(cx).checked_commands(cx)
@@ -703,6 +711,7 @@ impl pm_shell::integration::Integration for Bridge {
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
     }
+    #[cfg(target_os = "macos")]
     fn natural_panel_height(&self, id: &str, cx: &App) -> Option<f32> {
         let controller = self.0.read(cx);
         let view = controller.builtins.views.get(id)?;
@@ -713,6 +722,18 @@ impl pm_shell::integration::Integration for Bridge {
         let height = view.natural_body_height();
         (height > 0.).then(|| height + controller.host.borrow().tokens.metrics.header)
     }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn panel(
+        &self,
+        _id: &str,
+        _bounds: pm_shell::layout::Rect,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
     fn panel(
         &self,
         id: &str,
@@ -773,11 +794,13 @@ impl pm_shell::integration::Integration for Bridge {
             )
         })
     }
+    #[cfg(target_os = "macos")]
     fn home(&self, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
         self.0.update(cx, |v, cx| {
             v.page_element(w, cx).or_else(|| v.home_element(w, cx))
         })
     }
+    #[cfg(target_os = "macos")]
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
         self.0
             .read(cx)
@@ -785,9 +808,11 @@ impl pm_shell::integration::Integration for Bridge {
             .clone()
             .map(|v| v.into_any_element())
     }
+    #[cfg(target_os = "macos")]
     fn paints_own_ground(&self, id: &str, cx: &App) -> bool {
         id == "timeline" && !self.0.read(cx).extensions.owns_panel(id)
     }
+    #[cfg(target_os = "macos")]
     fn native_panel_id(&self, id: &str, cx: &App) -> String {
         self.0
             .read(cx)
@@ -796,12 +821,14 @@ impl pm_shell::integration::Integration for Bridge {
             .and_then(|b| b.target.clone())
             .unwrap_or_else(|| id.to_owned())
     }
+    #[cfg(target_os = "macos")]
     fn native_panel(&self, id: &str, cx: &App) -> bool {
         self.0
             .read(cx)
             .extensions
             .owns_panel(&self.native_panel_id(id, cx))
     }
+    #[cfg(target_os = "macos")]
     fn panel_focused(&self, id: &str, focused: bool, cx: &mut App) {
         if focused && id != "agent" {
             let v = self.0.read(cx);
@@ -834,6 +861,7 @@ impl pm_shell::integration::Integration for Bridge {
     fn workspaces(&self, cx: &App) -> Option<std::rc::Rc<pm_shell::workspace::Store>> {
         Some(self.0.read(cx).workspace_store())
     }
+    #[cfg(target_os = "macos")]
     fn note(&self, text: &str, cx: &mut App) {
         let text = text.to_owned();
         self.0.update(cx, |v, cx| v.note(text, cx));
@@ -841,6 +869,7 @@ impl pm_shell::integration::Integration for Bridge {
     fn write_workspace(&self, write: pm_shell::workspace::Write, cx: &mut App) {
         self.0.read(cx).write_workspace(write);
     }
+    #[cfg(target_os = "macos")]
     fn contributed_panels(&self, cx: &App) -> Vec<(String, String)> {
         let v = self.0.read(cx);
         let mut panels = v.extensions.contributed.clone();
@@ -851,9 +880,21 @@ impl pm_shell::integration::Integration for Bridge {
         );
         // Titles are profile registry metadata, available even while this
         // recovered window's own callbacks and panel runtime are loading.
-        for entry in v.kernel.state().registries.get("panels").into_iter().flatten().rev() {
+        for entry in v
+            .kernel
+            .state()
+            .registries
+            .get("panels")
+            .into_iter()
+            .flatten()
+            .rev()
+        {
             if !panels.iter().any(|(id, _)| id == &entry.id) {
-                if let Some(title) = entry.definition.get("title").and_then(pm_model::Value::as_str) {
+                if let Some(title) = entry
+                    .definition
+                    .get("title")
+                    .and_then(pm_model::Value::as_str)
+                {
                     panels.push((entry.id.clone(), title.to_owned()));
                 }
             }
@@ -879,19 +920,26 @@ impl pm_shell::integration::Integration for Bridge {
         }
         panels
     }
+    #[cfg(target_os = "macos")]
     fn panels_loading(&self, cx: &App) -> bool {
         let v = self.0.read(cx);
-        v.extensions.host.as_ref().is_some_and(|host| !host.publication().settled)
+        v.extensions
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.publication().settled)
     }
+    #[cfg(target_os = "macos")]
     fn remembered_panel_titles(&self, cx: &App) -> Vec<(String, String)> {
         crate::panel_titles::remembered_titles(&self.0.read(cx).profile)
     }
+    #[cfg(target_os = "macos")]
     fn panel_closed(&self, id: &str, cx: &mut App) {
         self.0.update(cx, |v, cx| {
             v.forget_agent_build(id);
             cx.notify();
         });
     }
+    #[cfg(target_os = "macos")]
     fn open_panels(&self, open: &[&str], cx: &mut App) {
         self.0.update(cx, |v, cx| {
             // Each layout pass places the timeline again, if it draws it.
@@ -934,6 +982,7 @@ impl pm_shell::integration::Integration for Bridge {
             }
         });
     }
+    #[cfg(target_os = "macos")]
     fn shown_panels(&self, shown: &[&str], cx: &mut App) {
         self.0.update(cx, |v, cx| {
             let agent_shown = shown.contains(&"agent");
@@ -941,7 +990,8 @@ impl pm_shell::integration::Integration for Bridge {
                 v.builtins.agent_shown = agent_shown;
                 cx.spawn(async move |this, cx| {
                     let _ = this.update(cx, |v, cx| v.update_builtins(cx));
-                }).detach();
+                })
+                .detach();
             }
             v.sync_agent_button(cx);
             let mut effective: Vec<String> = shown.iter().map(|id| (*id).to_owned()).collect();
@@ -979,6 +1029,7 @@ impl pm_shell::integration::Integration for Bridge {
             }
         });
     }
+    #[cfg(target_os = "macos")]
     fn panel_menu(
         &self,
         id: &str,
@@ -989,6 +1040,7 @@ impl pm_shell::integration::Integration for Bridge {
         self.0
             .update(cx, |v, cx| v.extension_panel_menu(id, entries, at, cx))
     }
+    #[cfg(target_os = "macos")]
     fn header(
         &self,
         id: &str,
@@ -1004,6 +1056,7 @@ impl pm_shell::integration::Integration for Bridge {
             v.builtin_header(id, bounds, tabbed, w, cx)
         })
     }
+    #[cfg(target_os = "macos")]
     fn panel_header_actions(
         &self,
         id: &str,
@@ -1011,12 +1064,16 @@ impl pm_shell::integration::Integration for Bridge {
     ) -> Vec<pm_shell::integration::PanelHeaderButton> {
         self.0.read(cx).extension_panel_header_actions(id)
     }
+    #[cfg(target_os = "macos")]
     fn has_extension_context_menus(&self, cx: &App) -> bool {
         self.0.read(cx).extensions_listen()
     }
+    #[cfg(target_os = "macos")]
     fn surface_context_menu(&self, location: &'static str, at: (f32, f32), cx: &mut App) {
-        self.0.update(cx, |v, cx| v.open_surface_context_menu(location, at, cx));
+        self.0
+            .update(cx, |v, cx| v.open_surface_context_menu(location, at, cx));
     }
+    #[cfg(target_os = "macos")]
     fn extension_slot(
         &self,
         id: &str,
@@ -1027,6 +1084,7 @@ impl pm_shell::integration::Integration for Bridge {
         self.0
             .update(cx, |v, cx| v.slot_elements(id, tokens, window, cx))
     }
+    #[cfg(target_os = "macos")]
     fn status_bar_extensions(
         &self,
         cx: &App,
@@ -1040,6 +1098,7 @@ impl pm_shell::integration::Integration for Bridge {
             extensions.v4_status_mods.clone(),
         )
     }
+    #[cfg(target_os = "macos")]
     fn panel_header_mods(&self, cx: &App) -> Vec<pm_shell::view::PanelHeaderMod> {
         self.0.read(cx).extensions.v4_header_mods.clone()
     }
@@ -1049,6 +1108,7 @@ impl pm_shell::integration::Integration for Bridge {
     fn status(&self, cx: &App) -> String {
         self.0.read(cx).status_text()
     }
+    #[cfg(target_os = "macos")]
     fn status_trailing(&self, cx: &App) -> String {
         let c = self.0.read(cx);
         if c.published.is_none() {
@@ -1063,6 +1123,15 @@ impl pm_shell::integration::Integration for Bridge {
             panels::format_facts(c.dimensions, c.rate.to_f64())
         )
     }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn status_trailing(&self, cx: &App) -> String {
+        let c = self.0.read(cx);
+        if c.published.is_none() {
+            return String::new();
+        }
+        panels::format_facts(c.dimensions, c.rate.to_f64())
+    }
+    #[cfg(target_os = "macos")]
     fn status_alert(&self, cx: &App) -> String {
         let c = self.0.read(cx);
         panels::offline_summary(c.frame_facts.offline(
@@ -1071,12 +1140,16 @@ impl pm_shell::integration::Integration for Bridge {
             || c.offline_count(),
         ))
     }
+    #[cfg(target_os = "macos")]
     fn status_alert_pressed(&self, _window: &mut Window, cx: &mut App) {
         self.0.update(cx, |v, cx| v.show_offline_media(cx));
     }
+    #[cfg(target_os = "macos")]
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
         self.0.update(cx, |v, cx| v.import_dropped(paths, cx));
     }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn drop_paths(&self, _paths: Vec<PathBuf>, _cx: &mut App) {}
 }
 /// The size the editor lays a composition out at: its stored size, held to
 /// at least one pixel a side. A file needs only finite numbers to open, so a
@@ -1097,7 +1170,10 @@ fn left_at(clock: Option<f64>, asked: Option<f64>) -> f64 {
 }
 /// Shown while an Undo or a save waits for an agent's edit to finish.
 pub(crate) const UNDO_WAITING: &str = "Undo waits for the agent's edit to finish";
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 impl Controller {
     /// Toggles that are on: menu checkmarks, and `list_commands` for agents.
     pub(crate) fn checked_commands(&self, cx: &App) -> std::collections::BTreeSet<String> {
@@ -1123,6 +1199,7 @@ impl Controller {
         {
             on.insert((*command).to_owned());
         }
+        #[cfg(target_os = "macos")]
         if let Some(timeline) = &v.builtins.timeline {
             if timeline.read(cx).hides_shy() {
                 on.insert("timeline.toggleShy".to_owned());
@@ -1139,6 +1216,8 @@ impl Controller {
                 on.insert("graph.merge".to_owned());
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
         on
     }
     /// Commands that cannot run now: dimmed menu rows, refused agent runs.
@@ -6397,10 +6476,22 @@ impl Controller {
                 self.path = p.path.clone();
                 self.rate = published_rate(p);
                 self.dimensions = composition_size(
-                    p.snapshot.root().and_then(|r| r.get("w")).and_then(crate::node_number).unwrap_or(1920.),
-                    p.snapshot.root().and_then(|r| r.get("h")).and_then(crate::node_number).unwrap_or(1080.),
+                    p.snapshot
+                        .root()
+                        .and_then(|r| r.get("w"))
+                        .and_then(crate::node_number)
+                        .unwrap_or(1920.),
+                    p.snapshot
+                        .root()
+                        .and_then(|r| r.get("h"))
+                        .and_then(crate::node_number)
+                        .unwrap_or(1080.),
                 );
-                self.message = if p.dirty { "Edited".into() } else { "Saved".into() };
+                self.message = if p.dirty {
+                    "Edited".into()
+                } else {
+                    "Saved".into()
+                };
             }
         } else {
             self.published = None;
@@ -6411,11 +6502,7 @@ impl Controller {
     /// shell's fixture tests. Recovery questions remain unhandled in this
     /// internal target and are reported as unavailable rather than silently
     /// recovered or discarded.
-    pub fn compile_open(
-        &mut self,
-        id: &str,
-        source: SessionSource,
-    ) -> Result<(), String> {
+    pub fn compile_open(&mut self, id: &str, source: SessionSource) -> Result<(), String> {
         let reply = self
             .kernel
             .shell(ShellCall::PrepareOpen {
@@ -6433,7 +6520,11 @@ impl Controller {
                 Ok(())
             }
             ShellReply::RecoveryRequired { ticket, .. } => {
-                drop(self.kernel.shell(ShellCall::CancelRecovery { ticket }).wait());
+                drop(
+                    self.kernel
+                        .shell(ShellCall::CancelRecovery { ticket })
+                        .wait(),
+                );
                 Err("recovery requires a product shell decision".into())
             }
             other => Err(format!("unexpected open reply: {other:?}")),
@@ -6477,100 +6568,60 @@ impl Controller {
         }
     }
 
-    /// The store as this window sees it; the same `Rc` until it changes.
-    pub fn workspace_store(&self) -> Rc<pm_shell::workspace::Store> {
-        fn json(v: &pm_model::Value) -> serde_json::Value {
-            serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or_default()
-        }
-        let state = self.kernel.state();
-        let published = self
-            .session
+    pub(crate) fn playing(&self) -> bool {
+        self.viewer
             .as_ref()
-            .and_then(|session| self.kernel.published(&session.project))
-            .or_else(|| self.published.clone());
-        let project = match &published {
-            Some(p) => Some(p.workspace.clone()),
-            None => self.opening_workspace.clone(),
-        };
-        let mut cache = self.workspace_store.0.borrow_mut();
-        if let Some((revision, seen, store)) = &*cache
-            && *revision == state.revision
-            && *seen == project
-        {
-            return store.clone();
-        }
-        let setting = |key: &str| {
-            state.settings.get(key).and_then(pm_model::Value::as_str).map(str::to_owned)
-        };
-        let stored = state.settings.get("workspaces").map(json)
-            .and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        let trashed = state.settings.get("workspaceTrash").map(json)
-            .and_then(|v| v.as_array().cloned()).unwrap_or_default()
-            .iter().filter_map(|w| w["id"].as_str().map(str::to_owned)).collect();
-        let store = Rc::new(pm_shell::workspace::Store {
-            trashed,
-            records: pm_shell::workspace::seeded(&stored),
-            current: setting("workspace"),
-            default: setting("defaultWorkspace"),
-            project: project.as_ref().map(json),
-            project_id: self.session.as_ref().map(|s| s.project.clone()),
-        });
-        *cache = Some((state.revision, project, store.clone()));
-        store
+            .is_some_and(|viewer| viewer.status().playing)
+    }
+    pub(crate) fn offline_count(&self) -> usize {
+        0
+    }
+    pub(crate) fn status_text(&self) -> String {
+        self.message.clone()
+    }
+    pub fn layers(&self) -> &[LayerInfo] {
+        &self.rows.rows
+    }
+    pub fn time(&self) -> f64 {
+        self.viewer.as_ref().map_or(0., |viewer| {
+            viewer.status().time.get() as f64 / TICKS_PER_SECOND as f64
+        })
     }
 
-    /// Sends `write` to the kernel. A project workspace is project data;
-    /// without a project it is profile state.
-    pub fn write_workspace(&self, write: pm_shell::workspace::Write) {
-        use pm_shell::workspace::Write;
-        fn model(v: &serde_json::Value) -> Option<pm_model::Value> {
-            pm_model::json::parse(&v.to_string()).ok()
-        }
-        let ops = match write {
-            Write::Active { before, after } => {
-                let (Some(expected), Some(next)) = (model(&before), model(&after)) else { return; };
-                if let Some(session) = &self.session {
-                    drop(self.kernel.call(
-                        &session.project,
-                        Request::new(Caller::native(), WorkspaceCall::Replace { expected, next }),
-                    ));
-                    return;
+    /// Sends one document call through the same kernel request path the product
+    /// controller uses. Compile-shell command handling only routes calls whose
+    /// inputs need no platform dialog or native viewer surface.
+    fn compile_kernel_call(&mut self, call: Call, cx: &mut Context<Self>) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let pending = self
+            .kernel
+            .call(&session.project, Request::new(Caller::native(), call));
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |controller, cx| {
+                match result {
+                    Some(Ok(ack)) => {
+                        if let Reply::Throw(error) = ack.reply {
+                            controller.message = error.to_string();
+                        }
+                    }
+                    Some(Err(error)) => controller.message = error.to_string(),
+                    None => controller.message = "kernel stopped".into(),
                 }
-                let id = after["id"].as_str().map(pm_model::Value::from);
-                vec![
-                    StateOp::Workspace { record: next, base: Some(expected) },
-                    StateOp::Setting { key: "workspace".into(), value: id },
-                ]
-            }
-            Write::Upsert(record) => match model(&record) {
-                Some(record) => vec![StateOp::Workspace { record, base: None }],
-                None => return,
-            },
-            Write::Archive(id) => vec![StateOp::ArchiveWorkspace {
-                id,
-                deleted_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0., |d| d.as_millis() as f64),
-            }],
-            Write::Default(id) => vec![StateOp::Setting {
-                key: "defaultWorkspace".into(),
-                value: Some(id.as_str().into()),
-            }],
-        };
-        drop(self.kernel.state_transaction(StateTransaction { expected_revision: None, ops }));
+                controller.refresh_compile_publication();
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
-
-    pub(crate) fn playing(&self) -> bool { false }
-    pub(crate) fn offline_count(&self) -> usize { 0 }
-    pub(crate) fn status_text(&self) -> String { self.message.clone() }
 
     /// Compile-shell command surface. Real integration commands join as their
     /// product seams converge; extension routes refuse through the capability
     /// answer instead of reaching an absent host.
-    pub(crate) fn surface_command(
-        &mut self,
-        name: &str,
-        _cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn surface_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
         if crate::seams::extensions::extension_route(name) {
             self.message = crate::seams::extensions::LINUX_UNAVAILABLE.into();
             return true;
@@ -6579,41 +6630,19 @@ impl Controller {
             self.message = "compile shell ping".into();
             return true;
         }
-        false
+        match name {
+            "undo" | "contextUndo" => self.compile_kernel_call(
+                Call::History(HistoryCall::EditorUndo {
+                    seal_left_open: false,
+                }),
+                cx,
+            ),
+            "redo" | "contextRedo" => {
+                self.compile_kernel_call(Call::History(HistoryCall::Redo), cx)
+            }
+            _ => false,
+        }
     }
-}
-
-#[cfg(target_os = "linux")]
-impl pm_shell::integration::Integration for Bridge {
-    fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
-        cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
-        let shell = cx.weak_entity();
-        self.0.update(cx, |v, _| v.shell = Some(shell));
-    }
-    fn command(&self, cmd: &ShellCommand, _w: &mut Window, cx: &mut App) -> bool {
-        self.0.update(cx, |v, cx| v.surface_command(&cmd.name, cx))
-    }
-    fn panel(&self, _id: &str, _bounds: pm_shell::layout::Rect, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
-        None
-    }
-    fn workspaces(&self, cx: &App) -> Option<Rc<pm_shell::workspace::Store>> {
-        Some(self.0.read(cx).workspace_store())
-    }
-    fn write_workspace(&self, write: pm_shell::workspace::Write, cx: &mut App) {
-        self.0.read(cx).write_workspace(write);
-    }
-    fn project_id(&self, cx: &App) -> Option<String> {
-        self.0.read(cx).session.as_ref().map(|s| s.project.clone())
-    }
-    fn status(&self, cx: &App) -> String {
-        self.0.read(cx).status_text()
-    }
-    fn status_trailing(&self, cx: &App) -> String {
-        let c = self.0.read(cx);
-        if c.published.is_none() { return String::new(); }
-        panels::format_facts(c.dimensions, c.rate.to_f64())
-    }
-    fn drop_paths(&self, _paths: Vec<PathBuf>, _cx: &mut App) {}
 }
 
 /// Where an open project comes from, to open it again.

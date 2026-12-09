@@ -143,6 +143,9 @@ fn render(
 ) -> gpui::AnyElement {
     use gpui::{prelude::*, *};
     use pm_shell::workspace::{is_builtin, record_id, record_name};
+    #[cfg(target_os = "linux")]
+    let t = v.host.borrow().tokens().clone();
+    #[cfg(not(target_os = "linux"))]
     let t = v.host.borrow().tokens.clone();
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
     let store = v.workspace_store();
@@ -287,6 +290,23 @@ fn activate_name(v: &Controller, id: &str) -> String {
         .map(|r| pm_shell::workspace::record_name(r).to_owned())
         .unwrap_or_else(|| id.to_owned())
 }
+#[cfg(target_os = "linux")]
+impl Controller {
+    /// Linux has no product alert-sheet presentation in this compile closure yet;
+    /// keep the command reachable as an explicit refusal rather than a silent no-op.
+    pub fn confirm_workspace_delete(
+        &mut self,
+        _id: String,
+        name: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.workspaces_status =
+            format!("Deleting {name} is unavailable until the Linux alert sheet lands");
+        cx.notify();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl Controller {
     /// S012: `Delete the workspace “{name}”?`, Cancel the default.
     pub fn confirm_workspace_delete(
@@ -335,7 +355,10 @@ mod tests {
         serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap()
     }
     fn open(kernel: &KernelHandle, id: &str) {
-        let doc = pm_model::json::parse(&crate::v4_view_tests::project_json(1)).unwrap();
+        let doc = pm_model::json::parse(
+            r#"{"id":"integration","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"assets":{},"comps":{},"layers":[]}"#,
+        )
+        .unwrap();
         kernel
             .open(id, OpenSource::Untitled(doc))
             .wait()

@@ -107,7 +107,6 @@ mod media;
 #[path = "linux_compile/media_refresh.rs"]
 mod media_refresh;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/panels.rs"]
 mod panels;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/pages.rs"]
@@ -143,7 +142,6 @@ mod telemetry;
 #[path = "linux_compile/viewer2.rs"]
 mod viewer2;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/workspaces.rs"]
 mod workspaces;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod export_coordinator;
