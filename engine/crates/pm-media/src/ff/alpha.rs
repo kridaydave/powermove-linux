@@ -107,6 +107,9 @@ impl AlphaPairDecoder {
     }
 
     /// Emits every frame whose color and alpha pictures have both arrived.
+    // On Linux the pool is the only pixel storage, so the two bindings below
+    // are irrefutable there; macOS also has CoreVideo frames.
+    #[cfg_attr(target_os = "linux", allow(clippy::irrefutable_let_patterns))]
     fn pair(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
         let ready: Vec<i64> = self
             .colors
@@ -116,9 +119,9 @@ impl AlphaPairDecoder {
             .collect();
         for pts in ready {
             let c = self.colors.remove(&pts).unwrap();
-            // FFmpeg frames live in the pool: the only pixels a decoded
-            // frame has.
-            let Pixels::Pool(cp) = &c.pixels;
+            let Pixels::Pool(cp) = &c.pixels else {
+                return Err(MediaError::decode("FFmpeg frame outside the pool"));
+            };
             let mut format = (*c.format).clone();
             let alpha_plane = if self.opaque.remove(&pts) {
                 // No alpha for this frame: an opaque plane at the color depth.
@@ -147,7 +150,9 @@ impl AlphaPairDecoder {
                 }
             } else {
                 let a = self.masks.remove(&pts).unwrap();
-                let Pixels::Pool(ap) = &a.pixels;
+                let Pixels::Pool(ap) = &a.pixels else {
+                    return Err(MediaError::decode("FFmpeg alpha frame outside the pool"));
+                };
                 if a.format.width != format.width
                     || a.format.height != format.height
                     || a.format.bits != format.bits

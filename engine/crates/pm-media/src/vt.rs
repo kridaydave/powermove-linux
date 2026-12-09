@@ -984,6 +984,15 @@ mod tests {
         ];
         let v = annexb_to_length_prefixed(&au);
         assert_eq!(v, vec![0, 0, 0, 4, 0x65, 9, 9, 9]);
+    }
+
+    /// The AVCC record the VideoToolbox path builds from the same sample.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn annexb_rewrites_to_avcc_without_parameter_sets() {
+        let au = [
+            0, 0, 0, 1, 0x67, 0x64, 0, 0x1F, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9, 9,
+        ];
         let avcc = annexb_to_avcc(&au[..13]).unwrap();
         assert_eq!(
             avcc,
