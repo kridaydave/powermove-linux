@@ -157,6 +157,9 @@ fn f(values: &[f64]) -> Call {
 /// level 2 layer renders at the density it is drawn at (never below the
 /// output scale) without today's 4,096 px cap, up to the level 2 limit, and
 /// is drawn by the level 2 resampler (section 10: level 1 keeps the cap).
+// The layer's own geometry inputs; a struct only for the lint would be a
+// second name for the same list.
+#[allow(clippy::too_many_arguments)]
 fn size<'d>(
     scope: &mut Scope<'_, 'd>,
     layer: &'d Node,
@@ -333,6 +336,8 @@ fn program_plan(
 }
 
 /// A shader layer at `time` (comp seconds of its composition).
+// The layer's inputs, one call site in the plan.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shader_layer<'d>(
     scope: &mut Scope<'_, 'd>,
     layer: &'d Node,

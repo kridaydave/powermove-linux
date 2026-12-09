@@ -137,9 +137,9 @@ pub struct Pipelines {
     pub source_layout: wgpu::BindGroupLayout,
     pub depth_layout: wgpu::BindGroupLayout,
     pub linear: wgpu::Sampler,
-    pub id_draw: LazyRenderPipeline,
-    pub id_solid: LazyRenderPipeline,
-    pub id_3d: LazyRenderPipeline,
+    pub(crate) id_draw: LazyRenderPipeline,
+    pub(crate) id_solid: LazyRenderPipeline,
+    pub(crate) id_3d: LazyRenderPipeline,
     /// The compositing passes (`crate::composite`).
     pub(crate) ops: crate::composite::gpu::OpPipelines,
     draw: [Arc<LazyRenderPipeline>; 3],
@@ -665,7 +665,7 @@ impl Pipelines {
             "fs_id_3d",
         );
         Pipelines {
-            pipeline_cache_token: pm_gpu::pipeline_cache::token(&device),
+            pipeline_cache_token: pm_gpu::pipeline_cache::token(device),
             ops: crate::composite::gpu::OpPipelines::new(device),
             resample,
             depth_layout,

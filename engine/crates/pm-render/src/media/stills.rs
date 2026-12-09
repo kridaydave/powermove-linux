@@ -666,9 +666,9 @@ mod tests {
     use super::*;
 
     fn plane_bytes(still: &StillImage) -> Vec<Vec<u8>> {
-        let pm_media::frame::Pixels::Pool(frame) = &still.frame.pixels else {
-            panic!("PNG stills decode into pool memory");
-        };
+        // PNG stills decode into pool memory: the only pixels an engine
+        // still has.
+        let pm_media::frame::Pixels::Pool(frame) = &still.frame.pixels;
         frame
             .planes
             .iter()

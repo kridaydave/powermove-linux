@@ -746,12 +746,16 @@ struct LocalTextPlacement {
 
 enum TextDrawSlot {
     Ready(Vec<Draw>),
-    Pending {
-        layer: String,
-        alpha: f64,
-        local: Option<LocalTextPlacement>,
-        clip: Option<kurbo::Rect>,
-    },
+    /// Boxed: a slot is stored per draw, and the raster placement is far
+    /// larger than the ready list.
+    Pending(Box<PendingText>),
+}
+
+struct PendingText {
+    layer: String,
+    alpha: f64,
+    local: Option<LocalTextPlacement>,
+    clip: Option<kurbo::Rect>,
 }
 
 impl TextDrawRun {
@@ -768,12 +772,13 @@ impl TextDrawRun {
                 .and_then(|(_, p)| p);
             match draw {
                 TextDrawSlot::Ready(draws) => out.extend(draws),
-                TextDrawSlot::Pending {
-                    layer,
-                    alpha,
-                    local,
-                    clip,
-                } => {
+                TextDrawSlot::Pending(pending) => {
+                    let PendingText {
+                        layer,
+                        alpha,
+                        local,
+                        clip,
+                    } = *pending;
                     let Some(plan) = painted else {
                         continue;
                     };
@@ -2027,12 +2032,12 @@ fn draw_layer<'d>(
                 ),
                 _ => None,
             };
-            run.pending = Some(TextDrawSlot::Pending {
+            run.pending = Some(TextDrawSlot::Pending(Box::new(PendingText {
                 layer: id.clone(),
                 alpha,
                 local,
                 clip,
-            });
+            })));
         }
         result
     } else {
@@ -4205,7 +4210,6 @@ fn device_quad(q: crate::vector::VectorQuad) -> Quad {
 /// `continuousRasterScale(scaledWorld(L, T, W, H))` asks for. `measured`:
 /// what the layer's preview crop measured of it this frame, if anything
 /// (used only while it still holds, see `TextContext::level1_raster`).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn text_quad<'d>(
     scope: &mut Scope<'_, 'd>,

@@ -135,6 +135,10 @@ impl BindCache {
     }
 
     /// [`Self::retained_bytes`], measured now.
+    // The keys are GPU handles: they hash by the handle's identity, which
+    // nothing reachable from the map can change, so the interior mutability
+    // this lint warns about cannot unhash an entry.
+    #[allow(clippy::mutable_key_type)]
     fn measure_retained(&self) -> u64 {
         let textures: HashSet<_> = self
             .textures

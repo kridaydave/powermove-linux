@@ -46,7 +46,7 @@ fn halo(p: &[f32]) -> f64 {
         .filter(|(i, _)| {
             let x = i % 128;
             let y = i / 128;
-            x < 54 || x >= 74 || y < 54 || y >= 74
+            !(54..74).contains(&x) || !(54..74).contains(&y)
         })
         .map(|(_, p)| p[3] as f64)
         .sum()
@@ -92,7 +92,7 @@ fn glow_halo_visible_outside_transparent_layer_and_intensity_and_keys_invalidate
             .filter(|(i, _)| {
                 let x = i % 128;
                 let y = i / 128;
-                x < 44 || x >= 84 || y < 44 || y >= 84
+                !(44..84).contains(&x) || !(44..84).contains(&y)
             })
             .map(|(_, p)| f64::from(p[3]))
             .sum()

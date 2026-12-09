@@ -203,7 +203,7 @@ fn sample_times(f: &Fixture) -> Vec<f64> {
             .is_none_or(|on| !matches!(on.kind(), NodeKind::Bool(false)));
         let from = pm_eval::node::get(layer, b"from").to_js().to_number();
         let dur = pm_eval::node::get(layer, b"dur").to_js().to_number();
-        if !enabled || !(from.is_finite() && dur.is_finite()) || dur <= 0. {
+        if !enabled || !from.is_finite() || !dur.is_finite() || dur <= 0. {
             continue;
         }
         // One time inside the layer's own interval and inside the composition:

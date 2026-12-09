@@ -1281,7 +1281,8 @@ fn pq_and_hlg_stills_keep_their_light_in_an_hdr_project() {
         };
         1000.0 * scene.powf(1.2)
     };
-    let cases: [(&str, u8, Vec<(f64, f64)>); 2] = [
+    type TransferCases = [(&'static str, u8, Vec<(f64, f64)>); 2];
+    let cases: TransferCases = [
         (
             "pq",
             16,

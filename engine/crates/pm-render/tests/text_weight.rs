@@ -17,6 +17,7 @@
 
 mod support;
 
+#[cfg(target_os = "macos")]
 use pm_text::render::smoothing::CANVAS2D_STEMS as TODAY;
 
 /// The middle row's coverage of a centred "l" on a 256 px frame, as today's

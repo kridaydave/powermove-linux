@@ -1252,6 +1252,7 @@ fn level1_plans_are_reused_until_their_inputs_change(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn linear_project_text_source(renderer: &mut pm_render::Renderer, failures: &mut Vec<String>) {
     use pm_protocol::color::{Precision, WorkingEncoding};
     use pm_protocol::common::Size;
