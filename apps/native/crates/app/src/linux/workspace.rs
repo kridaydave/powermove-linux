@@ -1,10 +1,7 @@
 //! Shared dock workspace on the GPUI Linux window host.
 use super::{Editor, Published, audio};
 use crate::platform::PlatformIo;
-use gpui::{
-    AnyElement, App, AppContext, Entity, IntoElement, ParentElement, Styled, Window, WindowOptions,
-    div, px,
-};
+use gpui::{AnyElement, App, AppContext, Entity, IntoElement, Window, WindowOptions};
 use pm_kernel::{KernelHandle, session::SessionSource};
 use pm_shell::{Command, integration::Integration, layout::Rect};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
@@ -24,11 +21,10 @@ pub(super) fn open(
     let window = pm_shell::linux::open_integrated(
         options,
         move |host, window, cx| {
-            let tokens = host.borrow().tokens().clone();
             let key = window.window_handle().window_id().as_u64();
             let changes = mcp.attach_window(key);
             let editor = cx.new(|cx| {
-                let mut editor = Editor::new(kernel, profile, fonts, audio, cx);
+                let mut editor = Editor::new(kernel.clone(), profile.clone(), fonts, audio, cx);
                 editor.set_window_key(key);
                 editor.panels.host = Some(host);
                 editor.install_mcp(mcp.clone(), key, changes, window, cx);
@@ -36,39 +32,10 @@ pub(super) fn open(
                 editor
             });
             *installed.borrow_mut() = Some(editor.clone());
-            let owner = editor.downgrade();
-            let welcome = cx.new(|cx| {
-                use pm_shell::welcome::{Button, Frame};
-                let actions = Rc::new(move |action: &str, cx: &mut App| {
-                    let _ = owner.update(cx, |editor, cx| match action {
-                        "new" => editor.show_new_project_for_owner(key, cx),
-                        "open" => editor.pick(super::Pick::Project, cx),
-                        _ => {}
-                    });
-                });
-                let mut view = pm_shell::welcome_view::WelcomeView::new(
-                    tokens,
-                    Frame {
-                        surface: "linux-welcome".into(),
-                        title: "Welcome to Powermove".into(),
-                        line: "Create a project or open an existing Powermove file.".into(),
-                        buttons: vec![
-                            Button::new("new", "New Project"),
-                            Button::new("open", "Open Project…"),
-                        ],
-                        default: Some("new".into()),
-                        centred: true,
-                        preview: Some("welcome".into()),
-                        ..Frame::default()
-                    },
-                    actions,
-                    cx,
-                );
-                view.stage = true;
-                view.ground = true;
-                view
-            });
-            Rc::new(Bridge(editor, welcome))
+            let owner: Rc<dyn super::home::HomeOwner> =
+                Rc::new(super::home::EditorHomeOwner::new(editor.downgrade(), key));
+            let home = cx.new(|cx| super::home::LinuxHome::new(kernel, profile, owner, cx));
+            Rc::new(Bridge(editor, home))
         },
         cx,
     )?;
@@ -194,7 +161,7 @@ fn quit_command(command: &str) -> bool {
     matches!(command, "quit" | pm_shell::menu::QUIT_ACTION)
 }
 
-struct Bridge(Entity<Editor>, Entity<pm_shell::welcome_view::WelcomeView>);
+struct Bridge(Entity<Editor>, Entity<super::home::LinuxHome>);
 
 impl Bridge {
     fn published<'a>(&self, cx: &'a App) -> Option<&'a Arc<Published>> {
@@ -427,24 +394,7 @@ impl Integration for Bridge {
         if self.published(cx).is_some() {
             return None;
         }
-        let size = pm_shell::scale().metrics;
-        Some(
-            div()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(size.welcome_width))
-                        .h(px(size.welcome_height))
-                        .max_w_full()
-                        .max_h_full()
-                        .overflow_hidden()
-                        .child(self.1.clone()),
-                )
-                .into_any_element(),
-        )
+        Some(self.1.clone().into_any_element())
     }
 
     fn modal(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
@@ -530,21 +480,16 @@ mod tests {
         let kernel = actor.handle();
         let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
         let audio = super::audio::Audio::new().unwrap();
-        let editor = cx.new(|cx| super::super::Editor::new(kernel, profile, fonts, audio, cx));
-        let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let welcome = cx.new(|cx| {
-            pm_shell::welcome_view::WelcomeView::new(
-                tokens,
-                pm_shell::welcome::Frame {
-                    surface: "linux-test-welcome".into(),
-                    title: "Welcome".into(),
-                    ..pm_shell::welcome::Frame::default()
-                },
-                Rc::new(|_: &str, _: &mut gpui::App| {}),
-                cx,
-            )
-        });
-        (Bridge(editor, welcome), actor, temporary)
+        let editor = cx
+            .new(|cx| super::super::Editor::new(kernel.clone(), profile.clone(), fonts, audio, cx));
+        let owner: Rc<dyn super::super::home::HomeOwner> = Rc::new(
+            super::super::home::EditorHomeOwner::new(editor.downgrade(), 0),
+        );
+        let (port, _library_requests) =
+            crate::surfaces::library::kernel::KernelLibraryPort::queued();
+        let home =
+            cx.new(|cx| super::super::home::LinuxHome::new_with_port(port, profile, owner, cx));
+        (Bridge(editor, home), actor, temporary)
     }
 
     #[gpui::test]

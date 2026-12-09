@@ -13,6 +13,7 @@ mod captions;
 mod engine;
 pub(crate) mod entry;
 mod export;
+mod home;
 mod instance;
 mod key_prompt;
 pub(crate) mod mcp_host;

@@ -1050,6 +1050,67 @@ pub fn open_mcp_session(session: SessionHandle, cx: &mut App) {
     activate_handle(&handle, None, cx);
 }
 
+/// Adopt an already-open kernel session through the same one-project-per-window
+/// routing as an ordinary open. Prefer the originating Home window while it is
+/// not itself opening or closing; otherwise reuse an idle window before opening
+/// a fresh project window.
+pub fn adopt_opened_session(
+    window_key: u64,
+    session: SessionHandle,
+    new_window: bool,
+    cx: &mut App,
+) {
+    if !new_window
+        && let Some((entry, project)) = cx
+            .try_global::<Router>()
+            .and_then(|router| {
+                router
+                    .windows
+                    .iter()
+                    .find(|entry| entry.key == window_key)
+                    .cloned()
+            })
+            .map(|entry| (entry.clone(), entry.project.clone()))
+        && project.sessionless(cx)
+        && !project.busy_or_opening(cx)
+        && !project.closing(cx)
+    {
+        project.adopt_mcp_session(session, cx);
+        activate_entry(&entry, None, cx);
+        return;
+    }
+    if !new_window
+        && let Some(entry) = cx.try_global::<Router>().and_then(|router| {
+            router
+                .windows
+                .iter()
+                .find(|entry| entry.project.idle_ready(cx))
+                .cloned()
+        })
+    {
+        entry.project.adopt_mcp_session(session, cx);
+        activate_entry(&entry, None, cx);
+        return;
+    }
+    open_mcp_session(session, cx);
+}
+
+/// Bring the window that owns an open library project forward.
+pub fn focus_project(project: &str, cx: &mut App) -> bool {
+    let identity = project::ProjectIdentity::Library(project.to_owned());
+    let Some(entry) = cx.try_global::<Router>().and_then(|router| {
+        router
+            .windows
+            .iter()
+            .find(|entry| entry.project.matches_identity(&identity, cx))
+            .cloned()
+    }) else {
+        return false;
+    };
+    activate_entry(&entry, None, cx);
+    true
+}
+
 pub fn window_closed(id: WindowId, cx: &mut App) {
     if cx.try_global::<Router>().is_none() {
         return;
