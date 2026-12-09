@@ -55,6 +55,41 @@ pub(crate) fn composition_region(
     (rw >= 1. && rh >= 1.).then(|| (x0.round() as u32, y0.round() as u32, rw as u32, rh as u32))
 }
 
+/// `composition_region` for a viewer whose picture is clipped to `visible`
+/// (`x, y, w, h` in the same window points). Drags are intersected with the
+/// visible picture before conversion; a click keeps its explicit whole-frame
+/// meaning only when it lands in the visible picture.
+pub(crate) fn composition_region_in_visible(
+    (x, y, w, h): (f64, f64, f64, f64),
+    origin: (f64, f64),
+    scale: f64,
+    size: [f64; 2],
+    visible: (f64, f64, f64, f64),
+) -> Option<(u32, u32, u32, u32)> {
+    let (vx, vy, vw, vh) = visible;
+    if ![x, y, w, h, vx, vy, vw, vh].into_iter().all(f64::is_finite)
+        || w < 0.
+        || h < 0.
+        || vw <= 0.
+        || vh <= 0.
+    {
+        return None;
+    }
+    let (vx1, vy1) = (vx + vw, vy + vh);
+    if w == 0. && h == 0. {
+        if x < vx || x >= vx1 || y < vy || y >= vy1 {
+            return None;
+        }
+        return composition_region((x, y, w, h), origin, scale, size);
+    }
+    let (x0, y0) = (x.max(vx), y.max(vy));
+    let (x1, y1) = ((x + w).min(vx1), (y + h).min(vy1));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    composition_region((x0, y0, x1 - x0, y1 - y0), origin, scale, size)
+}
+
 /// `rgba`'s pixels (`width` wide) inside `x, y, w, h`, clamped to the image.
 pub(crate) fn crop(
     rgba: &[u8],
@@ -154,16 +189,15 @@ pub(crate) fn captured_region_record(
             composition_size[0].round() as u32,
             composition_size[1].round() as u32,
         );
+    let x0 = at_x(region.0).min(w);
+    let y0 = at_y(region.1).min(h);
+    let x1 = at_x(region.0.saturating_add(region.2)).min(w);
+    let y1 = at_y(region.1.saturating_add(region.3)).min(h);
     let (cw, ch, cut) = crop(
         &rgba,
         w,
         h,
-        (
-            at_x(region.0).min(w.saturating_sub(1)),
-            at_y(region.1).min(h.saturating_sub(1)),
-            at_x(region.2).max(1),
-            at_y(region.3).max(1),
-        ),
+        (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)),
     );
     let name = if whole {
         format!("Frame {}.png", clock(captured_time))
@@ -505,8 +539,8 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{
-        captured_region_record, composition_capture_size, composition_region, crop, decode_png,
-        encode_png, region_layers,
+        captured_region_record, composition_capture_size, composition_region,
+        composition_region_in_visible, crop, decode_png, encode_png, region_layers,
     };
 
     use gpui::{AnyElement, App, AppContext, Context, Entity, TestAppContext, Window};
@@ -813,6 +847,28 @@ mod tests {
         );
     }
     #[test]
+    fn visible_picture_clips_drags_but_not_the_explicit_whole_frame_click() {
+        let origin = (-100., 0.);
+        let size = [400., 300.];
+        let visible = (0., 0., 200., 150.);
+        assert_eq!(
+            composition_region_in_visible((-50., 10., 250., 100.), origin, 2., size, visible,),
+            Some((50, 5, 100, 50))
+        );
+        assert_eq!(
+            composition_region_in_visible((250., 10., 20., 20.), origin, 2., size, visible),
+            None
+        );
+        assert_eq!(
+            composition_region_in_visible((50., 10., 0., 0.), origin, 2., size, visible),
+            Some((0, 0, 400, 300))
+        );
+        assert_eq!(
+            composition_region_in_visible((250., 10., 0., 0.), origin, 2., size, visible),
+            None
+        );
+    }
+    #[test]
     fn captured_region_records_carry_real_cropped_png_pixels() {
         use base64::Engine;
         use pm_engine_service::runtime::{SettledFrame, SettledPixelFormat};
@@ -867,6 +923,44 @@ mod tests {
                 40, 40, 40, 255, 80, 40, 60, 255, //
                 40, 80, 60, 255, 80, 80, 80, 255,
             ]
+        );
+    }
+
+    #[test]
+    fn scaled_region_crops_round_both_edges_before_their_width() {
+        use base64::Engine;
+        use pm_engine_service::runtime::{SettledFrame, SettledPixelFormat};
+
+        // A 4-pixel readback of a 6-pixel composition scales coordinates by
+        // two thirds. Composition x edges 1 and 5 round to readback edges 1
+        // and 3, so the crop is two pixels wide rather than rounding width 4
+        // separately to three.
+        let mut pixels = vec![];
+        for x in 0..4u8 {
+            pixels.extend_from_slice(&[x * 50, 0, 0, 255]);
+        }
+        let frame = SettledFrame {
+            time: pm_protocol::common::Ticks::ZERO,
+            size: [4, 1],
+            format: SettledPixelFormat::Srgb8RgbaPremultiplied,
+            pixels,
+        };
+        let record =
+            captured_region_record(&frame, [6., 1.], (1, 0, 4, 1), json!({}), "Viewer", 0.)
+                .unwrap();
+        let data = record["dataUrl"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let (w, h, decoded) = decode_png(&png).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(
+            decoded.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+            vec![50, 100]
         );
     }
 

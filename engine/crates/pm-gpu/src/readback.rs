@@ -13,6 +13,8 @@ pub enum ReadbackError {
     Map(String),
     #[error("readback region {0:?} is outside the texture")]
     Region([u32; 4]),
+    #[error("readback timed out")]
+    Timeout,
 }
 
 /// IEEE 754 binary16 to f32 (exact).
@@ -155,7 +157,18 @@ pub fn read_raw(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
 ) -> Result<Vec<u8>, ReadbackError> {
-    with_mapped_rows(device, queue, texture, |data, row, padded, h| {
+    read_raw_timeout(device, queue, texture, None)
+}
+
+/// [`read_raw`] whose GPU wait ends after `timeout`; `None` keeps the
+/// caller's historical unbounded wait.
+pub fn read_raw_timeout(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<u8>, ReadbackError> {
+    with_mapped_rows_timeout(device, queue, texture, timeout, |data, row, padded, h| {
         if row == padded {
             return data.to_vec();
         }
@@ -179,6 +192,17 @@ pub fn with_mapped_rows<T>(
     convert: impl FnOnce(&[u8], usize, usize, usize) -> T,
 ) -> Result<T, ReadbackError> {
     Readback::default().with_mapped_rows(device, queue, texture, convert)
+}
+
+/// [`with_mapped_rows`] whose GPU wait ends after `timeout`.
+pub fn with_mapped_rows_timeout<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    timeout: Option<std::time::Duration>,
+    convert: impl FnOnce(&[u8], usize, usize, usize) -> T,
+) -> Result<T, ReadbackError> {
+    Readback::default().with_mapped_rows_timeout(device, queue, texture, timeout, convert)
 }
 
 /// A reusable staging buffer for serial readbacks on one GPU device. It is
@@ -524,6 +548,19 @@ impl Readback {
         self.with_mapped_region(device, queue, texture, region, convert)
     }
 
+    /// [`Self::with_mapped_rows`] whose GPU wait ends after `timeout`.
+    pub fn with_mapped_rows_timeout<T>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        timeout: Option<std::time::Duration>,
+        convert: impl FnOnce(&[u8], usize, usize, usize) -> T,
+    ) -> Result<T, ReadbackError> {
+        let region = [0, 0, texture.width(), texture.height()];
+        self.with_mapped_region_timeout(device, queue, texture, region, timeout, convert)
+    }
+
     /// [`Self::with_mapped_rows`] of the `[x, y, w, h]` region of `texture`.
     pub fn with_mapped_region<T>(
         &mut self,
@@ -531,6 +568,20 @@ impl Readback {
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
         [x, y, w, h]: [u32; 4],
+        convert: impl FnOnce(&[u8], usize, usize, usize) -> T,
+    ) -> Result<T, ReadbackError> {
+        self.with_mapped_region_timeout(device, queue, texture, [x, y, w, h], None, convert)
+    }
+
+    /// [`Self::with_mapped_region`] whose GPU wait ends after `timeout`;
+    /// `None` keeps the caller's historical unbounded wait.
+    pub fn with_mapped_region_timeout<T>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        [x, y, w, h]: [u32; 4],
+        timeout: Option<std::time::Duration>,
         convert: impl FnOnce(&[u8], usize, usize, usize) -> T,
     ) -> Result<T, ReadbackError> {
         let format = texture.format();
@@ -543,6 +594,9 @@ impl Readback {
             || y.checked_add(h).is_none_or(|b| b > texture.height())
         {
             return Err(ReadbackError::Region([x, y, w, h]));
+        }
+        if timeout.is_some_and(|limit| limit.is_zero()) {
+            return Err(ReadbackError::Timeout);
         }
         let row = (w * bpp) as usize;
         let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
@@ -593,20 +647,43 @@ impl Readback {
         // Wait for this copy's own submission (and what the queue ran before
         // it), not for work other threads submitted after it: a reader off the
         // presentation thread does not wait for the frames it renders meanwhile.
-        let polled = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: None,
-        });
+        let started = std::time::Instant::now();
+        let time_left = |limit: std::time::Duration| {
+            limit
+                .checked_sub(started.elapsed())
+                .filter(|left| !left.is_zero())
+        };
+        if timeout.is_some_and(|limit| time_left(limit).is_none()) {
+            self.buffer = None;
+            return Err(ReadbackError::Timeout);
+        }
+        let polled = loop {
+            let wait = timeout.and_then(time_left);
+            if timeout.is_some() && wait.is_none() {
+                break Err(ReadbackError::Timeout);
+            }
+            match device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: wait,
+            }) {
+                Err(wgpu::PollError::Timeout) if timeout.is_some() => continue,
+                done => break done.map_err(|e| ReadbackError::Map(e.to_string())),
+            }
+        };
         // Poll runs the callbacks for completed submissions. If the submission
         // failed or a lost device never completed the mapping, discard this
         // staging buffer so a retry can allocate a fresh one.
-        let mapped = polled
-            .map_err(|e| ReadbackError::Map(e.to_string()))
-            .and_then(|_| {
-                rx.recv_timeout(std::time::Duration::from_secs(1))
-                    .map_err(|e| ReadbackError::Map(e.to_string()))
-            })
-            .and_then(|result| result.map_err(|e| ReadbackError::Map(e.to_string())));
+        let mapped = polled.and_then(|_| {
+            let callback_wait = timeout.map_or(std::time::Duration::from_secs(1), |limit| {
+                time_left(limit).unwrap_or(std::time::Duration::ZERO)
+            });
+            if callback_wait.is_zero() {
+                return Err(ReadbackError::Timeout);
+            }
+            rx.recv_timeout(callback_wait)
+                .map_err(|e| ReadbackError::Map(e.to_string()))
+                .and_then(|result| result.map_err(|e| ReadbackError::Map(e.to_string())))
+        });
         if let Err(error) = mapped {
             self.buffer = None;
             return Err(error);
@@ -692,6 +769,21 @@ mod tests {
                 Err(ReadbackError::Region(_))
             ));
         }
+    }
+
+    #[test]
+    fn zero_timeout_readback_refuses_instead_of_waiting() {
+        let gpu = crate::Gpu::new("readback timeout test").unwrap();
+        let texture = source(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, 1, 1);
+        assert!(matches!(
+            read_raw_timeout(
+                &gpu.device,
+                &gpu.queue,
+                &texture,
+                Some(std::time::Duration::ZERO),
+            ),
+            Err(ReadbackError::Timeout)
+        ));
     }
 
     #[test]

@@ -1169,6 +1169,18 @@ pub mod linux_adapter {
             Ok(())
         }
 
+        /// Capture acceptance requires both liveness and visibility in one
+        /// state-lock read, before and after the GPU work.
+        fn capture_visible(&self) -> Result<()> {
+            let state = self.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            ensure!(
+                state.shown,
+                "viewer runtime is hidden; settled frame capture refused"
+            );
+            Ok(())
+        }
+
         fn bump(state: &mut State) {
             state.command_sequence += 1;
             state.applied_sequence = state.command_sequence;
@@ -1676,16 +1688,27 @@ pub mod linux_adapter {
         }
 
         fn capture_settled_frame(&self, request: SettledFrameRequest) -> Result<SettledFrame> {
+            let deadline = Instant::now()
+                .checked_add(request.timeout)
+                .unwrap_or_else(Instant::now);
             request.validate()?;
-            self.inner.live()?;
-            ensure!(
-                self.inner.state.lock().unwrap().shown,
-                "viewer runtime is hidden; settled frame capture refused"
-            );
+            let time_left = |reason: &str| -> Result<Duration> {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero());
+                ensure!(
+                    left.is_some(),
+                    "timed out waiting for a settled frame: {reason}"
+                );
+                Ok(left.unwrap())
+            };
+            self.inner.capture_visible()?;
             let mut resolved = None;
-            let (snapshot, media) = loop {
+            let (snapshot, mut media) = loop {
+                time_left("media resolution did not finish")?;
                 if resolved.is_none() {
                     resolved = Some(self.inner.resolve_media()?);
+                    time_left("media resolution finished after the capture deadline")?;
                 }
                 let state = self.inner.state.lock().unwrap();
                 let current = Inner::cached_media(&state);
@@ -1715,18 +1738,30 @@ pub mod linux_adapter {
             if capture.as_ref().is_none_or(|(used, _)| *used != generation) {
                 *capture = Some((
                     generation,
-                    linux_viewer::Preview::new(device, queue, self.inner.fonts.sibling()),
+                    linux_viewer::Preview::capture(device, queue, self.inner.fonts.sibling()),
                 ));
+                time_left("capture renderer setup finished after the capture deadline")?;
             }
             let preview = &mut capture.as_mut().unwrap().1;
-            let deadline = Instant::now() + request.timeout;
-            let mut pending: String;
+            let mut pending = None;
             loop {
-                self.inner.live()?;
-                ensure!(
-                    self.inner.state.lock().unwrap().shown,
-                    "viewer runtime became hidden; settled frame capture refused"
-                );
+                self.inner.capture_visible()?;
+                if let Some(reason) = pending.as_deref() {
+                    time_left(reason)?;
+                }
+                if !media.paths.resolving.is_empty() {
+                    let same_document = {
+                        let state = self.inner.state.lock().unwrap();
+                        (state.snapshot.doc_id, state.snapshot.revision)
+                            == (snapshot.doc_id, snapshot.revision)
+                    };
+                    if same_document {
+                        let refreshed = self.inner.resolve_media()?;
+                        if refreshed.stamp == (snapshot.doc_id, snapshot.revision) {
+                            media = refreshed;
+                        }
+                    }
+                }
                 let resources = self.inner.consumer.latest();
                 let attempt = if media.paths.resolving.is_empty() {
                     preview.capture_frame_once(
@@ -1735,6 +1770,7 @@ pub mod linux_adapter {
                         &resources,
                         request.time,
                         request.size,
+                        deadline,
                     )?
                 } else {
                     linux_viewer::CaptureAttempt::Pending(format!(
@@ -1744,6 +1780,8 @@ pub mod linux_adapter {
                 };
                 match attempt {
                     linux_viewer::CaptureAttempt::Ready(image) => {
+                        self.inner.capture_visible()?;
+                        time_left("the frame arrived after the capture deadline")?;
                         let frame = SettledFrame {
                             time: request.time,
                             size: [image.width, image.height],
@@ -1754,11 +1792,9 @@ pub mod linux_adapter {
                         return Ok(frame);
                     }
                     linux_viewer::CaptureAttempt::Pending(reason) => {
-                        pending = reason;
-                        if Instant::now() >= deadline {
-                            bail!("timed out waiting for a settled frame: {pending}");
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
+                        let left = time_left(&reason)?;
+                        pending = Some(reason);
+                        std::thread::sleep(left.min(Duration::from_millis(10)));
                     }
                 }
             }
@@ -1906,6 +1942,27 @@ pub mod linux_adapter {
                 "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
                 "fx":[],"masks":[],"d":{"color":"#FF0000","w":16,"h":16}}],
                 "comps":{},"assets":{},"markers":[],"work":[0,1],"params":{}}"##,
+            )
+            .unwrap();
+            Snapshot {
+                #[cfg(feature = "kernel")]
+                extension_bundle: Default::default(),
+                doc_id: 1,
+                revision: 1,
+                document: Arc::new(pm_model::Document::new(
+                    Some(pm_model::canonical::canonical_project(root)),
+                    1,
+                )),
+            }
+        }
+
+        fn image_snapshot() -> Snapshot {
+            let root = pm_model::json::parse(
+                r##"{"id":"P","name":"P","compId":"C","compName":"C","w":16,"h":16,"fps":30,"dur":1,"bg":"#000000",
+                "layers":[{"id":"i","type":"image","name":"image","from":0,"dur":1,"on":true,"solo":false,"mblur":false,
+                "p":{"position.x":{"v":8,"kf":[]},"position.y":{"v":8,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+                "fx":[],"masks":[],"d":{"asset":"pic","fit":"stretch","w":16,"h":16}}],
+                "comps":{},"assets":{"pic":{"id":"pic","type":"image","name":"image","w":16,"h":16,"dur":0}},"markers":[],"work":[0,1],"params":{}}"##,
             )
             .unwrap();
             Snapshot {
@@ -2119,10 +2176,68 @@ pub mod linux_adapter {
         }
 
         #[test]
+        fn settled_frame_capture_refuses_offline_media_instead_of_a_placeholder_card() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(image_snapshot()), &feed).unwrap();
+            let error = capture(runtime.as_ref(), [16, 16], Duration::from_secs(5)).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("would omit layers"), "{message}");
+            assert!(
+                message.contains("media for asset pic is offline"),
+                "{message}"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
+        fn settling_media_paths_are_refreshed_within_one_capture() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("red.png");
+            let mut png = vec![];
+            {
+                let mut encoder = png::Encoder::new(&mut png, 4, 4);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                writer
+                    .write_image_data(&[255, 0, 0, 255].repeat(16))
+                    .unwrap();
+            }
+            std::fs::write(&path, png).unwrap();
+
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let mut initial = request(image_snapshot());
+            initial.media.resolving.insert("pic".into());
+            let (_id, runtime) = host.open(initial, &feed).unwrap();
+            let capturing = runtime.clone();
+            let capture_thread = std::thread::spawn(move || {
+                capture(capturing.as_ref(), [16, 16], Duration::from_secs(5))
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let mut ready = MediaCatalog::default();
+            ready.originals.insert("pic".into(), path);
+            runtime.media(ready).unwrap();
+            let frame = capture_thread.join().unwrap().unwrap();
+            assert!(
+                frame
+                    .pixels
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[0] > 250 && pixel[1] < 4 && pixel[2] < 4),
+                "the refreshed media path did not produce the red image"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
         fn settled_frame_readback_times_out_instead_of_using_unsettled_resources() {
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
-            let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
+            // Build the capture renderer outside the short timeout below; the
+            // overall deadline truthfully includes that setup on a cold runtime.
+            capture(runtime.as_ref(), [16, 16], Duration::from_secs(5)).unwrap();
             feed.publish(Arc::new(ResourceSnapshot {
                 generation: 1,
                 pending: true,
@@ -2134,6 +2249,7 @@ pub mod linux_adapter {
             let message = error.to_string();
             assert!(message.contains("timed out"), "{message}");
             assert!(message.contains("extensions"), "{message}");
+            std::thread::sleep(Duration::from_secs(2));
         }
 
         #[test]

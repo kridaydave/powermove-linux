@@ -1060,7 +1060,19 @@ impl Editor {
             finish(self, "The viewer frame is unavailable.".into(), cx);
             return;
         };
-        let region = crate::region_attach::composition_region(
+        let ruler = if self.viewer.rulers {
+            f64::from(pm_shell::scale().metrics.viewer_ruler)
+        } else {
+            0.
+        };
+        let stage = self.viewer.stage;
+        let visible_picture = (
+            f32::from(stage.origin.x) as f64 + ruler,
+            f32::from(stage.origin.y) as f64 + ruler,
+            (f32::from(stage.size.width) as f64 - ruler).max(0.),
+            (f32::from(stage.size.height) as f64 - ruler).max(0.),
+        );
+        let region = crate::region_attach::composition_region_in_visible(
             rect,
             (
                 f32::from(frame.origin.x) as f64,
@@ -1068,6 +1080,7 @@ impl Editor {
             ),
             frame.scale,
             frame.size,
+            visible_picture,
         );
         let Some(region) = region else {
             finish(self, "Select a region of the viewer picture.".into(), cx);

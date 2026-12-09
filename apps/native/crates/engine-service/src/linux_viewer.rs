@@ -184,11 +184,16 @@ impl PlaybackQuality {
 }
 
 impl Preview {
-    pub fn new(device: wgpu::Device, queue: wgpu::Queue, fonts: RenderFonts) -> Self {
+    fn configured(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        fonts: RenderFonts,
+        isolate_layers: bool,
+    ) -> Self {
         let mut renderer = Renderer::new(device, queue);
         renderer.set_program_cache_dir(pm_gpu::pipeline_cache::shader_cache_dir());
         renderer.prewarm_common();
-        renderer.set_isolate_layers(true);
+        renderer.set_isolate_layers(isolate_layers);
         renderer.set_draw_reuse(true);
         Self {
             renderer,
@@ -198,6 +203,18 @@ impl Preview {
             targets: Vec::new(),
             display: None,
         }
+    }
+
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, fonts: RenderFonts) -> Self {
+        Self::configured(device, queue, fonts, true)
+    }
+
+    /// The capture renderer must not turn missing media or a broken sequence
+    /// frame into a Media Offline card: those pixels are placeholders, not a
+    /// settled composition frame. With layer isolation off they remain layer
+    /// failures and `capture_frame_once` refuses them by name.
+    pub fn capture(device: wgpu::Device, queue: wgpu::Queue, fonts: RenderFonts) -> Self {
+        Self::configured(device, queue, fonts, false)
     }
 
     pub fn prewarm(
@@ -238,8 +255,9 @@ impl Preview {
 
     /// Draw one exact final-output frame at `size` and copy its displayed
     /// sRGB RGBA8 texels back to the CPU. Unlike the interactive preview this
-    /// never uses playback deadlines, scrub stand-ins or reduced quality.
-    /// Retriable in-flight states are reported as [`CaptureAttempt::Pending`]
+    /// never accepts scrub stand-ins or reduced quality; media patience is
+    /// bounded by the caller's deadline. Retriable in-flight states are
+    /// reported as [`CaptureAttempt::Pending`]
     /// so the runtime can wait for the frame to settle within its deadline.
     pub fn capture_frame_once(
         &mut self,
@@ -248,13 +266,26 @@ impl Preview {
         resources: &Arc<ResourceSnapshot>,
         time: Ticks,
         size: [u32; 2],
+        deadline: Instant,
     ) -> Result<CaptureAttempt> {
+        let time_left = |what: &str| -> Result<std::time::Duration> {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero());
+            anyhow::ensure!(
+                left.is_some(),
+                "timed out waiting for a settled frame: {what}"
+            );
+            Ok(left.unwrap())
+        };
+        time_left("the capture did not begin rendering")?;
         if resources.pending {
             return Ok(CaptureAttempt::Pending(
                 "extensions are still loading".to_owned(),
             ));
         }
         self.prewarm(snapshot, resources)?;
+        time_left("the capture renderer did not finish preparing")?;
         let missing = self.renderer.missing_effects();
         ensure!(
             missing.is_empty(),
@@ -267,6 +298,7 @@ impl Preview {
         );
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
+        time_left("the capture fonts did not finish preparing")?;
         let composition = snapshot.render_comp();
         let limit = self.renderer.device().limits().max_texture_dimension_2d;
         ensure!(
@@ -289,6 +321,11 @@ impl Preview {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
+        // Exact paused frames may otherwise wait out the renderer's own
+        // still/decode patience. Capture patience is the caller's deadline:
+        // media that misses it comes back as a stand-in or pending decode and
+        // the outer retry rejects it when the deadline has passed.
+        self.renderer.set_playback(Some(deadline));
         let rendered = match self.renderer.render_into(
             &snapshot.document,
             &composition,
@@ -355,8 +392,14 @@ impl Preview {
             size[1],
             None,
         );
-        let rgba8 =
-            pm_gpu::readback::read_raw(self.renderer.device(), self.renderer.queue(), &texture)?;
+        let remaining = time_left("the composition did not finish rendering")?;
+        let rgba8 = pm_gpu::readback::read_raw_timeout(
+            self.renderer.device(),
+            self.renderer.queue(),
+            &texture,
+            Some(remaining),
+        )?;
+        time_left("the GPU readback finished after the capture deadline")?;
         Ok(CaptureAttempt::Ready(CaptureImage {
             width: size[0],
             height: size[1],
