@@ -106,6 +106,20 @@ impl MenuBar {
         }
     }
 
+    pub fn open_menu(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.open = Some(index);
+        if self
+            .menus
+            .get(index)
+            .is_some_and(|(_, items)| menu_has_paste(items))
+        {
+            self.watch_clipboard(cx);
+        } else {
+            self.clipboard_watch = self.clipboard_watch.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
     fn watch_clipboard(&mut self, cx: &mut Context<Self>) {
         self.clipboard_watch = self.clipboard_watch.wrapping_add(1);
         let serial = self.clipboard_watch;
@@ -282,7 +296,6 @@ impl Render for MenuBar {
             .text_size(px(t.typography.body))
             .children(self.menus.iter().enumerate().map(|(index, (name, items))| {
                 let open = self.open == Some(index);
-                let watches_paste = menu_has_paste(items);
                 div()
                     .id(*name)
                     .role(Role::MenuItem)
@@ -296,13 +309,11 @@ impl Render for MenuBar {
                     .hover_style(|s| s.bg(rgb(t.colors.fill)))
                     .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
                     .on_click(cx.listener(move |bar, _, _, cx| {
-                        bar.open = crate::menu_input::opens_after_activation(open).then_some(index);
-                        if bar.open.is_some() && watches_paste {
-                            bar.watch_clipboard(cx);
+                        if crate::menu_input::opens_after_activation(open) {
+                            bar.open_menu(index, cx);
                         } else {
-                            bar.clipboard_watch = bar.clipboard_watch.wrapping_add(1);
+                            bar.dismiss(cx);
                         }
-                        cx.notify();
                     }))
                     .child(*name)
                     .when(open, |trigger| {

@@ -606,6 +606,63 @@ impl CopiedLayers {
     }
 }
 
+/// GPUI carries one clipboard string plus one metadata string, not arbitrary
+/// application MIME entries. Powermove therefore treats the metadata string as
+/// its structured sideband and validates this envelope before trusting it.
+pub(crate) const STRUCTURED_CLIPBOARD_LIMIT: usize = 8 * 1024 * 1024;
+const CLIPBOARD_ENVELOPE_FORMAT: &str = "powermove-linux-clipboard";
+const CLIPBOARD_ENVELOPE_VERSION: u32 = 1;
+const CLIPBOARD_TRACK_LIMIT: usize = 1024;
+const CLIPBOARD_KEY_LIMIT: usize = 16_384;
+
+fn encode_clipboard_envelope(kind: &str, payload: serde_json::Value) -> Result<String, String> {
+    let encoded = serde_json::json!({
+        "format": CLIPBOARD_ENVELOPE_FORMAT,
+        "version": CLIPBOARD_ENVELOPE_VERSION,
+        "kind": kind,
+        "payload": payload,
+    })
+    .to_string();
+    if encoded.len() > STRUCTURED_CLIPBOARD_LIMIT {
+        return Err(format!(
+            "structured clipboard payload exceeds the {} byte limit",
+            STRUCTURED_CLIPBOARD_LIMIT
+        ));
+    }
+    Ok(encoded)
+}
+
+pub(crate) fn valid_clipboard_envelope(text: &str, kind: &str) -> bool {
+    decode_clipboard_envelope(text, kind).is_ok()
+}
+
+fn decode_clipboard_envelope(text: &str, kind: &str) -> Result<serde_json::Value, String> {
+    if text.len() > STRUCTURED_CLIPBOARD_LIMIT {
+        return Err(format!(
+            "structured clipboard payload exceeds the {} byte limit",
+            STRUCTURED_CLIPBOARD_LIMIT
+        ));
+    }
+    let envelope: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("invalid structured clipboard envelope: {error}"))?;
+    if envelope.get("format").and_then(serde_json::Value::as_str) != Some(CLIPBOARD_ENVELOPE_FORMAT)
+    {
+        return Err("structured clipboard envelope has the wrong format".into());
+    }
+    if envelope.get("version").and_then(serde_json::Value::as_u64)
+        != Some(CLIPBOARD_ENVELOPE_VERSION as u64)
+    {
+        return Err("structured clipboard envelope has an unsupported version".into());
+    }
+    if envelope.get("kind").and_then(serde_json::Value::as_str) != Some(kind) {
+        return Err("structured clipboard envelope has the wrong kind".into());
+    }
+    envelope
+        .get("payload")
+        .cloned()
+        .ok_or_else(|| "structured clipboard envelope has no payload".into())
+}
+
 /// Clipboard string metadata payload for a layer copy (Linux A5x). File-backed
 /// and embedded media travel as source references; only memory-backed bytes are
 /// carried inline. Reconstructing an embedded reference re-reads its project
@@ -800,13 +857,15 @@ pub(crate) fn encode_layers_clipboard(copied: &CopiedLayers) -> Result<String, S
             .map(|(id, comp)| value_to_json(comp).map(|comp| (id.clone(), comp)))
             .collect::<Result<_, _>>()?,
     };
-    serde_json::to_string(&payload).map_err(|error| error.to_string())
+    let payload = serde_json::to_value(&payload).map_err(|error| error.to_string())?;
+    encode_clipboard_envelope("layers", payload)
 }
 
 /// Restore a copied layer block from clipboard string metadata. File access in
 /// here is why callers run it off the UI thread after the async clipboard read.
 pub(crate) fn decode_layers_clipboard(text: &str) -> Result<CopiedLayers, String> {
-    let payload: ClipboardLayersPayload = serde_json::from_str(text)
+    let payload = decode_clipboard_envelope(text, "layers")?;
+    let payload: ClipboardLayersPayload = serde_json::from_value(payload)
         .map_err(|error| format!("invalid layer clipboard payload: {error}"))?;
     let mut assets = BTreeMap::new();
     for (id, asset) in payload.assets {
@@ -821,8 +880,7 @@ pub(crate) fn decode_layers_clipboard(text: &str) -> Result<CopiedLayers, String
             .map(|(id, media)| restore_clipboard_media(media).map(|media| (id.clone(), media)))
             .collect::<Result<Vec<_>, _>>()?;
         let record = value_from_json(&asset.record)?;
-        let declared: std::collections::BTreeSet<_> =
-            original_ids(&record).into_iter().collect();
+        let declared: std::collections::BTreeSet<_> = original_ids(&record).into_iter().collect();
         if originals
             .iter()
             .any(|(source, _)| !declared.contains(source))
@@ -852,6 +910,105 @@ pub(crate) fn decode_layers_clipboard(text: &str) -> Result<CopiedLayers, String
             .map(|(id, comp)| value_from_json(comp).map(|comp| (id.clone(), comp)))
             .collect::<Result<_, _>>()?,
     })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClipboardKeysPayload {
+    tracks: Vec<ClipboardKeyTrackPayload>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClipboardKeyTrackPayload {
+    layer_id: String,
+    channel: String,
+    keys: Vec<ClipboardKeyPayload>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClipboardKeyPayload {
+    at: f64,
+    key: serde_json::Value,
+}
+
+/// Serialize copied keyframe tracks into the validated structured clipboard
+/// envelope. Keyframe values are project values encoded as JSON.
+pub(crate) fn encode_keys_clipboard(
+    tracks: &[pm_panel_timeline::ClipboardTrack],
+) -> Result<String, String> {
+    if tracks.len() > CLIPBOARD_TRACK_LIMIT {
+        return Err("too many clipboard keyframe tracks".into());
+    }
+    let key_count: usize = tracks.iter().map(|track| track.keys.len()).sum();
+    if key_count > CLIPBOARD_KEY_LIMIT {
+        return Err("too many clipboard keyframes".into());
+    }
+    let mut encoded_tracks = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        if track.layer_id.is_empty() || track.channel.is_empty() || track.keys.is_empty() {
+            return Err("clipboard keyframe track is incomplete".into());
+        }
+        let mut keys = Vec::with_capacity(track.keys.len());
+        for key in &track.keys {
+            if !key.at.is_finite() {
+                return Err("clipboard keyframe time is not finite".into());
+            }
+            keys.push(ClipboardKeyPayload {
+                at: key.at,
+                key: value_to_json(&key.key)?,
+            });
+        }
+        encoded_tracks.push(ClipboardKeyTrackPayload {
+            layer_id: track.layer_id.clone(),
+            channel: track.channel.clone(),
+            keys,
+        });
+    }
+    let payload = serde_json::to_value(ClipboardKeysPayload {
+        tracks: encoded_tracks,
+    })
+    .map_err(|error| error.to_string())?;
+    encode_clipboard_envelope("keyframes", payload)
+}
+
+/// Restore keyframe tracks from the structured envelope. This performs no
+/// project lookups, so it is safe to run on the clipboard worker before the
+/// timeline decides whether the target channels still exist.
+pub(crate) fn decode_keys_clipboard(
+    text: &str,
+) -> Result<Vec<pm_panel_timeline::ClipboardTrack>, String> {
+    let payload = decode_clipboard_envelope(text, "keyframes")?;
+    let payload: ClipboardKeysPayload = serde_json::from_value(payload)
+        .map_err(|error| format!("invalid keyframe clipboard payload: {error}"))?;
+    if payload.tracks.len() > CLIPBOARD_TRACK_LIMIT {
+        return Err("too many clipboard keyframe tracks".into());
+    }
+    let mut key_count = 0usize;
+    let mut tracks = Vec::with_capacity(payload.tracks.len());
+    for track in payload.tracks {
+        if track.layer_id.is_empty() || track.channel.is_empty() || track.keys.is_empty() {
+            return Err("clipboard keyframe track is incomplete".into());
+        }
+        key_count += track.keys.len();
+        if key_count > CLIPBOARD_KEY_LIMIT {
+            return Err("too many clipboard keyframes".into());
+        }
+        let mut keys = Vec::with_capacity(track.keys.len());
+        for key in track.keys {
+            if !key.at.is_finite() {
+                return Err("clipboard keyframe time is not finite".into());
+            }
+            keys.push(pm_kernel::commands::keyframes::CopiedKey {
+                at: key.at,
+                key: value_from_json(&key.key)?,
+            });
+        }
+        tracks.push(pm_panel_timeline::ClipboardTrack {
+            layer_id: track.layer_id,
+            channel: track.channel,
+            keys,
+        });
+    }
+    Ok(tracks)
 }
 
 #[cfg(test)]
@@ -891,6 +1048,34 @@ mod clipboard_codec_tests {
             pm_kernel::project_io::MediaSource::Memory(bytes) if bytes.as_ref() == [0, 1, 2, 250, 255]
         ));
         assert!(decode_layers_clipboard("not json").is_err());
+        assert!(
+            decode_layers_clipboard(
+                &serde_json::json!({
+                    "format": CLIPBOARD_ENVELOPE_FORMAT,
+                    "version": CLIPBOARD_ENVELOPE_VERSION + 1,
+                    "kind": "layers",
+                    "payload": {},
+                })
+                .to_string()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn keyframe_clipboard_round_trips_and_rejects_invalid_envelopes() {
+        let key = pm_model::json::parse(r#"{"t":1.25,"v":[100,200]}"#).unwrap();
+        let tracks = vec![pm_panel_timeline::ClipboardTrack {
+            layer_id: "L1".into(),
+            channel: "transform.position".into(),
+            keys: vec![pm_kernel::commands::keyframes::CopiedKey { at: 0.5, key }],
+        }];
+        let encoded = encode_keys_clipboard(&tracks).unwrap();
+        assert_eq!(decode_keys_clipboard(&encoded).unwrap(), tracks);
+        assert!(decode_keys_clipboard("not json").is_err());
+        assert!(decode_keys_clipboard(&encoded.replace("\"keyframes\"", "\"layers\"")).is_err());
+        let oversized = " ".repeat(STRUCTURED_CLIPBOARD_LIMIT + 1);
+        assert!(decode_keys_clipboard(&oversized).is_err());
     }
 }
 

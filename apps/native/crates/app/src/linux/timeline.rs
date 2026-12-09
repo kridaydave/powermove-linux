@@ -115,28 +115,27 @@ impl Delegate for TimelineHost {
                     .update(cx, |editor, cx| editor.open_composition(id, cx));
             }
             HostEffect::CopyKeys(tracks) => {
+                let metadata = crate::layer_commands::encode_keys_clipboard(&tracks)
+                    .map(|payload| super::keys_clipboard_metadata(&payload))
+                    .unwrap_or_else(|_| super::KEYS_CLIPBOARD_METADATA.to_owned());
                 super::write_powermove_clipboard(
                     cx,
                     "Powermove keyframes".into(),
-                    super::KEYS_CLIPBOARD_METADATA,
+                    &metadata,
                     super::LinuxClipboard::Keys(tracks),
                 );
             }
-            HostEffect::EditKeyValues(keys) => self.keyframe_sheet(
-                crate::dialogs::keyframe_sheet_model::Kind::Value,
-                keys,
-                cx,
-            ),
+            HostEffect::EditKeyValues(keys) => {
+                self.keyframe_sheet(crate::dialogs::keyframe_sheet_model::Kind::Value, keys, cx)
+            }
             HostEffect::EditVelocity(keys) => self.keyframe_sheet(
                 crate::dialogs::keyframe_sheet_model::Kind::Velocity,
                 keys,
                 cx,
             ),
-            HostEffect::ScaleKeys(keys) => self.keyframe_sheet(
-                crate::dialogs::keyframe_sheet_model::Kind::Scale,
-                keys,
-                cx,
-            ),
+            HostEffect::ScaleKeys(keys) => {
+                self.keyframe_sheet(crate::dialogs::keyframe_sheet_model::Kind::Scale, keys, cx)
+            }
             _ => {}
         }
     }

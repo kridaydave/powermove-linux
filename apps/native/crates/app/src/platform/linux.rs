@@ -55,6 +55,10 @@ pub(crate) trait LinuxBackend {
     fn open_document(&self, path: &Path);
 }
 
+#[cfg(test)]
+pub(crate) static SYNC_CLIPBOARD_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The production backend: a temporary view of GPUI's application platform.
 /// It is constructed at a call site rather than stored, so the `App` borrow
 /// never crosses an await point.
@@ -298,6 +302,8 @@ impl<'a> LinuxBackend for GpuiBackend<'a> {
     }
 
     fn read_clipboard_item(&self) -> Option<ClipboardItem> {
+        #[cfg(test)]
+        SYNC_CLIPBOARD_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.app.read_from_clipboard()
     }
 
@@ -565,7 +571,10 @@ mod tests {
         save_specs: Vec<SavePickSpec>,
         save_results: VecDeque<Result<Option<PathBuf>, PickError>>,
         clipboard: Option<ClipboardItem>,
+        clipboard_owner: Option<usize>,
         sync_clipboard_empty: bool,
+        sync_reads: usize,
+        async_reads: usize,
         urls: Vec<String>,
         documents: Vec<PathBuf>,
         reveals: Vec<PathBuf>,
@@ -574,6 +583,9 @@ mod tests {
     #[derive(Clone)]
     struct FakeBackend {
         mixed: bool,
+        id: usize,
+        executor: Option<gpui::BackgroundExecutor>,
+        clipboard_delay: Option<std::time::Duration>,
         state: Arc<Mutex<FakeState>>,
     }
 
@@ -581,6 +593,9 @@ mod tests {
         fn new(mixed: bool) -> Self {
             Self {
                 mixed,
+                id: 1,
+                executor: None,
+                clipboard_delay: None,
                 state: Arc::new(Mutex::new(FakeState::default())),
             }
         }
@@ -611,6 +626,17 @@ mod tests {
             let mut state = self.state();
             state.clipboard = Some(item);
             state.sync_clipboard_empty = sync_empty;
+        }
+
+        fn foreign_clipboard(&self, item: ClipboardItem) {
+            let mut state = self.state();
+            state.clipboard = Some(item);
+            state.clipboard_owner = None;
+        }
+
+        fn clipboard_counts(&self) -> (usize, usize) {
+            let state = self.state();
+            (state.sync_reads, state.async_reads)
         }
     }
 
@@ -645,7 +671,8 @@ mod tests {
         }
 
         fn read_clipboard_item(&self) -> Option<ClipboardItem> {
-            let state = self.state();
+            let mut state = self.state();
+            state.sync_reads += 1;
             (!state.sync_clipboard_empty)
                 .then(|| state.clipboard.clone())
                 .flatten()
@@ -654,15 +681,34 @@ mod tests {
         fn read_clipboard_item_async(
             &self,
         ) -> gpui::Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-            gpui::Task::ready(Ok(self.state().clipboard.clone()))
+            let (item, delay, executor) = {
+                let mut state = self.state();
+                state.async_reads += 1;
+                (
+                    state.clipboard.clone(),
+                    self.clipboard_delay,
+                    self.executor.clone(),
+                )
+            };
+            if let (Some(delay), Some(executor)) = (delay, executor) {
+                let timer_executor = executor.clone();
+                executor.spawn(async move {
+                    timer_executor.timer(delay).await;
+                    Ok(item)
+                })
+            } else {
+                gpui::Task::ready(Ok(item))
+            }
         }
 
         fn write_clipboard_item(&self, item: ClipboardItem) {
-            self.state().clipboard = Some(item);
+            let mut state = self.state();
+            state.clipboard = Some(item);
+            state.clipboard_owner = Some(self.id);
         }
 
         fn owns_clipboard(&self) -> bool {
-            self.state().clipboard.is_some()
+            self.state().clipboard_owner == Some(self.id)
         }
 
         fn open_url(&self, url: &str) {
@@ -685,6 +731,39 @@ mod tests {
                 backend: backend.clone(),
             },
             backend,
+        )
+    }
+
+    fn shared_clipboard_pair() -> (
+        LinuxPlatformIo<FakeBackend>,
+        LinuxPlatformIo<FakeBackend>,
+        FakeBackend,
+        FakeBackend,
+    ) {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let first = FakeBackend {
+            mixed: false,
+            id: 1,
+            executor: None,
+            clipboard_delay: None,
+            state: state.clone(),
+        };
+        let second = FakeBackend {
+            mixed: false,
+            id: 2,
+            executor: None,
+            clipboard_delay: None,
+            state,
+        };
+        (
+            LinuxPlatformIo {
+                backend: first.clone(),
+            },
+            LinuxPlatformIo {
+                backend: second.clone(),
+            },
+            first,
+            second,
         )
     }
 
@@ -1036,6 +1115,46 @@ mod tests {
         assert_eq!(read, item);
         assert_eq!(read.metadata(), Some(&"{\"layers\":true}".to_owned()));
         assert!(io.owns_clipboard());
+    }
+
+    #[test]
+    fn two_clipboard_clients_round_trip_until_a_foreign_write() {
+        let key = pm_model::json::parse(r#"{"t":1,"v":2}"#).unwrap();
+        let tracks = vec![pm_panel_timeline::ClipboardTrack {
+            layer_id: "L1".into(),
+            channel: "transform.opacity".into(),
+            keys: vec![pm_kernel::commands::keyframes::CopiedKey { at: 0., key }],
+        }];
+        let encoded = crate::layer_commands::encode_keys_clipboard(&tracks).unwrap();
+        let metadata = format!("{}\n{}", pm_shell::linux::KEYS_CLIPBOARD_METADATA, encoded);
+        let item = ClipboardItem::new_string_with_metadata("Powermove keyframes".into(), metadata);
+        let (first_io, second_io, first, second) = shared_clipboard_pair();
+        first_io.write_clipboard_item(item.clone());
+        assert!(first_io.owns_clipboard());
+        assert!(!second_io.owns_clipboard());
+
+        let received = pollster::block_on(second_io.read_clipboard_async())
+            .unwrap()
+            .unwrap();
+        let payload = received.metadata().unwrap();
+        let payload = payload
+            .strip_prefix(pm_shell::linux::KEYS_CLIPBOARD_METADATA)
+            .and_then(|payload| payload.strip_prefix('\n'))
+            .unwrap();
+        assert_eq!(
+            crate::layer_commands::decode_keys_clipboard(payload).unwrap(),
+            tracks
+        );
+
+        second.foreign_clipboard(ClipboardItem::new_string("external".into()));
+        assert!(!first_io.owns_clipboard());
+        assert!(!second_io.owns_clipboard());
+        let foreign = pollster::block_on(second_io.read_clipboard_async())
+            .unwrap()
+            .unwrap();
+        assert_eq!(foreign.metadata(), None);
+        assert_eq!(first.clipboard_counts().0, 0);
+        assert!(second.clipboard_counts().1 >= 2);
     }
 
     #[test]

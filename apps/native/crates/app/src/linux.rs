@@ -36,7 +36,9 @@ use crate::seams::modal::ModalHost;
 use crate::seams::sheet::{SheetEvent, SheetHost, SizeEditDecision, size_edit_decision};
 use crate::surfaces::new_project;
 use anyhow::{Context as _, Result, bail, ensure};
-use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Task, Window};
+use gpui::{
+    App, AppContext, Bounds, Context, Entity, FocusHandle, FutureExt, KeyDownEvent, Task, Window,
+};
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 use pm_engine_service::linux_audio as audio;
 use pm_engine_service::runtime::{
@@ -552,6 +554,70 @@ const KEYS_CLIPBOARD_METADATA: &str = pm_shell::linux::KEYS_CLIPBOARD_METADATA;
 
 static CLIPBOARD: Mutex<(LinuxClipboard, u64)> = Mutex::new((LinuxClipboard::Empty, 0));
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ClipboardAvailability {
+    structured: bool,
+    write_generation: u64,
+    probe_serial: u64,
+    active_probe: Option<(u64, u64)>,
+    last_probe: Option<Instant>,
+}
+
+static CLIPBOARD_AVAILABILITY: Mutex<ClipboardAvailability> = Mutex::new(ClipboardAvailability {
+    structured: false,
+    write_generation: 0,
+    probe_serial: 0,
+    active_probe: None,
+    last_probe: None,
+});
+
+const CLIPBOARD_AVAILABILITY_REFRESH: Duration = Duration::from_millis(100);
+const CLIPBOARD_AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn clipboard_probe_due(cache: ClipboardAvailability, now: Instant, refresh: Duration) -> bool {
+    cache.active_probe.is_none()
+        && cache
+            .last_probe
+            .is_none_or(|last| now.duration_since(last) >= refresh)
+}
+
+fn cached_structured_clipboard(cache: ClipboardAvailability, current_generation: u64) -> bool {
+    cache.structured && cache.write_generation == current_generation
+}
+
+fn begin_clipboard_probe(
+    cache: &mut ClipboardAvailability,
+    generation: u64,
+    now: Instant,
+    refresh: Duration,
+) -> Option<u64> {
+    if !clipboard_probe_due(*cache, now, refresh) {
+        return None;
+    }
+    cache.probe_serial = cache.probe_serial.wrapping_add(1);
+    let serial = cache.probe_serial;
+    cache.active_probe = Some((serial, generation));
+    cache.last_probe = Some(now);
+    Some(serial)
+}
+
+fn finish_clipboard_probe(
+    cache: &mut ClipboardAvailability,
+    serial: u64,
+    generation: u64,
+    structured: bool,
+) -> bool {
+    if cache.active_probe.map(|(active, _)| active) != Some(serial) {
+        return false;
+    }
+    if cache.active_probe == Some((serial, generation)) {
+        cache.structured = structured;
+        cache.write_generation = generation;
+    }
+    cache.active_probe = None;
+    true
+}
+
 fn clipboard() -> (LinuxClipboard, u64) {
     CLIPBOARD.lock().map(|c| c.clone()).unwrap_or_default()
 }
@@ -576,6 +642,41 @@ fn layers_clipboard_payload(metadata: &str) -> Option<&str> {
         .strip_prefix('\n')
 }
 
+fn keys_clipboard_metadata(payload: &str) -> String {
+    format!("{KEYS_CLIPBOARD_METADATA}\n{payload}")
+}
+
+fn keys_clipboard_payload(metadata: &str) -> Option<&str> {
+    metadata
+        .strip_prefix(KEYS_CLIPBOARD_METADATA)?
+        .strip_prefix('\n')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructuredClipboardKind {
+    Layers,
+    Keys,
+}
+
+fn structured_clipboard_payload(metadata: &str) -> Option<(StructuredClipboardKind, &str)> {
+    if let Some(payload) = layers_clipboard_payload(metadata)
+        && crate::layer_commands::valid_clipboard_envelope(payload, "layers")
+    {
+        return Some((StructuredClipboardKind::Layers, payload));
+    }
+    if let Some(payload) = keys_clipboard_payload(metadata)
+        && crate::layer_commands::valid_clipboard_envelope(payload, "keyframes")
+    {
+        return Some((StructuredClipboardKind::Keys, payload));
+    }
+    None
+}
+
+enum StructuredClipboardPaste {
+    Layers(Arc<crate::layer_commands::CopiedLayers>),
+    Keys(Vec<pm_panel_timeline::ClipboardTrack>),
+}
+
 fn clipboard_metadata(item: &gpui::ClipboardItem) -> Option<&str> {
     item.entries.iter().find_map(|entry| match entry {
         gpui::ClipboardEntry::String(text) => text.metadata.as_deref(),
@@ -590,7 +691,14 @@ fn write_powermove_clipboard(
     payload: LinuxClipboard,
 ) {
     crate::platform::linux::io(cx).write_clipboard_item(powermove_clipboard_item(text, metadata));
-    set_clipboard(payload, cx.clipboard_write_generation());
+    let generation = cx.clipboard_write_generation();
+    set_clipboard(payload, generation);
+    if let Ok(mut cache) = CLIPBOARD_AVAILABILITY.lock() {
+        cache.structured = structured_clipboard_payload(metadata).is_some();
+        cache.write_generation = generation;
+        cache.active_probe = None;
+        cache.last_probe = Some(Instant::now());
+    }
 }
 
 /// The in-memory payload only for the exact clipboard write that carried it:
@@ -621,20 +729,61 @@ fn paste_availability(
     )
 }
 
+fn refresh_clipboard_availability(cx: &gpui::App) {
+    let now = Instant::now();
+    let generation = cx.clipboard_write_generation();
+    let serial = {
+        let Ok(mut cache) = CLIPBOARD_AVAILABILITY.lock() else {
+            return;
+        };
+        let Some(serial) =
+            begin_clipboard_probe(&mut cache, generation, now, CLIPBOARD_AVAILABILITY_REFRESH)
+        else {
+            return;
+        };
+        serial
+    };
+    let read = crate::platform::linux::io(cx).read_clipboard_async();
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        let item = read
+            .with_timeout(CLIPBOARD_AVAILABILITY_TIMEOUT, &executor)
+            .await
+            .ok()
+            .and_then(|read| read.ok())
+            .flatten();
+        let structured = item
+            .as_ref()
+            .and_then(clipboard_metadata)
+            .is_some_and(|metadata| structured_clipboard_payload(metadata).is_some());
+        if let Ok(mut cache) = CLIPBOARD_AVAILABILITY.lock() {
+            finish_clipboard_probe(&mut cache, serial, generation, structured);
+        }
+        cx.refresh();
+    })
+    .detach();
+}
+
+fn cached_paste_clipboard_available(current_generation: u64) -> bool {
+    CLIPBOARD_AVAILABILITY
+        .lock()
+        .map(|cache| cached_structured_clipboard(*cache, current_generation))
+        .unwrap_or(false)
+}
+
 fn paste_clipboard_available(cx: &gpui::App) -> bool {
     let (stored, generation) = clipboard();
-    let io = crate::platform::linux::io(cx);
-    paste_availability(
+    let current_generation = cx.clipboard_write_generation();
+    if paste_availability(
         stored,
-        io.owns_clipboard(),
+        crate::platform::linux::io(cx).owns_clipboard(),
         generation,
-        cx.clipboard_write_generation(),
-    ) || io
-        .clipboard_item()
-        .as_ref()
-        .and_then(clipboard_metadata)
-        .and_then(layers_clipboard_payload)
-        .is_some()
+        current_generation,
+    ) {
+        return true;
+    }
+    refresh_clipboard_availability(cx);
+    cached_paste_clipboard_available(current_generation)
 }
 
 fn disabled_commands(published: &Published) -> BTreeSet<String> {
@@ -4385,13 +4534,23 @@ impl Editor {
         if let Some(timeline) = self.timeline_surface.clone() {
             let keys = timeline.read(cx).copied_keys();
             if !keys.is_empty() {
+                let metadata = crate::layer_commands::encode_keys_clipboard(&keys)
+                    .map(|payload| keys_clipboard_metadata(&payload))
+                    .unwrap_or_else(|_| KEYS_CLIPBOARD_METADATA.to_owned());
                 write_powermove_clipboard(
                     cx,
                     "Powermove keyframes".into(),
-                    KEYS_CLIPBOARD_METADATA,
+                    &metadata,
                     LinuxClipboard::Keys(keys),
                 );
-                self.message(if cut { "Cut keyframes" } else { "Copied keyframes" }, cx);
+                self.message(
+                    if cut {
+                        "Cut keyframes"
+                    } else {
+                        "Copied keyframes"
+                    },
+                    cx,
+                );
                 if cut {
                     let time = self.time;
                     timeline.update(cx, |timeline, cx| {
@@ -4479,19 +4638,36 @@ impl Editor {
         let target_document = published.snapshot.doc_id;
         let target_comp = published.snapshot.open_comp();
         let read = crate::platform::linux::io(cx).read_clipboard_async();
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let item = read.await.ok().flatten();
+            let item = read
+                .with_timeout(CLIPBOARD_AVAILABILITY_TIMEOUT, &executor)
+                .await
+                .ok()
+                .and_then(|read| read.ok())
+                .flatten();
             let payload = item
                 .as_ref()
                 .and_then(clipboard_metadata)
-                .and_then(layers_clipboard_payload)
-                .map(str::to_owned);
-            let copied = if let Some(payload) = payload {
+                .and_then(structured_clipboard_payload)
+                .map(|(kind, payload)| (kind, payload.to_owned()));
+            let copied = if let Some((kind, payload)) = payload {
                 cx.background_executor()
                     .spawn(async move {
-                        crate::layer_commands::decode_layers_clipboard(&payload)
-                            .ok()
-                            .map(Arc::new)
+                        match kind {
+                            StructuredClipboardKind::Layers => {
+                                crate::layer_commands::decode_layers_clipboard(&payload)
+                                    .ok()
+                                    .map(|copied| {
+                                        StructuredClipboardPaste::Layers(Arc::new(copied))
+                                    })
+                            }
+                            StructuredClipboardKind::Keys => {
+                                crate::layer_commands::decode_keys_clipboard(&payload)
+                                    .ok()
+                                    .map(StructuredClipboardPaste::Keys)
+                            }
+                        }
                     })
                     .await
             } else {
@@ -4506,8 +4682,18 @@ impl Editor {
                     editor.message(COMMAND_CANCELLED, cx);
                     return;
                 }
-                if let Some(copied) = copied {
-                    editor.paste_copied_layers(copied, cx);
+                match copied {
+                    Some(StructuredClipboardPaste::Layers(copied)) => {
+                        editor.paste_copied_layers(copied, cx);
+                    }
+                    Some(StructuredClipboardPaste::Keys(tracks)) => {
+                        if let Some(timeline) = editor.timeline_surface.clone() {
+                            let time = editor.time;
+                            timeline
+                                .update(cx, |timeline, cx| timeline.paste_keys(tracks, time, cx));
+                        }
+                    }
+                    None => {}
                 }
             });
         })
@@ -4983,7 +5169,7 @@ mod tests {
         GizmoSurface, Host, Navigate, Tool, ViewFrame,
         text::{TextEvent, TextInput},
     };
-    use gpui::{AppContext as _, Bounds, Pixels};
+    use gpui::{AppContext as _, Bounds, ParentElement as _, Pixels};
     use pm_kernel::{KernelActor, KernelConfig};
     use std::cell::{Cell, RefCell};
 
@@ -5118,6 +5304,20 @@ mod tests {
             ),
             None
         );
+    }
+
+    struct LinuxMenuRoot {
+        bar: Entity<pm_shell::linux::MenuBar>,
+    }
+
+    impl gpui::Render for LinuxMenuRoot {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div().child(self.bar.clone())
+        }
     }
 
     fn copied_layers_fixture() -> Arc<crate::layer_commands::CopiedLayers> {
@@ -5420,9 +5620,9 @@ mod tests {
         )
         .unwrap();
         let mut original: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-        original["document"] = recoded["document"].clone();
+        original["payload"]["document"] = recoded["payload"]["document"].clone();
         assert_eq!(recoded, original);
-        assert_eq!(recoded["document"], serde_json::json!(0));
+        assert_eq!(recoded["payload"]["document"], serde_json::json!(0));
         assert_eq!(layers_clipboard_payload(LAYERS_CLIPBOARD_METADATA), None);
     }
 
@@ -5433,6 +5633,136 @@ mod tests {
         assert!(!paste_availability(stored.clone(), false, 7, 7));
         assert!(!paste_availability(stored, true, 7, 8));
         assert!(!paste_availability(LinuxClipboard::Empty, true, 7, 7));
+    }
+
+    #[test]
+    fn clipboard_availability_cache_throttles_probes_and_invalidates_generations() {
+        let start = Instant::now();
+        let mut cache = ClipboardAvailability::default();
+        let serial = begin_clipboard_probe(&mut cache, 7, start, Duration::from_millis(100))
+            .expect("the first probe starts");
+        assert_eq!(
+            begin_clipboard_probe(&mut cache, 7, start, Duration::from_millis(100)),
+            None,
+            "an active probe is not duplicated"
+        );
+        assert!(finish_clipboard_probe(&mut cache, serial, 7, true));
+        assert!(cached_structured_clipboard(cache, 7));
+        assert!(
+            !cached_structured_clipboard(cache, 8),
+            "a later write by this process invalidates the cached answer"
+        );
+        assert!(!finish_clipboard_probe(&mut cache, serial, 7, true));
+
+        let later = start + Duration::from_millis(100);
+        let serial = begin_clipboard_probe(&mut cache, 8, later, Duration::from_millis(100))
+            .expect("the refresh interval starts another probe");
+        assert!(finish_clipboard_probe(&mut cache, serial, 8, false));
+        assert!(
+            !cached_structured_clipboard(cache, 8),
+            "a foreign unstructured write invalidates structured paste"
+        );
+    }
+
+    #[test]
+    fn keyframe_clipboard_metadata_is_validated_before_structured_paste() {
+        let key = pm_model::json::parse(r#"{"t":1.25,"v":80}"#).unwrap();
+        let tracks = vec![pm_panel_timeline::ClipboardTrack {
+            layer_id: "L1".into(),
+            channel: "transform.opacity".into(),
+            keys: vec![pm_kernel::commands::keyframes::CopiedKey { at: 0., key }],
+        }];
+        let encoded = crate::layer_commands::encode_keys_clipboard(&tracks).unwrap();
+        let metadata = keys_clipboard_metadata(&encoded);
+        let item = gpui::ClipboardItem::new_string_with_metadata(
+            "Powermove keyframes".into(),
+            metadata.clone(),
+        );
+        assert_eq!(
+            clipboard_metadata(&item).and_then(structured_clipboard_payload),
+            Some((StructuredClipboardKind::Keys, encoded.as_str()))
+        );
+        assert_eq!(
+            crate::layer_commands::decode_keys_clipboard(&encoded).unwrap(),
+            tracks
+        );
+        let malformed = metadata.replacen("\"version\":1", "\"version\":2", 1);
+        assert_eq!(
+            structured_clipboard_payload(&malformed),
+            None,
+            "wrong-version envelopes are ignored"
+        );
+        let oversized = format!(
+            "{KEYS_CLIPBOARD_METADATA}\n{}",
+            " ".repeat(crate::layer_commands::STRUCTURED_CLIPBOARD_LIMIT + 1)
+        );
+        assert_eq!(structured_clipboard_payload(&oversized), None);
+    }
+
+    #[gpui::test]
+    fn clipboard_probe_reads_time_out_instead_of_waiting_forever(cx: &mut gpui::TestAppContext) {
+        let executor = cx.executor();
+        let pending = executor.spawn(async move {
+            std::future::pending::<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>>()
+                .await
+        });
+        let timeout_executor = executor.clone();
+        let probe = executor.spawn(async move {
+            pending
+                .with_timeout(Duration::from_millis(20), &timeout_executor)
+                .await
+        });
+        cx.executor().advance_clock(Duration::from_millis(21));
+        cx.run_until_parked();
+        assert!(probe.is_ready());
+        assert!(pollster::block_on(probe).is_err());
+    }
+
+    #[gpui::test]
+    fn a_menu_render_never_calls_the_synchronous_clipboard_probe(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        crate::platform::linux::SYNC_CLIPBOARD_PROBES.store(0, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut cache) = CLIPBOARD_AVAILABILITY.lock() {
+            *cache = ClipboardAvailability::default();
+        }
+        if let Ok(mut clipboard) = CLIPBOARD.lock() {
+            *clipboard = (LinuxClipboard::Empty, 0);
+        }
+        let bar = cx.new(|_| {
+            pm_shell::linux::MenuBar::new(
+                |item, app| {
+                    if matches!(item.command.as_str(), "pasteLayers" | "contextPaste") {
+                        paste_clipboard_available(app)
+                    } else {
+                        true
+                    }
+                },
+                |_, _, _| {},
+            )
+        });
+        let root_bar = bar.clone();
+        let (_window, vcx) = cx.add_window_view(move |_, _| LinuxMenuRoot { bar: root_bar });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(640.)));
+        let paste_menu = pm_shell::menu::menus()
+            .iter()
+            .position(|(_, items)| {
+                items
+                    .iter()
+                    .any(|item| matches!(item.command.as_str(), "pasteLayers" | "contextPaste"))
+            })
+            .expect("the desktop menu has a paste menu");
+        vcx.update(|_, cx| {
+            bar.update(cx, |bar, cx| bar.open_menu(paste_menu, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_eq!(
+            crate::platform::linux::SYNC_CLIPBOARD_PROBES.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "menu availability used only the cached asynchronous clipboard probe"
+        );
     }
 
     #[gpui::test]
