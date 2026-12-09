@@ -310,6 +310,17 @@ impl Integration for Bridge {
                 }
                 _ => {}
             }
+            if let Some(id) = command.name.strip_prefix("takeRestore:") {
+                editor.restore_take(id, cx);
+                return true;
+            }
+            if let Some(id) = command.name.strip_prefix("takeDelete:") {
+                editor.delete_take(id, cx);
+                return true;
+            }
+            if crate::takes_panel::dispatch(&command.name, || editor.save_take(cx)) {
+                return true;
+            }
             if editor.command_available(&command.name, cx) {
                 editor.edit_command(&command.name, &command.args, window, cx);
                 true
@@ -402,6 +413,7 @@ impl Integration for Bridge {
             "captions" => Some(editor.captions_panel_element(window, cx)),
             "notes" => editor.notes_panel(id, bounds, window, cx),
             "perf" => editor.perf_panel(id, cx),
+            "takes" => editor.takes_panel(id, bounds, cx),
             "timeline" => editor
                 .timeline_surface
                 .clone()
@@ -595,6 +607,45 @@ mod tests {
             mounted.get(),
             "the workspace panel factory mounted Performance"
         );
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_takes_panel_mounts_through_the_workspace_integration(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let mounted = Rc::new(std::cell::Cell::new(false));
+        let root = NativePanelRoot {
+            editor: bridge.0.clone(),
+            welcome: bridge.1.clone(),
+            mounted: mounted.clone(),
+            id: "takes",
+        };
+        let _window = cx.add_window(move |_, _| root);
+        cx.run_until_parked();
+        assert!(mounted.get(), "the workspace panel factory mounted Takes");
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn take_commands_dispatch_through_the_workspace_bridge(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let window = cx.add_window(|_, _| EmptyView);
+        for command in ["native.saveTake", "takeRestore:take-1", "takeDelete:take-1"] {
+            let accepted = window
+                .update(cx, |_, window, cx| {
+                    bridge.command(
+                        &pm_shell::Command {
+                            name: command.into(),
+                            args: vec![],
+                            token: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert!(accepted, "{command} is routed");
+        }
         actor.shutdown();
     }
 

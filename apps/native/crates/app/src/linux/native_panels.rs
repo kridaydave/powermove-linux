@@ -3,6 +3,7 @@ use super::Editor;
 use crate::{
     notes_panel::NotesPanelController,
     perf_panel::{PerfFacts, PerfPanelController},
+    takes_panel::TakesPanelController,
 };
 use gpui::{AnyElement, Context, Window};
 use pm_kernel::{KernelHandle, Published};
@@ -60,6 +61,34 @@ impl PerfPanelController for Editor {
     }
 }
 
+impl TakesPanelController for Editor {
+    fn takes_kernel(&self) -> KernelHandle {
+        self.kernel.clone()
+    }
+
+    fn takes_published(&self) -> Option<Arc<Published>> {
+        self.published.clone()
+    }
+
+    fn takes_tokens(&self) -> pm_design::Tokens {
+        pm_shell::scale().clone()
+    }
+
+    fn takes_state(&mut self) -> &mut crate::takes_panel::State {
+        &mut self.takes
+    }
+
+    fn takes_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message(message, cx);
+    }
+
+    fn takes_context_menu(&self, entries: &[pm_shell::MenuEntry], x: f32, y: f32) {
+        if let Some(host) = &self.panels.host {
+            host.borrow().context_menu(entries, x, y);
+        }
+    }
+}
+
 impl Editor {
     pub(super) fn notes_panel(
         &mut self,
@@ -73,5 +102,26 @@ impl Editor {
 
     pub(super) fn perf_panel(&mut self, id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         crate::perf_panel::panel(self, id, cx)
+    }
+
+    pub(super) fn takes_panel(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        crate::takes_panel::panel(self, id, bounds, cx)
+    }
+
+    pub(super) fn save_take(&mut self, cx: &mut Context<Self>) {
+        self.save_take_action(cx);
+    }
+
+    pub(super) fn restore_take(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.restore_take_action(id, cx);
+    }
+
+    pub(super) fn delete_take(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.delete_take_action(id, cx);
     }
 }

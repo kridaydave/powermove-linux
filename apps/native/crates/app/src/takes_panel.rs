@@ -5,7 +5,6 @@
 //! store (v1's), which the kernel reads and replaces only while it still
 //! holds what this panel read. Reads, snapshots and writes run off the main
 //! thread.
-use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_kernel::{
     Call, KernelHandle, Published,
@@ -36,11 +35,11 @@ pub struct State {
     pub status: String,
 }
 
-pub fn panel(
-    v: &mut Controller,
+pub(crate) fn panel<H: TakesPanelController>(
+    v: &mut H,
     id: &str,
     bounds: pm_shell::layout::Rect,
-    cx: &mut Context<Controller>,
+    cx: &mut Context<H>,
 ) -> Option<AnyElement> {
     (id == "takes").then(|| render(v, bounds, cx))
 }
@@ -231,15 +230,25 @@ impl TakeRestoreHost for Restorer<'_> {
     }
 }
 
-impl Controller {
+/// The host surface the Takes panel needs. The worker functions above are
+/// already platform-neutral; these methods carry the panel's asynchronous
+/// state, window feedback and context-menu seam.
+pub(crate) trait TakesPanelController: Sized + 'static {
+    fn takes_kernel(&self) -> KernelHandle;
+    fn takes_published(&self) -> Option<Arc<Published>>;
+    fn takes_tokens(&self) -> pm_design::Tokens;
+    fn takes_state(&mut self) -> &mut State;
+    fn takes_message(&mut self, message: String, cx: &mut Context<Self>);
+    fn takes_context_menu(&self, entries: &[pm_shell::MenuEntry], x: f32, y: f32);
+
     /// Reads the takes on a worker; the panel shows them when they arrive.
     fn load_takes(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = self.published.as_deref().and_then(document_id) else {
+        let Some(project) = self.takes_published().as_deref().and_then(document_id) else {
             return;
         };
-        self.takes.loading = true;
-        self.takes.project = Some(project.clone());
-        let kernel = self.kernel.clone();
+        self.takes_state().loading = true;
+        self.takes_state().project = Some(project.clone());
+        let kernel = self.takes_kernel();
         let work = cx.background_spawn(async move {
             let all = read(&kernel)?;
             let rows = rows_for(&all, &project);
@@ -248,60 +257,64 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |v, cx| {
-                v.takes.loading = false;
+                v.takes_state().loading = false;
                 match result {
                     Ok((all, rows)) => {
-                        v.takes.all = Arc::new(all);
-                        v.takes.rows = rows;
+                        v.takes_state().all = Arc::new(all);
+                        v.takes_state().rows = rows;
                     }
-                    Err(e) => v.takes.status = e,
+                    Err(e) => v.takes_state().status = e,
                 }
                 cx.notify();
             });
         })
         .detach();
     }
+
     /// Save Take: the project as it stands, named `Take N` as v1 did.
-    pub fn save_take(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.published.clone() else {
+    fn save_take_action(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.takes_published() else {
             return;
         };
-        if self.takes.busy {
+        if self.takes_state().busy {
             return;
         }
-        self.takes.busy = true;
-        let kernel = self.kernel.clone();
+        self.takes_state().busy = true;
+        let kernel = self.takes_kernel();
         let work = cx.background_spawn(async move { save_default(&kernel, &p) });
         self.after_take_write(work, |label| format!("Saved {label}"), cx);
     }
-    pub fn restore_take(&mut self, id: &str, cx: &mut Context<Self>) {
+
+    fn restore_take_action(&mut self, id: &str, cx: &mut Context<Self>) {
         let (Some(p), Some(row)) = (
-            self.published.clone(),
-            self.takes.rows.iter().find(|r| r.id == id).cloned(),
+            self.takes_published(),
+            self.takes_state().rows.iter().find(|r| r.id == id).cloned(),
         ) else {
             return;
         };
-        if self.takes.busy {
+        if self.takes_state().busy {
             return;
         }
-        self.takes.busy = true;
-        let kernel = self.kernel.clone();
-        let all = self.takes.all.clone();
+        self.takes_state().busy = true;
+        let kernel = self.takes_kernel();
+        let all = self.takes_state().all.clone();
         let work = cx.background_spawn(async move { restore(&kernel, &p, &all, &row) });
         self.after_take_write(work, |label| format!("Restored {label}"), cx);
     }
-    pub fn delete_take(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(row) = self.takes.rows.iter().find(|r| r.id == id).cloned() else {
+
+    fn delete_take_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(row) = self.takes_state().rows.iter().find(|r| r.id == id).cloned() else {
             return;
         };
-        if self.takes.busy {
+        if self.takes_state().busy {
             return;
         }
-        self.takes.busy = true;
-        let kernel = self.kernel.clone();
+        self.takes_state().busy = true;
+        let kernel = self.takes_kernel();
         let work = cx.background_spawn(async move { delete(&kernel, &row) });
         self.after_take_write(work, |label| format!("Deleted {label}"), cx);
     }
+
     fn after_take_write(
         &mut self,
         work: Task<Result<String, String>>,
@@ -311,8 +324,12 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |v, cx| {
-                v.takes.busy = false;
-                take_write_feedback(&mut v.takes.status, &mut v.message, result, done);
+                v.takes_state().busy = false;
+                let mut panel = std::mem::take(&mut v.takes_state().status);
+                let mut window = String::new();
+                take_write_feedback(&mut panel, &mut window, result, done);
+                v.takes_state().status = panel;
+                v.takes_message(window, cx);
                 v.load_takes(cx);
                 cx.notify();
             });
@@ -320,6 +337,50 @@ impl Controller {
         .detach();
     }
 }
+
+#[cfg(target_os = "macos")]
+impl TakesPanelController for crate::session::Controller {
+    fn takes_kernel(&self) -> KernelHandle {
+        self.kernel.clone()
+    }
+
+    fn takes_published(&self) -> Option<Arc<Published>> {
+        self.published.clone()
+    }
+
+    fn takes_tokens(&self) -> pm_design::Tokens {
+        self.host.borrow().tokens.clone()
+    }
+
+    fn takes_state(&mut self) -> &mut State {
+        &mut self.takes
+    }
+
+    fn takes_message(&mut self, message: String, _: &mut Context<Self>) {
+        self.message = message;
+    }
+
+    fn takes_context_menu(&self, entries: &[pm_shell::MenuEntry], x: f32, y: f32) {
+        self.host.borrow().context_menu(entries, x, y);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::session::Controller {
+    /// Save Take: the project as it stands, named `Take N` as v1 did.
+    pub fn save_take(&mut self, cx: &mut Context<Self>) {
+        self.save_take_action(cx);
+    }
+
+    pub fn restore_take(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.restore_take_action(id, cx);
+    }
+
+    pub fn delete_take(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.delete_take_action(id, cx);
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -336,6 +397,7 @@ fn unique() -> String {
 }
 /// Same-day takes read as a clock time, older ones as a short date (v1), in
 /// the system's own formats; the tooltip gives both.
+#[cfg(target_os = "macos")]
 fn when(at: f64) -> (String, String) {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSString};
     let date = NSDate::dateWithTimeIntervalSince1970(at / 1000.);
@@ -355,25 +417,67 @@ fn when(at: f64) -> (String, String) {
     (short, formatter.stringFromDate(&date).to_string())
 }
 
-fn render(
-    v: &mut Controller,
+#[cfg(target_os = "linux")]
+fn when(at: f64) -> (String, String) {
+    fn local_time(seconds: libc::time_t) -> libc::tm {
+        unsafe {
+            let mut out: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&seconds as *const _, &mut out);
+            out
+        }
+    }
+
+    fn format_time(format: &std::ffi::CStr, time: &libc::tm) -> String {
+        unsafe {
+            let mut buffer = [0 as libc::c_char; 128];
+            let len = libc::strftime(
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                format.as_ptr(),
+                time as *const _,
+            );
+            if len == 0 {
+                return String::new();
+            }
+            std::ffi::CStr::from_ptr(buffer.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    let seconds = (at / 1000.) as libc::time_t;
+    let then = local_time(seconds);
+    let now = local_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()) as libc::time_t,
+    );
+    let same_day =
+        (then.tm_year, then.tm_mon, then.tm_mday) == (now.tm_year, now.tm_mon, now.tm_mday);
+    let short_format = if same_day { c"%H:%M" } else { c"%b %d" };
+    let short = format_time(short_format, &then);
+    (short, format_time(c"%c", &then))
+}
+
+fn render<H: TakesPanelController>(
+    v: &mut H,
     bounds: pm_shell::layout::Rect,
-    cx: &mut Context<Controller>,
+    cx: &mut Context<H>,
 ) -> AnyElement {
-    let t = v.host.borrow().tokens.clone();
-    let Some(project) = v.published.as_deref().and_then(document_id) else {
+    let t = v.takes_tokens();
+    let Some(project) = v.takes_published().as_deref().and_then(document_id) else {
         return pm_shell::view::empty_state(&t, "No Takes", "Open a project to save takes.")
             .size_full()
             .into_any_element();
     };
-    if v.takes.project.as_deref() != Some(project.as_str()) && !v.takes.loading {
-        v.takes.rows.clear();
-        v.takes.status.clear();
+    if v.takes_state().project.as_deref() != Some(project.as_str()) && !v.takes_state().loading {
+        v.takes_state().rows.clear();
+        v.takes_state().status.clear();
         v.load_takes(cx);
     }
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
     let height = (bounds.h - m.header).max(0.);
-    let busy = v.takes.busy;
+    let busy = v.takes_state().busy;
     let save = div()
         .id("takes-save")
         .role(Role::Button)
@@ -389,7 +493,7 @@ fn render(
         .text_size(px(ty.reading))
         .text_color(rgb(if busy { c.muted } else { c.text }))
         .child("Save Take")
-        .on_click(cx.listener(|v, _, _, cx| v.save_take(cx)));
+        .on_click(cx.listener(|v, _, _, cx| v.save_take_action(cx)));
     let mut body = div()
         .id("takes")
         .role(Role::List)
@@ -400,7 +504,7 @@ fn render(
         .h(px(height))
         .p(px(m.gap))
         .text_size(px(ty.body));
-    if v.takes.rows.is_empty() && !v.takes.loading {
+    if v.takes_state().rows.is_empty() && !v.takes_state().loading {
         body = body.child(
             pm_shell::view::empty_state(
                 &t,
@@ -418,7 +522,8 @@ fn render(
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        for row in &v.takes.rows {
+        let rows = v.takes_state().rows.clone();
+        for row in &rows {
             let (short, full) = when(row.at);
             let (restore, menu) = (row.id.clone(), row.id.clone());
             let tip = format!("{} · {full}", row.label);
@@ -450,7 +555,7 @@ fn render(
                             .text_color(rgb(c.muted))
                             .child(short),
                     )
-                    .on_click(cx.listener(move |v, _, _, cx| v.restore_take(&restore, cx)))
+                    .on_click(cx.listener(move |v, _, _, cx| v.restore_take_action(&restore, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |v, e: &MouseDownEvent, _, _| {
@@ -461,7 +566,7 @@ fn render(
                                     format!("takeDelete:{menu}"),
                                 ),
                             ];
-                            v.host.borrow().context_menu(
+                            v.takes_context_menu(
                                 &entries,
                                 f32::from(e.position.x),
                                 f32::from(e.position.y),
@@ -484,7 +589,7 @@ fn render(
                         .truncate()
                         .text_size(px(ty.minimum))
                         .text_color(rgb(c.muted))
-                        .child(v.takes.status.clone()),
+                        .child(v.takes_state().status.clone()),
                 ),
         );
     }
