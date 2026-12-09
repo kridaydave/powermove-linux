@@ -249,6 +249,7 @@ jobs:
             pm-audio
             pm-captions
             pm-cli
+            pm-color
             pm-edit
             pm-export
             pm-expr
