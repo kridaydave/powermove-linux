@@ -32,7 +32,9 @@ use crate::pool::FramePool;
 use crate::vt::DecodePurpose;
 #[cfg(target_os = "macos")]
 use crate::vt::{VtConfig, VtDecoder};
-use arbiter::{HardwareArbiter, HwCodec, HwPermit};
+use arbiter::HardwareArbiter;
+#[cfg(target_os = "macos")]
+use arbiter::{HwCodec, HwPermit};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -395,6 +397,9 @@ pub(crate) struct Stream<'a> {
 /// and dav1d decode from the index's samples and never need it, so a
 /// session that opens one of those does not open (and probe) the file in
 /// FFmpeg as well. A failed `input` is that backend's skip reason.
+// The arbiter is the VideoToolbox backend's: the FFmpeg and dav1d
+// backends below it do not ask for hardware.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub(crate) fn open_lazily<'i>(
     spec: &Stream<'_>,
     input: &impl Fn() -> Result<&'i Input>,

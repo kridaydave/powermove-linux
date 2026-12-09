@@ -951,7 +951,7 @@ impl Shared {
             }) {
                 break;
             }
-            if !st.latest.as_ref().is_some_and(|(shown, _)| *shown == m)
+            if st.latest.as_ref().is_none_or(|(shown, _)| *shown != m)
                 && cache.get(&self.key(m)).is_none()
             {
                 return Some(m);

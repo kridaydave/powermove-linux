@@ -61,7 +61,6 @@ fn run() -> i32 {
         }
     };
 
-    let frames;
     // The source open and the software reference decode both run on their own
     // thread, so a demuxer or software-decoder hang is reported against a
     // deadline instead of printing nothing. The reference is always software,
@@ -92,7 +91,7 @@ fn run() -> i32 {
                 return 1;
             }
         };
-    frames = src.index.frames.len();
+    let frames = src.index.frames.len();
     if frames < 2 {
         eprintln!("seek_stall: {} has {frames} frames", args.path.display());
         return 4;
@@ -279,17 +278,17 @@ fn run() -> i32 {
             "max instrumented call: none (this arm is not decoding on hardware, so no call is timed)"
         ),
     }
-    if let Some((us, name)) = slowest {
-        if us / 1000 > args.call_budget_ms {
-            eprintln!(
-                "STALL: {name} blocked {:.1} ms, over the {}-ms budget for a single FFmpeg call, \
+    if let Some((us, name)) = slowest
+        && us / 1000 > args.call_budget_ms
+    {
+        eprintln!(
+            "STALL: {name} blocked {:.1} ms, over the {}-ms budget for a single FFmpeg call, \
                  whatever the seek latency",
-                us as f64 / 1e3,
-                args.call_budget_ms
-            );
-            println!("VERDICT: fail (a single decoder call over budget)");
-            return 1;
-        }
+            us as f64 / 1e3,
+            args.call_budget_ms
+        );
+        println!("VERDICT: fail (a single decoder call over budget)");
+        return 1;
     }
     if latencies.is_empty() {
         eprintln!("seek_stall: no seek completed and no stall was seen, so nothing was measured");

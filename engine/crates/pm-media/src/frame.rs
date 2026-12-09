@@ -5,7 +5,9 @@
 
 #[cfg(target_os = "macos")]
 use crate::apple::cf::*;
-use crate::error::{MediaError, Result};
+#[cfg(target_os = "macos")]
+use crate::error::MediaError;
+use crate::error::Result;
 use crate::pool::SlotRef;
 use pm_protocol::color::{ColorDescription, Range, SampleAlignment, Subsampling, normalization};
 use pm_protocol::interop::{DecodedLayout, SurfaceFormat};

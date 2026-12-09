@@ -1766,7 +1766,7 @@ mod tests {
         let out = dir.path().join(name);
         let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
             .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
-            .unwrap_or_else(|| pm_paths::ffmpeg_binary());
+            .unwrap_or_else(pm_paths::ffmpeg_binary);
         let source = format!(
             "aevalsrc=exprs='0.3*sin(2*PI*440*t)+0.2*sin(2*PI*3001*t)':s=48000:d={seconds}"
         );

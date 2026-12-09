@@ -116,9 +116,9 @@ impl AlphaPairDecoder {
             .collect();
         for pts in ready {
             let c = self.colors.remove(&pts).unwrap();
-            let Pixels::Pool(cp) = &c.pixels else {
-                unreachable!("FFmpeg frames live in the pool")
-            };
+            // FFmpeg frames live in the pool: the only pixels a decoded
+            // frame has.
+            let Pixels::Pool(cp) = &c.pixels;
             let mut format = (*c.format).clone();
             let alpha_plane = if self.opaque.remove(&pts) {
                 // No alpha for this frame: an opaque plane at the color depth.
@@ -147,9 +147,7 @@ impl AlphaPairDecoder {
                 }
             } else {
                 let a = self.masks.remove(&pts).unwrap();
-                let Pixels::Pool(ap) = &a.pixels else {
-                    unreachable!("FFmpeg frames live in the pool")
-                };
+                let Pixels::Pool(ap) = &a.pixels;
                 if a.format.width != format.width
                     || a.format.height != format.height
                     || a.format.bits != format.bits
