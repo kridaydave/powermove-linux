@@ -246,20 +246,27 @@ jobs:
           # was clean. Counts come from the one clippy pass this job already
           # made.
           gated=(
+            pm-audio
             pm-captions
             pm-cli
             pm-edit
+            pm-export
             pm-expr
             pm-fx-defs
             pm-geom3d
             pm-glsl
+            pm-import-fbx
             pm-memory
             pm-model
+            pm-paths
             pm-perf
             pm-protocol
+            pm-proxy
             pm-reference
             pm-stretch
+            pm-text
             pm-time
+            pm-vector
             pm-wasm
             pm-wasm-module
           )
