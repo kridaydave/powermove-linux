@@ -1123,7 +1123,7 @@ pub(crate) fn comp_pass<'d>(
     let mut text_run = TextDrawRun::default();
     // Repeated paused frames keep finalized text draws. The first pass at
     // a time still batches any cold glyph work as a wave.
-    let batch_text = !(b.can_reuse_draws() && b.reuse.as_ref().is_some_and(|r| r.active()))
+    let batch_text = (!b.can_reuse_draws() || b.reuse.as_ref().is_none_or(|r| !r.active()))
         && !b.compat_probe_only
         && pm_text::render::scene::CanvasRows::available()
         && b.text.as_deref().is_some_and(|text| text.has_fonts())
@@ -1818,8 +1818,8 @@ fn draw_layer<'d>(
         && !source_owner
         && let Some(ref layer_effects) = effects
         && pm_eval::text_anim::has_effect_channels(layer)
-        && !node::array(node::member(node::member(Some(layer), "d"), "paths"))
-            .is_some_and(|p| !p.is_empty())
+        && node::array(node::member(node::member(Some(layer), "d"), "paths"))
+            .is_none_or(|p| p.is_empty())
         && b.text.as_deref().is_some_and(|t| t.has_fonts())
     {
         let world = b.world(scope, layer, time, scale)?;
