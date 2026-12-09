@@ -1369,6 +1369,96 @@ mod limits_tests {
         }
     }
 
+    /// Stop is a hard boundary for side effects: a tool already running may
+    /// finish, but the model's next tool call never enters the session.
+    #[test]
+    fn stopping_a_turn_prevents_subsequent_tool_calls() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-stop-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scope = dir.join("session");
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        struct BlockingSession {
+            calls: Arc<AtomicUsize>,
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Session for BlockingSession {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn call(
+                &mut self,
+                _tool: &str,
+                _input: &str,
+                _approve: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    let _ = self.started.send(());
+                    let _ = self.release.recv();
+                }
+                Ok(ToolResult::text(format!("tool {call}")))
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let options = Options {
+            model: Model::fake(|_| Reply::Tool {
+                name: "look".into(),
+                args: json!({"op":"frames","args":{}}),
+            }),
+            skip_gate: true,
+            skip_review: true,
+            ..Options::development()
+        };
+        let session_calls = calls.clone();
+        let handle = start(
+            aero_request("run-stop", "keep using tools", workspace),
+            "sess-stop".into(),
+            scope,
+            options,
+            move |_| {
+                Ok(Box::new(BlockingSession {
+                    calls: session_calls,
+                    started: started_tx,
+                    release: release_rx,
+                }))
+            },
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first tool started");
+        handle
+            .send(Action::Cancel("run-stop".into()))
+            .expect("cancel enters the transport");
+        release_tx.send(()).unwrap();
+        match finish_run(handle) {
+            RunResult::Failure {
+                error, cancelled, ..
+            } => {
+                assert!(cancelled, "{error}")
+            }
+            result => panic!("stopped run finished as {result:?}"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a later tool call entered the session after Stop"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Regression test for the 4 MiB session journal error: a multi-capture
     /// turn whose tool images exceed 4 MiB as inline base64 succeeds via the
     /// image store, writes a checkpoint resetting the journal tail to 0, and
