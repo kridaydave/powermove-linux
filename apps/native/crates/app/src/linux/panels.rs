@@ -5,6 +5,7 @@ use super::{
     panel_view::PanelView,
 };
 use crate::seams::file_drop::FileDrops;
+use crate::seams::window::WindowRef;
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, PlatformRequest};
 use pm_design::Tokens;
@@ -43,10 +44,20 @@ pub(super) const PROJECT_PANELS: &[&str] = &[
 ];
 const APPLICATION_PANELS: &[&str] = &["settings", "agent"];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelMenuAnswer {
+    Id,
+    AgentValue,
+}
+
 pub(super) struct PanelContextMenu {
     pub runtime: Arc<Builtins>,
     pub request: u64,
     pub options: Vec<Value>,
+    panel: String,
+    token: String,
+    entries: Vec<pm_shell::menu::MenuEntry>,
+    answer: PanelMenuAnswer,
 }
 
 #[derive(Default)]
@@ -781,6 +792,40 @@ fn panel_menu_rows(
         .collect()
 }
 
+/// The Agent composer's menu rows. The authored model's `value` is the reply;
+/// categories become non-choice headings and `separatorAfter` stays cosmetic,
+/// so row indices continue to name the original flat option list.
+fn agent_menu_rows(values: &[Value], token: &str) -> Vec<pm_shell::menu::MenuEntry> {
+    let mut rows = Vec::new();
+    let mut last_category: Option<&str> = None;
+    for (index, row) in values.iter().enumerate() {
+        let Some(label) = row["label"].as_str() else {
+            continue;
+        };
+        let category = row["category"].as_str();
+        if category.is_some() && category != last_category {
+            rows.push(pm_shell::menu::MenuEntry::header(category.unwrap()));
+        }
+        last_category = category;
+        let informational = row["informational"] == true || row["kind"] == "heading";
+        let mut item = if informational {
+            pm_shell::menu::MenuEntry::header(label)
+        } else {
+            pm_shell::menu::MenuEntry::item(label, format!("linux.panel.menu.{token}.{index}"))
+                .checked(row["checked"] == true)
+        };
+        item.enabled = !informational
+            && row["disabled"] != true
+            && row["kind"] != "status"
+            && row["value"].as_str().is_some_and(|value| !value.is_empty());
+        rows.push(item);
+        if row["separatorAfter"] == true {
+            rows.push(pm_shell::menu::MenuEntry::separator());
+        }
+    }
+    rows
+}
+
 fn panel_menu_item(options: &[Value], index: usize) -> Option<&Value> {
     fn find<'a>(options: &'a [Value], index: usize, next: &mut usize) -> Option<&'a Value> {
         for option in options {
@@ -1169,6 +1214,9 @@ impl Editor {
             }
             "agent.close" => {
                 if let Some(handle) = self.panels.windows.remove("agent") {
+                    let key = handle.window_id().as_u64();
+                    self.cancel_panel_menus_for("agent", cx);
+                    self.dismiss_alerts_for_window(key, cx);
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
                 Ok(Value::Null)
@@ -1225,6 +1273,10 @@ impl Editor {
                         .send_command(&format!("panel:show:{id}"), vec![]);
                 }
                 Ok(Value::Null)
+            }
+            "agentMenu" => {
+                self.agent_menu(runtime, &request, cx);
+                return;
             }
             "contextMenu" => {
                 self.panel_context_menu(runtime, &request, cx);
@@ -1304,26 +1356,30 @@ impl Editor {
         runtime.platform_reply(request.id, result);
     }
 
-    fn panel_context_menu(
+    fn present_host_menu(
         &mut self,
         runtime: &Arc<Builtins>,
         request: &PlatformRequest,
+        options: Vec<Value>,
+        entries: Vec<pm_shell::menu::MenuEntry>,
+        answer: PanelMenuAnswer,
         cx: &mut Context<Self>,
     ) {
-        let options = request.input.as_array().cloned().unwrap_or_default();
         let Some(host) = &self.panels.host else {
             runtime.platform_reply(request.id, Ok(Value::Null));
             return;
         };
         let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
-        let mut index = 0;
-        let entries = panel_menu_rows(&options, &token, &mut index);
         self.panels.context_menus.insert(
             token.clone(),
             PanelContextMenu {
                 runtime: runtime.clone(),
                 request: request.id,
                 options,
+                panel: request.panel.clone(),
+                token: token.clone(),
+                entries: entries.clone(),
+                answer,
             },
         );
         let (x, y) = host.borrow().mouse_position();
@@ -1340,6 +1396,124 @@ impl Editor {
             })),
         );
         cx.notify();
+    }
+
+    fn panel_context_menu(
+        &mut self,
+        runtime: &Arc<Builtins>,
+        request: &PlatformRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let options = request.input.as_array().cloned().unwrap_or_default();
+        let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
+        let mut index = 0;
+        let entries = panel_menu_rows(&options, &token, &mut index);
+        self.present_host_menu(runtime, request, options, entries, PanelMenuAnswer::Id, cx);
+    }
+
+    /// The Agent panel's chooser. Linux has no transient NSPopover equivalent;
+    /// present the same flat choice list inside the Agent window and answer
+    /// with the authored row's `value`. Model rows that keep a macOS menu open
+    /// resolve here, after which the panel sends its `update` request as the
+    /// next visible menu.
+    fn agent_menu(
+        &mut self,
+        runtime: &Arc<Builtins>,
+        request: &PlatformRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if request.input["refresh"] == true {
+            // A refresh keeps the already pending choice on macOS while
+            // replacing the visible rows (models often finish loading after
+            // the menu opens). The original request id stays pending here too.
+            if let Some(menu) = self
+                .panels
+                .context_menus
+                .values_mut()
+                .find(|menu| menu.panel == "agent")
+            {
+                let options = request.input["options"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                menu.entries = agent_menu_rows(&options, &menu.token.clone());
+                menu.options = options;
+                cx.notify();
+            }
+            runtime.platform_reply(request.id, Ok(Value::Null));
+            return;
+        }
+        let options = request.input["options"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if options.is_empty() {
+            runtime.platform_reply(request.id, Ok(Value::Null));
+            return;
+        }
+        let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
+        let entries = agent_menu_rows(&options, &token);
+        let stale: Vec<String> = self
+            .panels
+            .context_menus
+            .iter()
+            .filter(|(_, menu)| menu.panel == "agent")
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in stale {
+            if let Some(menu) = self.panels.context_menus.remove(&token) {
+                menu.runtime.platform_reply(menu.request, Ok(Value::Null));
+            }
+        }
+        let agent_window_open = self.panels.windows.get("agent").is_some_and(|handle| {
+            let key = handle.window_id().as_u64();
+            cx.windows()
+                .into_iter()
+                .any(|window| window.window_id().as_u64() == key)
+        });
+        if !agent_window_open {
+            self.present_host_menu(
+                runtime,
+                request,
+                options,
+                entries,
+                PanelMenuAnswer::AgentValue,
+                cx,
+            );
+            return;
+        }
+        self.panels.context_menus.insert(
+            token.clone(),
+            PanelContextMenu {
+                runtime: runtime.clone(),
+                request: request.id,
+                options,
+                panel: request.panel.clone(),
+                token,
+                entries,
+                answer: PanelMenuAnswer::AgentValue,
+            },
+        );
+        cx.notify();
+    }
+
+    pub(super) fn cancel_panel_menus_for(&mut self, panel: &str, cx: &mut Context<Self>) {
+        let tokens: Vec<String> = self
+            .panels
+            .context_menus
+            .iter()
+            .filter(|(_, menu)| menu.panel == panel)
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in tokens {
+            self.panel_menu_command(&format!("linux.panel.menu.cancel.{token}"), cx);
+        }
+    }
+
+    /// Closing a floating panel refuses its unanswered question rather than
+    /// leaving consent or deletion pending on a window that can never answer.
+    pub(super) fn dismiss_alerts_for_window(&mut self, key: u64, cx: &mut Context<Self>) {
+        self.alert_host.dismiss_active(&WindowRef::new(key), cx);
     }
 
     pub(super) fn panel_menu_command(&mut self, command: &str, cx: &mut Context<Self>) -> bool {
@@ -1359,8 +1533,12 @@ impl Editor {
         let Some(menu) = self.panels.context_menus.remove(token) else {
             return true;
         };
+        let key = match menu.answer {
+            PanelMenuAnswer::Id => "id",
+            PanelMenuAnswer::AgentValue => "value",
+        };
         let value = panel_menu_item(&menu.options, index)
-            .and_then(|item| item.get("id"))
+            .and_then(|item| item.get(key))
             .cloned()
             .unwrap_or(Value::Null);
         menu.runtime.platform_reply(menu.request, Ok(value));
@@ -1768,11 +1946,18 @@ impl Editor {
         cx.defer(move |cx| {
             let result = cx.open_window(options, |window, cx| {
                 window.set_window_title(&title);
-                if id == "settings" {
+                if id == "settings" || id == "agent" {
                     let owner = owner.clone();
-                    window.on_window_should_close(cx, move |_, cx| {
+                    window.on_window_should_close(cx, move |window, cx| {
+                        let key = window.window_handle().window_id().as_u64();
                         let _ = owner.update(cx, |editor, cx| {
-                            editor.cancel_shortcut_recording(cx);
+                            if id == "settings" {
+                                editor.cancel_shortcut_recording(cx);
+                            }
+                            if id == "agent" {
+                                editor.cancel_panel_menus_for("agent", cx);
+                                editor.dismiss_alerts_for_window(key, cx);
+                            }
                         });
                         true
                     });
@@ -1806,6 +1991,101 @@ impl Editor {
     }
 }
 
+fn agent_menu_overlay(
+    token: String,
+    entries: Vec<pm_shell::menu::MenuEntry>,
+    owner: WeakEntity<Editor>,
+    tokens: &Tokens,
+) -> AnyElement {
+    let cancel_owner = owner.clone();
+    let cancel_command = format!("linux.panel.menu.cancel.{token}");
+    let rows = entries
+        .into_iter()
+        .map(|entry| {
+            if entry.label.is_empty() && entry.command.is_empty() {
+                return div()
+                    .h(px(1.))
+                    .mx(px(tokens.space.sm))
+                    .my(px(tokens.space.xs))
+                    .bg(rgb(tokens.colors.hairline))
+                    .into_any_element();
+            }
+            if entry.header {
+                return div()
+                    .px(px(tokens.space.md))
+                    .pt(px(tokens.space.sm))
+                    .pb(px(tokens.space.xs))
+                    .text_size(px(tokens.typography.label))
+                    .text_color(rgb(tokens.colors.secondary))
+                    .child(entry.label)
+                    .into_any_element();
+            }
+            let command = entry.command.clone();
+            let row_owner = owner.clone();
+            div()
+                .id(command.clone())
+                .px(px(tokens.space.md))
+                .py(px(tokens.space.xs))
+                .flex()
+                .items_center()
+                .gap(px(tokens.space.sm))
+                .when(entry.enabled, |row| {
+                    row.cursor_pointer()
+                        .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(editor) = row_owner.upgrade() {
+                                let _ = editor.update(cx, |editor, cx| {
+                                    editor.panel_menu_command(&command, cx);
+                                });
+                            }
+                        })
+                })
+                .when(!entry.enabled, |row| row.opacity(0.45))
+                .child(
+                    div()
+                        .w(px(tokens.metrics.control * 0.6))
+                        .flex_shrink_0()
+                        .child(if entry.checked { "✓" } else { "" }),
+                )
+                .child(div().flex_1().truncate().child(entry.label))
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+    div()
+        .id("linux-agent-menu-layer")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_click(move |_, _, cx| {
+            if let Some(editor) = cancel_owner.upgrade() {
+                let _ = editor.update(cx, |editor, cx| {
+                    editor.panel_menu_command(&cancel_command, cx);
+                });
+            }
+        })
+        .child(
+            div()
+                .id("linux-agent-menu")
+                .absolute()
+                .left(px(tokens.space.md))
+                .right(px(tokens.space.md))
+                .bottom(px(tokens.space.xl * 2.))
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .rounded(px(tokens.radius.lg))
+                .border_1()
+                .border_color(rgb(tokens.colors.hairline))
+                .bg(rgb(tokens.colors.panel_secondary))
+                .text_color(rgb(tokens.colors.text))
+                .text_size(px(tokens.typography.body))
+                .shadow(pm_shell::kit::shadows(tokens, pm_design::Elevation::Menu))
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .children(rows),
+        )
+        .into_any_element()
+}
+
 struct PanelWindow {
     id: &'static str,
     owner: WeakEntity<Editor>,
@@ -1832,15 +2112,57 @@ impl Render for PanelWindow {
                     )
                 })
             });
+        let menu = (self.id == "agent")
+            .then(|| {
+                editor.as_ref().and_then(|editor| {
+                    let editor = editor.read(cx);
+                    editor
+                        .panels
+                        .context_menus
+                        .values()
+                        .find(|menu| menu.panel == "agent")
+                        .map(|menu| (menu.token.clone(), menu.entries.clone()))
+                })
+            })
+            .flatten();
+        let modal = (self.id == "agent")
+            .then(|| {
+                editor.as_ref().and_then(|editor| {
+                    let editor = editor.read(cx);
+                    let key = window.window_handle().window_id().as_u64();
+                    editor.sheet_host.modal_element_for(&WindowRef::new(key))
+                })
+            })
+            .flatten();
         let title = pm_builtins::builtin_panel(self.id)
             .expect("built-in panel")
             .title
             .clone();
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.id == "agent" && event.keystroke.key == "escape" {
+                    let handled = this.owner.upgrade().is_some_and(|editor| {
+                        editor.update(cx, |editor, cx| {
+                            let open = editor
+                                .panels
+                                .context_menus
+                                .values()
+                                .any(|menu| menu.panel == "agent");
+                            if open {
+                                editor.cancel_panel_menus_for("agent", cx);
+                            }
+                            open
+                        })
+                    });
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if this.id != "settings" {
                     return;
                 }
@@ -1883,11 +2205,21 @@ impl Render for PanelWindow {
                                 .justify_center()
                                 .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.id == "settings"
+                                    if matches!(this.id, "settings" | "agent")
                                         && let Some(editor) = this.owner.upgrade()
                                     {
+                                        let id = this.id;
                                         let _ = editor.update(cx, |editor, cx| {
-                                            editor.cancel_shortcut_recording(cx);
+                                            if id == "settings" {
+                                                editor.cancel_shortcut_recording(cx);
+                                            }
+                                            if id == "agent" {
+                                                editor.cancel_panel_menus_for("agent", cx);
+                                                editor.dismiss_alerts_for_window(
+                                                    window.window_handle().window_id().as_u64(),
+                                                    cx,
+                                                );
+                                            }
                                         });
                                     }
                                     window.remove_window();
@@ -1914,6 +2246,15 @@ impl Render for PanelWindow {
                             .children(view),
                     ),
             )
+            .when_some(menu, |root, (token, entries)| {
+                root.child(agent_menu_overlay(
+                    token,
+                    entries,
+                    self.owner.clone(),
+                    tokens,
+                ))
+            })
+            .when_some(modal, |root, modal| root.child(modal))
     }
 }
 
@@ -1982,9 +2323,9 @@ fn settings_navigation(
 mod tests {
     use super::{
         MediaPublication, POSTER_COMPLETIONS_BEFORE_UPDATE, Poster, PosterDone, PosterWorkers,
-        PublisherInput, finish_poster_state, media_with_posters, next_input, panel_menu_item,
-        panel_menu_rows, panel_transport, pending_media_publication, publish_media_update,
-        queue_poster_item, settings_navigation,
+        PublisherInput, agent_menu_rows, finish_poster_state, media_with_posters, next_input,
+        panel_menu_item, panel_menu_rows, panel_transport, pending_media_publication,
+        publish_media_update, queue_poster_item, settings_navigation,
     };
     use gpui::{Bounds, Context, Pixels, Render, VisualTestContext, prelude::*, px, size};
     use pm_builtins::Builtins;
@@ -2026,6 +2367,40 @@ mod tests {
         assert_eq!(
             panel_menu_item(options.as_array().unwrap(), 3).unwrap()["id"],
             "child"
+        );
+    }
+
+    #[test]
+    fn agent_menu_rows_answer_authored_values_and_keep_option_indices() {
+        let options = serde_json::json!([
+            {"label":"Add Files…","value":"attach"},
+            {"label":"Select Part of the Screen","value":"pickRegion","separatorAfter":true},
+            {"label":"Full access","value":"full","checked":true},
+            {"label":"Finding models…","value":"","informational":true}
+        ]);
+        let rows = agent_menu_rows(options.as_array().unwrap(), "agent");
+        assert_eq!(rows[0].command, "linux.panel.menu.agent.0");
+        assert_eq!(rows[1].command, "linux.panel.menu.agent.1");
+        assert!(rows[2].label.is_empty(), "separatorAfter follows its row");
+        assert_eq!(rows[3].command, "linux.panel.menu.agent.2");
+        assert!(rows[3].checked);
+        assert!(rows[4].header);
+        assert!(!rows[4].enabled);
+
+        let grouped = serde_json::json!([
+            {"label":"Use Claude","category":"Claude","value":"provider:claude","stays":true},
+            {"label":"Sonnet","category":"Claude","value":"model:sonnet"},
+            {"label":"Use GPT","category":"GPT","value":"provider:openai","stays":true}
+        ]);
+        let rows = agent_menu_rows(grouped.as_array().unwrap(), "agent");
+        assert!(rows[0].header);
+        assert_eq!(rows[1].command, "linux.panel.menu.agent.0");
+        assert_eq!(rows[2].command, "linux.panel.menu.agent.1");
+        assert!(rows[3].header);
+        assert_eq!(rows[4].command, "linux.panel.menu.agent.2");
+        assert_eq!(
+            panel_menu_item(options.as_array().unwrap(), 2).unwrap()["value"],
+            "full"
         );
     }
 
