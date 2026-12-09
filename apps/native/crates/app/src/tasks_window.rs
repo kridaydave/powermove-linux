@@ -342,9 +342,17 @@ impl crate::session::Controller {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxTaskSource {
+    Export,
+    Captions,
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq)]
 struct LinuxTaskRow {
     id: u64,
+    source: LinuxTaskSource,
     name: String,
     status: String,
     progress: f64,
@@ -361,6 +369,7 @@ fn linux_rows(projection: &serde_json::Value) -> Vec<LinuxTaskRow> {
         .filter_map(|row| {
             Some(LinuxTaskRow {
                 id: row.get("id")?.as_u64()?,
+                source: LinuxTaskSource::Export,
                 name: row
                     .get("name")
                     .and_then(serde_json::Value::as_str)
@@ -387,6 +396,45 @@ fn linux_rows(projection: &serde_json::Value) -> Vec<LinuxTaskRow> {
                     .unwrap_or_default()
                     .to_owned(),
             })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_caption_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
+    use pm_promedia::tasks::TaskState;
+    tasks
+        .iter()
+        .map(|task| {
+            let (status, progress) = match task.state {
+                TaskState::Queued | TaskState::Paused | TaskState::PauseRequested => {
+                    ("Pending", 0.)
+                }
+                TaskState::Running | TaskState::CancelRequested => (
+                    "Rendering",
+                    if task.total == 0 {
+                        0.
+                    } else {
+                        task.completed as f64 / task.total as f64
+                    },
+                ),
+                TaskState::Completed => ("Done", 1.),
+                TaskState::Cancelled => ("Cancelled", 0.),
+                TaskState::Failed => ("Failed", 0.),
+            };
+            LinuxTaskRow {
+                id: task.id.0,
+                source: LinuxTaskSource::Captions,
+                name: task.title.clone(),
+                status: status.into(),
+                progress: progress.clamp(0., 1.),
+                error: task
+                    .presentation()
+                    .error_message
+                    .unwrap_or_default()
+                    .to_owned(),
+                path: String::new(),
+            }
         })
         .collect()
 }
@@ -423,7 +471,11 @@ impl LinuxTasksWindow {
         &mut self.motion
     }
 
-    fn cancel(&self, id: u64, cx: &mut Context<Self>) {
+    fn cancel(&self, id: u64, source: LinuxTaskSource, cx: &mut Context<Self>) {
+        if source == LinuxTaskSource::Captions {
+            crate::linux::caption_tasks::cancel(id);
+            return;
+        }
         crate::linux::cancel_running_export(id);
         let store = self.store.clone();
         let publish = self.publish.clone();
@@ -449,7 +501,9 @@ impl LinuxTasksWindow {
                     .run(|queue| Ok(queue.projection()))
                     .await
                     .unwrap_or_else(|_| serde_json::json!([]));
-                let rows = linux_rows(&projection);
+                let mut rows =
+                    linux_caption_rows(&crate::linux::caption_tasks::tasks().lock().unwrap());
+                rows.extend(linux_rows(&projection));
                 if shown.as_ref() != Some(&rows) {
                     shown = Some(rows.clone());
                     if this
@@ -480,6 +534,7 @@ impl Render for LinuxTasksWindow {
         let mut rows = Vec::new();
         for task in &self.rows {
             let id = task.id;
+            let source = task.source;
             let active = matches!(task.status.as_str(), "Pending" | "Rendering");
             let failed = task.status == "Failed";
             let mut trailing = div().flex().flex_none().gap(px(m.gap));
@@ -492,19 +547,29 @@ impl Render for LinuxTasksWindow {
                         false,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.cancel(id, cx);
+                        view.cancel(id, source, cx);
                     })),
                 );
             }
             rows.push(
                 div()
-                    .id(SharedString::from(format!("linux-task-{id}")))
+                    .id(SharedString::from(format!(
+                        "linux-task-{}-{id}",
+                        match source {
+                            LinuxTaskSource::Export => "export",
+                            LinuxTaskSource::Captions => "captions",
+                        }
+                    )))
                     .flex()
                     .items_center()
                     .gap(px(m.inset))
                     .py(px(m.gap))
                     .child(kit.symbol(
-                        "film",
+                        if source == LinuxTaskSource::Captions {
+                            "waveform"
+                        } else {
+                            "film"
+                        },
                         m.symbol_panel,
                         pm_shell::symbol::Weight::Regular,
                         c.secondary,
@@ -645,6 +710,37 @@ mod tests {
         assert_eq!(rows[0].id, 7);
         assert_eq!(super::linux_detail(&rows[0]), "Exporting · 42%");
         assert_eq!(super::linux_detail(&rows[1]), "encoder stopped");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_caption_rows_project_queue_state_and_cancellation() {
+        use pm_promedia::tasks::{BackgroundTasks, TaskKind, TaskSpec};
+        let mut tasks = BackgroundTasks::default();
+        let id = tasks
+            .enqueue(
+                "main".into(),
+                "project".into(),
+                TaskSpec {
+                    title: "Interview".into(),
+                    kind: TaskKind::Captions,
+                    unit: pm_promedia::tasks::ProgressUnit::Seconds,
+                    priority: 0,
+                    total: 10,
+                },
+            )
+            .unwrap();
+        let ticket = tasks.start_next().unwrap();
+        tasks.progress(ticket, 4, 10).unwrap();
+        let rows = super::linux_caption_rows(&tasks);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, super::LinuxTaskSource::Captions);
+        assert_eq!(rows[0].name, "Interview");
+        assert_eq!(rows[0].progress, 0.4);
+        tasks.cancel(id).unwrap();
+        tasks.settle_control(ticket).unwrap();
+        let rows = super::linux_caption_rows(&tasks);
+        assert_eq!(rows[0].status, "Cancelled");
     }
 
     #[cfg(target_os = "linux")]

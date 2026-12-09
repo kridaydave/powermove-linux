@@ -8,6 +8,7 @@ mod c11;
 mod c12a;
 mod c12b;
 mod canvas_text;
+pub(crate) mod caption_tasks;
 mod captions;
 mod engine;
 pub(crate) mod entry;
@@ -4891,6 +4892,11 @@ impl Editor {
                 }
                 self.refresh_settings_facts(cx);
             }
+            "speechDelete" => {
+                if let Some(id) = args.first().and_then(serde_json::Value::as_str) {
+                    self.confirm_speech_delete(id, cx);
+                }
+            }
             "shortcuts" => {
                 if let Some(action) = args.first() {
                     self.shortcuts_action(action, window, cx);
@@ -5678,6 +5684,226 @@ mod tests {
         fixture.actor.shutdown();
     }
 
+    /// Fake transcripts are process-global test state, so every Generate
+    /// Captions test runs one at a time.
+    fn captions_test_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(Default::default)
+    }
+
+    /// A linked video clip named "Interview" in the test project, selected:
+    /// the captionable target every Generate Captions test starts from.
+    fn captionable_clip(fixture: &OpenedEditor, file: &str) -> std::path::PathBuf {
+        use pm_kernel::commands::media::CopiedMedia;
+        use pm_kernel::project_io::{MediaEntry, MediaSource};
+
+        let media_path = fixture._temporary.path().join(file);
+        std::fs::write(&media_path, b"not really audio, but a linked fixture").unwrap();
+        let length = std::fs::metadata(&media_path).unwrap().len();
+        let asset_id = "speech-asset";
+        let layer_id = "speech-layer";
+        let entry = MediaEntry {
+            id: asset_id.into(),
+            media_type: "video/mp4".into(),
+            revision: "fixture".into(),
+            source: MediaSource::File {
+                path: media_path.clone(),
+                length,
+                sha256: None,
+            },
+        };
+        let asset = serde_json::json!({
+            "name":"Fake speech","kind":"video","duration":4.0,"format":"mp4"
+        });
+        let asset = pm_model::json::parse(&asset.to_string()).unwrap();
+        let (_, pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(mut add))) =
+            project::add_layer(
+                "video",
+                Some(layer_id.into()),
+                0.,
+                Some(4.),
+                Default::default(),
+            )
+        else {
+            unreachable!()
+        };
+        add.id = layer_id.into();
+        add.name = Some("Interview".into());
+        add.content =
+            match pm_model::json::parse(&format!(r#"{{"asset":"{asset_id}","trim":0,"speed":1}}"#))
+                .unwrap()
+            {
+                pm_model::Value::Object(map) => map,
+                _ => unreachable!(),
+            };
+        let commands = vec![
+            pm_kernel::MediaCommand::AddCopy {
+                asset_id: asset_id.into(),
+                asset,
+                media: Some(CopiedMedia(std::sync::Arc::new(entry))),
+                originals: vec![],
+            }
+            .into(),
+            pm_kernel::LayerCommand::Add(add).into(),
+        ];
+        let ack = fixture.kernel.call_blocking(
+            &fixture.session.project,
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: Some("Fixture media".into()),
+                    expected_revision: None,
+                    body: pm_kernel::WriteBody::Commands(commands),
+                },
+            ),
+        );
+        assert!(ack.is_ok(), "fixture media transaction failed: {ack:?}");
+        assert!(
+            fixture
+                .kernel
+                .call_blocking(
+                    &fixture.session.project,
+                    Request::new(
+                        Caller::native(),
+                        SelectionCall::Layers {
+                            ids: vec![layer_id.into()],
+                            add: false,
+                        },
+                    ),
+                )
+                .is_ok()
+        );
+        media_path
+    }
+
+    /// Without a runtime the captionable selection is told the truth, and
+    /// without a model the model sheet or its store-less refusal appears:
+    /// never a silent no-op, never a pretended caption layer.
+    #[gpui::test]
+    fn generate_captions_refuses_truthfully_without_runtime_or_model(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _serial = captions_test_lock().lock().unwrap();
+        let fixture = opened_editor(cx);
+        super::caption_tasks::reset_for_tests();
+        captionable_clip(&fixture, "no-runtime-speech.wav");
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.refresh(cx);
+                editor.generate_captions(None, cx);
+            });
+        });
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, _cx| {
+                if !crate::transcription::runtime_available() {
+                    assert_eq!(
+                        editor.status,
+                        "Captions can’t be generated: the transcription runtime is missing."
+                    );
+                } else {
+                    // No store is installed in this test process, so the
+                    // missing store/model refuses visibly rather than no-oping.
+                    assert_eq!(editor.status, "Transcription isn’t available here.");
+                }
+            });
+        });
+        assert!(
+            super::caption_tasks::tasks()
+                .lock()
+                .unwrap()
+                .all()
+                .is_empty(),
+            "a refused generation starts no background task"
+        );
+        fixture.actor.shutdown();
+    }
+
+    /// A path-keyed fake speech runtime drives the Linux Generate Captions
+    /// flow end to end: target selection, source/composition word mapping,
+    /// Background Tasks completion and one kernel captions layer write.
+    #[gpui::test]
+    fn generate_captions_fake_runtime_writes_a_kernel_layer(cx: &mut gpui::TestAppContext) {
+        use pm_transcribe::pipeline::{Segment, Word};
+
+        let _serial = captions_test_lock().lock().unwrap();
+        let fixture = opened_editor(cx);
+        super::caption_tasks::reset_for_tests();
+        let media_path = captionable_clip(&fixture, "fake-speech.wav");
+        crate::transcription::install_fake_transcript(
+            &media_path,
+            crate::transcription::Transcript {
+                model_id: "fake".into(),
+                language: Some("en".into()),
+                duration: 2.,
+                timing: "word".into(),
+                segments: vec![Segment {
+                    text: "hello captions".into(),
+                    start: 0.,
+                    end: 1.,
+                    words: vec![
+                        Word {
+                            text: "hello".into(),
+                            start: 0.,
+                            end: 0.45,
+                            confidence: None,
+                        },
+                        Word {
+                            text: "captions".into(),
+                            start: 0.5,
+                            end: 1.,
+                            confidence: None,
+                        },
+                    ],
+                }],
+            },
+        );
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.refresh(cx);
+                editor.generate_captions(None, cx);
+            });
+        });
+        let doc = wait_for_captions(&fixture, cx, |doc| {
+            doc.layers.iter().any(|layer| {
+                layer
+                    .cues
+                    .iter()
+                    .any(|cue| cue.text.contains("hello captions"))
+            })
+        });
+        let layer = doc
+            .layers
+            .iter()
+            .find(|layer| {
+                layer
+                    .cues
+                    .iter()
+                    .any(|cue| cue.text.contains("hello captions"))
+            })
+            .unwrap();
+        let published = fixture
+            .kernel
+            .published(&fixture.session.project)
+            .expect("captioned project publication");
+        let document = pm_model::json::to_canonical_string(
+            &published.snapshot.root().expect("document root").to_value(),
+        );
+        assert!(document.contains("Interview Captions"), "{document}");
+        assert!(document.contains("\"en\""), "{document}");
+        let text: Vec<_> = layer.cues.iter().map(|cue| cue.text.as_str()).collect();
+        assert_eq!(text, ["hello captions"]);
+        let row = super::caption_tasks::tasks()
+            .lock()
+            .unwrap()
+            .all()
+            .into_iter()
+            .find(|task| task.title.contains("Interview"))
+            .expect("the captions background task row was projected");
+        assert_eq!(row.state, pm_promedia::tasks::TaskState::Completed);
+        crate::transcription::remove_fake_transcript(&media_path);
+        fixture.actor.shutdown();
+    }
+
     #[gpui::test]
     fn caption_text_and_timing_edits_write_kernel_cues(cx: &mut gpui::TestAppContext) {
         let fixture = opened_editor(cx);
@@ -5820,12 +6046,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn generate_captions_is_truthfully_unavailable_before_c18(cx: &mut gpui::TestAppContext) {
+    fn generate_captions_requires_a_captionable_selection(cx: &mut gpui::TestAppContext) {
         let fixture = opened_editor(cx);
         cx.update(|cx| {
             fixture.editor.update(cx, |editor, cx| {
                 assert!(editor.captions_command("generateCaptions", cx));
-                assert_eq!(editor.status, "Transcription isn’t available here.");
+                assert_eq!(editor.status, "Select an audio or video clip to caption.");
             });
         });
         fixture.actor.shutdown();

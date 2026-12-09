@@ -1,13 +1,13 @@
 //! Generate Captions (S090; today's `captions/generate.ts` and its command):
-//! the speech of the selected audio and video clips, transcribed on this Mac,
+//! the speech of the selected audio and video clips, transcribed locally,
 //! placed on the composition through each clip's trim, speed and time
 //! remapping and split into readable cues, added as one captions layer in one
 //! Undo step. Runs off main as a Background Tasks row with Cancel; the agent's
 //! `generate_captions` runs the same [`generate`].
-use crate::{
-    session::Controller,
-    transcription::{self, Failure},
-};
+#[cfg(target_os = "macos")]
+use crate::session::Controller;
+use crate::transcription::{self, Failure};
+#[cfg(target_os = "macos")]
 use gpui::Context;
 use pm_captions::{
     CaptionWord,
@@ -154,6 +154,7 @@ pub enum Outcome {
     Empty,
 }
 /// Media originals by asset id, for the clips' sources.
+#[cfg(target_os = "macos")]
 pub fn originals(
     published: &Published,
     profile: &Path,
@@ -166,6 +167,135 @@ pub fn originals(
     )
     .map(|r| r.catalog.originals.into_iter().collect())
     .unwrap_or_default()
+}
+
+/// Linux media originals. Linked files decode in place; embedded and in-memory
+/// bytes are copied once into the profile's media cache under a stable private
+/// name, using the kernel media entry's own verified read capability.
+#[cfg(target_os = "linux")]
+pub fn originals(
+    published: &Published,
+    profile: &Path,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    use pm_kernel::project_io::MediaSource;
+
+    fn extension(media_type: &str, asset: Option<&pm_model::Node>) -> String {
+        let field = |key| asset?.get(key).and_then(crate::node_string);
+        let name_extension = field("name")
+            .and_then(|name| Path::new(name).extension()?.to_str())
+            .map(str::to_ascii_lowercase);
+        field("format")
+            .map(str::to_ascii_lowercase)
+            .into_iter()
+            .chain(name_extension)
+            .find(|e| {
+                matches!(
+                    e.as_str(),
+                    "mp4"
+                        | "mov"
+                        | "m4v"
+                        | "webm"
+                        | "mkv"
+                        | "wav"
+                        | "mp3"
+                        | "ogg"
+                        | "flac"
+                        | "aac"
+                        | "m4a"
+                )
+            })
+            .unwrap_or_else(|| match media_type {
+                "video/mp4" => "mp4".into(),
+                "video/quicktime" => "mov".into(),
+                "video/webm" => "webm".into(),
+                "video/x-matroska" => "mkv".into(),
+                "audio/wav" | "audio/x-wav" => "wav".into(),
+                "audio/mpeg" => "mp3".into(),
+                "audio/ogg" => "ogg".into(),
+                "audio/flac" => "flac".into(),
+                "audio/aac" => "aac".into(),
+                "audio/mp4" => "m4a".into(),
+                _ => "bin".into(),
+            })
+    }
+
+    let mut out = std::collections::BTreeMap::new();
+    let objects = profile.join("media-cache").join("objects");
+    if std::fs::create_dir_all(&objects).is_err() {
+        return out;
+    }
+    let assets = published
+        .snapshot
+        .root()
+        .and_then(|root| root.get("assets"));
+    for item in published.media.iter() {
+        let id = item.id.to_string();
+        if published.media.is_proxy_only(&id) {
+            continue;
+        }
+        if let MediaSource::File { path, length, .. } = &item.source
+            && path
+                .extension()
+                .is_some_and(|extension| extension != "media")
+        {
+            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == *length) {
+                out.insert(id, path.clone());
+            }
+            continue;
+        }
+        let asset = assets.and_then(|assets| assets.get(&id));
+        // The macOS media cache's object key: content-addressed when the
+        // digest is known, so both platforms share materialized originals.
+        let key = {
+            use sha2::Digest as _;
+            let hash = match &item.source {
+                MediaSource::Embedded {
+                    sha256: Some(hash), ..
+                }
+                | MediaSource::File {
+                    sha256: Some(hash), ..
+                } => hash.clone(),
+                MediaSource::Embedded { file, offset, .. } => {
+                    format!(
+                        "{:x}",
+                        sha2::Sha256::digest(format!("{}\0{offset}\0{}", file.hash, item.length()))
+                    )
+                }
+                MediaSource::File { path, .. } => format!(
+                    "{:x}",
+                    sha2::Sha256::digest(format!(
+                        "{}\0{}\0{}",
+                        path.display(),
+                        item.revision,
+                        item.length()
+                    ))
+                ),
+                MediaSource::Memory(bytes) => format!("{:x}", sha2::Sha256::digest(bytes)),
+            };
+            hash
+        };
+        let path = objects.join(format!(
+            "{}.{}",
+            key,
+            extension(&item.media_type.to_string(), asset)
+        ));
+        let present =
+            std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == item.length());
+        let copied = if present {
+            true
+        } else {
+            let staged = path.with_extension(format!("{}.tmp", std::process::id()));
+            let copied = item.copy_to(&staged).is_ok() && std::fs::rename(&staged, &path).is_ok();
+            if !copied {
+                let _ = std::fs::remove_file(&staged);
+            }
+            copied
+        };
+        if copied {
+            out.insert(id, path);
+        }
+    }
+    out
 }
 /// Transcribes each target's visible source span and segments the words.
 /// Blocking: run it off main. `progress` gets 0…1 for the whole job.
@@ -229,6 +359,7 @@ pub fn generate(
     })
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     /// Generate Captions on `ids` (the selection when `None`).
     pub fn generate_captions(&mut self, ids: Option<Vec<String>>, cx: &mut Context<Self>) {

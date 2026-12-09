@@ -11,11 +11,13 @@ use crate::captions_panel::{
 use crate::document_paths;
 use crate::platform::{PickError, PickKind, PlatformIo};
 use crate::seams::file_drop::{FileDrops, system_file_drops};
+use crate::seams::sheet::surface_blueprint;
 use crate::seams::sheet::{
     SheetBlueprint, SheetButtonSpec, SheetChoiceRow, SheetChoiceStyle, SheetEvent, SheetHost,
     SheetId, SheetPopupRow, SheetRowSpec,
 };
 use crate::seams::window::WindowRef;
+use crate::surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId};
 use gpui::{prelude::*, *};
 use pm_captions::CaptionFormat;
 use pm_design::Tokens;
@@ -110,6 +112,8 @@ pub(crate) struct CaptionsState {
     panel_focus: Option<FocusHandle>,
     pending_edit: Option<(String, String)>,
     export_sheet: Option<SheetId>,
+    speech_sheet: Option<SheetId>,
+    generating: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CaptionsState {
@@ -118,6 +122,7 @@ impl CaptionsState {
         self.timing = None;
         self.pending_edit = None;
         self.export_sheet = None;
+        self.speech_sheet = None;
     }
 }
 
@@ -297,7 +302,7 @@ impl Editor {
             "addCaption" => self.add_caption(cx),
             "importCaptions" => self.pick_captions_import(cx),
             "exportCaptions" => self.show_captions_export_sheet(self.window_ref(), cx),
-            "generateCaptions" => self.generate_captions_unavailable(cx),
+            "generateCaptions" => self.generate_captions(None, cx),
             "deleteCaptions" => return self.delete_captions(cx),
             "splitCaption" => return self.split_caption_at_playhead(cx),
             other if other.starts_with("captions.layer:") => {
@@ -338,8 +343,399 @@ impl Editor {
         true
     }
 
-    pub(crate) fn generate_captions_unavailable(&mut self, cx: &mut Context<Self>) {
-        self.message("Transcription isn’t available here.", cx);
+    /// The model download/choice sheet used when generation needs a model,
+    /// mirroring macOS `model_sheet`: the offered word-timing models,
+    /// recommended first; Download keeps the sheet with its progress and the
+    /// generation continues once the model is ready. Cancelling the sheet
+    /// leaves the download running in Settings › Transcription.
+    fn speech_model_sheet(&mut self, reason: &str, ids: Vec<String>, cx: &mut Context<Self>) {
+        use pm_services::surfaces::transcription::Status;
+        if self.captions.speech_sheet.is_some() {
+            return;
+        }
+        let Some(store) = pm_builtins::speech::store().cloned() else {
+            self.message("Transcription isn’t available here.", cx);
+            return;
+        };
+        let status: Status = match serde_json::from_value(store.status()) {
+            Ok(status) => status,
+            Err(_) => {
+                self.message("Couldn’t read the transcription models.", cx);
+                return;
+            }
+        };
+        let mut offered: Vec<_> = status.offered(true).into_iter().cloned().collect();
+        offered.sort_by_key(|model| !model.recommended);
+        if offered.is_empty() {
+            self.message(reason, cx);
+            return;
+        }
+        let raw = store.status();
+        let facts = |id: &str| {
+            raw["models"]
+                .as_array()
+                .and_then(|models| models.iter().find(|model| model["id"] == id))
+                .map(|model| {
+                    let name = model["name"].as_str().unwrap_or(id);
+                    let tag = if model["recommended"] == true {
+                        " · Recommended"
+                    } else {
+                        ""
+                    };
+                    format!("{name}{tag} — {}", pm_builtins::speech::facts(model))
+                })
+                .unwrap_or_else(|| id.to_owned())
+        };
+        let mut field = Field::new(
+            "model",
+            "Speech Model",
+            NativePiece::PopUpButton,
+            offered.iter().map(|model| facts(&model.id)).collect(),
+        );
+        field.description = Some("Runs on this computer. Your audio is never uploaded.".into());
+        let owner = self.window_ref();
+        let mut surface = Surface::sheet(
+            DialogId("captions-speech-model".into()),
+            WindowId(owner.key().to_string()),
+            "Download a Speech Model",
+            vec![field],
+            "Download",
+        );
+        surface.line = Some(reason.into());
+        surface.first_selected = Some("model".into());
+        let blueprint = surface_blueprint(&surface);
+        let opened = match self
+            .sheet_host
+            .open_blueprint(&owner, blueprint, Some("model"))
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.message(format!("Couldn’t open the speech-model sheet: {error}"), cx);
+                return;
+            }
+        };
+        let sheet = opened.id;
+        self.captions.speech_sheet = Some(sheet);
+        self.sheet_host.notify(cx);
+        let events = opened.events;
+        cx.spawn(async move |this, cx| {
+            let mut chosen: Option<String> = None;
+            loop {
+                let mut batch = Vec::new();
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                if events.is_closed() {
+                    let _ = this.update(cx, |editor, cx| {
+                        if editor.captions.speech_sheet == Some(sheet) {
+                            editor.captions.speech_sheet = None;
+                            editor.sheet_host.notify(cx);
+                        }
+                    });
+                    return;
+                }
+                enum Step {
+                    Keep,
+                    Close,
+                    Generate(Vec<String>),
+                }
+                let step = this
+                    .update(cx, |editor, cx| {
+                        if editor.captions.speech_sheet != Some(sheet) {
+                            return Step::Close;
+                        }
+                        for event in batch {
+                            match event {
+                                SheetEvent::Action(action) if action == "cancel" => {
+                                    // The download keeps going; Settings › Transcription shows it.
+                                    return Step::Close;
+                                }
+                                SheetEvent::Cancelled => return Step::Close,
+                                SheetEvent::Action(action) if action == "apply" => {
+                                    if chosen.is_none() {
+                                        let index =
+                                            editor.sheet_host.popup(sheet, "model").unwrap_or(0);
+                                        if let Some(model) = offered.get(index) {
+                                            let id = model.id.clone();
+                                            if let Err(error) = store.download(&id) {
+                                                editor.sheet_host.describe(
+                                                    sheet,
+                                                    "model",
+                                                    &error,
+                                                    pm_shell::scale().colors.danger,
+                                                );
+                                            } else {
+                                                editor.sheet_host.enable(sheet, "apply", false);
+                                                chosen = Some(id);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        // A download in progress: show it, and go on once it lands.
+                        if let Some(id) = &chosen {
+                            let status = store.status();
+                            let model = status["models"]
+                                .as_array()
+                                .and_then(|models| {
+                                    models.iter().find(|model| model["id"] == id.as_str())
+                                })
+                                .cloned()
+                                .unwrap_or_default();
+                            match model["state"].as_str() {
+                                Some("ready") => {
+                                    return Step::Generate(ids.clone());
+                                }
+                                Some("error") => {
+                                    editor.sheet_host.describe(
+                                        sheet,
+                                        "model",
+                                        model["error"]
+                                            .as_str()
+                                            .unwrap_or("The download failed. Try again."),
+                                        pm_shell::scale().colors.danger,
+                                    );
+                                    editor.sheet_host.enable(sheet, "apply", true);
+                                    chosen = None;
+                                }
+                                _ => {
+                                    let done = model["downloadedBytes"].as_u64().unwrap_or(0);
+                                    let size = model["size"].as_u64().unwrap_or(0);
+                                    editor.sheet_host.describe(
+                                        sheet,
+                                        "model",
+                                        &format!(
+                                            "Downloading {} — {} of {}",
+                                            model["name"].as_str().unwrap_or(""),
+                                            pm_transcribe::store::format_bytes(done),
+                                            pm_transcribe::store::format_bytes(size)
+                                        ),
+                                        pm_shell::scale().colors.secondary,
+                                    );
+                                }
+                            }
+                        }
+                        editor.sheet_host.notify(cx);
+                        Step::Keep
+                    })
+                    .unwrap_or(Step::Close);
+                match step {
+                    Step::Keep => {}
+                    Step::Close => {
+                        let _ = this.update(cx, |editor, cx| {
+                            editor.sheet_host.close(sheet);
+                            editor.captions.speech_sheet = None;
+                            editor.sheet_host.notify(cx);
+                        });
+                        return;
+                    }
+                    Step::Generate(ids) => {
+                        let _ = this.update(cx, |editor, cx| {
+                            editor.sheet_host.close(sheet);
+                            editor.captions.speech_sheet = None;
+                            editor.sheet_host.notify(cx);
+                            editor.generate_captions(Some(ids), cx);
+                        });
+                        return;
+                    }
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Generate Captions on `ids` (the selection when `None`), mirroring the
+    /// macOS flow: SheetHost for the missing-model choice, a Background Tasks
+    /// row with progress and cancel, a notification on completion, and the
+    /// shared kernel caption-layer write. Linux adds the explicit runtime
+    /// capability check before any download is offered.
+    pub(crate) fn generate_captions(&mut self, ids: Option<Vec<String>>, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone() else {
+            return;
+        };
+        let ids = ids.unwrap_or_else(|| self.timeline.selection.layers().to_vec());
+        let Some((_comp_id, comp)) = crate::captions_generate::open_comp(&published) else {
+            return;
+        };
+        let targets = crate::captions_generate::targets(&comp, &ids);
+        if targets.is_empty() {
+            self.message("Select an audio or video clip to caption.", cx);
+            return;
+        }
+        if self.captions.generating.is_some() {
+            self.message("Captions are already being generated.", cx);
+            return;
+        }
+        if !crate::transcription::runtime_available() {
+            self.message(
+                "Captions can’t be generated: the transcription runtime is missing.",
+                cx,
+            );
+            return;
+        }
+        if !crate::transcription::model_available(true) {
+            let Some(store) = crate::transcription::store() else {
+                self.message("Transcription isn’t available here.", cx);
+                return;
+            };
+            let reason = if store.active().is_some() {
+                "Captions need a speech model that times each word."
+            } else {
+                "Captions need a speech model."
+            };
+            self.speech_model_sheet(reason, ids, cx);
+            return;
+        }
+        let document = published.snapshot.doc_id;
+        let total = targets
+            .iter()
+            .map(|target| target.dur)
+            .sum::<f64>()
+            .ceil()
+            .max(1.) as u64;
+        let title = if targets.len() == 1 {
+            targets[0].name.clone()
+        } else {
+            format!("{} clips", targets.len())
+        };
+        let project = published.project.clone();
+        let task = match super::caption_tasks::CaptionTask::begin(title, &project, total) {
+            Ok(task) => task,
+            Err(error) => {
+                self.message(format!("Captions couldn’t start: {error}"), cx);
+                return;
+            }
+        };
+        let cancel = task.cancel.clone();
+        self.captions.generating = Some(cancel.clone());
+        let progress_task = task.clone();
+        let progress = std::sync::Arc::new(move |fraction: f64| {
+            progress_task.progress((fraction * total as f64) as u64, total);
+        }) as std::sync::Arc<dyn Fn(f64) + Send + Sync>;
+        let profile = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::captions_generate::generate(
+                        &published, &targets, &profile, &cancel, progress,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.captions.generating = None;
+                if editor.published.as_ref().map(|p| p.snapshot.doc_id) != Some(document) {
+                    task.finish(Err("The project changed before captions were ready.".into()));
+                    editor.message("The project changed before captions were ready.", cx);
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok(crate::captions_generate::Outcome::Captions {
+                        cues,
+                        count,
+                        language,
+                        name,
+                    }) => {
+                        let (layer_id, command) =
+                            crate::captions_panel::cues_command(&name, cues, language);
+                        editor.captions_apply(
+                            "Generate Captions",
+                            vec![command],
+                            move |editor, cx| {
+                                editor.captions.chosen = Some(layer_id.clone());
+                                editor.captions_select_only(&layer_id, cx);
+                                let noun = if count == 1 { "caption" } else { "captions" };
+                                editor.message(format!("Added {count} {noun}"), cx);
+                            },
+                            cx,
+                        );
+                        task.finish(Ok(()));
+                        let noun = if count == 1 { "caption" } else { "captions" };
+                        crate::notifications::captions_finished(
+                            true,
+                            &format!("Added {count} {noun}"),
+                            cx,
+                        );
+                    }
+                    Ok(crate::captions_generate::Outcome::Empty) => {
+                        task.finish(Ok(()));
+                        editor.message("No speech was found in the selected clips.", cx);
+                    }
+                    Err(crate::transcription::Failure::ModelMissing(_)) => {
+                        task.finish(Err("A speech model is missing.".into()));
+                        editor.speech_model_sheet("Captions need a speech model.", ids.clone(), cx);
+                    }
+                    Err(crate::transcription::Failure::Cancelled) => {
+                        task.finish(Err("cancelled".into()));
+                        editor.message("Caption generation was cancelled.", cx);
+                    }
+                    Err(error) => {
+                        let text = error.to_string();
+                        task.finish(Err(text.clone()));
+                        editor.message(format!("Couldn’t generate captions. {text}"), cx);
+                        crate::notifications::captions_finished(false, &text, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Settings › Transcription's Delete… confirmation on Linux.
+    pub(crate) fn confirm_speech_delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(store) = pm_builtins::speech::store().cloned() else {
+            return;
+        };
+        let status = store.status();
+        let Some(model) = status["models"]
+            .as_array()
+            .and_then(|models| models.iter().find(|model| model["id"] == id))
+            .cloned()
+        else {
+            return;
+        };
+        let name = model["name"].as_str().unwrap_or(id).to_owned();
+        let size = pm_transcribe::store::format_bytes(model["size"].as_u64().unwrap_or(0));
+        use crate::seams::alert::{Alert, AlertHost, Button};
+        let alert = Alert::new(
+            format!("Delete {name}?"),
+            format!("This frees {size}. You can download it again at any time."),
+            vec![
+                Button::new("Cancel", false).default().cancel(),
+                Button::new("Delete", true).destructive(),
+            ],
+        );
+        let owner = self.window_ref();
+        let answer = self.alert_host.show(&owner, alert, cx);
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            if answer
+                .answer
+                .recv()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|outcome| outcome.action)
+            {
+                let removed = cx
+                    .background_executor()
+                    .spawn(async move { store.remove(&id) })
+                    .await;
+                if let Err(error) = removed {
+                    let _ = this.update(cx, |editor, cx| {
+                        editor.failure("Captions", format!("Couldn’t delete {name}. {error}"), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn add_caption(&mut self, cx: &mut Context<Self>) {
@@ -1159,7 +1555,7 @@ impl Editor {
                     "Generate…",
                     tokens.clone(),
                     cx,
-                    |editor, cx| editor.generate_captions_unavailable(cx),
+                    |editor, cx| editor.generate_captions(None, cx),
                 ))
                 .into_any_element()
         });
@@ -1387,7 +1783,7 @@ impl Editor {
             tokens.clone(),
             cx,
             |editor, cx| {
-                editor.generate_captions_unavailable(cx);
+                editor.generate_captions(None, cx);
             },
         );
 
