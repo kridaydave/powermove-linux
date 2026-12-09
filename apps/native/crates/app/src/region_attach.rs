@@ -10,12 +10,9 @@ use crate::session::Controller;
 use gpui::*;
 use serde_json::{Value, json};
 
-#[cfg(target_os = "macos")]
 const MAX_CAPTURE_EDGE: u32 = 2048;
-#[cfg(target_os = "macos")]
 type CapturePixels = (String, u32, u32, Vec<u8>);
 
-#[cfg(target_os = "macos")]
 fn viewer_readback_width([w, h]: [f64; 2]) -> u32 {
     (w * (f64::from(MAX_CAPTURE_EDGE) / w.max(h)).min(1.))
         .floor()
@@ -34,8 +31,13 @@ pub(crate) fn composition_region(
 ) -> Option<(u32, u32, u32, u32)> {
     let [cw, ch] = size;
     if ![x, y, w, h, origin.0, origin.1, scale, cw, ch]
-        .into_iter().all(f64::is_finite)
-        || scale <= 0. || cw <= 0. || ch <= 0. || w < 0. || h < 0.
+        .into_iter()
+        .all(f64::is_finite)
+        || scale <= 0.
+        || cw <= 0.
+        || ch <= 0.
+        || w < 0.
+        || h < 0.
     {
         return None;
     }
@@ -54,7 +56,6 @@ pub(crate) fn composition_region(
 }
 
 /// `rgba`'s pixels (`width` wide) inside `x, y, w, h`, clamped to the image.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn crop(
     rgba: &[u8],
     width: u32,
@@ -62,7 +63,10 @@ pub(crate) fn crop(
     (x, y, w, h): (u32, u32, u32, u32),
 ) -> (u32, u32, Vec<u8>) {
     let stride = width as usize * 4;
-    if stride.checked_mul(height as usize).is_none_or(|len| len > rgba.len()) {
+    if stride
+        .checked_mul(height as usize)
+        .is_none_or(|len| len > rgba.len())
+    {
         return (0, 0, Vec::new());
     }
     let (x, y) = (x.min(width), y.min(height));
@@ -76,7 +80,6 @@ pub(crate) fn crop(
     (w, h, out)
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -88,7 +91,6 @@ pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
@@ -102,8 +104,76 @@ pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((info.width, info.height, buf))
 }
 
+/// The settled-frame readback size used for a composition: at most 2048 on
+/// its long edge and 1280 wide, preserving aspect ratio.
+pub(crate) fn composition_capture_size(size: [f64; 2]) -> Option<[u32; 2]> {
+    if !size.iter().copied().all(f64::is_finite) || size[0] <= 0. || size[1] <= 0. {
+        return None;
+    }
+    let width = viewer_readback_width(size);
+    let height = (size[1] * f64::from(width) / size[0])
+        .round()
+        .clamp(1., f64::from(MAX_CAPTURE_EDGE)) as u32;
+    Some([width, height])
+}
+
+/// Crop a settled readback to a composition-space region and shape it as a
+/// PNG attachment payload. Readback texels are premultiplied; like the
+/// desktop readback, transparent composition pixels are composited over black
+/// rather than being enlarged into an alpha-channel PNG.
+pub(crate) fn captured_region_record(
+    frame: &pm_engine_service::runtime::SettledFrame,
+    composition_size: [f64; 2],
+    region: (u32, u32, u32, u32),
+    target_context: Value,
+    caption: &str,
+    captured_time: f64,
+) -> Result<Value, String> {
+    use pm_engine_service::runtime::SettledPixelFormat;
+    if !composition_size.iter().copied().all(f64::is_finite)
+        || composition_size[0] <= 0.
+        || composition_size[1] <= 0.
+    {
+        return Err("The composition size is invalid for region capture.".into());
+    }
+    frame.validate().map_err(|error| error.to_string())?;
+    if frame.format != SettledPixelFormat::Srgb8RgbaPremultiplied {
+        return Err("The settled frame capture has an unsupported pixel format.".into());
+    }
+    let [w, h] = frame.size;
+    let mut rgba = frame.pixels.clone();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    let at_x = |v: u32| (v as f64 * f64::from(w) / composition_size[0]).round() as u32;
+    let at_y = |v: u32| (v as f64 * f64::from(h) / composition_size[1]).round() as u32;
+    let whole = region
+        == (
+            0,
+            0,
+            composition_size[0].round() as u32,
+            composition_size[1].round() as u32,
+        );
+    let (cw, ch, cut) = crop(
+        &rgba,
+        w,
+        h,
+        (
+            at_x(region.0).min(w.saturating_sub(1)),
+            at_y(region.1).min(h.saturating_sub(1)),
+            at_x(region.2).max(1),
+            at_y(region.3).max(1),
+        ),
+    );
+    let name = if whole {
+        format!("Frame {}.png", clock(captured_time))
+    } else {
+        format!("Frame {} selection.png", clock(captured_time))
+    };
+    region_record((name, cw, ch, cut), target_context, caption)
+}
+
 /// Build the single durable attachment record directly from the capture.
-#[cfg(target_os = "macos")]
 fn region_record(
     (name, width, height, pixels): CapturePixels,
     target_context: Value,
@@ -144,35 +214,6 @@ fn region_record(
         "screenPick": true,
         "caption": caption,
         "promptNote": format!("Screen selection: {caption}"),
-    }))
-}
-
-/// A geometry-only region attachment. Linux does not read back or capture a
-/// frame here (that is the capture seam's later work); the payload says so in
-/// the attachment itself instead of masquerading as a picture. Its
-/// `targetContext` is the same spatial anchor macOS produces for a screen pick.
-pub(crate) fn geometry_region_record(
-    name: String,
-    target_context: Value,
-    caption: &str,
-) -> Result<Value, String> {
-    let content = json!({
-        "kind": "powermove.region-geometry",
-        "capture": "unavailable",
-        "caption": caption,
-        "targetContext": target_context,
-    })
-    .to_string();
-    Ok(json!({
-        "id": pm_kernel::new_id("attachment"),
-        "name": name,
-        "size": content.len(),
-        "type": "application/json",
-        "content": content,
-        "targetContext": target_context,
-        "screenPick": true,
-        "caption": caption,
-        "promptNote": format!("Screen selection geometry: {caption}. Image capture is unavailable in this Linux build; use the target geometry, not pixels."),
     }))
 }
 
@@ -464,7 +505,8 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{
-        composition_region, crop, decode_png, encode_png, geometry_region_record, region_layers,
+        captured_region_record, composition_capture_size, composition_region, crop, decode_png,
+        encode_png, region_layers,
     };
 
     use gpui::{AnyElement, App, AppContext, Context, Entity, TestAppContext, Window};
@@ -771,26 +813,186 @@ mod tests {
         );
     }
     #[test]
-    fn geometry_region_records_carry_the_spatial_anchor_without_claiming_pixels() {
-        let record = geometry_region_record(
-            "Frame 0:01.00 selection geometry.json".into(),
-            json!({"area":[10,20,30,40],"compositionId":"c"}),
+    fn captured_region_records_carry_real_cropped_png_pixels() {
+        use base64::Engine;
+        use pm_engine_service::runtime::{SettledFrame, SettledPixelFormat};
+
+        // 4×4 pixels: red = x, green = y, blue = x+y. The contract supplies
+        // premultiplied texels; attachment PNGs are opaque over black.
+        let mut pixels = vec![];
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                pixels.extend_from_slice(&[x * 40, y * 40, (x + y) * 20, 128]);
+            }
+        }
+        let frame = SettledFrame {
+            time: pm_protocol::common::Ticks::ZERO,
+            size: [4, 4],
+            format: SettledPixelFormat::Srgb8RgbaPremultiplied,
+            pixels,
+        };
+        let record = captured_region_record(
+            &frame,
+            [4., 4.],
+            (1, 1, 2, 2),
+            json!({"area":[1,1,2,2],"compositionId":"c"}),
             "Viewer · 0:01.00",
+            1.,
         )
         .unwrap();
-        assert_eq!(record["type"], "application/json");
-        assert_eq!(record["targetContext"]["area"], json!([10, 20, 30, 40]));
-        assert!(record.get("dataUrl").is_none());
-        assert!(record.get("thumbnail").is_none());
+        assert_eq!(record["type"], "image/png");
+        assert_eq!(record["targetContext"]["area"], json!([1, 1, 2, 2]));
+        assert_eq!(record["screenPick"], true);
+        assert!(record["thumbnail"].is_string());
+        assert!(record.get("content").is_none());
         assert!(
             record["promptNote"]
                 .as_str()
                 .unwrap()
-                .contains("not pixels")
+                .contains("Screen selection")
         );
-        let content: Value = serde_json::from_str(record["content"].as_str().unwrap()).unwrap();
-        assert_eq!(content["capture"], "unavailable");
-        assert_eq!(content["targetContext"]["compositionId"], "c");
+        let data = record["dataUrl"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let (w, h, decoded) = decode_png(&png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            decoded,
+            vec![
+                40, 40, 40, 255, 80, 40, 60, 255, //
+                40, 80, 60, 255, 80, 80, 80, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn composition_capture_size_preserves_aspect_inside_the_readback_limits() {
+        assert_eq!(composition_capture_size([16., 16.]), Some([16, 16]));
+        assert_eq!(composition_capture_size([1920., 1080.]), Some([1280, 720]));
+        assert_eq!(composition_capture_size([1080., 3840.]), Some([576, 2048]));
+        assert_eq!(composition_capture_size([0., 10.]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offscreen_runtime_pixels_become_an_agent_panel_attachment_end_to_end() {
+        use pm_engine_service::policy;
+        use pm_engine_service::runtime::{
+            EngineHost, LinuxEngineHost, MediaCatalog, SettledFrameRequest, ViewerRequest,
+        };
+        use pm_render::text::host::RenderFonts;
+        use serde_json::Value;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Memory(BTreeMap<String, Value>);
+        impl pm_agents::persistence::Store for Memory {
+            fn get(&mut self, key: &str) -> std::io::Result<Option<Value>> {
+                Ok(self.0.get(key).cloned())
+            }
+            fn set(&mut self, key: &str, value: &Value) -> std::io::Result<()> {
+                self.0.insert(key.into(), value.clone());
+                Ok(())
+            }
+        }
+
+        let root = pm_model::json::parse(
+            r##"{"id":"P","name":"P","compId":"C","compName":"C","w":16,"h":16,"fps":30,"dur":1,"bg":"#000000",
+            "layers":[{"id":"red","type":"solid","name":"red","from":0,"dur":1,"on":true,"solo":false,"mblur":false,
+            "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+            "fx":[],"masks":[],"d":{"color":"#FF0000","w":16,"h":16}}],
+            "comps":{},"assets":{},"markers":[],"work":[0,1],"params":{}}"##,
+        )
+        .unwrap();
+        let snapshot = pm_engine_service::Snapshot {
+            extension_bundle: Default::default(),
+            doc_id: 1,
+            revision: 1,
+            document: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(root)),
+                1,
+            )),
+        };
+        let gpu = pm_gpu::Gpu::new("region attachment readback test").unwrap();
+        let host = LinuxEngineHost::new(
+            gpu.device,
+            gpu.queue,
+            RenderFonts::new(pm_text::host::FontBroker::new()),
+        )
+        .unwrap();
+        let feed = pm_engine_service::resources::ResourceFeed::new(Arc::new(
+            pm_engine_service::resources::ResourceSnapshot::default(),
+        ));
+        let request = ViewerRequest {
+            composition: snapshot.render_comp(),
+            snapshot,
+            media: MediaCatalog::default(),
+            output: policy::Output {
+                width: 16,
+                height: 16,
+                display: 60,
+                headroom: 1.,
+                crop: None,
+            },
+            surface: None,
+            rate: pm_time::Rate::FPS_30,
+            end: Some(pm_protocol::common::TICKS_PER_SECOND),
+            audio: false,
+        };
+        let (_id, runtime) = host.open_viewer_fed(request, feed).unwrap();
+        assert!(runtime.capabilities().settled_frame_capture);
+        let frame = runtime
+            .capture_settled_frame(SettledFrameRequest {
+                time: pm_protocol::common::Ticks::ZERO,
+                size: [16, 16],
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap();
+        assert!(
+            frame
+                .pixels
+                .chunks_exact(4)
+                .all(|pixel| pixel[0] > 250 && pixel[1] < 4 && pixel[2] < 4)
+        );
+        let record = captured_region_record(
+            &frame,
+            [16., 16.],
+            (4, 4, 8, 8),
+            json!({"area":[4,4,8,8],"compositionId":"C"}),
+            "Viewer · 0:00.00",
+            0.,
+        )
+        .unwrap();
+        let id = record["id"].as_str().unwrap().to_owned();
+        let mut store = Memory::default();
+        let mut panel = pm_panel_agentpanel::model::Panel::load(&mut store, "p", "t", 0).unwrap();
+        panel
+            .attach_records("t", vec![record], &mut store, 1)
+            .unwrap();
+        let inspect = panel.inspect("t").unwrap();
+        assert_eq!(inspect["attachments"][0]["id"], json!(id));
+        assert_eq!(inspect["attachments"][0]["type"], json!("image/png"));
+        assert_eq!(inspect["attachments"][0]["screenPick"], json!(true));
+        assert_eq!(
+            inspect["attachments"][0]["caption"],
+            json!("Viewer · 0:00.00")
+        );
+        assert!(
+            store
+                .0
+                .get(&format!("agentAttachment.{id}"))
+                .is_some_and(|payload| payload["dataUrl"]
+                    .as_str()
+                    .is_some_and(|data| data.starts_with("data:image/png;base64,iVBORw")))
+        );
+        std::thread::sleep(Duration::from_secs(2));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 /// The Agent panel's attachment records for chosen files, matching main's
@@ -1012,14 +1013,14 @@ impl Editor {
             cx.notify();
             return;
         };
-        self.attach_region_geometry(rect, &pick, cx);
+        self.attach_region_capture(rect, &pick, cx);
         cx.notify();
     }
 
-    /// Attach the selected viewer region as geometry only. This deliberately
-    /// performs no frame capture, readback, screenshot or screen recording;
-    /// the JSON payload and prompt note both say that pixels are unavailable.
-    fn attach_region_geometry(
+    /// Attach the selected viewer region as real composition pixels read back
+    /// through the settled-frame contract. No picture is substituted when the
+    /// contract refuses: the person is told why and nothing is attached.
+    fn attach_region_capture(
         &mut self,
         rect: (f64, f64, f64, f64),
         pick: &super::RegionPick,
@@ -1072,7 +1073,24 @@ impl Editor {
             finish(self, "Select a region of the viewer picture.".into(), cx);
             return;
         };
+        let Some(capture_size) = crate::region_attach::composition_capture_size(frame.size) else {
+            finish(self, "The viewer composition size is invalid.".into(), cx);
+            return;
+        };
+        let Some(viewer_runtime) = self.ensure_viewer_runtime() else {
+            finish(self, "The viewer runtime is unavailable.".into(), cx);
+            return;
+        };
+        if !viewer_runtime.capabilities().settled_frame_capture {
+            finish(
+                self,
+                "Settled frame capture is unavailable in this Linux runtime.".into(),
+                cx,
+            );
+            return;
+        }
         let captured_time = self.time;
+        let captured_ticks = self.time_to_ticks(captured_time);
         let (layers, unavailable) =
             crate::region_attach::region_layers(&published, Some(region), captured_time);
         let stage = self.viewer.stage;
@@ -1109,37 +1127,22 @@ impl Editor {
             "layerHitMethod": "transformed-bounds intersection",
             "unavailableLayerBounds": unavailable,
         });
-        let whole = region
-            == (
-                0,
-                0,
-                frame.size[0].round() as u32,
-                frame.size[1].round() as u32,
-            );
         let clock = crate::region_attach::clock(captured_time);
         let caption = format!("Viewer · {clock}");
-        let name = if whole {
-            format!("Frame {clock} geometry.json")
-        } else {
-            format!("Frame {clock} selection geometry.json")
+        let current_capture = {
+            let capture_kernel = self.kernel.clone();
+            let captured_publication = published.clone();
+            move || {
+                capture_kernel
+                    .published(&captured_publication.project)
+                    .is_some_and(|now| {
+                        now.snapshot.doc_id == captured_publication.snapshot.doc_id
+                            && now.revision() == captured_publication.revision()
+                            && now.snapshot.open_comp() == captured_publication.snapshot.open_comp()
+                    })
+            }
         };
-        let record =
-            match crate::region_attach::geometry_region_record(name, target_context, &caption) {
-                Ok(record) => record,
-                Err(message) => {
-                    finish(self, message, cx);
-                    return;
-                }
-            };
-        let current = self
-            .kernel
-            .published(&published.project)
-            .is_some_and(|now| {
-                now.snapshot.doc_id == published.snapshot.doc_id
-                    && now.revision() == published.revision()
-                    && now.snapshot.open_comp() == published.snapshot.open_comp()
-            });
-        if !current {
+        if !current_capture() {
             finish(
                 self,
                 "The document changed during region selection. Select the region again.".into(),
@@ -1147,7 +1150,7 @@ impl Editor {
             );
             return;
         }
-        let Some(runtime) = self
+        let Some(agent_runtime) = self
             .panels
             .application
             .as_ref()
@@ -1157,10 +1160,40 @@ impl Editor {
             return;
         };
         let (project, thread) = (pick.project.clone(), pick.thread.clone());
+        let composition_size = frame.size;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { runtime.agent_attach_for(&project, &thread, vec![record]) })
+                .spawn(async move {
+                    if !current_capture() {
+                        return Err(
+                            "The document changed before region capture. Select the region again."
+                                .to_owned(),
+                        );
+                    }
+                    let frame = viewer_runtime
+                        .capture_settled_frame(pm_engine_service::runtime::SettledFrameRequest {
+                            time: captured_ticks,
+                            size: capture_size,
+                            timeout: Duration::from_secs(5),
+                        })
+                        .map_err(|error| error.to_string())?;
+                    let record = crate::region_attach::captured_region_record(
+                        &frame,
+                        composition_size,
+                        region,
+                        target_context,
+                        &caption,
+                        captured_time,
+                    )?;
+                    if !current_capture() {
+                        return Err(
+                            "The document changed during region capture. Select the region again."
+                                .to_owned(),
+                        );
+                    }
+                    agent_runtime.agent_attach_for(&project, &thread, vec![record])
+                })
                 .await;
             if let Err(message) = outcome {
                 let _ = this.update(cx, |editor, cx| report_agent_error(editor, message, cx));
