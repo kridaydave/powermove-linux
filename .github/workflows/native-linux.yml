@@ -258,6 +258,7 @@ jobs:
             pm-perf
             pm-protocol
             pm-reference
+            pm-render
             pm-stretch
             pm-time
             pm-wasm
