@@ -138,7 +138,7 @@ const encoder = new TextEncoder();
 async function wasmReplies(module, cases) {
   const lines = [];
   for (const c of cases) {
-    const { exports: x } = await WebAssembly.instantiate(module, { pm_expr: { pow: Math.pow } });
+    const { exports: x } = await WebAssembly.instantiate(module, {});
     const put = (text) => { const bytes = encoder.encode(text); const ptr = x.pm_in(bytes.length || 1); new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes); return bytes.length; };
     const out = (len) => decoder.decode(new Uint8Array(x.memory.buffer, x.pm_out_ptr(), len));
     if (x.pm_resync(put(c.doc), 1) !== 0) throw new Error('resync failed: ' + out(x.pm_out_len()));
