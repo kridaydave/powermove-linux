@@ -154,7 +154,7 @@ struct PanelUpdate {
     settings_facts: Value,
 }
 
-fn linux_ffmpeg() -> Option<PathBuf> {
+pub(super) fn linux_ffmpeg() -> Option<PathBuf> {
     std::env::var_os("POWERMOVE_FFMPEG")
         .map(PathBuf::from)
         .filter(|path| path.is_file())
@@ -1158,6 +1158,65 @@ impl Editor {
                 }
                 _ => Err("This viewer action is unavailable on Linux".into()),
             },
+            "agent.subscribe" => Err("Subscriptions are unavailable in the Linux workspace".into()),
+            "agent.settings" => {
+                self.agent_settings_request(runtime.clone(), cx);
+                Ok(Value::Null)
+            }
+            "agent.open" | "agent.pin" => {
+                self.open_panel_window("agent", None, cx);
+                Ok(Value::Null)
+            }
+            "agent.close" => {
+                if let Some(handle) = self.panels.windows.remove("agent") {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                Ok(Value::Null)
+            }
+            "agent.blur" => {
+                let key = self.window_key;
+                if let Some(handle) = cx.windows().into_iter().find(|handle| {
+                    handle
+                        .update(cx, |_, window, _| {
+                            window.window_handle().window_id().as_u64() == key
+                        })
+                        .unwrap_or(false)
+                }) {
+                    let _ = handle.update(cx, |_, window, _| window.activate());
+                }
+                Ok(Value::Null)
+            }
+            "agent.delete" => {
+                self.agent_delete_request(runtime.clone(), &request.input, cx);
+                Ok(Value::Null)
+            }
+            "agent.consent" => {
+                let effect = request.input["effect"].as_u64().unwrap_or_default();
+                self.agent_consent_request(runtime.clone(), effect, cx);
+                Ok(Value::Null)
+            }
+            "agent.attach" => {
+                self.agent_attach_request(runtime.clone(), cx);
+                Ok(Value::Null)
+            }
+            "agent.attachInput" => {
+                self.agent_attach_input_request(runtime.clone(), &request.input, cx);
+                Ok(Value::Null)
+            }
+            "agent.previewAttachment" => {
+                self.agent_preview_request(request.input.clone(), cx);
+                Ok(Value::Null)
+            }
+            "agent.media" => {
+                self.agent_media_request(request.input.clone(), cx);
+                Ok(Value::Null)
+            }
+            "agent.visual" => {
+                Err("Agent visualizations are unavailable in the Linux workspace".into())
+            }
+            "agent.pickRegion" => {
+                self.agent_pick_region_request(runtime.clone(), &request.input, cx)
+            }
             "activatePanel" => {
                 if let Some(id) = request.input.as_str()
                     && let Some(host) = &self.panels.host

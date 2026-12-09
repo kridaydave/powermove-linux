@@ -182,10 +182,77 @@ pub(super) struct Canvas {
     overlays: Rc<RefCell<Overlay>>,
 }
 
+fn mouse_at(position: Point<Pixels>) -> [f64; 2] {
+    [f32::from(position.x) as f64, f32::from(position.y) as f64]
+}
+
 impl Render for Canvas {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = self.owner.clone();
         let overlays = self.overlays.clone();
+        let picking = owner.upgrade().and_then(|entity| {
+            let editor = entity.read(cx);
+            editor
+                .region_pick
+                .clone()
+                .map(|pick| (pick, editor.viewer.stage))
+        });
+        let region_overlay = picking.and_then(|(pick, stage)| {
+            let owner_for_down = owner.clone();
+            let owner_for_cancel = owner.clone();
+            let mut overlay = div()
+                .absolute()
+                .inset_0()
+                .cursor_crosshair()
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                    let at = mouse_at(event.position);
+                    let _ = owner_for_down.update(cx, |editor, cx| {
+                        editor.region_pick_down(at, cx);
+                    });
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                    let _ = owner_for_cancel.update(cx, |editor, cx| {
+                        editor.region_pick_cancel(cx);
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(pm_shell::scale().space.md))
+                        .left_1_2()
+                        .px(px(pm_shell::scale().space.sm))
+                        .py(px(pm_shell::scale().space.xs))
+                        .rounded(px(pm_shell::scale().radius.md))
+                        .bg(rgba(0x0000_00aa))
+                        .text_color(rgb(0xffff_ffff))
+                        .text_size(px(pm_shell::scale().typography.label))
+                        .child("Drag to select a viewer region"),
+                );
+            if let Some((x, y, w, h)) = pick.rect()
+                && w >= 1.
+                && h >= 1.
+            {
+                let (ox, oy) = (
+                    f32::from(stage.origin.x) as f64,
+                    f32::from(stage.origin.y) as f64,
+                );
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .left(px((x - ox) as f32))
+                        .top(px((y - oy) as f32))
+                        .w(px(w as f32))
+                        .h(px(h as f32))
+                        .border_1()
+                        .border_color(rgb(0xffff_ffff))
+                        .bg(rgba(0x007a_ff33)),
+                );
+            }
+            Some(overlay)
+        });
+        let event_owner = owner.clone();
         div()
             .size_full()
             .relative()
@@ -230,7 +297,54 @@ impl Render for Canvas {
                         }
                         picture
                     },
-                    move |bounds, picture, window, _| {
+                    move |bounds, picture, window, _cx| {
+                        let moved = event_owner.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let handled = moved
+                                .update(cx, |editor, cx| {
+                                    if editor
+                                        .region_pick
+                                        .as_ref()
+                                        .is_some_and(|pick| pick.start.is_some())
+                                    {
+                                        editor.region_pick_move(mouse_at(event.position), cx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        });
+                        let released = event_owner.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture || event.button != MouseButton::Left
+                            {
+                                return;
+                            }
+                            let handled = released
+                                .update(cx, |editor, cx| {
+                                    if editor
+                                        .region_pick
+                                        .as_ref()
+                                        .is_some_and(|pick| pick.start.is_some())
+                                    {
+                                        editor.region_pick_up(mouse_at(event.position), cx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        });
                         let Some((frame, texture, gpu)) = picture else {
                             return;
                         };
@@ -269,6 +383,7 @@ impl Render for Canvas {
                 .size_full(),
             )
             .child(div().absolute().inset_0().child(self.gizmo.clone()))
+            .when_some(region_overlay, |root, overlay| root.child(overlay))
     }
 }
 
@@ -736,7 +851,7 @@ impl Viewer {
         ])
     }
 
-    fn frame(&self, model: &ViewModel, bounds: Bounds<Pixels>) -> Option<ViewFrame> {
+    pub(super) fn frame(&self, model: &ViewModel, bounds: Bounds<Pixels>) -> Option<ViewFrame> {
         let viewport = self.viewport(model, bounds)?;
         let navigation = self.navigation.unwrap_or(model.chrome.navigation);
         let origin = navigation.origin(viewport).ok()?;

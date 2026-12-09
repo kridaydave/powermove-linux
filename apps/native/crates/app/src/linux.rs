@@ -1,6 +1,7 @@
 #[cfg(debug_assertions)]
 mod acceptance;
 mod agent_clients;
+mod agent_ops;
 mod agents;
 mod alert;
 mod c11;
@@ -304,6 +305,27 @@ enum EditorDisposition {
     DevelopmentHarness,
 }
 
+#[derive(Clone)]
+pub(super) struct RegionPick {
+    pub project: String,
+    pub thread: String,
+    pub document: Option<(String, u64)>,
+    pub start: Option<[f64; 2]>,
+    pub current: Option<[f64; 2]>,
+}
+
+impl RegionPick {
+    pub(super) fn rect(&self) -> Option<(f64, f64, f64, f64)> {
+        let ([x0, y0], [x1, y1]) = (self.start?, self.current?);
+        let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
+        if w < 1. && h < 1. {
+            Some((x0, y0, 0., 0.))
+        } else {
+            Some((x0.min(x1), y0.min(y1), w, h))
+        }
+    }
+}
+
 struct Editor {
     kernel: KernelHandle,
     profile: PathBuf,
@@ -384,6 +406,7 @@ struct Editor {
     shuttle: crate::shuttle::Shuttle,
     skimming: crate::skimming::Skimming,
     settings: settings::SettingsState,
+    region_pick: Option<RegionPick>,
 }
 
 /// A looped run's wrap, in the direction of travel: forward plays into the
@@ -870,6 +893,7 @@ impl Editor {
             shuttle: crate::shuttle::Shuttle::default(),
             skimming,
             settings: settings::SettingsState::default(),
+            region_pick: None,
         };
         editor
     }
@@ -2883,6 +2907,9 @@ impl Editor {
         let selection_changed = self.published.as_ref().is_some_and(|old| {
             same_context && old.selection.layers() != published.selection.layers()
         });
+        if self.region_pick.is_some() && !same_context {
+            self.region_pick = None;
+        }
         let end_nudge_burst =
             end_nudge_burst_for_adoption(self.nudge_open, same_context, selection_changed);
         self.timeline.sync(&published);
