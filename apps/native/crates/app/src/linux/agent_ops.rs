@@ -703,7 +703,7 @@ impl Editor {
                                 gpui::Bounds::centered(None, size(px(720.), px(520.)), cx),
                             )),
                             kind: gpui::WindowKind::Floating,
-                            window_decorations: Some(gpui::WindowDecorations::Client),
+                            window_decorations: Some(gpui::WindowDecorations::Server),
                             app_id: Some(pm_shell::linux::APP_ID.into()),
                             ..Default::default()
                         },
