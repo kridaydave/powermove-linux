@@ -6231,22 +6231,48 @@ mod tests {
         });
     }
 
+    fn wait_for_kernel_edit(
+        fixture: &OpenedEditor,
+        cx: &mut gpui::TestAppContext,
+        mut ready: impl FnMut() -> bool,
+        failure: &str,
+    ) {
+        let events = fixture.kernel.subscribe();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            cx.run_until_parked();
+            refresh_editor(fixture, cx);
+            if ready() {
+                return;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("{failure}");
+            };
+            match events.recv_timeout(remaining) {
+                Ok(pm_kernel::KernelEvent::Published { project, .. })
+                    if project == fixture.session.project => {}
+                Ok(_) => {}
+                Err(_) => panic!("{failure}"),
+            }
+        }
+    }
+
     fn wait_for_captions(
         fixture: &OpenedEditor,
         cx: &mut gpui::TestAppContext,
         ready: impl Fn(&crate::captions_panel::Doc) -> bool,
     ) -> crate::captions_panel::Doc {
-        for _ in 0..400 {
-            cx.run_until_parked();
-            refresh_editor(fixture, cx);
-            if let Some(doc) = captions_document(fixture)
-                && ready(&doc)
-            {
-                return doc;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("the captions kernel edit did not publish")
+        let mut current = None;
+        wait_for_kernel_edit(
+            fixture,
+            cx,
+            || {
+                current = captions_document(fixture);
+                current.as_ref().is_some_and(|doc| ready(doc))
+            },
+            "the captions kernel edit did not publish",
+        );
+        current.expect("the ready captions document was just read")
     }
 
     fn wait_for_caption_layer_selection(
@@ -6254,19 +6280,17 @@ mod tests {
         cx: &mut gpui::TestAppContext,
         layer: &str,
     ) {
-        for _ in 0..400 {
-            cx.run_until_parked();
-            refresh_editor(fixture, cx);
-            if fixture
-                .kernel
-                .published(&fixture.session.project)
-                .is_some_and(|published| published.selection.layers() == [layer])
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("the captions layer selection did not publish")
+        wait_for_kernel_edit(
+            fixture,
+            cx,
+            || {
+                fixture
+                    .kernel
+                    .published(&fixture.session.project)
+                    .is_some_and(|published| published.selection.layers() == [layer])
+            },
+            "the captions layer selection did not publish",
+        );
     }
 
     fn write_captions(fixture: &OpenedEditor, name: &str, text: &str) -> std::path::PathBuf {
