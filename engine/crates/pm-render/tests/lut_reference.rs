@@ -279,6 +279,89 @@ fn draw(renderer: &mut Renderer, value: &Value, resolver: &MapResolver) -> Vec<f
     renderer.read_rgba(&frame).unwrap()
 }
 
+/// Runs the effect pass on exact 32-bit input bits. A document render is not
+/// the right input generator here: a color pass may clamp infinity before the
+/// effect chain, while a texture upload preserves the bits the LUT contract
+/// talks about.
+fn draw_lut_bits(
+    renderer: &mut Renderer,
+    text: &str,
+    amount: f64,
+    input_space: f64,
+    output_space: f64,
+) -> Vec<f32> {
+    use pm_eval::JsValue;
+    use pm_render::effects::{plan::effect_step, resources::Asset};
+    use sha2::{Digest, Sha256};
+
+    let setup = project_with(
+        "void main(){fragColor=vec4(0.0,0.0,0.0,1.0);}",
+        Some(lut_effect(amount, input_space, output_space)),
+        32,
+    );
+    let mut document = load(&setup);
+    document.set_saving_app_version(Some("1.3.0".into()));
+    renderer.set_main_effects_for_document(&document).unwrap();
+    let definition = renderer
+        .effects()
+        .get(
+            pm_protocol::definitions::DefinitionKind::Effect,
+            "applyColorLut",
+        )
+        .expect("the pinned Apply Color LUT definition")
+        .clone();
+    let gpu = pm_color::lut::CubeLut::parse(text).unwrap().gpu().unwrap();
+    let asset = Asset {
+        key: Sha256::digest(text.as_bytes()).into(),
+        width: gpu.width,
+        height: gpu.height,
+        rgba: Vec::new(),
+        lut: Some(gpu),
+        vector: None,
+        brush: false,
+    };
+    let values: Vec<Option<JsValue>> = definition
+        .params
+        .iter()
+        .map(|spec| match spec.key() {
+            "amount" => Some(JsValue::Number(amount)),
+            "inputSpace" => Some(JsValue::Number(input_space)),
+            "outputSpace" => Some(JsValue::Number(output_space)),
+            _ => None,
+        })
+        .collect();
+    let mut step = effect_step(&definition, "fx", &values);
+    step.assets.push(("lut".into(), std::sync::Arc::new(asset)));
+
+    let input = pm_gpu::Target::new(
+        renderer.device(),
+        "lut non-finite input",
+        W,
+        H,
+        wgpu::TextureFormat::Rgba32Float,
+        pm_gpu::target::working_usage(),
+    );
+    let pixel = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0];
+    let bytes: Vec<u8> = (0..usize::try_from(W * H).unwrap())
+        .flat_map(|_| pixel)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    renderer.queue().write_texture(
+        input.texture.as_image_copy(),
+        &bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(W * 16),
+            rows_per_image: Some(H),
+        },
+        input.texture.size(),
+    );
+    let out = renderer
+        .run_effects(&input, None, &[step], 0.0, None, (W, H), Precision::Float32)
+        .unwrap();
+    pm_gpu::readback::read_f32(renderer.device(), renderer.queue(), &out.texture).unwrap()
+}
+
 /// One step of half-float storage at `v`.
 fn half_step(v: f64) -> f64 {
     let exponent = v.abs().max(2f64.powi(-14)).log2().floor() as i32;
@@ -712,29 +795,12 @@ fn a_lut_is_applied_on_its_stated_input_encoding() {
 /// amount (a channel with no finite original takes the table's value).
 #[test]
 fn a_pixel_that_is_not_a_finite_number_has_a_stated_lookup() {
-    let dir = tempfile::tempdir().unwrap();
     let mut renderer = Renderer::headless().unwrap();
-    // Zero only when the frame is drawn, so no compiler folds the divisions;
-    // the NaN by its bits, which no rule of arithmetic rewrites.
-    let code = "void main(){float z=min(gl_FragCoord.x,0.0);float one=1.0+z;\
-                fragColor=vec4(one/z,-one/z,uintBitsToFloat(0x7fc00000u),1.0);}";
-    let inputs = draw(
-        &mut renderer,
-        &project_with(code, None, 32),
-        &MapResolver::default(),
-    );
-    assert!(
-        inputs[0] == f32::INFINITY && inputs[1] == f32::NEG_INFINITY && inputs[2].is_nan(),
-        "the field holds +inf, -inf and NaN: {:?}",
-        &inputs[..4]
-    );
     for (name, text) in tables() {
-        let files = resolver(&dir, &text);
         let lut = reference::read(&text);
         let expected = reference::apply(&lut, [f64::INFINITY, f64::NEG_INFINITY, f64::NAN]);
         for amount in [100., 50.] {
-            let graded = project_with(code, Some(lut_effect(amount, 0., 0.)), 32);
-            let pixels = draw(&mut renderer, &graded, &files);
+            let pixels = draw_lut_bits(&mut renderer, &text, amount, 0., 0.);
             for (i, out) in pixels.chunks_exact(4).enumerate() {
                 for c in 0..3 {
                     finite(
@@ -754,10 +820,8 @@ fn a_pixel_that_is_not_a_finite_number_has_a_stated_lookup() {
     }
     // Through a camera encoding the same pixel still leaves finite.
     let text = format!("LUT_3D_SIZE 17\n{}", cube_rows(17, graded));
-    let files = resolver(&dir, &text);
     for (name, index, _, _) in spaces() {
-        let project = project_with(code, Some(lut_effect(100., index, index)), 32);
-        let pixels = draw(&mut renderer, &project, &files);
+        let pixels = draw_lut_bits(&mut renderer, &text, 100., index, index);
         assert!(
             pixels.iter().all(|v| v.is_finite()),
             "{name}: {:?}",
