@@ -55,7 +55,6 @@ fn workspace_model(v: &serde_json::Value) -> Option<pm_model::Value> {
     pm_model::json::parse(&v.to_string()).ok()
 }
 
-
 /// The hosted workspace's one status line. A transient editor message says
 /// what just happened; behind it a persistent preview error or the extension
 /// degradation notice is the state that does not clear itself.
@@ -549,7 +548,10 @@ mod tests {
     #[test]
     fn the_status_line_prefers_transient_then_error_then_extension_notice() {
         use super::status_line;
-        assert_eq!(status_line("Copied", Some("error"), Some("notice")), "Copied");
+        assert_eq!(
+            status_line("Copied", Some("error"), Some("notice")),
+            "Copied"
+        );
         assert_eq!(status_line("", Some("error"), Some("notice")), "error");
         assert_eq!(status_line("", None, Some("notice")), "notice");
         assert_eq!(status_line("", None, None), "");
@@ -589,7 +591,7 @@ mod tests {
 
     struct NativePanelRoot {
         editor: Entity<super::super::Editor>,
-        welcome: Entity<pm_shell::welcome_view::WelcomeView>,
+        welcome: Entity<super::super::home::LinuxHome>,
         mounted: Rc<std::cell::Cell<bool>>,
         id: &'static str,
     }
@@ -686,19 +688,14 @@ mod tests {
     #[gpui::test]
     fn the_save_take_menu_item_is_enabled_for_an_open_project(cx: &mut TestAppContext) {
         let fixture = super::super::tests::opened_editor(cx);
-        let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let welcome = cx.new(|cx| {
-            pm_shell::welcome_view::WelcomeView::new(
-                tokens,
-                pm_shell::welcome::Frame {
-                    surface: "linux-test-welcome".into(),
-                    title: "Welcome".into(),
-                    ..pm_shell::welcome::Frame::default()
-                },
-                Rc::new(|_: &str, _: &mut gpui::App| {}),
-                cx,
-            )
-        });
+        let owner: Rc<dyn super::super::home::HomeOwner> = Rc::new(
+            super::super::home::EditorHomeOwner::new(fixture.editor.downgrade(), 0),
+        );
+        let (port, _library_requests) =
+            crate::surfaces::library::kernel::KernelLibraryPort::queued();
+        let profile = fixture.profile.clone();
+        let welcome =
+            cx.new(|cx| super::super::home::LinuxHome::new_with_port(port, profile, owner, cx));
         let bridge = Bridge(fixture.editor.clone(), welcome);
         assert!(
             pm_shell::menu::menus().iter().any(|(_, entries)| {
