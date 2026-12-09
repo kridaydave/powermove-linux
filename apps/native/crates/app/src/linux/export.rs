@@ -1485,6 +1485,62 @@ mod tests {
     use pm_kernel::project_io::{FileVersion, MediaEntry, MediaSource, MediaTable};
     use std::io::Write;
 
+    fn captured_c24_queue_record() -> Value {
+        serde_json::from_str(include_str!("../fixtures/c24-linux-queue/record-renderable.json")).unwrap()
+    }
+
+    fn captured_c24_template() -> (pm_kernel::KernelActor, Arc<Published>) {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../acceptance/data/fixtures/portable-media.pmv");
+        let opened = pm_kernel::open_project(&fixture, Default::default()).unwrap();
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        kernel
+            .open("c24-fixture", pm_kernel::OpenSource::File(opened))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let publication = kernel.published("c24-fixture").unwrap();
+        (actor, publication)
+    }
+
+    fn materialize_captured_c24_pin(record: &Value) -> PathBuf {
+        let path = PathBuf::from(record["media"][0]["source"]["path"]["display"].as_str().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0"),
+            &path,
+        ).unwrap();
+        path
+    }
+
+    // This record uses the queue format captured from the current Linux writer;
+    // its renderable copy adds only the composition work area needed by mp4 delivery.
+    #[test]
+    fn current_linux_queue_fixture_restores_and_renders_offscreen() {
+        let record = captured_c24_queue_record();
+        let pinned = materialize_captured_c24_pin(&record);
+        assert_eq!(
+            std::fs::read(&pinned).unwrap(),
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0")).unwrap(),
+        );
+        let (_actor, template) = captured_c24_template();
+        let frozen = FrozenExport::restore(&record, &template, 24).unwrap();
+        assert_eq!(frozen.queue, Some(24));
+        assert_eq!(frozen.destination, PathBuf::from("/tmp/powermove-c24-linux-queue-capture-output.mp4"));
+        assert!(frozen.pin_directory.is_some());
+        let output = tempfile::tempdir().unwrap();
+        let mut render = frozen;
+        render.destination = output.path().join("c24-fixture.mp4");
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let mut progressed = false;
+        let rendered = run_frozen_export(&render, fonts, &AtomicBool::new(false), &mut |_| progressed = true)
+            .unwrap_or_else(|error| panic!("captured Linux queue render failed: {error}"));
+        assert_eq!(rendered, output.path().join("c24-fixture.mp4"));
+        assert!(progressed);
+        assert!(std::fs::metadata(rendered).unwrap().len() > 0);
+    }
+
     fn preflight_snapshot(layer: &str) -> pm_kernel::Snapshot {
         let project = pm_model::json::parse(&format!(
             r##"{{"id":"P","name":"Film","compId":"main","w":64,"h":64,"fps":30,"dur":10,"work":[0,10],"layers":[{layer}],"assets":{{}}}}"##

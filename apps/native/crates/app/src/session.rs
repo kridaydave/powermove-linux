@@ -1787,6 +1787,10 @@ impl Controller {
         let activity = {
             let tasks = self.builtins.export_tasks.lock().unwrap();
             crate::export_coordinator::toolbar_activity(self.builtins.export_job.as_deref(), &tasks)
+                .map(|activity| pm_shell::ExportActivity {
+                    percent: activity.percent,
+                    count: activity.count,
+                })
         };
         self.host.borrow_mut().set_export_progress(activity);
     }

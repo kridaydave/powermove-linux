@@ -1,16 +1,23 @@
 //! Native delivery lifecycle. One reservation spans picker, startup, worker and
 //! reaping. The snapshot/options/playhead stay frozen across an in-place retry.
+#[cfg(target_os = "macos")]
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use gpui::Context;
 use pm_promedia::{
     export_panel::{Format, Options},
     tasks::{BackgroundTasks, ProgressUnit, TaskId, TaskKind, TaskSpec, TaskState},
 };
+#[cfg(target_os = "macos")]
 use pm_protocol::{
     common::SessionId,
     priority::{JobSpec, JobState},
 };
-use pm_shell::ExportActivity;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExportActivity {
+    pub percent: Option<u8>,
+    pub count: usize,
+}
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -44,9 +51,15 @@ pub struct Frozen {
     /// The person chose Export Without Them: offline clips are left out.
     without_offline: bool,
 }
+#[cfg(target_os = "macos")]
+type ExportHandle = pm_engine_service::jobs::ExportHandle;
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Default)]
+pub(crate) struct ExportHandle;
+
 #[derive(Default)]
 pub struct Run {
-    pub handle: Mutex<Option<pm_engine_service::jobs::ExportHandle>>,
+    pub handle: Mutex<Option<ExportHandle>>,
     pub cancel: AtomicBool,
     progress: AtomicU8,
     task_id: OnceLock<TaskId>,
@@ -223,6 +236,7 @@ impl AgentExport {
         }
     }
 }
+#[cfg(target_os = "macos")]
 impl Controller {
     pub fn choose_builtin_export_destination(&mut self, options: Value, cx: &mut Context<Self>) {
         let Some(runtime) = self.builtins.runtime.clone() else { return; };
@@ -705,11 +719,13 @@ impl Controller {
         .detach();
     }
 }
+#[cfg(target_os = "macos")]
 async fn observe(runtime: &pm_builtins::Builtins, run: Value) {
     if let Ok(ticket) = runtime.observe_export(run) {
         let _ = ticket.await;
     }
 }
+#[cfg(target_os = "macos")]
 fn start_tracked_export(
     executor: &gpui::BackgroundExecutor,
     frozen: Frozen,
@@ -743,6 +759,7 @@ fn start_tracked_export(
     (task, history)
 }
 
+#[cfg(target_os = "macos")]
 async fn execute(
     frozen: Frozen,
     job: Job,
@@ -945,6 +962,7 @@ impl From<pm_protocol::error::EngineError> for Failure {
 /// What the window lends its export's job: the viewer's activity, which
 /// keeps precedence on the GPU, and its extensions, which answer the job's
 /// raster overrides.
+#[cfg(target_os = "macos")]
 struct EngineJob {
     activity: pm_engine_service::jobs::Activity,
     overrides: Option<crate::raster_overrides::JobOverrides>,
@@ -1045,8 +1063,8 @@ pub(crate) fn write_sidecars(files: &[(PathBuf, String)], replace: bool) -> Resu
 }
 /// One question for every file an export would replace, the video and its
 /// caption files together; Cancel is the default.
-fn replace_question(existing: &[PathBuf]) -> crate::alert::Alert<bool> {
-    use crate::alert::{Alert, Button};
+fn replace_question(existing: &[PathBuf]) -> crate::seams::alert::Alert<bool> {
+    use crate::seams::alert::{Alert, Button};
     let names: Vec<String> = existing
         .iter()
         .map(|p| format!("“{}”", shown_name(p)))
@@ -1068,6 +1086,7 @@ fn replace_question(existing: &[PathBuf]) -> crate::alert::Alert<bool> {
         ],
     )
 }
+#[cfg(target_os = "macos")]
 async fn execute_inner(
     frozen: &Frozen,
     job: &Job,
@@ -1591,6 +1610,56 @@ fn plain_failure(message: &str) -> String {
     message.into()
 }
 
+
+/// Decode a path written by the Linux queue. Current records carry the raw
+/// path bytes as well as their display string, so non-UTF-8 destinations and
+/// pinned media survive the migration exactly.
+fn linux_queue_path(bytes: &Value, display: &Value, missing: &str) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    if bytes.is_array() {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes: Vec<u8> =
+            serde_json::from_value(bytes.clone()).map_err(|error| error.to_string())?;
+        return Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+    }
+    display
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| missing.into())
+}
+
+/// Migrate the current Linux queue snapshot into the shared frozen-job shape.
+/// Queued Linux jobs pin every asset they draw to an immutable file before the
+/// record is written; those pinned files become the shared catalog's originals.
+/// Records already in the shared shape return unchanged, which makes migration
+/// safe to run again after a retry or a partial cutover.
+pub(crate) fn migrate_linux_queue_record(record: &Value) -> Result<Value, String> {
+    if record.get("media").is_none() || record.get("originals").is_some() {
+        return Ok(record.clone());
+    }
+    let entries = record["media"].as_array().ok_or("Queued export media is missing")?;
+    let mut originals = std::collections::BTreeMap::new();
+    for item in entries {
+        let id = item["id"].as_str().ok_or("Queued export media has no asset id")?.to_owned();
+        let source = item.get("source").ok_or("Queued export media source is missing")?;
+        if source["kind"].as_str() != Some("file") {
+            return Err("Queued export media is not a pinned file; restore it with the Linux queue decoder".into());
+        }
+        let path = linux_queue_path(&source["path"]["bytes"], &source["path"]["display"], "Queued media has no file")?;
+        originals.insert(id, path);
+    }
+    let mut migrated = record.clone();
+    let destination = linux_queue_path(&record["destinationBytes"], &record["destination"], "Missing queued destination")?;
+    let object = migrated.as_object_mut().ok_or("Queued export snapshot is invalid")?;
+    object.insert("originals".into(), json!(originals));
+    object.insert("proxies".into(), json!({}));
+    object.insert("resources".into(), json!(pm_engine_service::resources::ResourceSnapshot::default()));
+    object.insert("destination".into(), json!(destination));
+    object.entry("extensionBundle".to_string()).or_insert(Value::Null);
+    object.entry("withoutOffline".to_string()).or_insert(Value::Bool(false));
+    Ok(migrated)
+}
+
 impl Frozen {
     fn record(&self) -> Result<Value, String> {
         let root = self.publication.snapshot.root().ok_or("Missing queued composition")?;
@@ -1604,6 +1673,8 @@ impl Frozen {
             "replace": self.replace, "withoutOffline":self.without_offline}))
     }
     fn restore(record: &Value, template: &pm_kernel::Published, id: u64) -> Result<Self, String> {
+        let migrated = migrate_linux_queue_record(record)?;
+        let record = &migrated;
         let mut publication = template.clone();
         let document = pm_model::json::parse(record["document"].as_str().ok_or("Missing queued composition")?).map_err(|e|e.to_string())?;
         publication.snapshot.document = Arc::new(pm_model::Document::from_root(Some(pm_model::Node::from_value(document, 0)), 0));
@@ -1619,6 +1690,7 @@ impl Frozen {
             replace:record["replace"] == true, without_offline:record["withoutOffline"] == true })
     }
 }
+#[cfg(target_os = "macos")]
 impl Controller {
     pub fn publish_render_queue(&self) {
         if let Some(runtime) = self.builtins.runtime.clone() {
@@ -1691,6 +1763,7 @@ impl Controller {
 #[cfg(test)]
 mod frozen_queue_tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     #[ignore = "requires a launch-video copy and the headless engine executable"]
     fn export_launch_video_starts_while_the_queue_worker_is_busy(cx: &mut gpui::TestAppContext) {
@@ -1847,10 +1920,26 @@ mod frozen_queue_tests {
         eprintln!("Launch video: Export click to headless engine handoff {:?} (command {request_time:?})", handoff.unwrap());
     }
 
+
+    fn test_publication() -> (pm_kernel::KernelActor, Arc<pm_kernel::Published>) {
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        let document = pm_model::json::parse(
+            r##"{"id":"integration","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+        )
+        .unwrap();
+        kernel
+            .open("export-test", pm_kernel::OpenSource::Untitled(document))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let publication = kernel.published("export-test").unwrap();
+        (actor, publication)
+    }
+
     #[test]
     fn queued_input_restores_its_own_composition_options_media_and_destination() {
-        let rig = crate::v4_view_tests::rig("export", 2);
-        let publication = rig.kernel.published(crate::v4_view_tests::PROJECT).unwrap();
+        let (_actor, publication) = test_publication();
         let mut options = Options::new(640, 360, 30.);
         options.format = Format::Json;
         let mut media = pm_engine_service::MediaCatalog::default();
@@ -1887,6 +1976,56 @@ mod frozen_queue_tests {
         legacy.as_object_mut().unwrap().remove("extensionBundle");
         assert!(Frozen::restore(&legacy, &changed, 43).unwrap().extensions.entries.is_empty());
     }
+
+    fn captured_linux_queue_record() -> Value {
+        serde_json::from_str(include_str!("fixtures/c24-linux-queue/record.json")).unwrap()
+    }
+
+    fn materialize_captured_pin(record: &Value) -> PathBuf {
+        let path = PathBuf::from(record["media"][0]["source"]["path"]["display"].as_str().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0"),
+            &path,
+        ).unwrap();
+        path
+    }
+
+    #[test]
+    fn current_linux_queue_records_migrate_to_the_shared_frozen_shape() {
+        let record = captured_linux_queue_record();
+        let pinned = materialize_captured_pin(&record);
+        let migrated = migrate_linux_queue_record(&record).unwrap();
+        assert_eq!(migrate_linux_queue_record(&migrated).unwrap(), migrated);
+        assert_eq!(migrated["originals"]["image-bytes"], json!(pinned));
+        assert_eq!(migrated["proxies"], json!({}));
+        assert!(migrated.get("resources").is_some());
+
+        let (_actor, template) = test_publication();
+        let restored = Frozen::restore(&record, &template, 77).unwrap();
+        assert_eq!(restored.queue, Some(77));
+        assert_eq!(restored.media.originals.len(), 1);
+        assert_eq!(
+            std::fs::read(&restored.media.originals["image-bytes"]).unwrap(),
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0")).unwrap(),
+        );
+        assert_eq!(restored.destination, PathBuf::from("/tmp/powermove-c24-linux-queue-capture-output.mp4"));
+        assert_eq!(restored.options.format, Format::Mp4);
+        assert!(!restored.replace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_queue_migration_decodes_paths_by_bytes_before_display() {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = vec![47, 116, 109, 112, 47, 255, 45, 113];
+        let display = json!("/tmp/replacement-display");
+        assert_eq!(
+            linux_queue_path(&json!(bytes.clone()), &display, "missing").unwrap(),
+            PathBuf::from(std::ffi::OsString::from_vec(bytes)),
+        );
+    }
+
 }
 
 #[cfg(test)]

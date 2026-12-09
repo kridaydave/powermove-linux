@@ -56,6 +56,8 @@ fn node_string(node: &pm_model::Node) -> Option<&str> {
 
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod compile_shell;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod export_coordinator;
 #[cfg(target_os = "linux")]
 mod action_toast;
 #[cfg(target_os = "linux")]
