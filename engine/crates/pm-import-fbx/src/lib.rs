@@ -594,7 +594,7 @@ pub fn convert_with_textures(
     while !json.len().is_multiple_of(4) {
         json.push(b' ');
     }
-    while g.bin.len() % 4 != 0 {
+    while !g.bin.len().is_multiple_of(4) {
         g.bin.push(0);
     }
     let total = 12 + 8 + json.len() + 8 + g.bin.len();

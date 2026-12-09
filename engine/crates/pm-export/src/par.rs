@@ -164,7 +164,7 @@ impl Drop for WorkerPool {
 
 thread_local! {
     static QOS_REFRESH: RefCell<Option<Refresh>> = const { RefCell::new(None) };
-    static WORKER_POOL: RefCell<Option<WorkerPool>> = RefCell::new(None);
+    static WORKER_POOL: RefCell<Option<WorkerPool>> = const { RefCell::new(None) };
 }
 
 fn dispatch_bands<F: Fn(usize) + Sync>(bands: usize, qos: Qos, f: F) {
