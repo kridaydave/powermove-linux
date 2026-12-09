@@ -6455,6 +6455,25 @@ impl Controller {
         }
     }
 
+    /// Closes the controller's clean session through the kernel shell path.
+    pub fn compile_close(&mut self) -> Result<(), String> {
+        let session = self.session.clone().ok_or("no project")?;
+        let reply = self
+            .kernel
+            .shell(ShellCall::Close(session))
+            .wait()
+            .ok_or("kernel stopped")?
+            .map_err(|error| error.to_string())?;
+        match reply {
+            ShellReply::Closed { .. } => {
+                self.session = None;
+                self.refresh_compile_publication();
+                Ok(())
+            }
+            other => Err(format!("unexpected close reply: {other:?}")),
+        }
+    }
+
     /// The store as this window sees it; the same `Rc` until it changes.
     pub fn workspace_store(&self) -> Rc<pm_shell::workspace::Store> {
         fn json(v: &pm_model::Value) -> serde_json::Value {
