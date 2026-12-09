@@ -205,11 +205,19 @@ jobs:
             | [(.package_id | split("#")[0] | split("/") | last),
                ([(.message.spans[0].file_name // ""),
                  ((.message.spans[0].line_start // 0) | tostring),
-                 ((.message.spans[0].column_start // 0) | tostring),
-                 (.message.code.code // "")] | join(":"))] | @tsv' \
+                 ((.message.spans[0].column_start // 0) | tostring)] | join(":")),
+               (.message.code.code // "rustc"),
+               (.message.message | gsub("\\s+"; " "))] | @tsv' \
             "$RUNNER_TEMP/clippy.json" | sort -u > "$RUNNER_TEMP/clippy-warnings.tsv"
+          # One line per warning — crate, position, lint and the lint's own
+          # sentence — so the debt is readable from this log, and a fix can name
+          # the item it changes without a local build.
+          awk -F'\t' '{printf "%-14s %-56s %-40s %s\n", $1, $2, $3, $4}' \
+            "$RUNNER_TEMP/clippy-warnings.tsv"
           cut -f1 "$RUNNER_TEMP/clippy-warnings.tsv" | sort | uniq -c | sort -rn \
-            | awk '{printf "%5d  %s\n", $1, $2}' | tee "$RUNNER_TEMP/clippy-counts.txt"
+            | awk '{printf "%s\t%s\n", $1, $2}' > "$RUNNER_TEMP/clippy-counts.tsv"
+          awk -F'\t' '{printf "%5d  %s\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.tsv" \
+            | tee "$RUNNER_TEMP/clippy-counts.txt"
           total=$(wc -l < "$RUNNER_TEMP/clippy-warnings.tsv")
           echo "total: $total unique warnings"
           {
@@ -217,11 +225,55 @@ jobs:
             echo ''
             echo '| warnings | crate |'
             echo '| ---: | --- |'
-            awk '{printf "| %s | %s |\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.txt"
+            awk -F'\t' '{printf "| %s | %s |\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.tsv"
             echo ''
             echo "$total unique warnings in total."
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Clippy gate (engine crates at zero warnings)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The engine crates whose count in the step above is zero. Each one is
+          # held at zero; a crate joins this list in the change that pays off its
+          # own warnings, so the gate never turns pre-existing debt into a red
+          # build. When the debt is gone this list is the whole workspace.
+          #
+          # The count is the gate, not a second `clippy -- -D warnings` run:
+          # trailing -D also denies warnings in the build scripts of other
+          # workspace crates that a dev-dependency pulls in, so pm-media's
+          # build.rs (collapsible_if) failed that run while every gated crate
+          # was clean. Counts come from the one clippy pass this job already
+          # made.
+          gated=(
+            pm-captions
+            pm-cli
+            pm-edit
+            pm-expr
+            pm-fx-defs
+            pm-geom3d
+            pm-glsl
+            pm-memory
+            pm-model
+            pm-perf
+            pm-protocol
+            pm-reference
+            pm-stretch
+            pm-time
+            pm-wasm
+            pm-wasm-module
+          )
+          status=0
+          for crate in "${gated[@]}"; do
+            count=$(awk -F'\t' -v c="$crate" '$2 == c {print $1}' "$RUNNER_TEMP/clippy-counts.tsv")
+            if [ -n "$count" ]; then
+              echo "::error::$crate is gated at zero clippy warnings and has $count"
+              status=1
+            fi
+          done
+          test "$status" -eq 0
       - name: pm-shell tests
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
