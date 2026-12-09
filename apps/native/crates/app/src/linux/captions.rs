@@ -264,6 +264,34 @@ impl Editor {
         cx.notify();
     }
 
+    fn captions_layer_cloned(&mut self, layer_id: &str) -> Option<Layer> {
+        self.captions_doc()?
+            .layers
+            .iter()
+            .find(|layer| layer.id == layer_id)
+            .cloned()
+    }
+
+    fn captions_select_by_id(
+        &mut self,
+        layer_id: &str,
+        cue: &str,
+        mode: SelectionMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(layer) = self.captions_layer_cloned(layer_id) else {
+            return false;
+        };
+        self.captions_select(layer, cue, mode, cx);
+        true
+    }
+
+    fn begin_caption_edit_by_id(&mut self, layer_id: &str, cue: &str, cx: &mut Context<Self>) {
+        if let Some(layer) = self.captions_layer_cloned(layer_id) {
+            self.begin_caption_edit(&layer, cue, cx);
+        }
+    }
+
     pub(crate) fn captions_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
         match name {
             "addCaption" => self.add_caption(cx),
@@ -563,12 +591,12 @@ impl Editor {
                 )
             });
             let start_events = cx.subscribe(&start, |editor, _, event: &TextEvent, cx| {
-                if matches!(event, TextEvent::Committed(_) | TextEvent::Submitted(_)) {
+                if matches!(event, TextEvent::Committed(_)) {
                     editor.commit_caption_timing(cx);
                 }
             });
             let end_events = cx.subscribe(&end, |editor, _, event: &TextEvent, cx| {
-                if matches!(event, TextEvent::Committed(_) | TextEvent::Submitted(_)) {
+                if matches!(event, TextEvent::Committed(_)) {
                     editor.commit_caption_timing(cx);
                 }
             });
@@ -586,6 +614,19 @@ impl Editor {
             .timing
             .as_ref()
             .expect("timing editor just created");
+        let start_text = format!("{:.3}", layer.from + cue.start);
+        let end_text = format!("{:.3}", layer.from + cue.end);
+        if !timing.start.read(cx).is_editing() && timing.start.read(cx).editing_text() != start_text
+        {
+            timing.start.update(cx, |field, cx| {
+                field.set_value(&start_text, cx);
+            });
+        }
+        if !timing.end.read(cx).is_editing() && timing.end.read(cx).editing_text() != end_text {
+            timing.end.update(cx, |field, cx| {
+                field.set_value(&end_text, cx);
+            });
+        }
         (timing.start.clone(), timing.end.clone())
     }
 
@@ -828,27 +869,23 @@ impl Editor {
         let Some(doc) = self.captions_doc() else {
             return;
         };
-        let layers: Vec<usize> = (0..doc.layers.len())
-            .filter(|&index| !doc.layers[index].cues.is_empty())
+        let layers: Vec<(String, String)> = doc
+            .layers
+            .iter()
+            .zip(doc.names.iter())
+            .filter(|(layer, _)| !layer.cues.is_empty())
+            .map(|(layer, name)| (layer.id.clone(), name.clone()))
             .collect();
         if layers.is_empty() {
             self.message("There are no captions to export.", cx);
             return;
         }
         let selected = self.captions_selected_layers();
-        let target = selected
+        let target_position = selected
             .first()
-            .and_then(|id| doc.layers.iter().position(|layer| layer.id == *id))
-            .filter(|index| layers.contains(index))
-            .unwrap_or(layers[0]);
-        let target_position = layers
-            .iter()
-            .position(|index| *index == target)
+            .and_then(|selected| layers.iter().position(|(id, _)| id == selected))
             .unwrap_or(0);
-        let layer_names: Vec<String> = layers
-            .iter()
-            .map(|index| doc.names[*index].clone())
-            .collect();
+        let layer_names: Vec<String> = layers.iter().map(|(_, name)| name.clone()).collect();
         let mut rows = Vec::new();
         if layers.len() > 1 {
             rows.push(SheetRowSpec::Popup(SheetPopupRow {
@@ -890,13 +927,15 @@ impl Editor {
             footer_leading: None,
             sheet_keys: true,
         };
-        let layers_for_sheet = layers.clone();
-        let fallback_layer = target;
+        let layers_for_sheet: Vec<String> = layers.iter().map(|(id, _)| id.clone()).collect();
+        let fallback_layer = layers_for_sheet[target_position].clone();
         let work = doc.work;
         match self.sheet_host.open_blueprint(&owner, blueprint, None) {
             Ok(handle) => {
                 let id = handle.id;
                 self.captions.export_sheet = Some(id);
+                self.sheet_host.notify(cx);
+                cx.notify();
                 let events = handle.events;
                 cx.spawn(async move |this, cx| {
                     while let Ok(event) = events.recv().await {
@@ -915,8 +954,8 @@ impl Editor {
                                         let work_only = editor.sheet_host.choice(id, "work-area");
                                         let layer = layers_for_sheet
                                             .get(layer_choice)
-                                            .copied()
-                                            .unwrap_or(fallback_layer);
+                                            .cloned()
+                                            .unwrap_or_else(|| fallback_layer.clone());
                                         let format = if format_choice == 1 {
                                             CaptionFormat::Vtt
                                         } else {
@@ -936,6 +975,8 @@ impl Editor {
                                 }
                                 if close {
                                     editor.captions.export_sheet = None;
+                                    editor.sheet_host.notify(_cx);
+                                    _cx.notify();
                                 }
                             });
                         });
@@ -963,7 +1004,7 @@ impl Editor {
 
     fn save_caption_file(
         &mut self,
-        layer: usize,
+        layer_id: String,
         format: CaptionFormat,
         range: Option<[f64; 2]>,
         cx: &mut Context<Self>,
@@ -971,7 +1012,7 @@ impl Editor {
         let Some(doc) = self.captions_doc() else {
             return;
         };
-        let Some(layer_doc) = doc.layers.get(layer) else {
+        let Some(layer) = doc.layers.iter().position(|layer| layer.id == layer_id) else {
             self.failure(
                 "Export Captions",
                 "The caption layer is no longer in the project.",
@@ -979,6 +1020,7 @@ impl Editor {
             );
             return;
         };
+        let layer_doc = &doc.layers[layer];
         let text = match sidecar_text(layer_doc, format, range) {
             Ok(text) if !text.is_empty() => text,
             Ok(_) => {
@@ -1086,6 +1128,55 @@ impl Editor {
             .map(|editing| editing.view.clone())
     }
 
+    fn captions_empty_panel_element(
+        &mut self,
+        tokens: &Tokens,
+        text: &'static str,
+        detail: Option<&'static str>,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let actions = interactive.then(|| {
+            div()
+                .flex()
+                .gap(px(tokens.space.sm))
+                .child(caption_button(
+                    "caption-empty-add",
+                    "Add",
+                    tokens.clone(),
+                    cx,
+                    |editor, cx| editor.add_caption(cx),
+                ))
+                .child(caption_button(
+                    "caption-empty-import",
+                    "Import…",
+                    tokens.clone(),
+                    cx,
+                    |editor, cx| editor.pick_captions_import(cx),
+                ))
+                .child(caption_button(
+                    "caption-empty-generate",
+                    "Generate…",
+                    tokens.clone(),
+                    cx,
+                    |editor, cx| editor.generate_captions_unavailable(cx),
+                ))
+                .into_any_element()
+        });
+        let panel = caption_empty_panel(tokens, text, detail, actions);
+        if !interactive {
+            return panel;
+        }
+        div()
+            .size_full()
+            .on_drop(cx.listener(|editor, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                editor.import_caption_files(paths.paths().to_vec(), editor.time, cx);
+            }))
+            .child(panel)
+            .into_any_element()
+    }
+
     pub(crate) fn captions_panel_element(
         &mut self,
         window: &mut Window,
@@ -1096,24 +1187,32 @@ impl Editor {
             self.captions.panel_focus = Some(cx.focus_handle());
         }
         let Some(doc) = self.captions_doc() else {
-            return caption_empty_panel(&tokens, "Open a project to edit captions.", None);
+            return self.captions_empty_panel_element(
+                &tokens,
+                "Open a project to edit captions.",
+                None,
+                false,
+                cx,
+            );
         };
-        if let Some((layer_id, cue)) = self.captions.pending_edit.clone() {
-            self.captions.pending_edit = None;
-            if let Some(layer) = doc
+        if let Some((layer_id, cue)) = self.captions.pending_edit.clone()
+            && let Some(layer) = doc
                 .layers
                 .iter()
                 .find(|layer| layer.id == layer_id)
+                .filter(|layer| layer.cues.iter().any(|model| model.id == cue))
                 .cloned()
-            {
-                self.begin_caption_edit(&layer, &cue, cx);
-            }
+        {
+            self.captions.pending_edit = None;
+            self.begin_caption_edit(&layer, &cue, cx);
         }
         let Some(layer) = self.captions_layer() else {
-            return caption_empty_panel(
+            return self.captions_empty_panel_element(
                 &tokens,
                 "No captions layer yet.",
                 Some("Add a caption or import an SRT or WebVTT file."),
+                true,
+                cx,
             );
         };
         let shown = backing::shown(&layer, &self.captions.query);
@@ -1201,7 +1300,7 @@ impl Editor {
                         .child(preview),
                 );
             }
-            if selected {
+            if selected && self.captions.selection.cues.len() == 1 {
                 let (start, end) = self.timing_editor(&layer, cue, cx);
                 body = body.child(
                     div()
@@ -1214,7 +1313,7 @@ impl Editor {
                         .child(div().w(px(72.)).child(end)),
                 );
             }
-            let click_layer = layer.clone();
+            let click_layer = layer.id.clone();
             let click_cue = cue_id.clone();
             list = list.child(
                 div()
@@ -1227,14 +1326,14 @@ impl Editor {
                     .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
                     .cursor(gpui::CursorStyle::PointingHand)
                     .on_click(cx.listener(move |editor, event: &ClickEvent, _, cx| {
-                        editor.captions_select(
-                            click_layer.clone(),
+                        editor.captions_select_by_id(
+                            &click_layer,
                             &click_cue,
                             SelectionMode::Replace,
                             cx,
                         );
                         if event.click_count() >= 2 {
-                            editor.begin_caption_edit(&click_layer, &click_cue, cx);
+                            editor.begin_caption_edit_by_id(&click_layer, &click_cue, cx);
                         }
                     }))
                     .child(body),
@@ -1340,6 +1439,14 @@ impl Editor {
             .flex()
             .flex_col()
             .bg(rgb(tokens.colors.panel))
+            .on_key_down(cx.listener(|editor, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "delete" | "backspace")
+                    && !editor.captions.selection.cues.is_empty()
+                    && editor.delete_captions(cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .on_drop(cx.listener(|editor, paths: &ExternalPaths, _, cx| {
                 cx.stop_propagation();
                 editor.import_caption_files(paths.paths().to_vec(), editor.time, cx);
@@ -1389,6 +1496,7 @@ fn caption_empty_panel(
     tokens: &Tokens,
     text: &'static str,
     detail: Option<&'static str>,
+    actions: Option<AnyElement>,
 ) -> AnyElement {
     div()
         .size_full()
@@ -1412,6 +1520,7 @@ fn caption_empty_panel(
                     .child(detail),
             )
         })
+        .when_some(actions, |panel, actions| panel.child(actions))
         .into_any_element()
 }
 

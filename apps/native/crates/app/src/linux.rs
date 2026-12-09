@@ -5703,6 +5703,29 @@ mod tests {
                 })
         });
         assert_eq!(doc.layers[0].cues[0].text, "Edited caption");
+
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.history(false, cx);
+            });
+        });
+        let doc = wait_for_captions(&fixture, cx, |doc| {
+            doc.layers
+                .first()
+                .and_then(|layer| layer.cues.first())
+                .is_some_and(|cue| (cue.start - 0.5).abs() < 0.001 && (cue.end - 2.0).abs() < 0.001)
+        });
+        let layer = doc.layers[0].clone();
+        let cue = layer.cues[0].clone();
+        let (start, end) = cx.update(|cx| {
+            fixture
+                .editor
+                .update(cx, |editor, cx| editor.timing_editor(&layer, &cue, cx))
+        });
+        cx.update(|cx| {
+            assert_eq!(start.read(cx).editing_text(), "1.500");
+            assert_eq!(end.read(cx).editing_text(), "3.000");
+        });
         fixture.actor.shutdown();
     }
 
