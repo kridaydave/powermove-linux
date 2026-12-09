@@ -21,6 +21,7 @@ mod native_panels;
 pub(crate) mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
+mod popout;
 mod project;
 mod recovery_prompt;
 mod routing;
@@ -37,6 +38,7 @@ use crate::platform::{PickKind, PlatformIo, WindowRef};
 use crate::seams::extensions::{ExtensionCapabilityGate, LinuxExtensionCapability};
 use crate::seams::modal::ModalHost;
 use crate::seams::sheet::{SheetEvent, SheetHost, SizeEditDecision, size_edit_decision};
+use crate::seams::window::ShellWindow;
 use crate::surfaces::new_project;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{
@@ -358,6 +360,7 @@ struct Editor {
     gesture_snapshot: Option<pm_kernel::Snapshot>,
     queued_undo: Option<QueuedUndo>,
     viewer: viewer::Viewer,
+    last_popout_geometry: Option<session_store::StoredWindowGeometry>,
     looping: bool,
     inspector: Option<Inspector>,
     fonts: pm_render::text::host::RenderFonts,
@@ -1030,6 +1033,7 @@ impl Editor {
             gesture_snapshot: None,
             queued_undo: None,
             viewer: viewer::Viewer::default(),
+            last_popout_geometry: None,
             looping,
             inspector: None,
             fonts,
@@ -1268,7 +1272,8 @@ impl Editor {
                 while let Ok(event) = events.recv() {
                     if matches!(
                         event,
-                        pm_kernel::KernelEvent::Opened { .. } | pm_kernel::KernelEvent::Closed { .. }
+                        pm_kernel::KernelEvent::Opened { .. }
+                            | pm_kernel::KernelEvent::Closed { .. }
                     ) {
                         thread_library_change.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -1991,6 +1996,94 @@ impl Editor {
         WindowRef::new(self.window_key)
     }
 
+    /// Synchronize inferred surface visibility into the ViewerSurface objects
+    /// and the runtime. The reducer is deliberately app-side because GPUI's
+    /// Linux backends do not expose one truthful minimized/occluded bit.
+    pub(super) fn sync_viewer_visibility(&mut self, cx: &mut Context<Self>) {
+        let popout_open = self.viewer.popout.is_some();
+        let main_visible = self.viewer.visibility.main_visible();
+        let popout_visible = self.viewer.visibility.popout_visible(popout_open);
+        self.viewer.surface.set_visible(main_visible);
+        if let Some(popout) = &self.viewer.popout {
+            popout.surface.set_visible(popout_visible);
+        }
+        let shown = self.viewer.visibility.requests_frames(popout_open);
+        if let Some(runtime) = &self.viewer_runtime {
+            let _ = runtime.set_shown(shown);
+        }
+        cx.notify();
+    }
+
+    fn viewer_presentation_size(&self) -> [u32; 2] {
+        let mut size = self
+            .viewer
+            .model
+            .as_ref()
+            .and_then(|model| self.viewer.presentation_size(model))
+            .unwrap_or([2, 2]);
+        self.viewer.surface.set_requested_size(size);
+        if self.viewer.visibility.main_visible()
+            && let Some(popout) = &self.viewer.popout
+            && self.viewer.visibility.popout_visible(true)
+            && let Some(popout_size) = popout.surface.requested_size()
+        {
+            size[0] = size[0].max(popout_size[0]);
+            size[1] = size[1].max(popout_size[1]);
+        } else if !self.viewer.visibility.main_visible()
+            && let Some(popout) = &self.viewer.popout
+            && self.viewer.visibility.popout_visible(true)
+            && let Some(popout_size) = popout.surface.requested_size()
+        {
+            size = popout_size;
+        }
+        size.map(|dimension| dimension.max(2))
+    }
+
+    pub(super) fn toggle_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewer.popout.is_some() {
+            self.close_popout(true, cx);
+        } else {
+            let parent = window.window_handle();
+            let scale = window.scale_factor();
+            let editor = cx.entity();
+            // GPUI draws a new window synchronously inside open_window. Open
+            // after this command update, as the other Linux secondary windows do.
+            cx.defer(move |cx| {
+                popout::open_deferred(editor, Some(parent), scale, cx);
+            });
+        }
+    }
+
+    /// Command-layer popout toggles that do not carry a window (viewer command
+    /// invocations and tests) still follow the same path. The compositor owns
+    /// placement then; menu dispatch passes the real parent and scale.
+    pub(super) fn toggle_popout_detached(&mut self, cx: &mut Context<Self>) {
+        if self.viewer.popout.is_some() {
+            self.close_popout(true, cx);
+        } else {
+            let editor = cx.entity();
+            cx.defer(move |cx| popout::open_deferred(editor, None, 1., cx));
+        }
+    }
+
+    /// Close ordering is explicit: remove the surface from the fanout and mark
+    /// it closed before the GPUI window can disappear. `remove` is false when
+    /// the compositor is already closing that window.
+    pub(super) fn close_popout(&mut self, remove: bool, cx: &mut Context<Self>) {
+        let Some(popout) = self.viewer.popout.take() else {
+            return;
+        };
+        self.last_popout_geometry = Some(popout.shell.stored_geometry());
+        self.viewer.surface_fanout.set_popout(None);
+        popout.surface.close_surface();
+        if remove {
+            popout.shell.request_close(cx);
+        }
+        self.sync_viewer_visibility(cx);
+        self.request_preview(cx);
+        cx.notify();
+    }
+
     fn stored_project(&self) -> Option<session_store::StoredWindow> {
         let published = self.published.as_ref()?;
         let project = match &published.session.as_ref()?.destination {
@@ -2020,7 +2113,17 @@ impl Editor {
                 maximized: host.is_maximized(),
             }
         });
-        Some(session_store::StoredWindow { project, geometry })
+        let popout_geometry = self
+            .viewer
+            .popout
+            .as_ref()
+            .map(|popout| popout.shell.stored_geometry())
+            .or(self.last_popout_geometry);
+        Some(session_store::StoredWindow {
+            project,
+            geometry,
+            popout_geometry,
+        })
     }
 
     fn request_close(&mut self, intent: CloseIntent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2052,6 +2155,7 @@ impl Editor {
         }
         if self.session.is_none() {
             if intent != CloseIntent::Project {
+                self.close_popout(true, cx);
                 window.remove_window();
             }
             return;
@@ -2188,6 +2292,7 @@ impl Editor {
                     editor.busy = false;
                     match result {
                         Ok(project::CloseOutcome::Closed) => {
+                            editor.close_popout(true, cx);
                             cx.defer(routing::persist_windows);
                             if intent == CloseIntent::Project {
                                 editor.closing = false;
@@ -2218,6 +2323,7 @@ impl Editor {
     }
 
     fn clear_project(&mut self, cx: &mut Context<Self>) {
+        self.close_popout(true, cx);
         self.session = None;
         self.published = None;
         self.timeline = TimelineModel::default();
@@ -3205,6 +3311,9 @@ impl Editor {
                 && old.snapshot.doc_id == published.snapshot.doc_id
                 && old.snapshot.open_comp() == published.snapshot.open_comp()
         });
+        if !same_project {
+            self.last_popout_geometry = None;
+        }
         let selection_changed = self.published.as_ref().is_some_and(|old| {
             same_context && old.selection.layers() != published.selection.layers()
         });
@@ -3368,7 +3477,7 @@ impl Editor {
                 crop: None,
             },
             surface: Some(pm_engine_service::runtime::ViewerSurface::engine_handle(
-                &self.viewer.surface,
+                self.viewer.surface_fanout.as_ref(),
             )),
             rate,
             end: Some(self.time_to_ticks(self.timeline.index.duration).get()),
@@ -3383,6 +3492,11 @@ impl Editor {
         }
         .ok()?;
         debug_assert_eq!(runtime.id(), id);
+        let shown = self
+            .viewer
+            .visibility
+            .requests_frames(self.viewer.popout.is_some());
+        let _ = runtime.set_shown(shown);
         let _ = runtime.quality(self.viewer.quality());
         let _ = runtime.command(TransportCommand::AudioScrub {
             enabled: self.skimming.on && self.skimming.audio,
@@ -3403,6 +3517,14 @@ impl Editor {
         if self.preview_running {
             return;
         }
+        if !self
+            .viewer
+            .visibility
+            .requests_frames(self.viewer.popout.is_some())
+        {
+            self.preview_requested = false;
+            return;
+        }
         let Some(published) = self.published.clone() else {
             return;
         };
@@ -3413,12 +3535,7 @@ impl Editor {
         self.preview_running = true;
         let playing = self.playing.is_some();
         let scrubbing = self.scrubbing;
-        let presentation_size = self
-            .viewer
-            .model
-            .as_ref()
-            .and_then(|model| self.viewer.presentation_size(model))
-            .unwrap_or([2, 2]);
+        let presentation_size = self.viewer_presentation_size();
         self.viewer
             .requested_presentation
             .set(Some(presentation_size));
@@ -3460,21 +3577,10 @@ impl Editor {
                             p.revision(),
                             p.snapshot.open_comp(),
                             editor.viewer.channels,
-                            editor
-                                .viewer
-                                .model
-                                .as_ref()
-                                .and_then(|model| editor.viewer.presentation_size(model))
-                                .unwrap_or([2, 2]),
+                            editor.viewer_presentation_size(),
                         ) == stamp
                     });
-                if editor
-                    .viewer
-                    .model
-                    .as_ref()
-                    .and_then(|model| editor.viewer.presentation_size(model))
-                    .unwrap_or([2, 2])
-                    != presentation_size
+                if editor.viewer_presentation_size() != presentation_size
                 {
                     editor.preview_requested = true;
                 }
@@ -3501,7 +3607,7 @@ impl Editor {
                                 && editor.scrubbing == scrubbing;
                             let display_current = state_current
                                 && (playing || editor.preview_time() == time || scrubbing);
-                            if display_current {
+                            if display_current && editor.viewer.visibility.main_visible() {
                                 match editor.viewer.surface.presented_texture::<wgpu::Texture>(
                                     draw.frame.time,
                                     draw.frame.size,
@@ -3996,6 +4102,8 @@ impl Editor {
         if starting {
             return true;
         }
+        self.viewer.visibility.playback_tick();
+        self.sync_viewer_visibility(cx);
         let ingest = self.ingest_rate();
         let current = self.ticks_to_time(current_ticks);
         let previous = self.time;
@@ -4937,6 +5045,9 @@ impl Editor {
         if self.viewer.surface.grid() {
             on.insert("viewer.grid".to_owned());
         }
+        if self.viewer.popout.is_some() {
+            on.insert("viewer.popout".to_owned());
+        }
         if let Some(timeline) = &self.timeline_surface {
             let timeline = timeline.read(cx);
             if timeline.hides_shy() {
@@ -5081,6 +5192,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if command == "viewer.popout" {
+            self.toggle_popout(window, cx);
+            return true;
+        }
         if let Some(id) = command.strip_prefix("openRecentProject:") {
             routing::open_from_editor(
                 self,
@@ -7905,6 +8020,96 @@ mod tests {
                 );
             });
         });
+        fixture.actor.shutdown();
+    }
+
+    /// The View menu's Popout row dispatches through the same command path as
+    /// the menu, opens one presentation-only surface in the runtime fanout,
+    /// and toggles closed without a second decode or a stale sink.
+    #[gpui::test]
+    fn c21_popout_command_toggles_surface_and_close_ordering(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                viewer::mount_test_real_canvas(editor, cx);
+                let published = editor.published.clone().expect("published fixture");
+                editor.viewer.model = pm_panel_viewerchrome::ViewModel::read(
+                    &published,
+                    editor.kernel.state().revision,
+                )
+                .ok();
+                assert!(editor.command_available("viewer.popout", cx));
+            });
+        });
+        let editor = fixture.editor.clone();
+        let window = cx.add_window(move |_, _| EditorWindowRoot(editor));
+        window
+            .update(cx, |root, window, cx| {
+                root.0.update(cx, |editor, cx| {
+                    assert!(editor.edit_command("viewer.popout", &[], window, cx));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |root, _, cx| {
+                root.0.update(cx, |editor, cx| {
+                    assert!(
+                        editor.viewer.popout.is_some(),
+                        "popout did not open; status={} model={}",
+                        editor.status,
+                        editor.viewer.model.is_some()
+                    );
+                    assert!(editor.viewer.surface_fanout.popout().is_some());
+                    assert!(editor.checked_commands(cx).contains("viewer.popout"));
+
+                    let popout_surface = editor
+                        .viewer
+                        .popout
+                        .as_ref()
+                        .map(|popout| popout.surface.clone())
+                        .expect("popout surface");
+                    editor.close_popout(true, cx);
+                    assert!(editor.viewer.popout.is_none());
+                    assert!(editor.viewer.surface_fanout.popout().is_none());
+                    use pm_engine_service::runtime::ViewerFrameSink as _;
+                    popout_surface.enqueue_present(pm_engine_service::runtime::ViewerFrame {
+                        time: pm_protocol::common::Ticks::ZERO,
+                        size: (2, 2),
+                        texture: pm_engine_service::runtime::ViewerTexture::new(1_u32),
+                        mastering: pm_engine_service::color::Mastering::LinearP3,
+                        cost_ms: 0.,
+                        gpu_ms: 0.,
+                        quality_scale: 1.,
+                        failure: None,
+                    });
+                    assert!(
+                        popout_surface.presented().is_none(),
+                        "close ordering removes the sink before the window can drop"
+                    );
+                });
+            })
+            .unwrap();
+
+        // Project close uses the same explicit retire-before-window-drop path.
+        window
+            .update(cx, |root, window, cx| {
+                root.0.update(cx, |editor, cx| {
+                    assert!(editor.edit_command("viewer.popout", &[], window, cx));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |root, _, cx| {
+                root.0.update(cx, |editor, cx| {
+                    assert!(editor.viewer.popout.is_some());
+                    editor.clear_project(cx);
+                    assert!(editor.viewer.popout.is_none());
+                    assert!(editor.viewer.surface_fanout.popout().is_none());
+                });
+            })
+            .unwrap();
         fixture.actor.shutdown();
     }
 

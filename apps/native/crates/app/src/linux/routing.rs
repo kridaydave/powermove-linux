@@ -929,7 +929,7 @@ pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Resul
     open_window_with_geometry(source, None, cx)
 }
 
-fn restored_window_bounds(
+pub(super) fn restored_window_bounds(
     geometry: Option<session_store::StoredWindowGeometry>,
     fallback: Bounds<gpui::Pixels>,
     displays: &[session_store::DisplayFrame],

@@ -32,13 +32,30 @@ pub(super) struct LinuxViewerSurface {
     state: Arc<Mutex<LinuxSurfaceState>>,
 }
 
-#[derive(Default)]
 struct LinuxSurfaceState {
     output_mode: crate::viewer_model::OutputMode,
     grid: bool,
     static_lines: Vec<OverlayLine>,
     engine_overlay: Option<(Vec<OverlayLine>, OverlayGeometry)>,
     presented: Option<Presented>,
+    open: bool,
+    visible: bool,
+    requested_size: Option<[u32; 2]>,
+}
+
+impl Default for LinuxSurfaceState {
+    fn default() -> Self {
+        Self {
+            output_mode: crate::viewer_model::OutputMode::default(),
+            grid: false,
+            static_lines: Vec::new(),
+            engine_overlay: None,
+            presented: None,
+            open: true,
+            visible: true,
+            requested_size: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -58,7 +75,11 @@ pub(super) struct PresentedFrame {
 
 impl ViewerFrameSink for LinuxViewerSurface {
     fn enqueue_present(&self, frame: ViewerFrame) {
-        self.state.lock().unwrap().presented = Some(Presented {
+        let mut state = self.state.lock().unwrap();
+        if !state.open || !state.visible {
+            return;
+        }
+        state.presented = Some(Presented {
             frame: PresentedFrame {
                 time: frame.time,
                 size: frame.size,
@@ -141,6 +162,37 @@ impl LinuxViewerSurface {
             .map(|texture| (texture, presented.frame))
     }
 
+    /// Latest accepted texture, regardless of the compatibility draw return's
+    /// frame key. Popout windows have no independent frame clock; they mirror
+    /// the runtime output the sink most recently accepted.
+    pub(super) fn latest_texture<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Option<(Arc<T>, PresentedFrame)> {
+        let presented = self.state.lock().unwrap().presented.clone()?;
+        presented
+            .texture
+            .get::<T>()
+            .map(|texture| (texture, presented.frame))
+    }
+
+    pub(super) fn set_visible(&self, visible: bool) {
+        self.state.lock().unwrap().visible = visible;
+    }
+
+    pub(super) fn close_surface(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.open = false;
+        state.presented = None;
+    }
+
+    pub(super) fn set_requested_size(&self, size: [u32; 2]) {
+        self.state.lock().unwrap().requested_size = Some(size);
+    }
+
+    pub(super) fn requested_size(&self) -> Option<[u32; 2]> {
+        self.state.lock().unwrap().requested_size
+    }
+
     #[cfg(test)]
     pub(super) fn presented(&self) -> Option<PresentedFrame> {
         self.state
@@ -154,6 +206,109 @@ impl LinuxViewerSurface {
     #[cfg(test)]
     pub(super) fn engine_overlay(&self) -> Option<(Vec<OverlayLine>, OverlayGeometry)> {
         self.state.lock().unwrap().engine_overlay.clone()
+    }
+}
+
+/// One runtime output distributed to every open viewer surface. The runtime
+/// decodes and renders once; cloning the type-erased texture fans out the same
+/// frame without a second decode or render pass.
+#[derive(Clone)]
+pub(super) struct ViewerSurfaceFanout {
+    state: Arc<ViewerSurfaceFanoutState>,
+}
+
+struct ViewerSurfaceFanoutState {
+    main: LinuxViewerSurface,
+    popout: Mutex<Option<LinuxViewerSurface>>,
+}
+
+impl ViewerSurfaceFanout {
+    pub(super) fn new(main: LinuxViewerSurface) -> Self {
+        Self {
+            state: Arc::new(ViewerSurfaceFanoutState {
+                main,
+                popout: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub(super) fn set_popout(&self, surface: Option<LinuxViewerSurface>) {
+        *self.state.popout.lock().unwrap() = surface;
+    }
+
+    #[cfg(test)]
+    pub(super) fn popout(&self) -> Option<LinuxViewerSurface> {
+        self.state.popout.lock().unwrap().clone()
+    }
+}
+
+impl ViewerFrameSink for ViewerSurfaceFanout {
+    fn enqueue_present(&self, frame: ViewerFrame) {
+        self.state.main.enqueue_present(frame.clone());
+        if let Some(popout) = self.state.popout.lock().unwrap().clone() {
+            popout.enqueue_present(frame);
+        }
+    }
+
+    fn set_overlay(&self, lines: Vec<OverlayLine>, geometry: OverlayGeometry) {
+        self.state.main.set_overlay(lines.clone(), geometry.clone());
+        if let Some(popout) = self.state.popout.lock().unwrap().clone() {
+            popout.set_overlay(lines, geometry);
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl pm_engine_service::runtime::ViewerSurface for ViewerSurfaceFanout {
+    fn engine_handle(&self) -> ViewerSurfaceHandle {
+        Arc::new(self.clone())
+    }
+}
+
+/// Paint-tick visibility reducer. GPUI exposes reliable frame callbacks but
+/// not a cross-backend minimized/occluded bit, so visibility is inferred from
+/// whether a surface keeps painting while playback advances. Hidden windows
+/// therefore stop requesting frames; the first paint after becoming visible
+/// resumes them without any platform event.
+pub(super) const VIEWER_HIDE_AFTER_TICKS: u64 = 24;
+
+#[derive(Default)]
+pub(super) struct ViewerVisibility {
+    tick: u64,
+    main_paint: Cell<u64>,
+    popout_paint: Cell<u64>,
+}
+
+impl ViewerVisibility {
+    pub(super) fn playback_tick(&mut self) {
+        self.tick = self.tick.saturating_add(1);
+    }
+
+    pub(super) fn note_main_paint(&self) {
+        self.main_paint.set(self.tick);
+    }
+
+    pub(super) fn note_popout_paint(&self) {
+        self.popout_paint.set(self.tick);
+    }
+
+    fn visible_since(&self, paint: u64) -> bool {
+        self.tick.saturating_sub(paint) < VIEWER_HIDE_AFTER_TICKS
+    }
+
+    pub(super) fn main_visible(&self) -> bool {
+        self.visible_since(self.main_paint.get())
+    }
+
+    pub(super) fn popout_visible(&self, open: bool) -> bool {
+        open && self.visible_since(self.popout_paint.get())
+    }
+
+    pub(super) fn requests_frames(&self, popout_open: bool) -> bool {
+        self.main_visible() || self.popout_visible(popout_open)
     }
 }
 
@@ -176,10 +331,14 @@ pub(super) struct Viewer {
     /// The chrome's render-resolution choice; Auto's measurement is runtime-owned.
     quality: policy::Quality,
     pub surface: LinuxViewerSurface,
+    pub surface_fanout: Arc<ViewerSurfaceFanout>,
+    pub visibility: ViewerVisibility,
+    pub popout: Option<super::popout::Popout>,
 }
 
 impl Default for Viewer {
     fn default() -> Self {
+        let surface = LinuxViewerSurface::default();
         Self {
             canvas: None,
             clock: None,
@@ -197,7 +356,10 @@ impl Default for Viewer {
             navigation: None,
             save_navigation: None,
             quality: policy::Quality::Auto,
-            surface: LinuxViewerSurface::default(),
+            surface: surface.clone(),
+            surface_fanout: Arc::new(ViewerSurfaceFanout::new(surface)),
+            visibility: ViewerVisibility::default(),
+            popout: None,
         }
     }
 }
@@ -398,6 +560,8 @@ impl Render for Canvas {
                             return None;
                         };
                         let view = editor.read(cx);
+                        let was_visible = view.viewer.visibility.main_visible();
+                        view.viewer.visibility.note_main_paint();
                         let needs_stage = view.viewer.stage != bounds;
 
                         let scale = window.scale_factor();
@@ -415,9 +579,10 @@ impl Render for Canvas {
                             let frame = view.viewer.frame(model, bounds)?;
                             Some((frame, view.picture.clone(), view.preview_gpu.clone()))
                         });
-                        if needs_stage || scale_changed || geometry_changed {
+                        if !was_visible || needs_stage || scale_changed || geometry_changed {
                             cx.defer(move |cx| {
                                 editor.update(cx, |editor, cx| {
+                                    editor.sync_viewer_visibility(cx);
                                     if editor.viewer.stage != bounds {
                                         editor.viewer.stage = bounds;
                                         editor.publish_panels();
@@ -521,7 +686,7 @@ impl Render for Canvas {
 }
 
 #[derive(Default)]
-struct Overlay {
+pub(super) struct Overlay {
     lines: Vec<OverlayLine>,
     static_lines: Vec<OverlayLine>,
     marks: Vec<Mark>,
@@ -550,7 +715,7 @@ fn frame_placement(frame: ViewFrame, bounds: Bounds<Pixels>) -> Placement {
 }
 
 impl Overlay {
-    fn set_overlay(
+    pub(super) fn set_overlay(
         &mut self,
         lines: Vec<OverlayLine>,
         static_lines: Vec<OverlayLine>,
@@ -584,7 +749,7 @@ impl Overlay {
         Some((frame_placement(frame, bounds), lines, marks))
     }
 
-    fn texture(
+    pub(super) fn texture(
         &mut self,
         gpu: &WgpuContextHandle,
         frame: ViewFrame,
@@ -1033,6 +1198,9 @@ impl Editor {
     }
 
     pub(super) fn viewer_available(&self, name: &str) -> bool {
+        if name == "viewer.popout" {
+            return self.viewer.canvas.is_some() && self.viewer.model.is_some();
+        }
         self.viewer.canvas.is_some()
             && (tool(name).is_some()
                 || matches!(
@@ -1052,6 +1220,7 @@ impl Editor {
                         | "viewer.safeAreas"
                         | "viewer.rulers"
                         | "viewer.grid"
+                        | "viewer.popout"
                         | "viewer.clearGuides"
                         | "viewer.lockGuides"
                         | "viewer.snapping"
@@ -1168,6 +1337,9 @@ impl Editor {
         match action {
             ViewerAction::Output(mode) => match self.viewer.surface.set_output_mode(mode) {
                 Ok(changed) => {
+                    if let Some(popout) = &self.viewer.popout {
+                        let _ = popout.surface.set_output_mode(mode);
+                    }
                     if changed {
                         self.request_preview(cx);
                     }
@@ -1204,6 +1376,11 @@ impl Editor {
                 self.viewer
                     .surface
                     .set_static_overlay(self.viewer.safe_areas, self.viewer.guides);
+                if let Some(popout) = &self.viewer.popout {
+                    popout
+                        .surface
+                        .set_static_overlay(self.viewer.safe_areas, self.viewer.guides);
+                }
                 self.refresh_gizmo(cx);
                 cx.notify();
                 true
@@ -1243,7 +1420,7 @@ impl Editor {
                 true
             }
             ViewerAction::Popout => {
-                self.message("The popout viewer is not available on Linux yet.", cx);
+                self.toggle_popout_detached(cx);
                 true
             }
             ViewerAction::Media(_) | ViewerAction::ToggleProxies => {
@@ -1471,6 +1648,114 @@ mod tests {
                 .is_none(),
             "a newer or older frame never masquerades as the presented one"
         );
+    }
+
+    use std::sync::Arc;
+
+    fn fixture_frame(value: u32) -> pm_engine_service::runtime::ViewerFrame {
+        pm_engine_service::runtime::ViewerFrame {
+            time: pm_protocol::common::Ticks::new(30).unwrap(),
+            size: (16, 9),
+            texture: pm_engine_service::runtime::ViewerTexture::new(value),
+            mastering: pm_engine_service::color::Mastering::LinearP3,
+            cost_ms: 4.,
+            gpu_ms: 2.,
+            quality_scale: 1.,
+            failure: None,
+        }
+    }
+
+    /// Main and popout surfaces receive the same immutable runtime frame and
+    /// the same opaque texture allocation. Equality here is object identity,
+    /// stronger than pixel tolerance: fanout never renders or decodes twice.
+    #[test]
+    fn viewer_surface_fanout_shows_the_identical_frame_in_main_and_popout() {
+        use pm_engine_service::runtime::{ViewerFrameSink, ViewerSurface};
+        let main = super::LinuxViewerSurface::default();
+        let popout = super::LinuxViewerSurface::default();
+        let fanout = super::ViewerSurfaceFanout::new(main.clone());
+        fanout.set_popout(Some(popout.clone()));
+        let handle = fanout.engine_handle();
+
+        handle.enqueue_present(fixture_frame(11));
+        let time = pm_protocol::common::Ticks::new(30).unwrap();
+        let (main_texture, main_frame) = main.presented_texture::<u32>(time, (16, 9)).unwrap();
+        let (popout_texture, popout_frame) =
+            popout.presented_texture::<u32>(time, (16, 9)).unwrap();
+        assert!(Arc::ptr_eq(&main_texture, &popout_texture));
+        assert_eq!(main_frame, popout_frame);
+    }
+
+    /// Hidden and closed surfaces refuse delivery at the ViewerSurface seam.
+    /// Re-showing the same surface accepts new frames again; close is final.
+    #[test]
+    fn viewer_surface_visibility_stops_and_resumes_frame_delivery() {
+        use pm_engine_service::runtime::ViewerFrameSink;
+        let surface = super::LinuxViewerSurface::default();
+        surface.set_visible(false);
+        surface.enqueue_present(fixture_frame(1));
+        assert!(surface.presented().is_none());
+
+        surface.set_visible(true);
+        surface.enqueue_present(fixture_frame(2));
+        assert!(surface.presented().is_some());
+
+        surface.close_surface();
+        assert!(surface.presented().is_none());
+        surface.enqueue_present(fixture_frame(3));
+        assert!(surface.presented().is_none());
+    }
+
+    /// Close ordering removes the popout from fanout before its window drops.
+    /// A frame already in flight after that point can still reach main but can
+    /// never be enqueued into the closed popout surface.
+    #[test]
+    fn viewer_surface_fanout_close_ordering_never_enqueues_into_a_closed_popout() {
+        use pm_engine_service::runtime::{ViewerFrameSink, ViewerSurface};
+        let main = super::LinuxViewerSurface::default();
+        let popout = super::LinuxViewerSurface::default();
+        let fanout = super::ViewerSurfaceFanout::new(main.clone());
+        fanout.set_popout(Some(popout.clone()));
+        let handle = fanout.engine_handle();
+
+        popout.close_surface();
+        fanout.set_popout(None);
+        handle.enqueue_present(fixture_frame(9));
+        assert!(main.presented().is_some());
+        assert!(popout.presented().is_none());
+    }
+
+    /// The reducer models Linux's only truthful visibility signal: paint
+    /// activity while playback advances. Hidden viewers stop frame requests;
+    /// a visible popout keeps presentation alive and the first paint resumes.
+    #[test]
+    fn viewer_visibility_reducer_stops_and_resumes_frame_requests() {
+        let mut visibility = super::ViewerVisibility::default();
+        assert!(visibility.requests_frames(false));
+        for _ in 0..super::VIEWER_HIDE_AFTER_TICKS {
+            visibility.playback_tick();
+        }
+        assert!(!visibility.requests_frames(false));
+        visibility.note_main_paint();
+        assert!(visibility.requests_frames(false));
+
+        for _ in 0..super::VIEWER_HIDE_AFTER_TICKS {
+            visibility.playback_tick();
+        }
+        visibility.note_popout_paint();
+        assert!(visibility.requests_frames(true));
+        assert!(!visibility.main_visible());
+        assert!(visibility.popout_visible(true));
+        assert!(
+            !visibility.requests_frames(false),
+            "a closed popout does not count"
+        );
+        for _ in 0..super::VIEWER_HIDE_AFTER_TICKS {
+            visibility.playback_tick();
+        }
+        assert!(!visibility.requests_frames(true));
+        visibility.note_popout_paint();
+        assert!(visibility.requests_frames(true));
     }
 
     #[test]
