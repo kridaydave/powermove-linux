@@ -1485,6 +1485,10 @@ mod tests {
     use pm_kernel::project_io::{FileVersion, MediaEntry, MediaSource, MediaTable};
     use std::io::Write;
 
+    fn captured_c24_exact_queue_record() -> Value {
+        serde_json::from_str(include_str!("../fixtures/c24-linux-queue/record.json")).unwrap()
+    }
+
     fn captured_c24_queue_record() -> Value {
         serde_json::from_str(include_str!("../fixtures/c24-linux-queue/record-renderable.json")).unwrap()
     }
@@ -1512,6 +1516,21 @@ mod tests {
             &path,
         ).unwrap();
         path
+    }
+
+    #[test]
+    fn exact_captured_linux_queue_fixture_keeps_its_prior_delivery_reason() {
+        let record = captured_c24_exact_queue_record();
+        materialize_captured_c24_pin(&record);
+        let (_actor, template) = captured_c24_template();
+        let frozen = FrozenExport::restore(&record, &template, 24).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let mut render = frozen;
+        render.destination = output.path().join("c24-exact.mp4");
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let error = run_frozen_export(&render, fonts, &AtomicBool::new(false), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error, "Work area is not set");
     }
 
     // This record uses the queue format captured from the current Linux writer;

@@ -1628,6 +1628,32 @@ fn linux_queue_path(bytes: &Value, display: &Value, missing: &str) -> Result<Pat
         .ok_or_else(|| missing.into())
 }
 
+fn linux_queue_path_value(path: &Path) -> Value {
+    let mut value = json!({"display": path.to_string_lossy()});
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value["bytes"] = json!(path.as_os_str().as_bytes());
+    }
+    value
+}
+
+fn frozen_queue_path(value: &Value, missing: &str) -> Result<PathBuf, String> {
+    if value.is_object() {
+        return linux_queue_path(&value["bytes"], &value["display"], missing);
+    }
+    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+}
+
+fn frozen_queue_paths(value: &Value, missing: &str) -> Result<std::collections::BTreeMap<String, PathBuf>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| missing.to_owned())?
+        .iter()
+        .map(|(id, path)| frozen_queue_path(path, missing).map(|path| (id.clone(), path)))
+        .collect()
+}
+
 /// Migrate the current Linux queue snapshot into the shared frozen-job shape.
 /// Queued Linux jobs pin every asset they draw to an immutable file before the
 /// record is written; those pinned files become the shared catalog's originals.
@@ -1651,10 +1677,10 @@ pub(crate) fn migrate_linux_queue_record(record: &Value) -> Result<Value, String
     let mut migrated = record.clone();
     let destination = linux_queue_path(&record["destinationBytes"], &record["destination"], "Missing queued destination")?;
     let object = migrated.as_object_mut().ok_or("Queued export snapshot is invalid")?;
-    object.insert("originals".into(), json!(originals));
+    object.insert("originals".into(), json!(originals.iter().map(|(id,path)| (id.clone(), linux_queue_path_value(path))).collect::<std::collections::BTreeMap<_,_>>()));
     object.insert("proxies".into(), json!({}));
     object.insert("resources".into(), json!(pm_engine_service::resources::ResourceSnapshot::default()));
-    object.insert("destination".into(), json!(destination));
+    object.insert("destination".into(), linux_queue_path_value(&destination));
     object.entry("extensionBundle".to_string()).or_insert(Value::Null);
     object.entry("withoutOffline".to_string()).or_insert(Value::Bool(false));
     Ok(migrated)
@@ -1682,11 +1708,11 @@ impl Frozen {
         publication.project = record["project"].as_str().unwrap_or_default().into();
         Ok(Self { publication: Arc::new(publication), queue:Some(id),
             options:serde_json::from_value(record["options"].clone()).map_err(|e|e.to_string())?,
-            media:pm_engine_service::MediaCatalog { originals:serde_json::from_value(record["originals"].clone()).map_err(|e|e.to_string())?,
-                proxies:serde_json::from_value(record["proxies"].clone()).map_err(|e|e.to_string())?, ..Default::default() },
+            media:pm_engine_service::MediaCatalog { originals:frozen_queue_paths(&record["originals"], "Missing queued originals")?,
+                proxies:frozen_queue_paths(&record["proxies"], "Missing queued proxies")?, ..Default::default() },
             resources: Arc::new(serde_json::from_value(record["resources"].clone()).map_err(|e|e.to_string())?),
             extensions: Arc::new(pm_mcp::project_extensions::Bundle::from_queue(&record["extensionBundle"])?),
-            playhead: record["playhead"].as_f64().unwrap_or(0.), destination:serde_json::from_value(record["destination"].clone()).map_err(|e|e.to_string())?,
+            playhead: record["playhead"].as_f64().unwrap_or(0.), destination:frozen_queue_path(&record["destination"], "Missing queued destination")?,
             replace:record["replace"] == true, without_offline:record["withoutOffline"] == true })
     }
 }
@@ -1997,7 +2023,7 @@ mod frozen_queue_tests {
         let pinned = materialize_captured_pin(&record);
         let migrated = migrate_linux_queue_record(&record).unwrap();
         assert_eq!(migrate_linux_queue_record(&migrated).unwrap(), migrated);
-        assert_eq!(migrated["originals"]["image-bytes"], json!(pinned));
+        assert_eq!(frozen_queue_path(&migrated["originals"]["image-bytes"], "missing").unwrap(), pinned);
         assert_eq!(migrated["proxies"], json!({}));
         assert!(migrated.get("resources").is_some());
 
@@ -2017,13 +2043,13 @@ mod frozen_queue_tests {
     #[cfg(unix)]
     #[test]
     fn linux_queue_migration_decodes_paths_by_bytes_before_display() {
-        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let bytes = vec![47, 116, 109, 112, 47, 255, 45, 113];
         let display = json!("/tmp/replacement-display");
-        assert_eq!(
-            linux_queue_path(&json!(bytes.clone()), &display, "missing").unwrap(),
-            PathBuf::from(std::ffi::OsString::from_vec(bytes)),
-        );
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        assert_eq!(linux_queue_path(&json!(path.as_os_str().as_bytes()), &display, "missing").unwrap(), path);
+        let encoded = linux_queue_path_value(&path);
+        assert_eq!(frozen_queue_path(&encoded, "missing").unwrap(), path);
     }
 
 }
