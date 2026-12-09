@@ -891,7 +891,7 @@ impl Evaluator {
         cx: &Comp<'_>,
         layer: &Node,
         path: &Node,
-        vertices: Arc<Vec<Vec<(JsString, f64)>>>,
+        vertices: crate::channel_memo::KeptPathVertices,
     ) {
         if !self.hooks.overrides_channels() && !self.has_vertex_errors(cx, layer) {
             self.channel_memo

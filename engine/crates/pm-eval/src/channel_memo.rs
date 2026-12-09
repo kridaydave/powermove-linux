@@ -314,7 +314,7 @@ impl ChannelMemo {
         cx: &crate::Comp<'_>,
         layer: &Node,
         path: &Node,
-        vertices: Arc<Vec<Vec<(pm_model::JsString, f64)>>>,
+        vertices: KeptPathVertices,
     ) {
         if self.answers(cx) && is_element(cx.layers(), layer) {
             self.misses += 1;

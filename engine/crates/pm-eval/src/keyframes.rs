@@ -37,8 +37,6 @@
 //!   first non-number value, then never again for that array and version; the
 //!   engine follows the steady state (no throw).
 
-#![allow(clippy::neg_cmp_op_on_partial_ord)]
-
 use std::sync::{Arc, OnceLock};
 
 use pm_model::{
