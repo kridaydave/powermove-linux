@@ -29,10 +29,13 @@ impl Controller {
     pub fn workspace_store(&self) -> Rc<Store> {
         let state = self.kernel.state();
         // While a project opens, its saved workspace (`opening_workspace`).
-        let project = match &self.published {
-            Some(p) => Some(p.workspace.clone()),
-            None => self.opening_workspace.clone(),
-        };
+        let project = self
+            .session
+            .as_ref()
+            .and_then(|session| self.kernel.published(&session.project))
+            .map(|p| p.workspace.clone())
+            .or_else(|| self.published.as_ref().map(|p| p.workspace.clone()))
+            .or_else(|| self.opening_workspace.clone());
         let mut cache = self.workspace_store.0.borrow_mut();
         if let Some((revision, seen, store)) = &*cache
             && *revision == state.revision

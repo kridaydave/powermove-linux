@@ -750,9 +750,7 @@ mod tests {
                 });
         });
         fixture.kernel.sync().wait().unwrap();
-        fixture.entity.update(cx, |controller, _| {
-            controller.refresh_compile_publication();
-        });
+        cx.run_until_parked();
         let project = cx.update(|cx| fixture.entity.read(cx).workspace_store().project.clone());
         assert_eq!(
             project
