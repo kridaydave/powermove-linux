@@ -47,6 +47,10 @@ use pm_model::Node;
 
 use crate::keyframes::TemporalTrack;
 
+/// An editable path's static vertices: one list per contour, each a list of
+/// `(key, value)` pairs, shared between the memo and its readers.
+pub(crate) type KeptPathVertices = Arc<Vec<Vec<(pm_model::JsString, f64)>>>;
+
 /// What a layer's channel answers without its nodes.
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
@@ -93,11 +97,7 @@ pub(crate) struct ChannelMemo {
     path_vertices_kept: usize,
     /// Static evaluated vertices of an editable path, by `(layer, path)`
     /// node address, when no vertex channel of that path depends on time.
-    path_vertices: HashMap<
-        (usize, usize),
-        Arc<Vec<Vec<(pm_model::JsString, f64)>>>,
-        crate::scope::BuildAddressHasher,
-    >,
+    path_vertices: HashMap<(usize, usize), KeptPathVertices, crate::scope::BuildAddressHasher>,
     /// What `evP` finds for a property node inside `layer` (e.g. a path's
     /// animated `trimOffset` or `rotation`), by `(layer, prop)` node address.
     prop_tracks: HashMap<(usize, usize), Found, crate::scope::BuildAddressHasher>,
@@ -296,7 +296,7 @@ impl ChannelMemo {
         cx: &crate::Comp<'_>,
         layer: &Node,
         path: &Node,
-    ) -> Option<Arc<Vec<Vec<(pm_model::JsString, f64)>>>> {
+    ) -> Option<KeptPathVertices> {
         if !self.answers(cx) || !is_element(cx.layers(), layer) {
             return None;
         }

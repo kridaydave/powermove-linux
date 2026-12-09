@@ -689,7 +689,7 @@ impl<'d> Scope<'_, 'd> {
             return Ok(None);
         }
         let blur = self.value3d(layer, "dofBlur", time, 0.0)?;
-        if !(blur > 0.0) {
+        if blur.is_nan() || blur <= 0.0 {
             return Ok(None);
         }
         let focus = self.value3d(layer, "dofFocus", time, 0.0)?;
@@ -735,7 +735,7 @@ impl<'d> Scope<'_, 'd> {
                 Ok(if n.is_finite() { n } else { fallback })
             };
             let mut blur = channel("blur", 0.0)?;
-            if !(blur > 0.0) {
+            if blur.is_nan() || blur <= 0.0 {
                 let f_stop = channel("fStop", 0.0)?;
                 if f_stop > 0.0 {
                     blur = (90.0 / f_stop).clamp(1.0, 100.0);
@@ -743,7 +743,7 @@ impl<'d> Scope<'_, 'd> {
             }
             if blur > 0.0 {
                 let mut focus = channel("focusDistance", 0.0)?;
-                if !(focus > 0.05) {
+                if focus.is_nan() || focus <= 0.05 {
                     let cam = self.camera_3d(layer, time)?;
                     let d: [f64; 3] = std::array::from_fn(|i| cam.target[i] - cam.position[i]);
                     focus = js_hypot(&d).max(0.5);
@@ -1008,8 +1008,8 @@ impl<'d> Scope<'_, 'd> {
                 inactive: Vec::new(),
             };
             let mut active = Vec::new();
-            for i in start..end {
-                if skip_inactive && crate::evaluator::outside_layer_span(layers[i], time) {
+            for (i, layer) in layers.iter().enumerate().take(end).skip(start) {
+                if skip_inactive && crate::evaluator::outside_layer_span(layer, time) {
                     run.inactive.push(i);
                 } else {
                     active.push(i);

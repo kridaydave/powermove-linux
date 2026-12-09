@@ -692,9 +692,7 @@ fn path_keyframe(keys: &[Node], time: f64) -> Option<JsValue> {
         PathGeometry::decode(stored.to_value()).ok()
     };
     let first = keys.first()?;
-    if node::member(node::member(Some(first), "v"), "contours").is_none() {
-        return None;
-    }
+    node::member(node::member(Some(first), "v"), "contours")?;
     let time_of = |key: &Node| node::number(node::member(Some(key), "t")).unwrap_or(0.0);
     let hi = keys.partition_point(|key| time_of(key) <= time);
     let result = if hi == 0 {
