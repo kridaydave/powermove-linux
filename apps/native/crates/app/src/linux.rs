@@ -4869,6 +4869,8 @@ impl Editor {
             "text.editSelected" => {
                 self.edit_selected_text(window, cx);
             }
+            "agent.pause" => return self.agent_pause_command(cx),
+            "agent.stop" => return self.agent_stop_command(cx),
             "newSolid" => self.add("solid", cx),
             "newShape" => self.add("shape", cx),
             "skimmingOn" | "skimmingOff" => {

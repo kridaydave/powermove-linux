@@ -478,6 +478,78 @@ fn report_agent_error(editor: &mut Editor, message: String, cx: &mut Context<Edi
 }
 
 impl Editor {
+    /// Pause or resume this project's agent tools at the MCP fence. A paused
+    /// run's current call may finish, but the next call waits instead of
+    /// entering the session; Stop also clears the pause so cancellation is not
+    /// hidden behind it.
+    pub(super) fn agent_pause_command(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(session), Some((host, _))) = (&self.session, &self.mcp) else {
+            return false;
+        };
+        let Some(runtime) = self
+            .panels
+            .application
+            .as_ref()
+            .map(|mounted| mounted.runtime.clone())
+        else {
+            return false;
+        };
+        if !runtime.agent_status().0 {
+            return false;
+        }
+        let paused = host.toggle_pause(&session.project);
+        self.message(
+            if paused {
+                "Agent paused"
+            } else {
+                "Agent resumed"
+            },
+            cx,
+        );
+        true
+    }
+
+    pub(super) fn agent_stop_command(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(session), Some((host, _))) = (&self.session, &self.mcp) else {
+            return false;
+        };
+        host.resume_project(&session.project);
+        let Some(runtime) = self
+            .panels
+            .application
+            .as_ref()
+            .map(|mounted| mounted.runtime.clone())
+        else {
+            return false;
+        };
+        let Some(thread) = runtime.agent_current_thread() else {
+            return false;
+        };
+        if !runtime.agent_status().0 {
+            return false;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    runtime.agent_thread_control(
+                        "thread_cancel",
+                        &json!({"threadId":thread,"callerAccess":"project"}),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                let message = match result {
+                    Ok(_) => "Agent stopped".into(),
+                    Err(error) => error,
+                };
+                editor.message(message, cx);
+            });
+        })
+        .detach();
+        true
+    }
+
     pub(super) fn agent_consent_request(
         &mut self,
         runtime: Arc<Builtins>,
