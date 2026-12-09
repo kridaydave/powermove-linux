@@ -133,26 +133,44 @@ pub fn export(
     } else {
         bail!("Choose a .mp4 video or .png still destination");
     };
+    let settings = ExportSettings {
+        format,
+        alpha: AlphaOutput::None,
+        quality: QualityTier::High,
+        size,
+        frame_rate: FrameRate::new(rate.num().try_into()?, rate.den().try_into()?),
+        range,
+        audio: !image,
+        audio_index_playhead: None,
+        motion_blur: true,
+        color,
+        precision: Precision::Float32,
+        dither: image,
+        draft_from_proxies: false,
+        delivery: Default::default(),
+    };
+    let range = crate::seams::extensions::RenderRange::new(
+        pm_time::seconds_from_ticks(settings.range.start.get()),
+        pm_time::seconds_from_ticks(settings.range.end.get()),
+    )
+    .context("Invalid export range")?;
+    let hosting = crate::seams::extensions::ExtensionCapabilityGate::hosting(
+        &crate::seams::extensions::LinuxExtensionCapability,
+    );
+    let preflight = crate::seams::extensions::delivery_preflight(
+        &snapshot.document,
+        &snapshot.render_comp(),
+        range,
+        &hosting,
+    );
+    if let Some(message) = preflight.delivery_refusal() {
+        bail!(message);
+    }
     render_delivery(
         snapshot,
         media,
         path,
-        ExportSettings {
-            format,
-            alpha: AlphaOutput::None,
-            quality: QualityTier::High,
-            size,
-            frame_rate: FrameRate::new(rate.num().try_into()?, rate.den().try_into()?),
-            range,
-            audio: !image,
-            audio_index_playhead: None,
-            motion_blur: true,
-            color,
-            precision: Precision::Float32,
-            dither: image,
-            draft_from_proxies: false,
-            delivery: Default::default(),
-        },
+        settings,
         fonts,
         Overwrite::Fail,
         &AtomicBool::new(false),
@@ -217,6 +235,54 @@ pub fn export_file(input: &Path, output: PathBuf) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_snapshot(layer: &str) -> Snapshot {
+        let project = pm_model::json::parse(&format!(
+            r##"{{"id":"P","name":"Film","compId":"main","w":64,"h":64,"fps":30,"dur":10,"work":[0,10],"layers":[{layer}],"assets":{{}}}}"##
+        ))
+        .unwrap();
+        pm_kernel::DocumentStore::new_untitled(project).snapshot()
+    }
+
+    // The CLI/headless path refuses through the shared preflight before any
+    // renderer or encoder starts, so this test needs no GPU.
+    #[test]
+    fn cli_export_refuses_extension_behavior_and_allows_clean_projects() {
+        let fonts = Fonts::start().unwrap();
+        let snapshot = fixture_snapshot(
+            r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
+        );
+        let media = MediaPaths::default();
+        let dir = tempfile::tempdir().unwrap();
+        let error = export(
+            snapshot,
+            &media,
+            dir.path().join("clip.mp4"),
+            0.,
+            fonts.render(),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("toy.effect"), "{message}");
+        assert!(message.contains("extension behavior"), "{message}");
+        assert!(!dir.path().join("clip.mp4").exists());
+
+        let clean = fixture_snapshot(
+            r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"blur","on":true,"p":{}}],"d":{}}"##,
+        );
+        // A clean project passes the preflight; delivery itself needs a GPU,
+        // so assert only that any failure is not the extension refusal.
+        if let Err(error) = export(
+            clean,
+            &media,
+            dir.path().join("clean.mp4"),
+            0.,
+            fonts.render(),
+        ) {
+            let message = format!("{error:#}");
+            assert!(!message.contains("extension behavior"), "{message}");
+        }
+    }
 
     // Exercises real renderer cancellation and atomic-output cleanup. It is
     // ignored in normal unit runs because it needs a Vulkan adapter.

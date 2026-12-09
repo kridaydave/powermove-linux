@@ -1,6 +1,7 @@
 //! Linux export delivery: destinations, the render queue and frozen retries.
 use super::{Editor, engine};
 use crate::platform::{PickKind, PlatformIo, WindowRef};
+use crate::seams::extensions::{ExtensionCapabilityGate, LinuxExtensionCapability};
 use gpui::{Context, PromptButton, PromptLevel};
 use pm_builtins::Builtins;
 use pm_export::{Overwrite, atomic::AtomicOutput};
@@ -734,6 +735,36 @@ fn portable_staged(
     )
 }
 
+fn rendered_delivery_preflight(
+    snapshot: &pm_kernel::Snapshot,
+    options: &Options,
+    playhead: f64,
+) -> Result<(), String> {
+    if options.format == Format::Json {
+        // A portable project copies inert data; it renders no frames.
+        return Ok(());
+    }
+    let planned = pm_builtins::delivery::plan(snapshot, options, playhead)?;
+    let settings = planned.settings.ok_or("Missing render settings")?;
+    let Some(range) = crate::seams::extensions::RenderRange::new(
+        pm_time::seconds_from_ticks(settings.range.start.get()),
+        pm_time::seconds_from_ticks(settings.range.end.get()),
+    ) else {
+        return Err("Invalid export range".into());
+    };
+    let hosting = LinuxExtensionCapability.hosting();
+    let preflight = crate::seams::extensions::delivery_preflight(
+        &snapshot.document,
+        &snapshot.render_comp(),
+        range,
+        &hosting,
+    );
+    match preflight.delivery_refusal() {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
+}
+
 fn run_frozen_export(
     frozen: &FrozenExport,
     fonts: pm_render::text::host::RenderFonts,
@@ -743,6 +774,11 @@ fn run_frozen_export(
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".into());
     }
+    rendered_delivery_preflight(
+        &frozen.publication.snapshot,
+        &frozen.options,
+        frozen.playhead,
+    )?;
     let media = engine::Media::resolve(&frozen.publication.snapshot, frozen.media_table.clone())
         .map_err(|error| format!("{error:#}"))?;
     if frozen.options.format == Format::Json {
@@ -981,6 +1017,15 @@ impl Editor {
                 )
             }
         };
+        if let Err(message) = rendered_delivery_preflight(
+            &request.publication.snapshot,
+            &request.options,
+            request.playhead,
+        ) {
+            let _ = runtime.observe_export(json!({"phase":"failed","message":message}));
+            self.message(message, cx);
+            return;
+        }
         let enqueue = request.enqueue;
         let format = request.options.format;
         let document = request.publication.snapshot.doc_id;
@@ -1448,6 +1493,46 @@ mod tests {
     use super::*;
     use pm_kernel::project_io::{FileVersion, MediaEntry, MediaSource, MediaTable};
     use std::io::Write;
+
+    fn preflight_snapshot(layer: &str) -> pm_kernel::Snapshot {
+        let project = pm_model::json::parse(&format!(
+            r##"{{"id":"P","name":"Film","compId":"main","w":64,"h":64,"fps":30,"dur":10,"work":[0,10],"layers":[{layer}],"assets":{{}}}}"##
+        ))
+        .unwrap();
+        pm_kernel::DocumentStore::new_untitled(project).snapshot()
+    }
+
+    // Immediate and queued exports both enter through this preflight; frozen
+    // retries pass through it again inside run_frozen_export.
+    #[test]
+    fn delivery_preflight_refuses_extension_rendering_and_allows_the_rest() {
+        let with_extension = preflight_snapshot(
+            r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
+        );
+        let options = Options::new(64, 64, 30.);
+        let refusal = rendered_delivery_preflight(&with_extension, &options, 0.).unwrap_err();
+        assert!(refusal.contains("toy.effect"), "{refusal}");
+        assert!(refusal.contains("extension behavior"), "{refusal}");
+        assert!(refusal.contains("preserved"), "{refusal}");
+
+        // A portable copy renders no frames: inert data is exported, never refused.
+        let mut portable = Options::new(64, 64, 30.);
+        portable.format = Format::Json;
+        assert!(rendered_delivery_preflight(&with_extension, &portable, 0.).is_ok());
+
+        // Outside the render range the same reference does not refuse: the
+        // work area is [0, 10) but the layer starts at second 20.
+        let outside = preflight_snapshot(
+            r##"{"id":"A","type":"shape","from":20,"dur":2,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
+        );
+        assert!(rendered_delivery_preflight(&outside, &options, 0.).is_ok());
+
+        // No extension reference, no refusal.
+        let clean = preflight_snapshot(
+            r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"blur","on":true,"p":{}}],"d":{}}"##,
+        );
+        assert!(rendered_delivery_preflight(&clean, &options, 0.).is_ok());
+    }
 
     #[test]
     fn overwrite_question_names_every_existing_output() {

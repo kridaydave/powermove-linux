@@ -32,6 +32,7 @@ mod workspace;
 
 use crate::gizmo::text::TextEditTicket;
 use crate::platform::{PickKind, PlatformIo, WindowRef};
+use crate::seams::extensions::{ExtensionCapabilityGate, LinuxExtensionCapability};
 use crate::seams::modal::ModalHost;
 use crate::seams::sheet::{SheetEvent, SheetHost, SizeEditDecision, size_edit_decision};
 use crate::surfaces::new_project;
@@ -365,6 +366,7 @@ struct Editor {
     resource_feed: ResourceFeed,
     picture: Option<Arc<wgpu::Texture>>,
     preview_error: Option<String>,
+    extension_preview_notice: Option<String>,
     media: Option<Arc<ViewerMedia>>,
     preview_running: bool,
     preview_requested: bool,
@@ -1025,6 +1027,7 @@ impl Editor {
             resource_feed: ResourceFeed::default(),
             picture: None,
             preview_error: None,
+            extension_preview_notice: None,
             media: None,
             preview_running: false,
             preview_requested: false,
@@ -2127,6 +2130,7 @@ impl Editor {
         self.inspector = None;
         self.picture = None;
         self.preview_error = None;
+        self.extension_preview_notice = None;
         self.media = None;
         self.time = 0.;
         self.playing = None;
@@ -2251,6 +2255,7 @@ impl Editor {
                         editor.inspector = None;
                         editor.picture = None;
                         editor.preview_error = None;
+                        editor.extension_preview_notice = None;
                         editor.adopt(published, cx);
                         timeline::mount(editor, cx);
                         viewer::mount(editor, cx);
@@ -3159,6 +3164,13 @@ impl Editor {
             self.clamp_time();
             self.request_preview(cx);
         }
+        let hosting = LinuxExtensionCapability.hosting();
+        self.extension_preview_notice = crate::seams::extensions::preview_preflight(
+            &published.snapshot.document,
+            &published.snapshot.render_comp(),
+            &hosting,
+        )
+        .preview_notice();
         cx.notify();
     }
 

@@ -312,6 +312,18 @@ impl Editor {
                             )),
                     ),
             )
+            .when_some(self.extension_preview_notice.clone(), |root, notice| {
+                root.child(
+                    div()
+                        .px(px(tokens.space.md))
+                        .py(px(tokens.space.sm))
+                        .border_t_1()
+                        .border_color(rgb(tokens.colors.hairline))
+                        .text_size(px(12.))
+                        .text_color(rgb(tokens.colors.warning))
+                        .child(notice),
+                )
+            })
     }
 
     pub(super) fn inspector_view(&mut self, hosted: bool, cx: &Context<Self>) -> Div {
