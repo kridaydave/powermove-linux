@@ -6,20 +6,44 @@ use pm_transcribe::store::{Store, format_bytes};
 use serde_json::{Value, json};
 use std::sync::{
     OnceLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 static STORE: OnceLock<Store> = OnceLock::new();
 static REVISION: AtomicU64 = AtomicU64::new(0);
+// macOS ships the runtime in the app bundle; Linux publishes its discovered
+// capability explicitly at startup so rows never imply transcription exists.
+static RUNTIME_AVAILABLE: AtomicBool = AtomicBool::new(true);
 
 /// The app's store (profile `models/transcription`), set once at launch.
 pub fn install(store: Store) {
     let _ = STORE.set(store);
     changed();
 }
+
+fn computer() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Mac"
+    } else {
+        "computer"
+    }
+}
+
 pub fn store() -> Option<&'static Store> {
     STORE.get()
 }
+
+/// Publish whether the native transcription runtime itself is installed.
+/// Model management stays available either way; language/transcription use is
+/// disabled truthfully when the runtime is absent.
+pub fn set_runtime_available(available: bool) {
+    RUNTIME_AVAILABLE.store(available, Ordering::Release);
+    changed();
+}
+pub fn runtime_available() -> bool {
+    RUNTIME_AVAILABLE.load(Ordering::Acquire)
+}
+
 /// The store's change callback: every Settings host publishes again.
 pub fn changed() {
     REVISION.fetch_add(1, Ordering::AcqRel);
@@ -241,11 +265,11 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
     vec![
         json!({"id":"speech.language","section":"transcription","group":"Language",
             "label":"Spoken Language","control":"choice","value":language,"options":options,
-            "detail":detail,"disabled":active.is_none() || active.is_some_and(|m| m["languages"] == "en")}),
+            "detail":detail,"disabled":active.is_none() || active.is_some_and(|m| m["languages"] == "en") || !runtime_available()}),
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
-            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { "No models on this Mac yet.".into() },
-            "detail":"Transcription runs on this Mac and your audio is never uploaded."}),
+            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { if cfg!(target_os = "macos") { "No models on this Mac yet." } else { "No models on this computer yet." }.into() },
+            "detail":if runtime_available() { format!("Transcription runs on this {} and your audio is never uploaded.", computer()) } else { "The transcription runtime is not installed, so transcription is unavailable. Downloaded models are kept for when it is installed.".into() }}),
     ]
 }
 /// The store's status, or `None` before the app installs it.
@@ -289,5 +313,26 @@ mod tests {
     fn languages_read_by_name() {
         assert_eq!(language_name("de"), "German");
         assert_eq!(language_name("xx"), "xx");
+    }
+
+    #[test]
+    fn a_missing_runtime_is_visible_without_hiding_model_management() {
+        let status = json!({"activeModelId":"a","language":"auto","storageBytes":1u64,"models":[
+            {"id":"a","name":"A","size":1u64,"languages":"en","languageCodes":["en"],"wordTimestamps":true,"state":"ready","detectsLanguage":true}
+        ]});
+        set_runtime_available(false);
+        let settings = rows_of(&status);
+        assert_eq!(settings[0]["disabled"], true);
+        assert!(
+            settings[1]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("transcription runtime is not installed"),
+            "{}",
+            settings[1]["detail"]
+        );
+        let models = models(&status);
+        assert_eq!(models[0]["state"], "installed");
+        set_runtime_available(true);
     }
 }

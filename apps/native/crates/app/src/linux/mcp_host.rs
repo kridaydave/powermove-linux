@@ -137,9 +137,14 @@ impl AdaptiveSession {
             ..Default::default()
         });
         let init = (|| -> anyhow::Result<(crate::mcp::Tools, LoopbackServer)> {
+            crate::transcription::install(&self.profile);
             let host = crate::mcp::Host::new(actor.handle(), self.profile.clone());
             crate::mcp::attach(&host.kernel, &self.profile)?;
             let tools = crate::mcp::Tools::new(host, self.profile.join("exports"));
+            tools.automation.lock().unwrap().speech = Some(crate::agent_speech::AgentSpeech::new(
+                tools.host.kernel.clone(),
+                tools.host.profile.clone(),
+            ));
             let export_jobs = tools.automation.lock().unwrap().export_jobs.clone();
             let handoff = HeadlessHandoff {
                 export_jobs,

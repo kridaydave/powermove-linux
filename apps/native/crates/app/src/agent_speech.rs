@@ -4,20 +4,17 @@
 //! the same arguments (or the caption job's id) keeps waiting. Transcripts
 //! are kept for paging; caption results become one `add_captions` command
 //! that the session applies inside the run's own transaction.
-#[cfg(target_os = "macos")]
 use crate::{
     captions_generate::{self, Outcome},
     transcription::{self, Failure, MODEL_MISSING, Transcript},
 };
 use pm_captions::generate::ClipTiming;
-#[cfg(target_os = "macos")]
 use pm_kernel::{KernelHandle, Published};
-#[cfg(target_os = "macos")]
 use pm_mcp::{Error, Result, services::FrozenProject};
 use serde_json::{Value, json};
-#[cfg(target_os = "macos")]
-use std::{collections::HashMap, path::PathBuf};
 use std::{
+    collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,48 +22,7 @@ use std::{
     time::Duration,
 };
 
-/// The transcript shape used by paging, without the macOS runtime. Linux
-/// compiles the runtime-independent parts of this module; C18 owns speech.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Word {
-    pub text: String,
-    pub start: f64,
-    pub end: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confidence: Option<f64>,
-}
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Segment {
-    pub text: String,
-    pub start: f64,
-    pub end: f64,
-    pub words: Vec<Word>,
-}
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Transcript {
-    pub model_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    pub duration: f64,
-    pub segments: Vec<Segment>,
-    pub timing: String,
-}
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq)]
-pub enum Failure {
-    ModelMissing(String),
-    Cancelled,
-    Failed(String),
-}
-
-#[cfg(target_os = "macos")]
 const TRANSCRIBE_WAIT: Duration = Duration::from_secs(80);
-#[cfg(target_os = "macos")]
 const CAPTIONS_WAIT: Duration = Duration::from_secs(60);
 const PAGE_CHARS: usize = 12_000;
 
@@ -117,7 +73,6 @@ impl<T: Clone + Send + 'static> Job<T> {
         answer.clone()
     }
 }
-#[cfg(target_os = "macos")]
 fn model_required(what: &str) -> Error {
     Error {
         code: MODEL_MISSING.into(),
@@ -127,7 +82,6 @@ fn model_required(what: &str) -> Error {
         backing: None,
     }
 }
-#[cfg(target_os = "macos")]
 fn failed(failure: Failure, what: &str) -> Error {
     match failure {
         Failure::ModelMissing(_) => model_required(what),
@@ -241,11 +195,8 @@ pub fn page(
     out
 }
 
-#[cfg(target_os = "macos")]
 type TranscriptJob = Job<Transcript>;
-#[cfg(target_os = "macos")]
 type CaptionJob = Job<Outcome>;
-#[cfg(target_os = "macos")]
 pub struct AgentSpeech {
     kernel: KernelHandle,
     profile: PathBuf,
@@ -254,7 +205,6 @@ pub struct AgentSpeech {
     transcripts: Mutex<Vec<(String, Arc<TranscriptJob>)>>,
     captions: Mutex<HashMap<String, Arc<CaptionJob>>>,
 }
-#[cfg(target_os = "macos")]
 impl AgentSpeech {
     pub fn new(kernel: KernelHandle, profile: PathBuf) -> Arc<Self> {
         Arc::new(Self {
@@ -278,9 +228,17 @@ impl AgentSpeech {
             .is_some()
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+fn runtime_refusal() -> Option<Error> {
+    (!transcription::runtime_available()).then(|| Error::unavailable("transcription runtime"))
+}
+
 impl pm_mcp::services::Speech for AgentSpeech {
     fn transcribe(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        #[cfg(target_os = "linux")]
+        if let Some(error) = runtime_refusal() {
+            return Err(error);
+        }
         if !Self::ready(false) {
             return Err(model_required("transcribe speech"));
         }
@@ -452,6 +410,10 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 "generate_captions needs audio or video layer IDs with media, from get_project_state.",
             ));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(error) = runtime_refusal() {
+            return Err(error);
+        }
         if !Self::ready(true) {
             return Err(model_required("time each word"));
         }
@@ -478,9 +440,6 @@ impl pm_mcp::services::Speech for AgentSpeech {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
-    use super::{Segment, Word};
-    #[cfg(target_os = "macos")]
     use pm_transcribe::pipeline::{Segment, Word};
     fn transcript() -> Transcript {
         let w = |t: &str, s: f64, e: f64| Word {
@@ -529,6 +488,18 @@ mod tests {
         let rest = page(&t, None, &json!({"cursor":1}), json!({}));
         assert_eq!(rest["text"], "[0:09.00–0:09.50] Later");
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_missing_runtime_is_an_explicit_unavailable_capability() {
+        if transcription::runtime_available() {
+            assert!(runtime_refusal().is_none());
+        } else {
+            let error = runtime_refusal().expect("runtime refusal");
+            assert_eq!(error.code, "not_available_in_this_build");
+            assert_eq!(error.backing.as_deref(), Some("transcription runtime"));
+        }
+    }
+
     #[test]
     fn a_job_answers_waiters_once_done() {
         let job = Job::start(7, |job| {

@@ -145,6 +145,7 @@ pub fn run() -> Result<()> {
         }
     }
     let profile = project::resolve(profile)?;
+    crate::transcription::install(&profile);
     let path = path.as_deref().map(parse_project_argument).transpose()?;
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
         .ok()
@@ -167,6 +168,11 @@ pub fn run() -> Result<()> {
         |_, _| Ok(()),
         |_| {},
     )?;
+    bootstrap.tools.automation.lock().unwrap().speech =
+        Some(crate::agent_speech::AgentSpeech::new(
+            bootstrap.mcp_host.kernel.clone(),
+            bootstrap.mcp_host.profile.clone(),
+        ));
     let actor = bootstrap.actor;
     let kernel = actor.handle();
     let keymap = crate::shortcuts::stored(&kernel.state());

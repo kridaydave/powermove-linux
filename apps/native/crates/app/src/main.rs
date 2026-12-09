@@ -104,6 +104,12 @@ mod vector_thumbnail;
 mod platform;
 #[cfg(target_os = "linux")]
 mod waveforms;
+#[cfg(target_os = "linux")]
+mod agent_speech;
+#[cfg(target_os = "linux")]
+mod captions_generate;
+#[cfg(target_os = "linux")]
+mod transcription;
 
 #[cfg(target_os = "macos")]
 include!("desktop_modules.rs");

@@ -1,4 +1,4 @@
-//! Speech to text on this Mac (S090–S092): the profile's model store (shared
+//! Speech to text locally (S090–S092): the profile's model store (shared
 //! with Settings › Transcription), the transcribe.cpp runtime in the bundle,
 //! and one worker thread that keeps the last model loaded and runs one job at
 //! a time, as main's transcription process does. Media audio is decoded with
@@ -24,6 +24,7 @@ pub fn install(profile: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let root = profile.join("models").join("transcription");
+        pm_builtins::speech::set_runtime_available(runtime_available());
         match Store::open(&root, catalog(), Arc::new(pm_builtins::speech::changed)) {
             Ok(store) => pm_builtins::speech::install(store),
             Err(e) => eprintln!("[transcription] models unavailable: {e}"),
@@ -33,8 +34,15 @@ pub fn install(profile: &Path) {
 pub fn store() -> Option<&'static Store> {
     pm_builtins::speech::store()
 }
+fn complete_runtime_dir(dir: PathBuf) -> Option<PathBuf> {
+    (dir.join("contract.json").is_file()
+        && dir.join(pm_transcribe::runtime::LIBRARY_NAME).is_file())
+    .then_some(dir)
+}
+
 /// The runtime folder: the bundle's `Resources/transcribe`, else
 /// `PM_TRANSCRIBE_RUNTIME` (development).
+#[cfg(target_os = "macos")]
 fn runtime_dir() -> Option<PathBuf> {
     let bundled = std::env::current_exe()
         .ok()?
@@ -47,6 +55,82 @@ fn runtime_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|d| d.join("contract.json").is_file())
     })
+}
+
+/// Linux has no bundled transcribe.cpp runtime yet. The explicit development
+/// override, a side-by-side development runtime and the native package's
+/// `lib/powermove/transcribe` payload are probed; absence is a real unavailable
+/// capability, never a no-op.
+#[cfg(target_os = "linux")]
+fn runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("PM_TRANSCRIBE_RUNTIME")
+        .map(PathBuf::from)
+        .and_then(complete_runtime_dir)
+        .or_else(|| {
+            let executable = std::env::current_exe().ok()?;
+            let bin = executable.parent()?;
+            [
+                bin.join("transcribe"),
+                bin.parent()
+                    .unwrap_or(bin)
+                    .join("lib")
+                    .join("powermove")
+                    .join("transcribe"),
+            ]
+            .into_iter()
+            .find_map(complete_runtime_dir)
+        })
+}
+
+/// Whether a runtime folder was discovered. Loading can still refuse a broken
+/// or incompatible library; absence is reported before a job is queued.
+pub fn runtime_available() -> bool {
+    #[cfg(test)]
+    if !fake_transcripts().lock().unwrap().is_empty() {
+        return true;
+    }
+    runtime_dir().is_some()
+}
+
+/// Whether a ready model can serve a request, with the store's own selection
+/// rule (`model_for`), as main's captioning gates on it. Linux settings and
+/// captioning use this rather than treating the store itself as transcription.
+pub fn model_available(word_timestamps: bool) -> bool {
+    #[cfg(test)]
+    if !fake_transcripts().lock().unwrap().is_empty() {
+        return true;
+    }
+    store().is_some_and(|store| store.model_for(word_timestamps).is_some())
+}
+#[cfg(test)]
+fn fake_transcripts() -> &'static Mutex<std::collections::BTreeMap<PathBuf, Transcript>> {
+    static FAKE: OnceLock<Mutex<std::collections::BTreeMap<PathBuf, Transcript>>> = OnceLock::new();
+    FAKE.get_or_init(Default::default)
+}
+
+/// Install a path-keyed fake transcription for end-to-end caption tests. It is
+/// compiled only into tests and never relaxes production model/runtime checks.
+#[cfg(test)]
+pub fn install_fake_transcript(path: &Path, transcript: Transcript) {
+    fake_transcripts()
+        .lock()
+        .unwrap()
+        .insert(path.to_owned(), transcript);
+}
+
+#[cfg(test)]
+pub fn remove_fake_transcript(path: &Path) {
+    fake_transcripts().lock().unwrap().remove(path);
+}
+
+#[cfg(test)]
+fn fake_transcript(path: &Path) -> Option<Transcript> {
+    fake_transcripts().lock().unwrap().get(path).cloned()
+}
+
+#[cfg(not(test))]
+fn fake_transcript(_: &Path) -> Option<Transcript> {
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -304,12 +388,16 @@ impl Audio for Decoded {
 pub fn transcribe(
     request: Request,
     cancel: Arc<AtomicBool>,
-    progress: impl FnMut(f64) + Send + 'static,
+    mut progress: impl FnMut(f64) + Send + 'static,
 ) -> Result<Transcript, Failure> {
     if !request.path.is_absolute() {
         return Err(Failure::Failed(
             "Transcription needs an absolute path to a media file.".into(),
         ));
+    }
+    if let Some(fake) = fake_transcript(&request.path) {
+        progress(1.);
+        return Ok(fake);
     }
     let store = store()
         .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
@@ -321,6 +409,12 @@ pub fn transcribe(
         };
         return Err(Failure::ModelMissing(message.into()));
     };
+    #[cfg(target_os = "linux")]
+    if !runtime_available() {
+        return Err(Failure::Failed(
+            "Transcription can’t start: its runtime is not installed.".into(),
+        ));
+    }
     let setting = store.language();
     let requested = request.language.clone();
     let language = decode_language(&model, requested.as_deref().or(Some(&setting)));
@@ -397,5 +491,22 @@ mod tests {
         };
         let refused = transcribe(request, Arc::default(), |_| {});
         assert!(matches!(refused, Err(Failure::Failed(_))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_runtime_discovery_requires_the_contract_and_library() {
+        let root = std::env::temp_dir().join(format!(
+            "pm-transcribe-runtime-discovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(complete_runtime_dir(root.clone()), None);
+        std::fs::write(root.join("contract.json"), "{}").unwrap();
+        assert_eq!(complete_runtime_dir(root.clone()), None);
+        std::fs::write(root.join(pm_transcribe::runtime::LIBRARY_NAME), b"fake").unwrap();
+        assert_eq!(complete_runtime_dir(root.clone()), Some(root.clone()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

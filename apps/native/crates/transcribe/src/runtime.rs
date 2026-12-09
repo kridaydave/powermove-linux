@@ -12,6 +12,12 @@ use std::{
 pub const VERSION: &str = "0.3.1";
 pub const HEADER_HASH: &str = "57b1af43650f195d";
 pub const SAMPLE_RATE: usize = 16_000;
+#[cfg(target_os = "macos")]
+pub const LIBRARY_NAME: &str = "libtranscribe.dylib";
+#[cfg(target_os = "linux")]
+pub const LIBRARY_NAME: &str = "libtranscribe.so";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const LIBRARY_NAME: &str = "libtranscribe";
 const ERR_ABORTED: c_int = 13;
 const ERR_OUTPUT_TRUNCATED: c_int = 18;
 const ERR_OUTPUT_REPETITION: c_int = 19;
@@ -169,7 +175,7 @@ fn base(version: &str) -> &str {
     version[..end].trim_end_matches('.')
 }
 impl Runtime {
-    /// Load `dir/libtranscribe.dylib` after checking `dir/contract.json`
+    /// Load `dir`'s runtime library after checking `dir/contract.json`
     /// (main's `verifyRuntime`) and initialise its backends from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
         let contract: serde_json::Value = std::fs::read(dir.join("contract.json"))
@@ -195,7 +201,7 @@ impl Runtime {
         }
         // SAFETY: loading the library runs its initialisers; it is the pinned
         // build whose contract was checked above.
-        let lib = unsafe { Library::new(dir.join("libtranscribe.dylib")) }
+        let lib = unsafe { Library::new(dir.join(LIBRARY_NAME)) }
             .map_err(|e| reinstall(format!("its library didn’t load ({e})")))?;
         let runtime = Self {
             lib,
