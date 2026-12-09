@@ -135,6 +135,11 @@ pub struct StoredWindow {
     pub project: StoredProject,
     #[serde(default)]
     pub geometry: Option<StoredWindowGeometry>,
+    /// Last popout presentation-window geometry for this project. The popout's
+    /// open state is intentionally not restored: it is a presentation surface,
+    /// while its size/fullscreen choice is user geometry.
+    #[serde(default)]
+    pub popout_geometry: Option<StoredWindowGeometry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,6 +188,12 @@ fn validate(windows: Vec<StoredWindow>) -> Vec<StoredWindow> {
             if window.geometry.is_some_and(|geometry| !geometry.valid()) {
                 window.geometry = None;
             }
+            if window
+                .popout_geometry
+                .is_some_and(|geometry| !geometry.valid())
+            {
+                window.popout_geometry = None;
+            }
             window
         })
         .filter(|window| {
@@ -229,12 +240,21 @@ mod tests {
                     fullscreen: false,
                     maximized: false,
                 }),
+                popout_geometry: Some(StoredWindowGeometry {
+                    x: None,
+                    y: None,
+                    width: 640.,
+                    height: 360.,
+                    fullscreen: false,
+                    maximized: false,
+                }),
             },
             StoredWindow {
                 project: StoredProject::Library {
                     id: "P-library".into(),
                 },
                 geometry: None,
+                popout_geometry: None,
             },
         ];
         save(&profile, &windows).unwrap();
@@ -249,6 +269,7 @@ mod tests {
                 id: "P-same".into(),
             },
             geometry: None,
+            popout_geometry: None,
         };
         save(&profile, &[window.clone(), window.clone()]).unwrap();
         assert_eq!(load(&profile), vec![window]);
@@ -272,6 +293,7 @@ mod tests {
                 id: "P-geometry".into(),
             },
             geometry: Some(geometry),
+            popout_geometry: None,
         };
         save(&profile, std::slice::from_ref(&window)).unwrap();
         assert_eq!(load(&profile)[0].geometry, Some(geometry));
