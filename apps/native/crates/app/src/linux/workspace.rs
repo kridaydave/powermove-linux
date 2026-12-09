@@ -401,6 +401,7 @@ impl Integration for Bridge {
             "inspector" => Some(editor.inspector_view(true, cx).into_any_element()),
             "captions" => Some(editor.captions_panel_element(window, cx)),
             "notes" => editor.notes_panel(id, bounds, window, cx),
+            "perf" => editor.perf_panel(id, cx),
             "timeline" => editor
                 .timeline_surface
                 .clone()
@@ -537,6 +538,7 @@ mod tests {
         editor: Entity<super::super::Editor>,
         welcome: Entity<pm_shell::welcome_view::WelcomeView>,
         mounted: Rc<std::cell::Cell<bool>>,
+        id: &'static str,
     }
 
     impl gpui::Render for NativePanelRoot {
@@ -552,7 +554,7 @@ mod tests {
                 w: 320.,
                 h: 240.,
             };
-            if let Some(panel) = bridge.panel("notes", bounds, window, cx) {
+            if let Some(panel) = bridge.panel(self.id, bounds, window, cx) {
                 self.mounted.set(true);
                 panel
             } else {
@@ -569,10 +571,30 @@ mod tests {
             editor: bridge.0.clone(),
             welcome: bridge.1.clone(),
             mounted: mounted.clone(),
+            id: "notes",
         };
         let _window = cx.add_window(move |_, _| root);
         cx.run_until_parked();
         assert!(mounted.get(), "the workspace panel factory mounted Notes");
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_perf_panel_mounts_through_the_workspace_integration(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let mounted = Rc::new(std::cell::Cell::new(false));
+        let root = NativePanelRoot {
+            editor: bridge.0.clone(),
+            welcome: bridge.1.clone(),
+            mounted: mounted.clone(),
+            id: "perf",
+        };
+        let _window = cx.add_window(move |_, _| root);
+        cx.run_until_parked();
+        assert!(
+            mounted.get(),
+            "the workspace panel factory mounted Performance"
+        );
         actor.shutdown();
     }
 

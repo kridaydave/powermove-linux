@@ -2,7 +2,6 @@
 //! `maintenance::Performance`. It only observes: sampling runs at most twice a
 //! second and stops while the panel isn't painted, so the panel never costs
 //! what it measures. Counters the native engine doesn't report read `—`.
-use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_services::{
     ServiceErrorCode,
@@ -19,7 +18,61 @@ use std::{
 const SAMPLE: Duration = Duration::from_millis(500);
 /// A panel that stops painting for this long stops sampling.
 const HIDDEN: Duration = Duration::from_secs(1);
+#[cfg(target_os = "macos")]
 const NOT_REPORTED: &str = "Not available on this Mac.";
+#[cfg(target_os = "linux")]
+const NOT_REPORTED: &str = "Not available on Linux.";
+
+/// What the host can measure for one sample. `None` is rendered as unavailable,
+/// never as an invented value.
+pub(crate) struct PerfFacts {
+    pub playing: bool,
+    pub presented: u64,
+    pub frame_ms: Option<f64>,
+    pub layers: u64,
+    pub keyframes: Option<u64>,
+}
+
+/// The host surface the Performance panel samples. The sampler and reducer are
+/// shared by the macOS session controller and the Linux editor.
+pub(crate) trait PerfPanelController: Sized + 'static {
+    fn perf_tokens(&self) -> pm_design::Tokens;
+    fn perf_project_open(&self) -> bool;
+    fn perf_state(&mut self) -> &mut State;
+    fn perf_facts(&self) -> PerfFacts;
+}
+
+#[cfg(target_os = "macos")]
+impl PerfPanelController for crate::session::Controller {
+    fn perf_tokens(&self) -> pm_design::Tokens {
+        self.host.borrow().tokens.clone()
+    }
+
+    fn perf_project_open(&self) -> bool {
+        self.session.is_some()
+    }
+
+    fn perf_state(&mut self) -> &mut State {
+        &mut self.perf
+    }
+
+    fn perf_facts(&self) -> PerfFacts {
+        let status = self.viewer.as_ref().map(|viewer| viewer.status());
+        PerfFacts {
+            playing: status.as_ref().is_some_and(|s| {
+                s.clock
+                    .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
+            }),
+            presented: status.as_ref().map_or(0, |s| s.presented),
+            frame_ms: status
+                .as_ref()
+                .and_then(|s| s.frame.as_ref())
+                .and_then(|f| f.worker_to_completion_ms),
+            layers: self.layers().len() as u64,
+            keyframes: Some(self.keyframes as u64),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct State {
@@ -30,14 +83,18 @@ pub struct State {
     started: Option<Instant>,
 }
 
-pub fn panel(v: &mut Controller, id: &str, cx: &mut Context<Controller>) -> Option<AnyElement> {
+pub(crate) fn panel<H: PerfPanelController>(
+    v: &mut H,
+    id: &str,
+    cx: &mut Context<H>,
+) -> Option<AnyElement> {
     (id == "perf").then(|| render(v, cx))
 }
 
-fn render(v: &mut Controller, cx: &mut Context<Controller>) -> AnyElement {
-    let t = v.host.borrow().tokens.clone();
-    if v.session.is_none() {
-        v.perf.perf.visible = false;
+fn render<H: PerfPanelController>(v: &mut H, cx: &mut Context<H>) -> AnyElement {
+    let t = v.perf_tokens();
+    if !v.perf_project_open() {
+        v.perf_state().perf.visible = false;
         return pm_shell::view::empty_state(
             &t,
             "No Project Open",
@@ -45,13 +102,13 @@ fn render(v: &mut Controller, cx: &mut Context<Controller>) -> AnyElement {
         )
         .into_any_element();
     }
-    v.perf.painted = Some(Instant::now());
-    if !v.perf.perf.visible {
-        v.perf.perf.visible = true;
+    v.perf_state().painted = Some(Instant::now());
+    if !v.perf_state().perf.visible {
+        v.perf_state().perf.visible = true;
         start(cx);
     }
     let (c, m) = (&t.colors, &t.metrics);
-    let sample = v.perf.perf.sample.as_ref();
+    let sample = v.perf_state().perf.sample.as_ref();
     let mut rows = div()
         .id("performance")
         .role(Role::Table)
@@ -108,18 +165,18 @@ fn text(metric: &Metric) -> Option<String> {
 }
 
 /// Samples while the panel is painted; ends itself once it isn't.
-fn start(cx: &mut Context<Controller>) {
+fn start<H: PerfPanelController>(cx: &mut Context<H>) {
     cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(SAMPLE).await;
             let alive = this.update(cx, |v, cx| {
-                if v.perf.painted.is_none_or(|p| p.elapsed() > HIDDEN) {
-                    v.perf.perf.visible = false;
-                    v.perf.last = None;
+                if v.perf_state().painted.is_none_or(|p| p.elapsed() > HIDDEN) {
+                    v.perf_state().perf.visible = false;
+                    v.perf_state().last = None;
                     return false;
                 }
                 let sample = sample(v);
-                if v.perf.perf.observe(sample).unwrap_or(false) {
+                if v.perf_state().perf.observe(sample).unwrap_or(false) {
                     cx.notify();
                 }
                 true
@@ -132,34 +189,24 @@ fn start(cx: &mut Context<Controller>) {
     .detach();
 }
 
-fn sample(v: &mut Controller) -> PerformanceSample {
+fn sample<H: PerfPanelController>(v: &mut H) -> PerformanceSample {
     let now = Instant::now();
-    let started = *v.perf.started.get_or_insert(now);
-    let status = v.viewer.as_ref().map(|viewer| viewer.status());
-    let playing = status.as_ref().is_some_and(|s| {
-        s.clock
-            .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
-    });
+    let started = *v.perf_state().started.get_or_insert(now);
+    let facts = v.perf_facts();
     let mut metrics = BTreeMap::new();
-    let presented = status.as_ref().map_or(0, |s| s.presented);
-    if playing {
-        if let Some((at, before)) = v.perf.last {
+    if facts.playing {
+        if let Some((at, before)) = v.perf_state().last {
             let seconds = now.duration_since(at).as_secs_f64();
             if seconds > 0. {
-                let rate = presented.saturating_sub(before) as f64 / seconds;
+                let rate = facts.presented.saturating_sub(before) as f64 / seconds;
                 metrics.insert("frame_rate".into(), Metric::PerSecond(rate));
             }
         }
-        if let Some(ms) = status
-            .as_ref()
-            .and_then(|s| s.frame.as_ref())
-            .and_then(|f| f.worker_to_completion_ms)
-            .filter(|ms| ms.is_finite() && *ms >= 0.)
-        {
+        if let Some(ms) = facts.frame_ms.filter(|ms| ms.is_finite() && *ms >= 0.) {
             metrics.insert("frame_time".into(), Metric::Milliseconds(ms));
         }
     }
-    v.perf.last = Some((now, presented));
+    v.perf_state().last = Some((now, facts.presented));
     for key in [
         "draw_calls",
         "effect_passes",
@@ -171,8 +218,14 @@ fn sample(v: &mut Controller) -> PerformanceSample {
             Metric::Unavailable(ServiceErrorCode::Unavailable),
         );
     }
-    metrics.insert("layers".into(), Metric::Count(v.layers().len() as u64));
-    metrics.insert("keyframes".into(), Metric::Count(v.keyframes as u64));
+    metrics.insert("layers".into(), Metric::Count(facts.layers));
+    metrics.insert(
+        "keyframes".into(),
+        facts
+            .keyframes
+            .map(Metric::Count)
+            .unwrap_or(Metric::Unavailable(ServiceErrorCode::Unavailable)),
+    );
     PerformanceSample {
         at_ms: now.duration_since(started).as_millis() as u64 + SAMPLE.as_millis() as u64,
         metrics,
@@ -181,7 +234,8 @@ fn sample(v: &mut Controller) -> PerformanceSample {
 
 #[cfg(test)]
 mod tests {
-    use super::{Metric, text};
+    use super::{Metric, PerfFacts, text};
+
     #[test]
     fn values_read_as_the_spec_writes_them() {
         assert_eq!(text(&Metric::PerSecond(59.6)).as_deref(), Some("60 fps"));
@@ -193,5 +247,67 @@ mod tests {
             )),
             None
         );
+    }
+
+    struct Host {
+        state: super::State,
+        facts: PerfFacts,
+    }
+
+    impl super::PerfPanelController for Host {
+        fn perf_tokens(&self) -> pm_design::Tokens {
+            pm_shell::scale().clone()
+        }
+
+        fn perf_project_open(&self) -> bool {
+            true
+        }
+
+        fn perf_state(&mut self) -> &mut super::State {
+            &mut self.state
+        }
+
+        fn perf_facts(&self) -> PerfFacts {
+            PerfFacts {
+                playing: self.facts.playing,
+                presented: self.facts.presented,
+                frame_ms: self.facts.frame_ms,
+                layers: self.facts.layers,
+                keyframes: self.facts.keyframes,
+            }
+        }
+    }
+
+    #[test]
+    fn samples_report_measured_facts_and_mark_the_rest_unavailable() {
+        let mut host = Host {
+            state: super::State::default(),
+            facts: PerfFacts {
+                playing: true,
+                presented: 30,
+                frame_ms: Some(8.5),
+                layers: 3,
+                keyframes: None,
+            },
+        };
+        host.state.last = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+            0,
+        ));
+        let sample = super::sample(&mut host);
+        assert_eq!(sample.metrics["layers"], Metric::Count(3));
+        assert_eq!(sample.metrics["frame_time"], Metric::Milliseconds(8.5));
+        assert!(matches!(
+            sample.metrics["frame_rate"],
+            Metric::PerSecond(rate) if rate > 29. && rate < 31.
+        ));
+        assert!(matches!(
+            sample.metrics["keyframes"],
+            Metric::Unavailable(_)
+        ));
+        assert!(matches!(
+            sample.metrics["gpu_programs"],
+            Metric::Unavailable(_)
+        ));
     }
 }

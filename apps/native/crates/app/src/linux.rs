@@ -384,6 +384,9 @@ struct Editor {
     sheet_host: sheet::LinuxSheetHost,
     captions: captions::CaptionsState,
     notes: crate::notes_panel::State,
+    perf: crate::perf_panel::State,
+    perf_presented: u64,
+    perf_frame_ms: Option<f64>,
     alert_host: alert::LinuxAlertHost,
     action_toast: Option<Entity<crate::action_toast::ToastView>>,
     project_preview: Option<c11::ProjectPreview>,
@@ -1046,6 +1049,9 @@ impl Editor {
             sheet_host,
             captions: captions::CaptionsState::default(),
             notes: crate::notes_panel::State::default(),
+            perf: crate::perf_panel::State::default(),
+            perf_presented: 0,
+            perf_frame_ms: None,
             alert_host,
             action_toast: None,
             project_preview: None,
@@ -3407,6 +3413,9 @@ impl Editor {
                             if display_current {
                                 match draw.frame.texture.get::<wgpu::Texture>() {
                                     Some(texture) => {
+                                        editor.perf_presented =
+                                            editor.perf_presented.saturating_add(1);
+                                        editor.perf_frame_ms = Some(draw.frame.cost_ms);
                                         editor.picture = Some(texture);
                                         editor.preview_error = draw.frame.failure.clone();
                                         if editor.viewer.presented_scale
