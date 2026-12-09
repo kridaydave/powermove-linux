@@ -327,6 +327,54 @@ fn a_clock_that_moved_backward_never_prunes_the_backup_just_written() {
     assert!(!future(1).exists(), "the oldest in save order is pruned");
 }
 
+#[test]
+fn extension_bundle_records_round_trip_load_and_save_semantically() {
+    let dir = Scratch::new();
+    let manifest = parse(
+        r#"{"version":1,"entries":[{"id":"toy","name":"Toy","version":"1.0","author":"Example","source":"store","storeId":"store-toy","hash":null,"bytes":0,"items":[{"composition":"Main","layer":"L1","kind":"effect","definition":"toy.effect"}],"status":"unavailable"}]}"#,
+    )
+    .unwrap();
+    let files = parse(r#"{"toy":{"manifest.json":"eyJ0b3kiOiB0cnVlfQ=="}}"#).unwrap();
+    let mut store = DocumentStore::new_untitled(fixture().get("proj").unwrap().clone());
+    let first = dir.path("authored.pmv");
+    let mut plan = store
+        .prepare_save(
+            SaveTarget::SaveAs {
+                path: first.clone(),
+                replace: true,
+            },
+            SaveOptions::default(),
+        )
+        .unwrap();
+    plan.set_export_extension_bundle(Some(manifest.clone()), Some(files.clone()));
+    store.finish_save(plan.run().unwrap()).unwrap();
+
+    // Open surfaces the inert records exactly as stored.
+    let opened = open_project(&first, OpenOptions::default()).unwrap();
+    assert_eq!(
+        opened.file.envelope.extra.get("extensions/manifest"),
+        Some(&manifest)
+    );
+    assert_eq!(
+        opened.file.envelope.extra.get("extensions/files"),
+        Some(&files)
+    );
+
+    // A regular save, not an export, carries them byte-semantically.
+    let mut reopened = DocumentStore::open(opened);
+    let second = dir.path("resaved.pmv");
+    save(&mut reopened, &second, SaveOptions::default());
+    let saved = open_project(&second, OpenOptions::default()).unwrap();
+    assert_eq!(
+        saved.file.envelope.extra.get("extensions/manifest"),
+        Some(&manifest)
+    );
+    assert_eq!(
+        saved.file.envelope.extra.get("extensions/files"),
+        Some(&files)
+    );
+}
+
 fn save(store: &mut DocumentStore, path: &Path, options: SaveOptions) -> Value {
     let receipt = store
         .prepare_save(
