@@ -206,11 +206,14 @@ jobs:
                ([(.message.spans[0].file_name // ""),
                  ((.message.spans[0].line_start // 0) | tostring),
                  ((.message.spans[0].column_start // 0) | tostring)] | join(":")),
-               (.message.code.code // "rustc")] | @tsv' \
+               (.message.code.code // "rustc"),
+               (.message.message | gsub("\\s+"; " "))] | @tsv' \
             "$RUNNER_TEMP/clippy.json" | sort -u > "$RUNNER_TEMP/clippy-warnings.tsv"
-          # One line per warning, so the debt is readable from this log and each
-          # fix can name the line it pays off.
-          awk -F'\t' '{printf "%-14s %-64s %s\n", $1, $2, $3}' "$RUNNER_TEMP/clippy-warnings.tsv"
+          # One line per warning — crate, position, lint and the lint's own
+          # sentence — so the debt is readable from this log, and a fix can name
+          # the item it changes without a local build.
+          awk -F'\t' '{printf "%-14s %-56s %-40s %s\n", $1, $2, $3, $4}' \
+            "$RUNNER_TEMP/clippy-warnings.tsv"
           cut -f1 "$RUNNER_TEMP/clippy-warnings.tsv" | sort | uniq -c | sort -rn \
             | awk '{printf "%s\t%s\n", $1, $2}' > "$RUNNER_TEMP/clippy-counts.tsv"
           awk -F'\t' '{printf "%5d  %s\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.tsv" \
