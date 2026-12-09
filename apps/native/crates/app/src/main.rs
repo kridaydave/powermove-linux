@@ -87,6 +87,8 @@ mod entry;
 #[path = "linux_compile/extensions.rs"]
 mod extensions;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod first_run_plan;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/first_run.rs"]
 mod first_run;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]

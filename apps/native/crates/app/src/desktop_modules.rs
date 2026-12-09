@@ -39,6 +39,7 @@ mod ext_capabilities;
 mod extensions;
 mod figma_paste;
 mod file_coordination;
+mod first_run_plan;
 mod first_run;
 mod star_nudge;
 mod fork_auto_rebase;

@@ -2,11 +2,11 @@
 //!
 //! This harness is deliberately not a second editor and never delegates to
 //! `linux::Editor`. It is the smallest controller-accessor boundary the
-//! converged desktop modules can compile against before the real
-//! `session::Controller` closure exists: named commands in, status/panel data
-//! out. The modules in [`inventory`] are portable code or explicitly marked
+//! converged desktop modules compile against: named commands in, status/panel
+//! data out. The modules in [`inventory`] are portable code or explicitly marked
 //! non-shipping state shells compiled by the `linux-compile-shell` feature as
-//! compile evidence, never a second product shell or shipping UI.
+//! compile evidence, never a second product shell or shipping UI. The real
+//! `session::Controller` type-checks and links inside this internal target.
 
 use gpui::{AnyElement, App, Window};
 use pm_shell::{Command, integration::Integration, layout::Rect};
@@ -259,16 +259,24 @@ mod tests {
 
     #[test]
     fn inventory_sources_have_no_macos_hosting_types() {
-        let shim_sources = [
-            include_str!("linux_compile/builtins.rs"),
-            include_str!("linux_compile/extensions.rs"),
-            include_str!("linux_compile/pro_media.rs"),
-            include_str!("linux_compile/viewer2.rs"),
-            include_str!("linux_compile/entry.rs"),
-            include_str!("linux_compile/lifecycle.rs"),
-            include_str!("linux_compile/project_library.rs"),
-        ];
-        for source in shim_sources {
+        fn sources(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, files);
+                } else if path.extension() == Some(std::ffi::OsStr::new("rs")) {
+                    files.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/linux_compile");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        files.sort();
+        assert!(files.len() >= 20, "inventory should scan every shim source");
+        for source in files.iter().map(|path| {
+            std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{path:?}: {err}"))
+        }) {
             for forbidden in [
                 "objc2",
                 "MainThreadMarker",
