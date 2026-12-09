@@ -14,15 +14,108 @@ use pm_services::surface_backing::{
 use pm_shell::text::{TextEvent, TextField, TextKind};
 #[cfg(target_os = "linux")]
 use pm_shell::text_input::{TextEvent, TextInputKind, TextInputView as TextField};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The small host surface the Notes panel needs. The macOS session controller
 /// and the Linux editor both implement it; the reducer and save path are shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotesFlushOutcome {
+    Clean,
+    Failed,
+    TimedOut,
+}
+
 pub(crate) trait NotesPanelController: Sized + 'static {
     fn notes_kernel(&self) -> KernelHandle;
     fn notes_published(&self) -> Option<std::sync::Arc<pm_kernel::Published>>;
     fn notes_tokens(&self) -> pm_design::Tokens;
     fn notes_state(&mut self) -> &mut State;
+
+    fn notes_write_active(&mut self) -> bool {
+        let notes = &self.notes_state().notes;
+        notes
+            .current
+            .as_ref()
+            .is_some_and(|session| notes.write_active(session))
+    }
+
+    fn notes_can_release(&mut self) -> bool {
+        let notes = &self.notes_state().notes;
+        notes
+            .current
+            .as_ref()
+            .is_none_or(|session| notes.can_release(session))
+    }
+
+    fn notes_write_busy(&mut self) -> bool {
+        let notes = &self.notes_state().notes;
+        notes
+            .current
+            .as_ref()
+            .is_some_and(|session| notes.write_busy(session))
+    }
+
+    fn notes_write_failed(&mut self) -> bool {
+        let notes = &self.notes_state().notes;
+        notes
+            .current
+            .as_ref()
+            .is_some_and(|session| notes.write_failed(session))
+    }
+
+    /// Force the debounce and invoke `then` only after the kernel write is
+    /// acknowledged. A negative acknowledgement is an outcome, never a silent
+    /// close/save of stale project data.
+    fn finish_notes_then(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, NotesFlushOutcome, &mut Context<Self>) + 'static,
+    ) -> bool {
+        if !self.notes_write_active() {
+            return false;
+        }
+        let already_failed = self.notes_write_failed() && !self.notes_write_busy();
+        if !already_failed {
+            self.flush_notes(true, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let outcome = loop {
+                if already_failed {
+                    break NotesFlushOutcome::Failed;
+                }
+                let state = match this.update(cx, |v, cx| {
+                    if v.notes_write_failed() && !v.notes_write_busy() {
+                        Some(NotesFlushOutcome::Failed)
+                    } else {
+                        v.flush_notes(true, cx);
+                        if v.notes_write_active() {
+                            None
+                        } else if v.notes_can_release() {
+                            Some(NotesFlushOutcome::Clean)
+                        } else {
+                            Some(NotesFlushOutcome::Failed)
+                        }
+                    }
+                }) {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+                if let Some(outcome) = state {
+                    break outcome;
+                }
+                if Instant::now() >= deadline {
+                    break NotesFlushOutcome::TimedOut;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            };
+            let _ = this.update(cx, |v, cx| then(v, outcome, cx));
+        })
+        .detach();
+        true
+    }
 
     /// Writes the draft when it is due (or now, with `force`), on a worker.
     fn flush_notes(&mut self, force: bool, cx: &mut Context<Self>) {
@@ -104,6 +197,15 @@ pub struct State {
     pub status: String,
 }
 
+impl State {
+    #[cfg(test)]
+    pub(crate) fn seed_draft_for_test(&mut self, p: &pm_kernel::Published, text: &str) {
+        let session = session(p);
+        self.notes.attach(session.clone(), published_notes(p));
+        self.notes.input(&session, text.into(), 0).unwrap();
+    }
+}
+
 /// The `notes` the published project holds.
 pub fn published_notes(p: &pm_kernel::Published) -> String {
     p.snapshot
@@ -173,6 +275,16 @@ pub(crate) fn panel<H: NotesPanelController>(
     cx: &mut Context<H>,
 ) -> Option<AnyElement> {
     (id == "notes").then(|| render(v, bounds, window, cx))
+}
+
+#[cfg(target_os = "linux")]
+fn draft_matches_field(field: &TextField, shown: &str) -> bool {
+    field.editing_text() == shown
+}
+
+#[cfg(target_os = "macos")]
+fn draft_matches_field(field: &TextField, shown: &str) -> bool {
+    field.value() == shown
 }
 
 fn render<H: NotesPanelController>(
@@ -254,7 +366,7 @@ fn render<H: NotesPanelController>(
         if let Some(draft) = v.notes_state().notes.draft(&session) {
             let shown = draft.text.clone();
             field.update(cx, |f, cx| {
-                if f.value() != shown {
+                if !draft_matches_field(f, &shown) {
                     f.set_value(&shown, cx);
                 }
             });
@@ -283,7 +395,8 @@ fn render<H: NotesPanelController>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Kernel, published_notes};
+    use super::{Kernel, NotesFlushOutcome, NotesPanelController, published_notes};
+    use gpui::AppContext;
     use pm_kernel::session::{ShellCall, ShellReply};
     use pm_kernel::{KernelActor, KernelConfig, OpenSource, persistence::DiskFormat};
     use pm_services::surface_backing::{
@@ -313,6 +426,104 @@ mod tests {
             .unwrap()
             .unwrap();
         actor
+    }
+
+    struct Harness {
+        kernel: pm_kernel::KernelHandle,
+        published: Option<std::sync::Arc<pm_kernel::Published>>,
+        state: super::State,
+    }
+
+    impl NotesPanelController for Harness {
+        fn notes_kernel(&self) -> pm_kernel::KernelHandle {
+            self.kernel.clone()
+        }
+
+        fn notes_published(&self) -> Option<std::sync::Arc<pm_kernel::Published>> {
+            self.published.clone()
+        }
+
+        fn notes_tokens(&self) -> pm_design::Tokens {
+            pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default())
+        }
+
+        fn notes_state(&mut self) -> &mut super::State {
+            &mut self.state
+        }
+    }
+
+    #[test]
+    fn a_failed_notes_write_still_blocks_release() {
+        let session = Session {
+            project: "synthetic".into(),
+            incarnation: 1,
+        };
+        let mut reducer = pm_services::surface_backing::projects::Notes::default();
+        reducer.attach(session.clone(), String::new());
+        reducer.input(&session, "unsaved".into(), 0).unwrap();
+        let write = reducer.flush(&session, 0, true).unwrap().unwrap();
+        let failure = pm_services::ServiceError::message(
+            pm_services::ServiceErrorCode::Unavailable,
+            "synthetic failure",
+        );
+        assert!(reducer.settle(&write, Err(failure)).is_err());
+        assert!(reducer.write_active(&session));
+        assert!(reducer.write_failed(&session));
+        assert!(!reducer.write_busy(&session));
+        assert!(!reducer.can_release(&session));
+    }
+
+    #[gpui::test]
+    fn lifecycle_flush_waits_for_the_kernel_acknowledgement(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let profile = tempfile::tempdir().unwrap();
+        let actor = actor(profile.path());
+        let kernel = actor.handle();
+        let published = kernel.published("synthetic").unwrap();
+        let harness = cx.new(|_| Harness {
+            kernel: kernel.clone(),
+            published: Some(published.clone()),
+            state: super::State::default(),
+        });
+        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = outcomes.clone();
+        cx.update(|cx| {
+            harness.update(cx, |harness, cx| {
+                let session = Session {
+                    project: "synthetic".into(),
+                    incarnation: published.snapshot.doc_id,
+                };
+                harness
+                    .state
+                    .notes
+                    .attach(session, published_notes(&published));
+                let session = harness.state.notes.current.clone().unwrap();
+                harness
+                    .state
+                    .notes
+                    .input(&session, "Lifecycle notes".into(), 0)
+                    .unwrap();
+                assert!(harness.finish_notes_then(cx, move |_, outcome, _| {
+                    seen.lock().unwrap().push(outcome);
+                }));
+            });
+        });
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if !outcomes.lock().unwrap().is_empty() {
+                break;
+            }
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(25));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            outcomes.lock().unwrap().as_slice(),
+            &[NotesFlushOutcome::Clean]
+        );
+        let published = kernel.published("synthetic").unwrap();
+        assert_eq!(published_notes(&published), "Lifecycle notes");
+        actor.shutdown();
     }
 
     #[test]

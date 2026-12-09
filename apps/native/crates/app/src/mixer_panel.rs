@@ -110,6 +110,13 @@ pub struct State {
     drawn: Option<(u64, u64)>,
 }
 
+impl State {
+    #[cfg(test)]
+    pub(crate) fn monitor_heard(&self) -> &[String] {
+        &self.heard
+    }
+}
+
 pub(crate) fn panel<H: MixerPanelController>(
     v: &mut H,
     id: &str,

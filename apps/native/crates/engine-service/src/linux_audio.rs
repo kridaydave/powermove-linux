@@ -10,7 +10,7 @@ use pm_protocol::{
     common::{HostMicros, PlaybackRate, TICKS_PER_SECOND, Ticks},
 };
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -34,6 +34,31 @@ static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 pub struct AudioMedia {
     pub paths: Arc<pm_export::render::MediaPaths>,
     _owner: Arc<dyn Any + Send + Sync>,
+}
+
+/// The project composition a mixer control belongs to. The Linux audio
+/// worker is shared by every window, so monitor state must never migrate
+/// from one composition's playback into another's.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AudioScope {
+    pub document: u64,
+    pub composition: String,
+}
+
+impl AudioScope {
+    pub fn new(snapshot: &Snapshot) -> Self {
+        Self {
+            document: snapshot.doc_id,
+            composition: snapshot.render_comp(),
+        }
+    }
+}
+
+fn scoped_monitor_solo(
+    monitor: &HashMap<AudioScope, HashSet<String>>,
+    playing: &AudioScope,
+) -> Option<HashSet<String>> {
+    monitor.get(playing).cloned()
 }
 
 impl AudioMedia {
@@ -89,6 +114,7 @@ enum Control {
         media: AudioMedia,
     },
     PreviewLevels {
+        scope: AudioScope,
         document: Arc<pm_model::Document>,
     },
     SetLoop {
@@ -101,7 +127,10 @@ enum Control {
         time: Ticks,
     },
     AudioScrub(bool),
-    Solo(Vec<String>),
+    Solo {
+        scope: AudioScope,
+        strips: Vec<String>,
+    },
     PollMeters,
 }
 
@@ -120,8 +149,8 @@ impl Audio {
                 let mut playing_media = None;
                 let mut transport_run = None;
                 let mut scrub_enabled = false;
-                let mut monitor_solo = None;
-                let mut playing_comp: Option<String> = None;
+                let mut monitor_solo: HashMap<AudioScope, HashSet<String>> = HashMap::new();
+                let mut playing_scope: Option<AudioScope> = None;
                 let mut scrub_bound: Option<(u64, u64)> = None;
                 while let Ok(control) = pending.recv() {
                     match control {
@@ -139,8 +168,12 @@ impl Audio {
                                 start(&mut output, &snapshot, &media, time, rate, loop_range);
                             let mut published = published.lock().unwrap();
                             if let Ok(device) = result.as_ref() {
-                                device.set_monitor_solo(monitor_solo.clone());
-                                playing_comp = Some(snapshot.render_comp());
+                                playing_scope = Some(AudioScope::new(&snapshot));
+                                device.set_monitor_solo(
+                                    playing_scope.as_ref().and_then(|scope| {
+                                        scoped_monitor_solo(&monitor_solo, scope)
+                                    }),
+                                );
                                 playing_media = Some(media);
                                 if matches!(*published, OutputClock::Starting(id) if id == run) {
                                     *published = device.stream().map_or(
@@ -171,18 +204,32 @@ impl Audio {
                         Control::Project { snapshot, media } => {
                             if output.is_some() {
                                 if bind(&mut output, &snapshot, &media).is_ok() {
-                                    playing_comp = Some(snapshot.render_comp());
+                                    playing_scope = Some(AudioScope::new(&snapshot));
                                     playing_media = Some(media);
+                                    if let (Some(output), Some(scope)) =
+                                        (output.as_ref(), playing_scope.as_ref())
+                                    {
+                                        output.set_monitor_solo(scoped_monitor_solo(
+                                            &monitor_solo,
+                                            scope,
+                                        ));
+                                    }
                                 }
                             }
                         }
-                        Control::PreviewLevels { document } => {
-                            if let (Some(output), Some(media), Some(comp)) = (
+                        Control::PreviewLevels { scope, document } => {
+                            if let (Some(output), Some(media), Some(playing)) = (
                                 output.as_ref(),
                                 playing_media.as_ref(),
-                                playing_comp.as_ref(),
+                                playing_scope.as_ref(),
                             ) {
-                                let _ = output.preview_levels(document, comp, &*media.paths);
+                                if *playing == scope {
+                                    let _ = output.preview_levels(
+                                        document,
+                                        &playing.composition,
+                                        &*media.paths,
+                                    );
+                                }
                             }
                         }
                         Control::SetLoop { run, range } => {
@@ -233,11 +280,19 @@ impl Audio {
                                 let _ = output.command(TransportCommand::AudioScrub { enabled });
                             }
                         }
-                        Control::Solo(strips) => {
-                            monitor_solo = (!strips.is_empty())
-                                .then(|| strips.into_iter().collect::<HashSet<_>>());
-                            if let Some(output) = &output {
-                                output.set_monitor_solo(monitor_solo.clone());
+                        Control::Solo { scope, strips } => {
+                            if strips.is_empty() {
+                                monitor_solo.remove(&scope);
+                            } else {
+                                monitor_solo.insert(
+                                    scope.clone(),
+                                    strips.into_iter().collect::<HashSet<_>>(),
+                                );
+                            }
+                            if playing_scope.as_ref() == Some(&scope)
+                                && let Some(output) = &output
+                            {
+                                output.set_monitor_solo(scoped_monitor_solo(&monitor_solo, &scope));
                             }
                         }
                         Control::PollMeters => {
@@ -303,8 +358,10 @@ impl Audio {
 
     /// Apply a temporary gain-only mix preview. The audio worker uses the
     /// media and composition of its current run; without one this is a no-op.
-    pub fn preview_levels(&self, document: Arc<pm_model::Document>) {
-        let _ = self.commands.send(Control::PreviewLevels { document });
+    pub fn preview_levels(&self, document: Arc<pm_model::Document>, scope: AudioScope) {
+        let _ = self
+            .commands
+            .send(Control::PreviewLevels { scope, document });
     }
 
     pub fn set_loop(&self, run: u64, range: Option<(Ticks, Ticks)>) {
@@ -342,8 +399,8 @@ impl Audio {
 
     /// The mixer's monitor solo: only these top-level layers are heard
     /// (empty: every strip). Meters still read every strip.
-    pub fn set_monitor_solo(&self, strips: Vec<String>) {
-        let _ = self.commands.send(Control::Solo(strips));
+    pub fn set_monitor_solo(&self, strips: Vec<String>, scope: AudioScope) {
+        let _ = self.commands.send(Control::Solo { scope, strips });
     }
 
     /// The latest meters the audio worker published. Asking polls the worker;
@@ -443,4 +500,29 @@ fn start<'a>(
         TransportCommand::Play { rate },
     ])?;
     Ok(playback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AudioScope, scoped_monitor_solo};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn monitor_solo_stays_with_its_owning_composition() {
+        let a = AudioScope {
+            document: 1,
+            composition: "comp-a".into(),
+        };
+        let b = AudioScope {
+            document: 2,
+            composition: "comp-b".into(),
+        };
+        let mut monitor = HashMap::new();
+        monitor.insert(a.clone(), HashSet::from(["layer-a".to_string()]));
+        assert_eq!(
+            scoped_monitor_solo(&monitor, &a),
+            Some(HashSet::from(["layer-a".to_string()]))
+        );
+        assert_eq!(scoped_monitor_solo(&monitor, &b), None);
+    }
 }

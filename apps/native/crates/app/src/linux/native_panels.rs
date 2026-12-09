@@ -52,10 +52,12 @@ impl PerfPanelController for Editor {
             .and_then(|published| published.snapshot.root())
             .map(|root| pm_kernel::model::list_layers(root, None).len() as u64)
             .unwrap_or(0);
+        let scoped =
+            self.perf_measurement.is_some() && self.perf_measurement == self.perf_measurement_key();
         PerfFacts {
             playing,
-            presented: self.perf_presented,
-            frame_ms: self.perf_frame_ms,
+            presented: if scoped { self.perf_presented } else { 0 },
+            frame_ms: if scoped { self.perf_frame_ms } else { None },
             layers,
             keyframes: None,
         }
@@ -83,10 +85,17 @@ impl TakesPanelController for Editor {
         self.message(message, cx);
     }
 
-    fn takes_context_menu(&self, entries: &[pm_shell::MenuEntry], x: f32, y: f32) {
+    fn takes_context_menu(
+        &self,
+        entries: &[pm_shell::MenuEntry],
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(host) = &self.panels.host {
             host.borrow().context_menu(entries, x, y);
         }
+        cx.notify();
     }
 }
 
@@ -137,7 +146,13 @@ impl MixerPanelController for Editor {
     }
 
     fn mixer_monitor_solo(&mut self, heard: Vec<String>) {
-        self.audio.set_monitor_solo(heard);
+        let Some(published) = &self.published else {
+            return;
+        };
+        self.audio.set_monitor_solo(
+            heard,
+            pm_engine_service::linux_audio::AudioScope::new(&published.snapshot),
+        );
     }
 
     fn mixer_gain_preview(&mut self, preview: pm_engine_service::audio::GainPreview) {
@@ -166,7 +181,10 @@ impl MixerPanelController for Editor {
                         return;
                     }
                 }
-                self.audio.preview_levels(Arc::new(preview));
+                self.audio.preview_levels(
+                    Arc::new(preview),
+                    pm_engine_service::linux_audio::AudioScope::new(&published.snapshot),
+                );
             }
             GainPreview::Finish { revision, .. } => {
                 // A committed gesture ends when the kernel publication replaces
@@ -175,8 +193,10 @@ impl MixerPanelController for Editor {
                 if revision.is_none()
                     && let Some(published) = &self.published
                 {
-                    self.audio
-                        .preview_levels(published.snapshot.document.clone());
+                    self.audio.preview_levels(
+                        published.snapshot.document.clone(),
+                        pm_engine_service::linux_audio::AudioScope::new(&published.snapshot),
+                    );
                 }
             }
         }
@@ -228,8 +248,16 @@ impl Editor {
         MixerPanelController::mixer_toggle_mute(self, id, cx);
     }
 
+    pub(super) fn mixer_cancel_gesture(&mut self, cx: &mut Context<Self>) -> bool {
+        MixerPanelController::mixer_cancel(self, cx)
+    }
+
     pub(super) fn mixer_toggle_solo(&mut self, id: &str, cx: &mut Context<Self>) {
-        MixerPanelController::mixer_toggle_solo(self, id, cx);
+        let valid = MixerPanelController::mixer_strips(self)
+            .is_some_and(|(strips, _)| strips.iter().any(|strip| strip.id == id));
+        if valid {
+            MixerPanelController::mixer_toggle_solo(self, id, cx);
+        }
     }
 
     pub(super) fn mixer_reset_level(&mut self, id: Option<&str>, cx: &mut Context<Self>) {

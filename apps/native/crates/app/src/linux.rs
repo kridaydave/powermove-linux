@@ -16,8 +16,8 @@ mod export;
 mod home;
 mod instance;
 mod key_prompt;
-mod native_panels;
 pub(crate) mod mcp_host;
+mod native_panels;
 pub(crate) mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
@@ -32,6 +32,7 @@ mod viewer;
 mod workspace;
 
 use crate::gizmo::text::TextEditTicket;
+use crate::notes_panel::{NotesFlushOutcome, NotesPanelController};
 use crate::platform::{PickKind, PlatformIo, WindowRef};
 use crate::seams::extensions::{ExtensionCapabilityGate, LinuxExtensionCapability};
 use crate::seams::modal::ModalHost;
@@ -387,6 +388,7 @@ struct Editor {
     perf: crate::perf_panel::State,
     perf_presented: u64,
     perf_frame_ms: Option<f64>,
+    perf_measurement: Option<PerfMeasurementKey>,
     takes: crate::takes_panel::State,
     mixer: crate::mixer_panel::State,
     alert_host: alert::LinuxAlertHost,
@@ -499,6 +501,8 @@ fn missing_lut_assets(p: &Published) -> BTreeSet<String> {
     };
     missing_lut_assets_in(&assets, &p.media)
 }
+
+type PerfMeasurementKey = (u64, Option<String>, u64);
 
 /// A playback run: its start position, rate and loop, re-anchored to the
 /// audio clock while that answers and to the wall clock when it does not.
@@ -1054,6 +1058,7 @@ impl Editor {
             perf: crate::perf_panel::State::default(),
             perf_presented: 0,
             perf_frame_ms: None,
+            perf_measurement: None,
             takes: crate::takes_panel::State::default(),
             mixer: crate::mixer_panel::State::default(),
             alert_host,
@@ -1638,6 +1643,25 @@ impl Editor {
         handle: gpui::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) -> bool {
+        let notes_handle = handle.clone();
+        if self.finish_notes_then(cx, move |editor, outcome, cx| match outcome {
+            NotesFlushOutcome::Clean => {
+                if !editor.finish_text_before_save(destination, notes_handle.clone(), cx) {
+                    editor.choose_destination(destination, cx);
+                }
+            }
+            NotesFlushOutcome::Failed => editor.failure(
+                "Notes",
+                "The notes could not be saved; project save cancelled.",
+                cx,
+            ),
+            NotesFlushOutcome::TimedOut => editor.message(
+                "The notes are still saving; try saving again in a moment.",
+                cx,
+            ),
+        }) {
+            return true;
+        }
         if !self.text_session_open(cx) {
             return false;
         }
@@ -1660,10 +1684,35 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let handle = window.window_handle();
+        let notes_handle = handle.clone();
+        if self.finish_notes_then(cx, move |editor, outcome, cx| match outcome {
+            NotesFlushOutcome::Clean => editor.continue_lifecycle_after_text(
+                TextLifecycleAction::Close(intent),
+                notes_handle.clone(),
+                cx,
+            ),
+            NotesFlushOutcome::Failed => {
+                editor.failure(
+                    "Notes",
+                    "The notes could not be saved; close cancelled.",
+                    cx,
+                );
+                routing::close_aborted(intent, cx);
+            }
+            NotesFlushOutcome::TimedOut => {
+                editor.message(
+                    "The notes are still saving; try closing again in a moment.",
+                    cx,
+                );
+                routing::close_aborted(intent, cx);
+            }
+        }) {
+            return true;
+        }
         if !self.text_session_open(cx) {
             return false;
         }
-        let handle = window.window_handle();
         self.finish_text_edits_then(cx, move |editor, outcome, cx| {
             if outcome == TextFinishOutcome::TimedOut {
                 editor.prompt_text_finish_timeout(
@@ -1682,10 +1731,29 @@ impl Editor {
     }
 
     fn finish_text_before_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let handle = window.window_handle();
+        let notes_handle = handle.clone();
+        if self.finish_notes_then(cx, move |editor, outcome, cx| match outcome {
+            NotesFlushOutcome::Clean => {
+                editor.defer_with_window(notes_handle.clone(), cx, move |editor, window, cx| {
+                    if !editor.finish_text_before_quit(window, cx) {
+                        cx.defer(routing::request_quit);
+                    }
+                });
+            }
+            NotesFlushOutcome::Failed => {
+                editor.failure("Notes", "The notes could not be saved; quit cancelled.", cx)
+            }
+            NotesFlushOutcome::TimedOut => editor.message(
+                "The notes are still saving; try quitting again in a moment.",
+                cx,
+            ),
+        }) {
+            return true;
+        }
         if !self.text_session_open(cx) {
             return false;
         }
-        let handle = window.window_handle();
         self.finish_text_edits_then(cx, move |editor, outcome, cx| {
             if outcome == TextFinishOutcome::TimedOut {
                 editor.prompt_text_finish_timeout(TextLifecycleAction::Quit, handle.clone(), cx);
@@ -1693,6 +1761,19 @@ impl Editor {
                 editor.continue_lifecycle_after_text(TextLifecycleAction::Quit, handle, cx);
             }
         })
+    }
+
+    pub(super) fn perf_measurement_key(&self) -> Option<PerfMeasurementKey> {
+        let published = self.published.as_ref()?;
+        Some((
+            published.snapshot.doc_id,
+            published.snapshot.open_comp(),
+            if self.playing.is_some() {
+                self.play_run
+            } else {
+                0
+            },
+        ))
     }
 
     fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -3417,9 +3498,15 @@ impl Editor {
                             if display_current {
                                 match draw.frame.texture.get::<wgpu::Texture>() {
                                     Some(texture) => {
-                                        editor.perf_presented =
-                                            editor.perf_presented.saturating_add(1);
-                                        editor.perf_frame_ms = Some(draw.frame.cost_ms);
+                                        if let Some(key) = editor.perf_measurement_key() {
+                                            if editor.perf_measurement.as_ref() != Some(&key) {
+                                                editor.perf_presented = 0;
+                                            }
+                                            editor.perf_measurement = Some(key);
+                                            editor.perf_presented =
+                                                editor.perf_presented.saturating_add(1);
+                                            editor.perf_frame_ms = Some(draw.frame.cost_ms);
+                                        }
                                         editor.picture = Some(texture);
                                         editor.preview_error = draw.frame.failure.clone();
                                         if editor.viewer.presented_scale
@@ -4942,11 +5029,11 @@ impl Editor {
                         .is_some_and(|mounted| mounted.runtime.agent_status().0)
             }
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
-            | "redo" | "newSolid" | "newShape" | "workArea.set" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
-            | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut"
-            | "shuttleBackward" | "shuttleStop" | "shuttleForward" | "shuttleRelease" => {
-                self.published.is_some() && !self.busy
-            }
+            | "redo" | "newSolid" | "newShape" | "workArea.set" | "play" | "gotoStart"
+            | "gotoEnd" | "prevFrame" | "nextFrame" | "toggleLoop" | "stepFrames"
+            | "gotoWorkIn" | "gotoWorkOut" | "shuttleBackward" | "shuttleStop"
+            | "shuttleForward" | "shuttleRelease" => self.published.is_some() && !self.busy,
+            "native.saveTake" => self.published.is_some() && !self.busy && self.takes.idle(),
             _ => self.layer_command_available(command, cx),
         }
     }
@@ -5025,8 +5112,7 @@ impl Editor {
                 let Some(published) = self.published.clone().filter(|_| !self.busy) else {
                     return false;
                 };
-                let Some(plan) =
-                    crate::agent_commands::plan(command, args, &published, self.time)
+                let Some(plan) = crate::agent_commands::plan(command, args, &published, self.time)
                 else {
                     return false;
                 };
@@ -5891,18 +5977,18 @@ mod tests {
         }
     }
 
-    struct OpenedEditor {
-        actor: KernelActor,
-        kernel: KernelHandle,
-        session: SessionHandle,
-        editor: Entity<Editor>,
-        profile: PathBuf,
-        fonts: pm_render::text::host::RenderFonts,
-        audio: audio::Audio,
+    pub(super) struct OpenedEditor {
+        pub(super) actor: KernelActor,
+        pub(super) kernel: KernelHandle,
+        pub(super) session: SessionHandle,
+        pub(super) editor: Entity<Editor>,
+        pub(super) profile: PathBuf,
+        pub(super) fonts: pm_render::text::host::RenderFonts,
+        pub(super) audio: audio::Audio,
         _temporary: tempfile::TempDir,
     }
 
-    fn opened_editor(cx: &mut gpui::TestAppContext) -> OpenedEditor {
+    pub(super) fn opened_editor(cx: &mut gpui::TestAppContext) -> OpenedEditor {
         cx.executor().allow_parking();
         let temporary = tempfile::tempdir().unwrap();
         let profile = temporary.path().join("profile");
@@ -7059,6 +7145,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn quit_waits_for_the_notes_write_acknowledgement(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.set_global(routing::Router::new(
+            fixture.kernel.clone(),
+            fixture.profile.clone(),
+            fixture.fonts.clone(),
+            fixture.audio.clone(),
+            crate::mcp::Host::new(fixture.kernel.clone(), fixture.profile.clone()),
+        ));
+        let window = cx.add_window(|_, _| gpui::EmptyView);
+        let any_window: gpui::AnyWindowHandle = window.into();
+        cx.update(|cx| routing::add_test_window(1, any_window, &fixture.editor, cx));
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, _| {
+                let published = editor.published.clone().unwrap();
+                editor
+                    .notes
+                    .seed_draft_for_test(&published, "notes before quit");
+            });
+        });
+        window
+            .update(cx, |_, window, cx| {
+                fixture.editor.update(cx, |editor, cx| {
+                    editor.request_close(CloseIntent::Quit, window, cx)
+                })
+            })
+            .unwrap();
+        assert!(
+            !cx.update(|cx| routing::quitting(cx)),
+            "quit routing must wait for the notes write"
+        );
+
+        for _ in 0..200 {
+            cx.executor().advance_clock(Duration::from_millis(25));
+            cx.run_until_parked();
+            if cx.update(|cx| routing::quitting(cx)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cx.update(|cx| routing::quitting(cx)));
+        let published = fixture.kernel.published(&fixture.session.project).unwrap();
+        assert_eq!(
+            crate::notes_panel::published_notes(&published),
+            "notes before quit"
+        );
+        if cx.has_pending_prompt() {
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+        }
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
     fn a_window_close_waits_for_the_text_finish_ticket(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let temporary = tempfile::tempdir().unwrap();
@@ -7542,6 +7682,43 @@ mod tests {
         fixture.actor.shutdown();
     }
 
+    #[gpui::test]
+    fn mixer_solo_rejects_a_layer_without_a_strip(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.mixer_toggle_solo("layer-without-audio", cx);
+                assert!(editor.mixer.monitor_heard().is_empty());
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn perf_measurements_are_hidden_outside_their_recorded_scope(cx: &mut gpui::TestAppContext) {
+        use crate::perf_panel::PerfPanelController;
+
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, _| {
+                editor.perf_presented = 7;
+                editor.perf_frame_ms = Some(12.5);
+                assert_eq!(editor.perf_facts().presented, 0);
+                assert_eq!(editor.perf_facts().frame_ms, None);
+
+                let key = editor.perf_measurement_key().unwrap();
+                editor.perf_measurement = Some(key.clone());
+                assert_eq!(editor.perf_facts().presented, 7);
+                assert_eq!(editor.perf_facts().frame_ms, Some(12.5));
+
+                editor.perf_measurement = Some((key.0 + 1, key.1.clone(), key.2));
+                assert_eq!(editor.perf_facts().presented, 0);
+                assert_eq!(editor.perf_facts().frame_ms, None);
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
     /// Menu availability matches command availability: shuttle and the
     /// skimming toggles are enabled with a project open, the tab commands
     /// are disabled rather than dead, and the window roles stay enabled.
@@ -7570,6 +7747,7 @@ mod tests {
                     "backgroundTasks",
                     "importSequence",
                     "importFolder",
+                    "native.saveTake",
                 ] {
                     assert!(
                         editor.command_available(command, cx),

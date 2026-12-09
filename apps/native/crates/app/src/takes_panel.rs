@@ -35,6 +35,12 @@ pub struct State {
     pub status: String,
 }
 
+impl State {
+    pub fn idle(&self) -> bool {
+        !self.loading && !self.busy
+    }
+}
+
 pub(crate) fn panel<H: TakesPanelController>(
     v: &mut H,
     id: &str,
@@ -239,7 +245,13 @@ pub(crate) trait TakesPanelController: Sized + 'static {
     fn takes_tokens(&self) -> pm_design::Tokens;
     fn takes_state(&mut self) -> &mut State;
     fn takes_message(&mut self, message: String, cx: &mut Context<Self>);
-    fn takes_context_menu(&self, entries: &[pm_shell::MenuEntry], x: f32, y: f32);
+    fn takes_context_menu(
+        &self,
+        entries: &[pm_shell::MenuEntry],
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    );
 
     /// Reads the takes on a worker; the panel shows them when they arrive.
     fn load_takes(&mut self, cx: &mut Context<Self>) {
@@ -360,7 +372,13 @@ impl TakesPanelController for crate::session::Controller {
         self.message = message;
     }
 
-    fn takes_context_menu(&self, entries: &[pm_shell::MenuEntry], x: f32, y: f32) {
+    fn takes_context_menu(
+        &self,
+        entries: &[pm_shell::MenuEntry],
+        x: f32,
+        y: f32,
+        _: &mut Context<Self>,
+    ) {
         self.host.borrow().context_menu(entries, x, y);
     }
 }
@@ -558,7 +576,7 @@ fn render<H: TakesPanelController>(
                     .on_click(cx.listener(move |v, _, _, cx| v.restore_take_action(&restore, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |v, e: &MouseDownEvent, _, _| {
+                        cx.listener(move |v, e: &MouseDownEvent, _, cx| {
                             let entries = [
                                 pm_shell::MenuEntry::item("Restore", format!("takeRestore:{menu}")),
                                 pm_shell::MenuEntry::item(
@@ -570,6 +588,7 @@ fn render<H: TakesPanelController>(
                                 &entries,
                                 f32::from(e.position.x),
                                 f32::from(e.position.y),
+                                cx,
                             );
                         }),
                     ),

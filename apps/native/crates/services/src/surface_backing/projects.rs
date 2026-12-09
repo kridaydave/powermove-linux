@@ -147,6 +147,23 @@ impl Notes {
             .get(session)
             .is_none_or(|d| d.text == d.published && d.inflight.is_none() && d.failure.is_none())
     }
+    /// A lifecycle transition must wait while local text is due, in flight,
+    /// failed, or otherwise differs from the acknowledged publication.
+    pub fn write_active(&self, session: &Session) -> bool {
+        self.drafts.get(session).is_some_and(|d| {
+            d.inflight.is_some() || d.due.is_some() || d.text != d.published || d.failure.is_some()
+        })
+    }
+    pub fn write_busy(&self, session: &Session) -> bool {
+        self.drafts
+            .get(session)
+            .is_some_and(|d| d.inflight.is_some() || d.due.is_some())
+    }
+    pub fn write_failed(&self, session: &Session) -> bool {
+        self.drafts
+            .get(session)
+            .is_some_and(|d| d.failure.is_some())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

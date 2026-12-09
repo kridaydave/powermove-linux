@@ -377,6 +377,12 @@ impl Integration for Bridge {
     }
 
     fn cancel_gesture(&self, cx: &mut App) -> bool {
+        if self
+            .0
+            .update(cx, |editor, cx| editor.mixer_cancel_gesture(cx))
+        {
+            return true;
+        }
         let views = self.0.read(cx).panels.grade_views();
         views
             .into_iter()
@@ -675,6 +681,33 @@ mod tests {
         cx.run_until_parked();
         assert!(mounted.get(), "the workspace panel factory mounted Mixer");
         actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_save_take_menu_item_is_enabled_for_an_open_project(cx: &mut TestAppContext) {
+        let fixture = super::super::tests::opened_editor(cx);
+        let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let welcome = cx.new(|cx| {
+            pm_shell::welcome_view::WelcomeView::new(
+                tokens,
+                pm_shell::welcome::Frame {
+                    surface: "linux-test-welcome".into(),
+                    title: "Welcome".into(),
+                    ..pm_shell::welcome::Frame::default()
+                },
+                Rc::new(|_: &str, _: &mut gpui::App| {}),
+                cx,
+            )
+        });
+        let bridge = Bridge(fixture.editor.clone(), welcome);
+        assert!(
+            pm_shell::menu::menus().iter().any(|(_, entries)| {
+                entries.iter().any(|item| item.command == "native.saveTake")
+            })
+        );
+        let disabled = cx.update(|cx| bridge.disabled(cx));
+        assert!(!disabled.contains("native.saveTake"));
+        fixture.actor.shutdown();
     }
 
     #[gpui::test]
