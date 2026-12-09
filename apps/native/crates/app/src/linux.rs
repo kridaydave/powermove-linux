@@ -8113,6 +8113,60 @@ mod tests {
         fixture.actor.shutdown();
     }
 
+    /// Quit close uses the same project-close completion path as the router:
+    /// the popout leaves the fanout and its surface is closed before the main
+    /// GPUI window is allowed to disappear.
+    #[gpui::test]
+    fn c21_quit_with_popout_closes_the_surface_before_the_window(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                viewer::mount_test_real_canvas(editor, cx);
+                let published = editor.published.clone().expect("published fixture");
+                editor.viewer.model = pm_panel_viewerchrome::ViewModel::read(
+                    &published,
+                    editor.kernel.state().revision,
+                )
+                .ok();
+            });
+        });
+        let editor = fixture.editor.clone();
+        let window = cx.add_window(move |_, _| EditorWindowRoot(editor));
+        window
+            .update(cx, |root, window, cx| {
+                root.0.update(cx, |editor, cx| {
+                    assert!(editor.edit_command("viewer.popout", &[], window, cx));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |root, window, cx| {
+                root.0.update(cx, |editor, cx| {
+                    assert!(editor.viewer.popout.is_some());
+                    editor.close_session(CloseIntent::Quit, false, None, window, cx);
+                });
+            })
+            .unwrap();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if cx.update(|cx| fixture.editor.read(cx).viewer.popout.is_none()) {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cx.update(|cx| {
+            let editor = fixture.editor.read(cx);
+            assert!(
+                editor.viewer.popout.is_none(),
+                "quit close left a live popout surface"
+            );
+            assert!(editor.viewer.surface_fanout.popout().is_none());
+        });
+        fixture.actor.shutdown();
+    }
+
     /// View ▸ Apply LUT / Import CDL follow a real selected layer, and
     /// Export CDL stays unavailable until that layer has Color Wheels.
     #[gpui::test]

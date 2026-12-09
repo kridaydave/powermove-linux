@@ -7,7 +7,11 @@ use crate::seams::window::{
 };
 use gpui::{prelude::*, *};
 use gpui_wgpu::wgpu;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 pub(super) struct Popout {
     pub surface: LinuxViewerSurface,
@@ -389,17 +393,20 @@ impl Render for PopoutView {
                         let was_visible = view.viewer.visibility.popout_visible(true);
                         view.viewer.visibility.note_popout_paint();
                         let scale = window.scale_factor();
+                        let size_changed = Cell::new(false);
                         let picture = view.viewer.model.as_ref().and_then(|model| {
                             let frame =
                                 fitted_frame(bounds, [model.size.width, model.size.height])?;
-                            surface.set_requested_size([
+                            let requested = [
                                 ((frame.size[0] * frame.scale) * f64::from(scale)).ceil() as u32,
                                 ((frame.size[1] * frame.scale) * f64::from(scale)).ceil() as u32,
-                            ]);
+                            ];
+                            size_changed.set(surface.requested_size() != Some(requested));
+                            surface.set_requested_size(requested);
                             let (texture, _) = surface.latest_texture::<wgpu::Texture>()?;
                             Some((frame, texture, view.preview_gpu.clone()))
                         });
-                        if !was_visible {
+                        if !was_visible || size_changed.get() {
                             cx.defer(move |cx| {
                                 let _ = editor.update(cx, |editor, cx| {
                                     editor.sync_viewer_visibility(cx);
