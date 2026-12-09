@@ -1008,7 +1008,7 @@ impl<'d> Scope<'_, 'd> {
                 inactive: Vec::new(),
             };
             let mut active = Vec::new();
-            for (i, layer) in layers.iter().enumerate().take(end).skip(start) {
+            for (i, layer) in layers.iter().enumerate().skip(start).take(end - start) {
                 if skip_inactive && crate::evaluator::outside_layer_span(layer, time) {
                     run.inactive.push(i);
                 } else {
