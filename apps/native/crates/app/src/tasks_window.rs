@@ -441,13 +441,17 @@ fn linux_caption_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxT
 
 #[cfg(target_os = "linux")]
 fn linux_detail(row: &LinuxTaskRow) -> String {
+    let captions = row.source == LinuxTaskSource::Captions;
     match row.status.as_str() {
         "Pending" => "Waiting…".into(),
+        "Rendering" if captions => format!("Transcribing · {:.0}%", row.progress * 100.),
         "Rendering" => format!("Exporting · {:.0}%", row.progress * 100.),
         "Interrupted" => "Interrupted".into(),
+        "Done" if captions => "Captions generated".into(),
         "Done" => "Exported".into(),
         "Cancelled" => "Cancelled".into(),
         "Failed" if !row.error.is_empty() => row.error.clone(),
+        "Failed" if captions => "Caption generation failed".into(),
         "Failed" => "Export failed".into(),
         _ => "Working…".into(),
     }
