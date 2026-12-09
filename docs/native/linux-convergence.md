@@ -852,6 +852,15 @@ Common verification gates replace two entries that do not prove this contract on
 - **A5x pointer/warp leftovers** such as infinite-drag raw motion and pointer-button state are not committed here; they need GPUI/compositor evidence. The named clipboard, off-thread-read, tab-group and window-geometry parts are distributed into C04, C07 and C13 rather than deferred as a separate chunk.
 
 
+
+### A5x status — input, clipboard and window leftovers
+
+Clipboard availability for Paste is cached and refreshed through GPUI's asynchronous Linux clipboard read with a five-second bound and a short refresh throttle. Menu rendering no longer performs the synchronous clipboard-item probe, and X11 ownership is a process-local ownership flag rather than an X round trip. Payload paste reads remain asynchronous; JSON decoding and project-media reconstruction run on a background executor, with document/composition retargeting cancelling the result.
+
+Structured layer and keyframe copies travel across Powermove processes in GPUI clipboard-string metadata. On both Wayland and X11, GPUI publishes that metadata under the private `application/x-gpui-clipboard-metadata` MIME type alongside the plain-text clipboard string; GPUI's portable clipboard API does not expose arbitrary separate MIME entries, so the structured payload is a versioned JSON envelope inside that sideband rather than a parallel clipboard format. The envelope is bounded to 8 MiB and rejects malformed JSON, the wrong format/version/kind, non-finite keyframe times and excessive keyframe counts. Only memory-backed media bytes are carried inline; file and project media remain references that are re-read and validated during decode. A foreign clipboard write loses process-local ownership/generation and the paste rereads the current clipboard, so stale structured data cannot paste after another application replaces the clipboard.
+
+Per-project Linux window geometry now persists normal size, fullscreen and maximized state. Restore clamps frames to currently connected displays and discards invalid, off-screen or uselessly tiny geometry before opening the window. Native OS window tab groups are not implemented: the Linux GPUI platform leaves `tabbed_windows`, tab-bar visibility and tabbing identifiers at the portable API's unsupported defaults, and X11/Wayland expose no macOS-style window tab group contract. Linux therefore reports tab commands truthfully unavailable rather than simulating OS tabs.
+
 ## 4. Risks and open questions
 
 1. **Compile closure vs small chunks.** `session.rs` imports much of the desktop surface. The internal Linux compile target can drift into a parallel product shell if it grows runtime delegation rather than compiling real modules. Mitigation: it is non-shipping, appears early at C08, uses named accessors/commands rather than mutable `linux::Editor` delegation, builds a gated binary at C26, and is removed at the C27 cutover.
