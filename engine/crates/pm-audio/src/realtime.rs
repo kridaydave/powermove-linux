@@ -571,6 +571,9 @@ impl MetricCounters {
     }
 }
 
+// The three macOS methods are constructed by the macOS schedule path; the
+// enum is shared so a session reports one label list on every platform.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduleMethod {
     DeviceWorkgroup,

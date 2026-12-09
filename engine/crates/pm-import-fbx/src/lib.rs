@@ -29,7 +29,7 @@ struct Gltf<'a> {
 }
 impl Gltf<'_> {
     fn view(&mut self, bytes: &[u8]) -> Result<usize, String> {
-        while self.bin.len() % 4 != 0 {
+        while !self.bin.len().is_multiple_of(4) {
             self.bin.push(0);
         }
         if self.bin.len().saturating_add(bytes.len()) > MAX_BYTES {
@@ -42,7 +42,10 @@ impl Gltf<'_> {
         Ok(index)
     }
     fn floats(&mut self, data: &[f32], kind: &str, width: usize) -> Result<usize, String> {
-        if data.is_empty() || data.len() % width != 0 || data.iter().any(|v| !v.is_finite()) {
+        if data.is_empty()
+            || !data.len().is_multiple_of(width)
+            || data.iter().any(|v| !v.is_finite())
+        {
             return Err("FBX contains invalid numeric data".into());
         }
         let view = self.view(bytemuck::cast_slice(data))?;
@@ -588,7 +591,7 @@ pub fn convert_with_textures(
             .push(json!("KHR_lights_punctual"));
     }
     let mut json = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
-    while json.len() % 4 != 0 {
+    while !json.len().is_multiple_of(4) {
         json.push(b' ');
     }
     while g.bin.len() % 4 != 0 {

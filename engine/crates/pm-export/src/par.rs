@@ -10,10 +10,14 @@ use std::sync::{Arc, Condvar, Mutex};
 
 type Refresh = Arc<dyn Fn() + Send + Sync>;
 
+/// One queued band: the job pointer (valid while the dispatch guard is alive on
+/// the calling thread's stack), its band index, and the QoS it runs at.
+type QueuedJob = (*const (dyn Fn(usize) + Sync), usize, Qos);
+
 struct WorkSlot {
     /// Raw pointer to `dyn Fn(usize) + Sync` living on the calling thread's
     /// stack. Workers run it only while `DispatchGuard` is alive on that stack.
-    job: Option<(*const (dyn Fn(usize) + Sync), usize, Qos)>,
+    job: Option<QueuedJob>,
     generation: u64,
     pending: usize,
     panic: Option<Box<dyn Any + Send>>,
@@ -159,7 +163,7 @@ impl Drop for WorkerPool {
 }
 
 thread_local! {
-    static QOS_REFRESH: RefCell<Option<Refresh>> = RefCell::new(None);
+    static QOS_REFRESH: RefCell<Option<Refresh>> = const { RefCell::new(None) };
     static WORKER_POOL: RefCell<Option<WorkerPool>> = RefCell::new(None);
 }
 

@@ -122,11 +122,11 @@ mod tests {
             .with_join(Join::Round);
         let round = stroke_outline(&path, &solid, None, FillRule::NonZero, 0.01);
         assert!((round.bounding_box().x0 - 6.0).abs() < 0.01);
-        let dashed = solid.with_caps(Cap::Butt).with_dashes(0.0, &[10.0, 10.0]);
+        let dashed = solid.with_caps(Cap::Butt).with_dashes(0.0, [10.0, 10.0]);
         let a = stroke_outline(&path, &dashed, None, FillRule::NonZero, 0.01);
         let b = stroke_outline(
             &path,
-            &dashed.with_dashes(10.0, &[10.0, 10.0]),
+            &dashed.with_dashes(10.0, [10.0, 10.0]),
             None,
             FillRule::NonZero,
             0.01,

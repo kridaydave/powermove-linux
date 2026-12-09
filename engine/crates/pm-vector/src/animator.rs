@@ -210,11 +210,7 @@ fn remap(path: &BezPath, mut f: impl FnMut(Point) -> Point) -> BezPath {
 fn flattened(path: &BezPath) -> Vec<Point> {
     let mut result = Vec::new();
     kurbo::flatten(path.iter(), 0.15, |el| match el {
-        PathEl::MoveTo(p) | PathEl::LineTo(p) => {
-            if result.last() != Some(&p) {
-                result.push(p);
-            }
-        }
+        PathEl::MoveTo(p) | PathEl::LineTo(p) if result.last() != Some(&p) => result.push(p),
         _ => {}
     });
     if result.len() > 1 && result.first() == result.last() {
