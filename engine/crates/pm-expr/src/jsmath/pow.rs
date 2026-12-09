@@ -1,16 +1,21 @@
 //! `Math.pow` and `**` as V8 15.2 computes them: the ECMAScript special cases
-//! of `v8::internal::math::pow` (`src/numbers/ieee754.cc`), then, because V8's
-//! `--use-std-math-pow` defaults to true on every platform but AIX, the C
-//! library's `pow` of the platform it runs on.
+//! of `v8::internal::math::pow` (`src/numbers/ieee754.cc`), then a `pow` that
+//! every target computes with the same code.
 //!
-//! Native builds therefore call the platform `pow` too (`f64::powf`), which on
-//! macOS is the same libsystem_m `pow` Electron's V8 calls: bit-identical to
-//! the shipping editor. wasm32 has no platform `pow`. With the `js-pow`
-//! feature it imports the embedding JavaScript's `Math.pow` (`pm_expr.pow`),
-//! which in the editor's renderer is V8's, so the result is again identical.
-//! Without it, it falls back to [`correctly_rounded_pow`], which agrees with
-//! macOS's `pow` on 99.91% of measured inputs (Apple's `pow` is off by one
-//! unit in the last place on the rest). See `docs/engine/expressions.md`.
+//! V8's `--use-std-math-pow` defaults to true on every platform but AIX, so
+//! V8 hands the general case to the C library's `pow` of the platform it runs
+//! on, and that is not a function the engine can adopt: libsystem's `pow` is
+//! off by one unit in the last place on about 0.09% of inputs, and an
+//! embedding JavaScript engine answers `Math.pow` with its own (Node's V8 and
+//! Electron's differ). Either choice makes a reply depend on the build's
+//! platform or on the host that loads the wasm module, and `pm-wasm`'s native
+//! and wasm32 builds then disagree in the last bit (718 of 2.6 million
+//! numbers, the `engine-wasm-identity` job). Both targets call
+//! [`correctly_rounded_pow`] instead: it agrees with macOS's `pow` on 99.91%
+//! of measured inputs and with the correctly rounded result on every input.
+//! The `js-pow` feature keeps the host import for the parity driver that
+//! measures how far wasm32 gets from V8 by computing it in V8. See
+//! `docs/engine/expressions.md`.
 
 /// `Number::exponentiate` / `Math.pow` in V8 15.2.
 pub(crate) fn js_pow(mut x: f64, y: f64) -> f64 {
@@ -31,12 +36,12 @@ pub(crate) fn js_pow(mut x: f64, y: f64) -> f64 {
         }
         return (x + 0.0).sqrt();
     }
-    platform_pow(x, y)
+    general_pow(x, y)
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn platform_pow(x: f64, y: f64) -> f64 {
-    x.powf(y)
+#[cfg(not(all(target_family = "wasm", feature = "js-pow")))]
+fn general_pow(x: f64, y: f64) -> f64 {
+    correctly_rounded_pow(x, y)
 }
 
 #[cfg(all(target_family = "wasm", feature = "js-pow"))]
@@ -50,13 +55,8 @@ mod host {
 }
 
 #[cfg(all(target_family = "wasm", feature = "js-pow"))]
-fn platform_pow(x: f64, y: f64) -> f64 {
+fn general_pow(x: f64, y: f64) -> f64 {
     host::pow(x, y)
-}
-
-#[cfg(all(target_family = "wasm", not(feature = "js-pow")))]
-fn platform_pow(x: f64, y: f64) -> f64 {
-    correctly_rounded_pow(x, y)
 }
 
 /// `pow` with every C99 Annex F special case handled here and the finite
@@ -65,7 +65,7 @@ fn platform_pow(x: f64, y: f64) -> f64 {
 /// zero and infinite bases with non-integer exponents, and rounds some
 /// subnormal results wrongly (`pow(2, -1075)` gives 5e-324, not 0); the first
 /// three are fixed here, the last remains for results below 2^-1022.
-#[cfg_attr(any(not(target_family = "wasm"), feature = "js-pow"), allow(dead_code))]
+#[cfg_attr(all(target_family = "wasm", feature = "js-pow"), allow(dead_code))]
 pub(crate) fn correctly_rounded_pow(x: f64, y: f64) -> f64 {
     if y == 0.0 || x == 1.0 {
         return 1.0;
