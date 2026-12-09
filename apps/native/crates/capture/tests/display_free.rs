@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use pm_capture::{
-    Chunk, ColorMetadata, CursorKinds, Frame, Import, Matrix, NEEDED_VERSION, Primaries, Range,
-    Support, Transfer, caps, pts, support, supported,
+    Chunk, ColorMetadata, CursorKinds, Frame, Import, Matrix, NEEDED_VERSION, Pixels, Primaries,
+    Range, Support, Transfer, caps, pts, support, supported,
 };
 
 /// The four codes a BT.709 limited-range frame reports.
@@ -33,7 +33,7 @@ fn a_frame_keeps_its_time_stamp_and_colour() {
 
     assert_eq!(frame.clock_ns, 16_666_667);
     assert_eq!(frame.pts(), Some(Duration::from_nanos(16_666_667)));
-    assert_eq!(frame.pixels, Some(&buffer[4..12]));
+    assert_eq!(frame.bytes(), Some(&buffer[4..12]));
     assert_eq!(frame.stride, 4);
     assert_eq!(frame.size, (2, 2));
     assert!(!frame.neutral());
@@ -57,7 +57,7 @@ fn a_chunk_offset_wraps_modulo_the_mapping() {
     let frame =
         Frame::import(&buffer, 0, chunk, (2, 2), ColorMetadata::BT709).expect("a wrapped chunk");
 
-    assert_eq!(frame.pixels, Some(&buffer[0..4]));
+    assert_eq!(frame.bytes(), Some(&buffer[0..4]));
     assert!(!frame.neutral());
 }
 
@@ -73,7 +73,7 @@ fn a_chunk_size_is_clamped_to_what_the_mapping_holds() {
     let frame =
         Frame::import(&buffer, 0, chunk, (2, 2), ColorMetadata::BT709).expect("a clamped chunk");
 
-    assert_eq!(frame.pixels, Some(&buffer[6..8]));
+    assert_eq!(frame.bytes(), Some(&buffer[6..8]));
 }
 
 #[test]
@@ -89,8 +89,9 @@ fn an_empty_chunk_is_a_neutral_frame() {
         Frame::import(&buffer, 0, chunk, (2, 2), ColorMetadata::BT709).expect("a neutral chunk");
 
     assert!(frame.neutral(), "a neutral chunk has no pixels to draw");
-    assert!(
-        frame.pixels.is_none(),
+    assert_eq!(
+        frame.pixels,
+        Pixels::Neutral,
         "stale bytes are not the new picture"
     );
 }
@@ -107,8 +108,9 @@ fn a_chunk_that_clamps_to_no_bytes_is_no_picture() {
     let frame =
         Frame::import(&buffer, 0, chunk, (2, 2), ColorMetadata::BT709).expect("an empty chunk");
 
-    assert!(
-        frame.pixels.is_none(),
+    assert_eq!(
+        frame.pixels,
+        Pixels::Neutral,
         "an empty payload is not a frame of zero bytes"
     );
     assert!(frame.neutral());

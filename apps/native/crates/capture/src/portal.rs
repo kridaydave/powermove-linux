@@ -30,11 +30,14 @@
 
 use std::os::fd::OwnedFd;
 
+#[cfg(target_os = "linux")]
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+#[cfg(target_os = "linux")]
 use ashpd::desktop::{PersistMode, ResponseError, Session};
+#[cfg(target_os = "linux")]
 use ashpd::enumflags2::BitFlags;
 
-use crate::{CursorKinds, NEEDED_VERSION, PERSISTS_VERSION, SourceKinds, Unsupported};
+use crate::{Caps, CursorKinds, NEEDED_VERSION, SourceKinds, Unsupported};
 
 /// How long the portal should keep the permission a request grants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +143,36 @@ pub struct Stream {
     pub source: Option<SourceKinds>,
 }
 
+/// A permission the person already gave, to be handed back to the portal so the
+/// next run can skip the dialog.
+///
+/// It is a bearer token for a screen the person chose to share, so it is kept out
+/// of every log: `Debug` prints `[redacted]`, there is no `Display`, and the one
+/// way to read it is [`expose`](Self::expose), which is named so a call site that
+/// reaches for it looks deliberate.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RestoreToken(String);
+
+impl RestoreToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    /// The token itself, for the portal and nothing else.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RestoreToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Closes the portal session a negotiation opened, on the thread that drops it.
+type Holder = Box<dyn FnOnce() -> Result<(), Error> + Send>;
+
 /// What a negotiation hands back: the streams, the token, the fd — and the portal
 /// session they belong to.
 ///
@@ -162,8 +195,8 @@ pub struct Negotiated {
     ///
     /// `Some` is the honest signal that the portal granted persistence: it is
     /// issued only when the permission was granted, and only for a request made at
-    /// [`PERSISTS_VERSION`] or better.
-    restore_token: Option<String>,
+    /// [`crate::PERSISTS_VERSION`] or better.
+    restore_token: Option<RestoreToken>,
     remote: OwnedFd,
     /// The cursor mode actually asked for, after the portal's own list was read.
     ///
@@ -173,37 +206,23 @@ pub struct Negotiated {
     /// crate has no UI to refuse in, so a caller that must not record silently
     /// without a pointer has to compare the two and say so.
     cursor: Cursor,
-    open: Open,
+    holder: Option<Holder>,
 }
 
 impl Drop for Negotiated {
     fn drop(&mut self) {
-        self.open.close_in_background();
-    }
-}
-
-/// The portal's own session handle, kept so the session can be closed rather than
-/// left to the connection's lifetime.
-struct Open {
-    _screencast: Screencast,
-    session: Option<Session<Screencast>>,
-}
-
-impl Open {
-    /// Closes the session, if it is still there, without blocking the caller. A
-    /// `block_on` here would wait on a D-Bus round trip with no method timeout
-    /// (zbus leaves it `None`) and would panic outright if the drop happened
-    /// inside another executor — in a destructor during unwind that aborts the
-    /// process. A thread of its own has neither problem.
-    fn close_in_background(&mut self) {
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let _ = std::thread::Builder::new()
-            .name("pm-capture-close".into())
-            .spawn(move || {
-                let _ = futures_executor::block_on(session.close());
-            });
+        // Without blocking the caller: a `block_on` here would wait on a D-Bus
+        // round trip with no method timeout (zbus leaves it `None`) and would panic
+        // outright if the drop happened inside another executor — in a destructor
+        // during unwind that aborts the process. A thread of its own has neither
+        // problem.
+        if let Some(close) = self.holder.take() {
+            let _ = std::thread::Builder::new()
+                .name("pm-capture-close".into())
+                .spawn(move || {
+                    let _ = close();
+                });
+        }
     }
 }
 
@@ -211,10 +230,7 @@ impl std::fmt::Debug for Negotiated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Negotiated")
             .field("streams", &self.streams)
-            .field(
-                "restore_token",
-                &self.restore_token.as_ref().map(|_| "[redacted]"),
-            )
+            .field("restore_token", &self.restore_token)
             .field("remote", &self.remote)
             .field("cursor", &self.cursor)
             .finish()
@@ -222,14 +238,37 @@ impl std::fmt::Debug for Negotiated {
 }
 
 impl Negotiated {
+    /// A grant with nothing to close behind it: what a fake backend hands back, and
+    /// what a backend whose session outlives the grant would return.
+    pub fn new(
+        streams: Vec<Stream>,
+        restore_token: Option<RestoreToken>,
+        remote: OwnedFd,
+        cursor: Cursor,
+    ) -> Self {
+        Self {
+            streams,
+            restore_token,
+            remote,
+            cursor,
+            holder: None,
+        }
+    }
+
+    /// The same grant, with the portal session to close when it ends.
+    fn holding(mut self, close: Holder) -> Self {
+        self.holder = Some(close);
+        self
+    }
+
     /// The sources the portal selected.
     pub fn streams(&self) -> &[Stream] {
         &self.streams
     }
 
     /// The token for the next run, when the portal granted persistence.
-    pub fn restore_token(&self) -> Option<&str> {
-        self.restore_token.as_deref()
+    pub fn restore_token(&self) -> Option<&RestoreToken> {
+        self.restore_token.as_ref()
     }
 
     /// The PipeWire remote to open, for the node ids in [`streams`](Self::streams).
@@ -252,20 +291,40 @@ impl Negotiated {
     /// own and a timeout is a failure like any other. Dropping the value instead
     /// closes it in the background without waiting.
     pub fn close(mut self) -> Result<(), Error> {
-        let Some(session) = self.open.session.take() else {
+        let Some(close) = self.holder.take() else {
             return Ok(());
         };
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("pm-capture-close".into())
             .spawn(move || {
-                let _ = done.send(futures_executor::block_on(session.close()).is_ok());
+                let _ = done.send(close().is_ok());
             })
             .map_err(|_| Error::Failed)?;
         match finished.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(true) => Ok(()),
             Ok(false) | Err(_) => Err(Error::Failed),
         }
+    }
+}
+
+/// The portal's own session handle, kept so the session can be closed rather than
+/// left to the connection's lifetime.
+#[cfg(target_os = "linux")]
+struct Open {
+    _screencast: Screencast,
+    session: Option<Session<Screencast>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Open {
+    /// The grant's own closer: this is what runs when the value is dropped or
+    /// [`Negotiated::close`] is called.
+    fn into_holder(mut self) -> Holder {
+        Box::new(move || match self.session.take() {
+            Some(session) => futures_executor::block_on(session.close()).map_err(|_| Error::Failed),
+            None => Ok(()),
+        })
     }
 }
 
@@ -278,6 +337,8 @@ pub enum Error {
     Refused,
     /// The portal, or the back end behind it, failed after negotiation started.
     Failed,
+    /// The request cannot be asked of this desktop as written, so nothing was sent.
+    Invalid(Invalid),
 }
 
 impl Error {
@@ -287,6 +348,7 @@ impl Error {
             Self::Unsupported(reason) => reason.sentence(),
             Self::Refused => "Screen recording was cancelled.".to_owned(),
             Self::Failed => "The screen recording session could not be started.".to_owned(),
+            Self::Invalid(why) => why.sentence(),
         }
     }
 }
@@ -297,9 +359,122 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// A request that cannot be asked of this desktop as written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalid {
+    /// The request asks for no source at all.
+    NoSources,
+    /// The request asks for kinds of source this portal does not offer. Nothing is
+    /// sent: `SelectSources` closes the session over an unoffered kind.
+    NotOffered(SourceKinds),
+    /// A restore token was carried in for a request that asks the portal to
+    /// remember nothing, which the portal would ignore — and the person would see
+    /// the dialog they were told would not appear.
+    TokenWithoutPersist,
+}
+
+impl Invalid {
+    /// The one sentence a caller shows.
+    pub fn sentence(self) -> String {
+        match self {
+            Self::NoSources => {
+                "A screen recording was asked for with no source to record.".to_owned()
+            }
+            Self::NotOffered(kinds) => format!(
+                "This desktop does not offer {} sources to record.",
+                names(kinds)
+            ),
+            Self::TokenWithoutPersist => {
+                "A saved screen recording choice cannot be reused by a request that keeps nothing."
+                    .to_owned()
+            }
+        }
+    }
+}
+
+/// A request after the desktop's own answers are applied: what would actually be
+/// asked, cursor fallback and persistence gate included.
+///
+/// This is the whole of "negotiate a restore token and stream parameters" that
+/// does not need a bus, kept apart from the portal's conversation so the rules can
+/// be held to a test: a desktop below [`crate::PERSISTS_VERSION`] remembers nothing and
+/// is not handed a token it could not read; a cursor mode the portal did not
+/// advertise falls back to `Hidden`; and a kind of source the portal does not
+/// offer is refused before a dialog is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan<'a> {
+    pub sources: SourceKinds,
+    pub multiple: bool,
+    pub cursor: Cursor,
+    pub persist: Persist,
+    /// The token to send, or `None` when this desktop cannot use one.
+    pub token: Option<&'a RestoreToken>,
+}
+
+/// The source kinds in `kinds`, as a caller would read them in a sentence.
+fn names(kinds: SourceKinds) -> String {
+    let mut names = Vec::new();
+    for (kind, name) in [
+        (SourceKinds::MONITOR, "monitor"),
+        (SourceKinds::WINDOW, "window"),
+        (SourceKinds::VIRTUAL, "virtual"),
+    ] {
+        if kinds.contains(kind) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        "no".to_owned()
+    } else {
+        names.join(" or ")
+    }
+}
+
+/// Applies a desktop's answers to a request.
+pub fn plan<'a>(
+    request: &Request,
+    caps: &Caps,
+    token: Option<&'a RestoreToken>,
+) -> Result<Plan<'a>, Invalid> {
+    if request.sources.is_empty() {
+        return Err(Invalid::NoSources);
+    }
+    let missing = SourceKinds::from_bits(request.sources.bits() & !caps.sources.bits());
+    if !missing.is_empty() {
+        return Err(Invalid::NotOffered(missing));
+    }
+    let cursor = request.cursor.pick(caps.cursors);
+    if !caps.persists() {
+        // Both halves of persistence need version 4. A token from a newer desktop
+        // is dropped rather than forwarded to one that would close the session over
+        // a key it does not know.
+        return Ok(Plan {
+            sources: request.sources,
+            multiple: request.multiple,
+            cursor,
+            persist: Persist::None,
+            token: None,
+        });
+    }
+    if request.persist == Persist::None && token.is_some() {
+        return Err(Invalid::TokenWithoutPersist);
+    }
+    Ok(Plan {
+        sources: request.sources,
+        multiple: request.multiple,
+        cursor,
+        persist: request.persist,
+        token,
+    })
+}
+
 /// Opens a session and negotiates one stream. Blocking: the app runs this on a
 /// worker, because the portal's dialog waits on the person.
-pub fn negotiate(request: Request, restore_token: Option<&str>) -> Result<Negotiated, Error> {
+#[cfg(target_os = "linux")]
+pub fn negotiate(
+    request: Request,
+    restore_token: Option<&RestoreToken>,
+) -> Result<Negotiated, Error> {
     // An fd to a remote whose frames cannot be read is worse than a refusal, so
     // the library is asked for here too: a caller that skipped `support()` cannot
     // negotiate a stream it has no way to pull from.
@@ -310,10 +485,12 @@ pub fn negotiate(request: Request, restore_token: Option<&str>) -> Result<Negoti
 }
 
 /// The portal's well-known bus name.
+#[cfg(target_os = "linux")]
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 
 /// What the bus says about the portal's name right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
 pub(crate) enum Reachable {
     /// Nothing owns the name, and asking for it would not start anything.
     Missing,
@@ -342,6 +519,7 @@ pub(crate) enum Reachable {
 /// be too loose: it says a portal *could* start, not that one did. So the two are
 /// told apart here, and a caller that found `Activatable` asks again once the proxy
 /// has had its chance to start it.
+#[cfg(target_os = "linux")]
 pub(crate) async fn reachable() -> Reachable {
     use ashpd::zbus::{Connection, fdo::DBusProxy, names::BusName};
 
@@ -373,7 +551,8 @@ pub(crate) async fn reachable() -> Reachable {
     }
 }
 
-async fn run(request: Request, restore_token: Option<&str>) -> Result<Negotiated, Error> {
+#[cfg(target_os = "linux")]
+async fn run(request: Request, restore_token: Option<&RestoreToken>) -> Result<Negotiated, Error> {
     let reach = reachable().await;
     match reach {
         Reachable::Missing => return Err(Error::Unsupported(Unsupported::NoPortal)),
@@ -403,49 +582,49 @@ async fn run(request: Request, restore_token: Option<&str>) -> Result<Negotiated
         return Err(Error::Unsupported(Unsupported::TooOld { version }));
     }
 
-    let offered = screencast
+    let cursors = screencast
         .available_cursor_modes()
         .await
         .map(cursor_kinds)
         .unwrap_or_default();
-    let cursor = request.cursor.pick(offered);
-
-    // Both halves of persistence are version 4 options, and a token carried in from
-    // a newer desktop is not forwarded to one that cannot read it: the spec warns
-    // that invalid `SelectSources` input closes the session, so this is enforced
-    // here rather than left to a portal's tolerance of unknown keys.
-    let persists = version >= PERSISTS_VERSION;
-    let persist = if persists {
-        request.persist
-    } else {
-        Persist::None
+    // The kinds the portal offers are read for the request check, but a failed read
+    // is not a refusal: the portal's own `SelectSources` is the authority on what it
+    // will take, and the requested kinds are the best answer available here.
+    let offered = screencast
+        .available_source_types()
+        .await
+        .map(kinds)
+        .unwrap_or(request.sources);
+    let caps = Caps {
+        version,
+        sources: offered,
+        cursors,
     };
-    let restore_token = if persists { restore_token } else { None };
+    // Everything the desktop's own answers decide about the request: which cursor
+    // mode is really asked for, whether persistence survives, and whether the token
+    // is sent at all. The same function is what a caller can check before showing a
+    // dialog.
+    let planned = plan(&request, &caps, restore_token).map_err(Error::Invalid)?;
 
     let session = screencast
         .create_session(Default::default())
         .await
         .map_err(failed)?;
-    match negotiate_in(
-        &screencast,
-        &session,
-        request,
-        cursor,
-        persist,
-        restore_token,
-    )
-    .await
-    {
+    match negotiate_in(&screencast, &session, &planned).await {
         Ok((streams, restore_token, remote)) => Ok(Negotiated {
             streams,
             restore_token,
             remote,
-            cursor,
-            open: Open {
+            cursor: planned.cursor,
+            holder: None,
+        }
+        .holding(
+            Open {
                 _screencast: screencast,
                 session: Some(session),
-            },
-        }),
+            }
+            .into_holder(),
+        )),
         Err(err) => {
             // A session left open after a failed negotiation stays on the portal's
             // books until the process ends, so it is closed here.
@@ -455,20 +634,18 @@ async fn run(request: Request, restore_token: Option<&str>) -> Result<Negotiated
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn negotiate_in(
     screencast: &Screencast,
     session: &Session<Screencast>,
-    request: Request,
-    cursor: Cursor,
-    persist: Persist,
-    restore_token: Option<&str>,
-) -> Result<(Vec<Stream>, Option<String>, OwnedFd), Error> {
+    planned: &Plan<'_>,
+) -> Result<(Vec<Stream>, Option<RestoreToken>, OwnedFd), Error> {
     let options = SelectSourcesOptions::default()
-        .set_sources(sources(request.sources))
-        .set_multiple(request.multiple)
-        .set_cursor_mode(cursor_mode(cursor))
-        .set_persist_mode(persist_mode(persist))
-        .set_restore_token(restore_token);
+        .set_sources(sources(planned.sources))
+        .set_multiple(planned.multiple)
+        .set_cursor_mode(cursor_mode(planned.cursor))
+        .set_persist_mode(persist_mode(planned.persist))
+        .set_restore_token(planned.token.map(RestoreToken::expose));
     // The selection's own outcome lives in the request it returns: a person who
     // dismisses the dialog leaves it `Cancelled`, and dropping the handle would
     // turn that into the generic failure `Start` reports next.
@@ -488,7 +665,9 @@ async fn negotiate_in(
         return Err(Error::Unsupported(Unsupported::NoSources));
     }
     let selected = streams.streams().iter().map(stream).collect();
-    let restore_token = streams.restore_token().map(ToOwned::to_owned);
+    let restore_token = streams
+        .restore_token()
+        .map(|token| RestoreToken::new(token.to_owned()));
     let remote = screencast
         .open_pipe_wire_remote(session, Default::default())
         .await
@@ -496,6 +675,7 @@ async fn negotiate_in(
     Ok((selected, restore_token, remote))
 }
 
+#[cfg(target_os = "linux")]
 fn stream(source: &ashpd::desktop::screencast::Stream) -> Stream {
     Stream {
         node_id: source.pipe_wire_node_id(),
@@ -508,6 +688,7 @@ fn stream(source: &ashpd::desktop::screencast::Stream) -> Stream {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sources(kinds: SourceKinds) -> BitFlags<SourceType> {
     let mut flags = BitFlags::<SourceType>::empty();
     for (offered, ours) in [
@@ -524,6 +705,7 @@ fn sources(kinds: SourceKinds) -> BitFlags<SourceType> {
 
 /// Reads the portal's source kinds into the crate's own set, so a caller never
 /// has to hold an `ashpd` type.
+#[cfg(target_os = "linux")]
 pub(crate) fn kinds(flags: BitFlags<SourceType>) -> SourceKinds {
     let mut kinds = SourceKinds::empty();
     for (offered, ours) in [
@@ -539,6 +721,7 @@ pub(crate) fn kinds(flags: BitFlags<SourceType>) -> SourceKinds {
 }
 
 /// Reads the portal's cursor modes into the crate's own set.
+#[cfg(target_os = "linux")]
 pub(crate) fn cursor_kinds(flags: BitFlags<CursorMode>) -> CursorKinds {
     let mut kinds = CursorKinds::empty();
     for (offered, ours) in [
@@ -553,6 +736,7 @@ pub(crate) fn cursor_kinds(flags: BitFlags<CursorMode>) -> CursorKinds {
     kinds
 }
 
+#[cfg(target_os = "linux")]
 fn cursor_mode(mode: Cursor) -> CursorMode {
     match mode {
         Cursor::Hidden => CursorMode::Hidden,
@@ -561,6 +745,7 @@ fn cursor_mode(mode: Cursor) -> CursorMode {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn persist_mode(persist: Persist) -> Option<PersistMode> {
     match persist {
         Persist::None => None,
@@ -572,10 +757,12 @@ fn persist_mode(persist: Persist) -> Option<PersistMode> {
 /// A proxy that cannot be built once the bus has answered and the name has an
 /// owner: the bus is there, so it is the portal that cannot be used. One answer,
 /// matching what `support()` reads in the same place.
+#[cfg(target_os = "linux")]
 fn opening(_err: ashpd::Error) -> Error {
     Error::Unsupported(Unsupported::NoPortal)
 }
 
+#[cfg(target_os = "linux")]
 fn failed(err: ashpd::Error) -> Error {
     match err {
         ashpd::Error::Response(ResponseError::Cancelled) => Error::Refused,
