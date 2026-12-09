@@ -158,6 +158,32 @@ async function wasmReplies(module, cases) {
   return lines;
 }
 
+/* What each reply answers, in the order both sides answer it: the request
+   (`op`, layer, time, channel) or the fast path's channel. A difference is
+   reported against these, so a mismatch names the field that computes it. */
+function asks(cases) {
+  const out = [];
+  for (const [s, c] of cases.entries()) {
+    for (const r of c.requests) out.push({ seed: s + 1, label: `${r.comp} layer ${r.layer} t=${r.t} ${r.op}${r.key ? ` ${r.key}` : ''}`, field: `${r.op}${r.key ? ` ${r.key}` : ''}` });
+    for (const f of c.fast) for (const t of f.times) out.push({ seed: s + 1, label: `fast ${f.address.key} layer ${f.address.layer} t=${t}`, field: `fast ${f.address.key}` });
+    out.push({ seed: s + 1, label: `case ${s + 1} hash`, field: 'hash' });
+  }
+  return out;
+}
+
+/* The paths inside one reply whose values differ: `ok[2]`, `props.3.v`, or
+   `''` for the whole reply (a throw, a different shape, a hash). */
+function paths(a, b, path = '') {
+  if (typeof a !== typeof b || (a === null) !== (b === null) || Array.isArray(a) !== Array.isArray(b)) return [path || '.'];
+  if (a !== null && typeof a === 'object') {
+    const keys = Array.isArray(a) ? [...Array(Math.max(a.length, b.length)).keys()] : [...new Set([...Object.keys(a), ...Object.keys(b)])];
+    return keys.flatMap(k => paths(a[k], b[k], Array.isArray(a) ? `${path}[${k}]` : `${path ? `${path}.` : ''}${k}`));
+  }
+  return a === b ? [] : [path || '.'];
+}
+
+const parsed = (line) => { try { return JSON.parse(line); } catch { return line; } };
+
 const cases = [];
 for (let seed = 1; seed <= SEEDS; seed++) {
   const doc = project(seed);
@@ -169,14 +195,29 @@ try {
   writeFileSync(file, JSON.stringify({ cases }));
   const native = execFileSync('bash', ['-c', `source env.sh && nice -n 15 cargo run --quiet --release -p pm-wasm --example replay -- "${file}"`], { cwd: engineDir, maxBuffer: 1 << 30 }).toString().trimEnd().split('\n');
   const wasm = await wasmReplies(await WebAssembly.compile(readFileSync(modulePath)), cases);
-  let differ = 0, numbers = 0, first = null;
+  const what = asks(cases);
+  let differ = 0, numbers = 0;
+  const fields = new Map(), places = new Map(), examples = [];
   for (let i = 0; i < Math.max(native.length, wasm.length); i++) {
-    if (native[i] !== wasm[i]) { differ++; first ??= { line: i, native: native[i]?.slice(0, 300), wasm: wasm[i]?.slice(0, 300) }; }
     numbers += (wasm[i]?.match(/-?\d+(\.\d+)?(e[+-]?\d+)?/g) ?? []).length;
+    if (native[i] === wasm[i]) continue;
+    differ++;
+    const ask = what[i] ?? { label: `line ${i}`, field: 'unknown' };
+    for (const p of paths(parsed(native[i]), parsed(wasm[i]))) {
+      fields.set(ask.field, (fields.get(ask.field) ?? 0) + 1);
+      const place = `${ask.field} ${p}`;
+      places.set(place, (places.get(place) ?? 0) + 1);
+      if (examples.length < 8) examples.push({ reply: ask.label, path: p, native: native[i]?.slice(0, 300), wasm: wasm[i]?.slice(0, 300) });
+    }
   }
+  const top = (m, n) => [...m].sort((a, b) => b[1] - a[1]).slice(0, n);
   const hosts = wasm.filter(l => l === '{"host":true}').length, fonts = wasm.filter(l => l === '{"fonts":true}').length, throws = wasm.filter(l => l.startsWith('{"throw"')).length;
   console.log(`pm-wasm identity: ${wasm.length} replies (${native.length} native) over ${SEEDS} projects of ${LAYERS} layers, ~${numbers} numbers; ${differ} differ; ${throws} throws, ${hosts} host-only, ${fonts} need fonts`);
-  if (first) console.log('first difference', first);
+  if (differ) {
+    console.log('differing fields:', JSON.stringify(top(fields, 12)));
+    console.log('differing replies:', JSON.stringify(top(places, 12)));
+    console.log('examples', examples);
+  }
   process.exitCode = differ || native.length !== wasm.length ? 1 : 0;
 } finally {
   rmSync(dir, { recursive: true, force: true });
