@@ -92,6 +92,14 @@ pub(crate) fn reset_for_tests() {
     cancellers().lock().unwrap().clear();
 }
 
+/// Serializes every test touching these process-global rows, here and in the
+/// editor tests: parallel tests must never erase each other's live rows.
+#[cfg(test)]
+pub(crate) fn test_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +107,7 @@ mod tests {
 
     #[test]
     fn a_captions_row_progresses_and_cancels_exactly_its_job() {
+        let _serial = test_lock().lock().unwrap();
         reset_for_tests();
         let task = CaptionTask::begin("Interview".into(), "project", 10).unwrap();
         let id = task.id();

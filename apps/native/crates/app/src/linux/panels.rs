@@ -1024,6 +1024,13 @@ impl Editor {
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) {
+        // Speech model downloads and deletions end off this thread: the wake
+        // only drains, so republish Settings when the store actually moved.
+        let speech_revision = pm_builtins::speech::revision();
+        if self.settings.speech_revision != Some(speech_revision) {
+            self.settings.speech_revision = Some(speech_revision);
+            self.refresh_settings_facts(cx);
+        }
         let mounted = if project {
             &mut self.panels.project
         } else {

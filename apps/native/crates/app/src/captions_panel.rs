@@ -251,7 +251,12 @@ pub fn import_command(
     (id, command)
 }
 /// `add_captions` from cues in composition seconds (Generate, an empty layer).
-pub fn cues_command(name: &str, cues: Value, language: Option<String>) -> (String, Command) {
+pub fn cues_command(
+    name: &str,
+    cues: Value,
+    language: Option<String>,
+    comp: Option<String>,
+) -> (String, Command) {
     let id = pm_kernel::new_id("L");
     let command = CaptionCommand::Add(Box::new(AddCaptions {
         id: id.clone(),
@@ -262,7 +267,7 @@ pub fn cues_command(name: &str, cues: Value, language: Option<String>) -> (Strin
         from: Some(0.),
         duration: None,
         index: None,
-        comp: None,
+        comp,
     }))
     .into();
     (id, command)
@@ -612,7 +617,7 @@ impl Controller {
         let at = self.time();
         let Some(layer) = self.captions_layer() else {
             // An empty layer from the composition start, then the cue on it.
-            let (id, command) = cues_command("Captions", json!([]), None);
+            let (id, command) = cues_command("Captions", json!([]), None, None);
             let cue = pm_kernel::new_id("cue");
             let insert = edit(
                 &id,

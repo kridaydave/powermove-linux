@@ -5687,8 +5687,7 @@ mod tests {
     /// Fake transcripts are process-global test state, so every Generate
     /// Captions test runs one at a time.
     fn captions_test_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(Default::default)
+        super::caption_tasks::test_lock()
     }
 
     /// A linked video clip named "Interview" in the test project, selected:

@@ -592,6 +592,12 @@ impl Editor {
             return;
         }
         let document = published.snapshot.doc_id;
+        // Captions belong to the composition the clips were read from, even
+        // when the person opens another composition while transcription runs.
+        let comp_id = published
+            .snapshot
+            .open_comp()
+            .unwrap_or_else(|| published.snapshot.render_comp());
         let total = targets
             .iter()
             .map(|target| target.dur)
@@ -627,63 +633,134 @@ impl Editor {
                     )
                 })
                 .await;
-            let _ = this.update(cx, |editor, cx| {
-                editor.captions.generating = None;
-                if editor.published.as_ref().map(|p| p.snapshot.doc_id) != Some(document) {
-                    task.finish(Err("The project changed before captions were ready.".into()));
-                    editor.message("The project changed before captions were ready.", cx);
+            let settle_task = task.clone();
+            let landed = this
+                .update(cx, |editor, cx| {
+                    editor.captions.generating = None;
+                    if editor.published.as_ref().map(|p| p.snapshot.doc_id) != Some(document) {
+                        task.finish(Err("The project changed before captions were ready.".into()));
+                        editor.message("The project changed before captions were ready.", cx);
+                        cx.notify();
+                        return;
+                    }
+                    match outcome {
+                        Ok(crate::captions_generate::Outcome::Captions {
+                            cues,
+                            count,
+                            language,
+                            name,
+                        }) => {
+                            let (layer_id, command) = crate::captions_panel::cues_command(
+                                &name,
+                                cues,
+                                language,
+                                Some(comp_id.clone()),
+                            );
+                            let revision = editor.published.as_ref().map(|p| p.revision());
+                            let noun = if count == 1 { "caption" } else { "captions" };
+                            let added = format!("Added {count} {noun}");
+                            let Some(session) = &editor.session else {
+                                task.finish(Err(
+                                    "The project closed before captions were ready.".into()
+                                ));
+                                editor
+                                    .message("The project closed before captions were ready.", cx);
+                                cx.notify();
+                                return;
+                            };
+                            let call = Call::Transact {
+                                label: Some("Generate Captions".into()),
+                                expected_revision: revision,
+                                body: WriteBody::Commands(vec![command]),
+                            };
+                            let pending = editor.kernel.call(
+                                &session.project,
+                                pm_kernel::Request::new(Caller::native(), call),
+                            );
+                            let write_task = task.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result = pending.await;
+                                let settle_write = write_task.clone();
+                                let landed = this
+                                    .update(cx, |editor, cx| {
+                                        match result {
+                                            Some(Ok(ack))
+                                                if !matches!(ack.reply, Reply::Throw(_)) =>
+                                            {
+                                                editor.captions.chosen = Some(layer_id.clone());
+                                                editor.captions_select_only(&layer_id, cx);
+                                                editor.message(added.clone(), cx);
+                                                write_task.finish(Ok(()));
+                                                crate::notifications::captions_finished(
+                                                    true, &added, cx,
+                                                );
+                                            }
+                                            Some(Ok(ack)) => {
+                                                let error = match ack.reply {
+                                                    Reply::Throw(error) => error.to_string(),
+                                                    _ => unreachable!(),
+                                                };
+                                                write_task.finish(Err(error.clone()));
+                                                editor.failure("Captions", error.clone(), cx);
+                                                crate::notifications::captions_finished(
+                                                    false, &error, cx,
+                                                );
+                                            }
+                                            _ => {
+                                                let error =
+                                                    "Couldn't generate captions".to_string();
+                                                write_task.finish(Err(error.clone()));
+                                                editor.failure("Captions", error.clone(), cx);
+                                                crate::notifications::captions_finished(
+                                                    false, &error, cx,
+                                                );
+                                            }
+                                        }
+                                        cx.notify();
+                                    })
+                                    .is_ok();
+                                if !landed {
+                                    // The editor window closed with the write in
+                                    // flight: settle the row so it never runs forever.
+                                    let _ = settle_write.finish(Err(
+                                        "The editor closed before captions were written.".into(),
+                                    ));
+                                }
+                            })
+                            .detach();
+                        }
+                        Ok(crate::captions_generate::Outcome::Empty) => {
+                            task.finish(Ok(()));
+                            editor.message("No speech was found in the selected clips.", cx);
+                        }
+                        Err(crate::transcription::Failure::ModelMissing(_)) => {
+                            task.finish(Err("A speech model is missing.".into()));
+                            editor.speech_model_sheet(
+                                "Captions need a speech model.",
+                                ids.clone(),
+                                cx,
+                            );
+                        }
+                        Err(crate::transcription::Failure::Cancelled) => {
+                            task.finish(Err("cancelled".into()));
+                            editor.message("Caption generation was cancelled.", cx);
+                        }
+                        Err(error) => {
+                            let text = error.to_string();
+                            task.finish(Err(text.clone()));
+                            editor.message(format!("Couldn’t generate captions. {text}"), cx);
+                            crate::notifications::captions_finished(false, &text, cx);
+                        }
+                    }
                     cx.notify();
-                    return;
-                }
-                match outcome {
-                    Ok(crate::captions_generate::Outcome::Captions {
-                        cues,
-                        count,
-                        language,
-                        name,
-                    }) => {
-                        let (layer_id, command) =
-                            crate::captions_panel::cues_command(&name, cues, language);
-                        editor.captions_apply(
-                            "Generate Captions",
-                            vec![command],
-                            move |editor, cx| {
-                                editor.captions.chosen = Some(layer_id.clone());
-                                editor.captions_select_only(&layer_id, cx);
-                                let noun = if count == 1 { "caption" } else { "captions" };
-                                editor.message(format!("Added {count} {noun}"), cx);
-                            },
-                            cx,
-                        );
-                        task.finish(Ok(()));
-                        let noun = if count == 1 { "caption" } else { "captions" };
-                        crate::notifications::captions_finished(
-                            true,
-                            &format!("Added {count} {noun}"),
-                            cx,
-                        );
-                    }
-                    Ok(crate::captions_generate::Outcome::Empty) => {
-                        task.finish(Ok(()));
-                        editor.message("No speech was found in the selected clips.", cx);
-                    }
-                    Err(crate::transcription::Failure::ModelMissing(_)) => {
-                        task.finish(Err("A speech model is missing.".into()));
-                        editor.speech_model_sheet("Captions need a speech model.", ids.clone(), cx);
-                    }
-                    Err(crate::transcription::Failure::Cancelled) => {
-                        task.finish(Err("cancelled".into()));
-                        editor.message("Caption generation was cancelled.", cx);
-                    }
-                    Err(error) => {
-                        let text = error.to_string();
-                        task.finish(Err(text.clone()));
-                        editor.message(format!("Couldn’t generate captions. {text}"), cx);
-                        crate::notifications::captions_finished(false, &text, cx);
-                    }
-                }
-                cx.notify();
-            });
+                })
+                .is_ok();
+            if !landed {
+                // The editor window closed during transcription: settle the
+                // row so it never stays running with its cancellation entry.
+                let _ =
+                    settle_task.finish(Err("The editor closed before captions were ready.".into()));
+            }
         })
         .detach();
     }
@@ -744,7 +821,7 @@ impl Editor {
         };
         let at = self.time;
         let Some(layer) = self.captions_layer() else {
-            let (layer_id, command) = cues_command("Captions", json!([]), None);
+            let (layer_id, command) = cues_command("Captions", json!([]), None, None);
             let cue = pm_kernel::new_id("cue");
             let insert = edit(
                 &layer_id,

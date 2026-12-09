@@ -49,7 +49,7 @@ pub fn changed() {
     REVISION.fetch_add(1, Ordering::AcqRel);
     crate::wakers::wake_all();
 }
-pub(crate) fn revision() -> u64 {
+pub fn revision() -> u64 {
     REVISION.load(Ordering::Acquire)
 }
 

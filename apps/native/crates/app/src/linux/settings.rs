@@ -19,6 +19,7 @@ pub(super) struct SettingsState {
     pub shortcut_asked: Option<String>,
     keymap_seen: Option<pm_model::Value>,
     keymap_revision: Option<u64>,
+    pub speech_revision: Option<u64>,
 }
 
 impl SettingsState {

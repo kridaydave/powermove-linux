@@ -24,6 +24,9 @@ pub fn install(profile: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let root = profile.join("models").join("transcription");
+        // Linux gates the spoken-language row on a real runtime; macOS keeps
+        // its previous behavior, where the row follows the model alone.
+        #[cfg(target_os = "linux")]
         pm_builtins::speech::set_runtime_available(runtime_available());
         match Store::open(&root, catalog(), Arc::new(pm_builtins::speech::changed)) {
             Ok(store) => pm_builtins::speech::install(store),

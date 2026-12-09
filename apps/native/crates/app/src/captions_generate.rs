@@ -230,7 +230,11 @@ pub fn originals(
         .and_then(|root| root.get("assets"));
     for item in published.media.iter() {
         let id = item.id.to_string();
-        if published.media.is_proxy_only(&id) {
+        // Proxy bytes never stand in for an original (plan §6), whether the
+        // asset says so or the first launch found the original gone.
+        if pm_builtins::delivery::embedded_proxy(&published.snapshot, &id)
+            || published.media.is_proxy_only(&id)
+        {
             continue;
         }
         if let MediaSource::File { path, length, .. } = &item.source
@@ -284,7 +288,14 @@ pub fn originals(
         let copied = if present {
             true
         } else {
-            let staged = path.with_extension(format!("{}.tmp", std::process::id()));
+            static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // Unique per copy: concurrent jobs must never unlink each
+            // other's staged bytes before the rename.
+            let staged = path.with_extension(format!(
+                "{}-{}.tmp",
+                std::process::id(),
+                STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
             let copied = item.copy_to(&staged).is_ok() && std::fs::rename(&staged, &path).is_ok();
             if !copied {
                 let _ = std::fs::remove_file(&staged);
@@ -293,6 +304,49 @@ pub fn originals(
         };
         if copied {
             out.insert(id, path);
+        }
+    }
+    // Linked originals already have public document descriptors. Reopened
+    // projects can record them solely by `sourcePath`/`path` before the media
+    // store verifies them again; resolve those like the macOS catalog does.
+    let owners = published
+        .snapshot
+        .root()
+        .and_then(|root| root.get("nativeMediaVersions"))
+        .and_then(|versions| versions.get("owners"));
+    if let Some(pm_model::NodeKind::Object(assets)) = assets.map(pm_model::Node::kind) {
+        for (id, value) in assets.iter() {
+            let id = id.to_string();
+            // Ownership selects verified bytes; old path metadata is not
+            // authority to substitute a different original on failure.
+            if out.contains_key(&id)
+                || value.get("originalVersion").is_some()
+                || owners.and_then(|m| m.get(&id)).is_some()
+                || pm_builtins::delivery::embedded_proxy(&published.snapshot, &id)
+                || published.media.is_proxy_only(&id)
+            {
+                continue;
+            }
+            if let Some(p) = value
+                .get("sourcePath")
+                .or_else(|| value.get("path"))
+                .and_then(crate::node_string)
+            {
+                let p = Path::new(p);
+                let p = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    published
+                        .path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .unwrap_or(Path::new("."))
+                        .join(p)
+                };
+                if p.is_file() {
+                    out.insert(id, p);
+                }
+            }
         }
     }
     out
@@ -440,7 +494,7 @@ impl Controller {
                     }) => {
                         finish(Ok(()));
                         let (id, command) =
-                            crate::captions_panel::cues_command(&name, cues, language);
+                            crate::captions_panel::cues_command(&name, cues, language, None);
                         v.captions_apply(
                             "Generate Captions",
                             vec![command],
