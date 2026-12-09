@@ -48,6 +48,7 @@ type StreamConnect =
     unsafe extern "C" fn(*mut Stream, c_int, u32, u32, *const *const c_void, u32) -> c_int;
 type StreamAddListener =
     unsafe extern "C" fn(*mut Stream, *mut c_void, *const StreamEvents, *mut c_void);
+type StreamUpdateParams = unsafe extern "C" fn(*mut Stream, *const *const c_void, u32) -> c_int;
 type StreamDestroy = unsafe extern "C" fn(*mut Stream);
 type StreamDequeue = unsafe extern "C" fn(*mut Stream) -> *mut PwBuffer;
 type StreamQueue = unsafe extern "C" fn(*mut Stream, *mut PwBuffer) -> c_int;
@@ -67,6 +68,7 @@ pub(crate) struct Api {
     pub(crate) stream_new: StreamNew,
     pub(crate) stream_connect: StreamConnect,
     pub(crate) stream_add_listener: StreamAddListener,
+    pub(crate) stream_update_params: StreamUpdateParams,
     pub(crate) stream_destroy: StreamDestroy,
     pub(crate) stream_dequeue: StreamDequeue,
     pub(crate) stream_queue: StreamQueue,
@@ -165,6 +167,7 @@ unsafe fn resolve(
             stream_new: symbol(handle, c"pw_stream_new")?,
             stream_connect: symbol(handle, c"pw_stream_connect")?,
             stream_add_listener: symbol(handle, c"pw_stream_add_listener")?,
+            stream_update_params: symbol(handle, c"pw_stream_update_params")?,
             stream_destroy: symbol(handle, c"pw_stream_destroy")?,
             stream_dequeue: symbol(handle, c"pw_stream_dequeue_buffer")?,
             stream_queue: symbol(handle, c"pw_stream_queue_buffer")?,

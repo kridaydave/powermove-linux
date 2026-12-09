@@ -20,6 +20,8 @@
 use std::ffi::c_void;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::PipeWire;
 use super::abi::{self, Hook, MainLoop, PwBuffer, SpaBuffer, SpaMetaHeader, Stream, StreamEvents};
@@ -28,7 +30,7 @@ use crate::Unsupported;
 use crate::frame::Chunk;
 use crate::portal::{Error, Negotiated};
 use crate::seam::{End, Frames, Sink};
-use crate::session::{Arrival, Memory, Session, StreamError, VideoFormat};
+use crate::session::{Arrival, Memory, Session, Stats, StreamError, VideoFormat};
 
 /// What the stream announces itself as. `media.type` is mandatory here: a stream
 /// without it is not a video stream, and a capture node has no default to fall back
@@ -44,6 +46,41 @@ pub struct Driver {
     layer: &'static PipeWire,
     remote: OwnedFd,
     sources: Vec<u32>,
+    /// What the last run delivered. The sessions live inside `run`, so their counts
+    /// are published here as they change and read back afterwards.
+    counters: Arc<Counters>,
+}
+
+/// A session's counts, in a shape a running loop can write and a caller can read.
+#[derive(Default)]
+struct Counters {
+    frames: AtomicU64,
+    neutral: AtomicU64,
+    skipped: AtomicU64,
+    late: AtomicU64,
+    maps: AtomicU64,
+}
+
+impl Counters {
+    /// Copies a session's counts in. Called once per frame, so every store is
+    /// relaxed: these are counters, not a happens-before edge.
+    fn publish(&self, stats: Stats) {
+        self.frames.store(stats.frames, Ordering::Relaxed);
+        self.neutral.store(stats.neutral, Ordering::Relaxed);
+        self.skipped.store(stats.skipped, Ordering::Relaxed);
+        self.late.store(stats.late, Ordering::Relaxed);
+        self.maps.store(stats.maps, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> Stats {
+        Stats {
+            frames: self.frames.load(Ordering::Relaxed),
+            neutral: self.neutral.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            late: self.late.load(Ordering::Relaxed),
+            maps: self.maps.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl Driver {
@@ -65,6 +102,7 @@ impl Driver {
             layer,
             remote,
             sources,
+            counters: Arc::new(Counters::default()),
         })
     }
 }
@@ -79,6 +117,10 @@ impl Frames for Driver {
         // Safety: `pump` builds and tears down its own loop, and everything it
         // passes to the library is owned by this value or by the hub it creates.
         unsafe { self.pump(sink) }
+    }
+
+    fn stats(&self) -> Stats {
+        self.counters.read()
     }
 }
 
@@ -99,6 +141,9 @@ struct Link {
 struct Hub {
     api: &'static Api,
     loop_: *mut MainLoop,
+    /// Where the sessions' counts are published; owned by the driver that is running
+    /// this loop, so it outlives every callback.
+    counters: *const Counters,
     /// The sink `run` was handed, with its borrow erased for the length of the call.
     ///
     /// A C callback cannot carry a lifetime, so the reference is stored as a raw
@@ -214,9 +259,12 @@ impl Driver {
         // Owned through a raw pointer from here: every callback reaches the hub
         // through one, so nothing in this function holds a reference to it at the
         // same time as the library does.
+        // Safety: `counters` is the driver's own, and the driver outlives this call.
+        let counters = Arc::as_ptr(&self.counters);
         let hub = Box::into_raw(Box::new(Hub {
             api,
             loop_,
+            counters,
             sink,
             links: Vec::new(),
             sessions: self
@@ -355,8 +403,13 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     }
     // Safety: `spa_pod` is a size followed by fields, and the library keeps it alive
     // for the call. The size is the body's, so the pod is eight bytes longer.
-    let body = unsafe { *(param as *const u32) } as usize;
-    let bytes = unsafe { std::slice::from_raw_parts(param as *const u8, 8 + body) };
+    let body = unsafe { *(param as *const u32) };
+    // A pod claiming more than a pod may is not a pod: the slice below is built from
+    // the library's own word, so it is checked before it is believed.
+    if body >= abi::SPA_POD_MAX_SIZE {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(param as *const u8, 8 + body as usize) };
     let Some(info) = pod::video_info(bytes) else {
         return;
     };
@@ -367,6 +420,21 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     let index = link.index;
     if let Err(why) = hub.sessions[index].format(info) {
         hub.halt(End::Failed(why));
+        return;
+    }
+    let api = hub.api;
+    let stream = link.stream;
+    // The format is only half of what a stream has to ask for. Metadata is a request
+    // — a consumer that never asks gets `n_metas == 0`, and a video buffer's time
+    // stamp, gap mark and corrupt mark all live in `SPA_META_Header` — and the buffer
+    // kinds are too, so the producer offers the descriptors this crate can read.
+    let meta = pod::meta_header();
+    let buffers = pod::buffers();
+    let params: [*const c_void; 2] = [meta.as_ptr().cast(), buffers.as_ptr().cast()];
+    // Safety: the stream is live for this call and both pods outlive it.
+    let updated = unsafe { (api.stream_update_params)(stream, params.as_ptr(), 2) };
+    if updated < 0 {
+        hub.halt(End::Failed(StreamError::Params));
     }
 }
 
@@ -490,6 +558,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         end,
         api,
         loop_,
+        counters,
         ..
     } = hub;
     let index = link.index;
@@ -504,6 +573,8 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         Ok(None) => {}
         Err(why) => halt(api, *loop_, end, End::Failed(why)),
     }
+    // Safety: `counters` is the running driver's own allocation.
+    unsafe { (**counters).publish(sessions[index].stats()) };
     // Safety: the buffer was dequeued above and is queued back exactly once.
     unsafe { (api.stream_queue)(link.stream, buffer) };
 }
@@ -553,7 +624,12 @@ unsafe fn header_of(spa: &SpaBuffer) -> Header {
     // Safety: `metas` holds `n_metas` entries for the life of the buffer.
     let metas = unsafe { std::slice::from_raw_parts(spa.metas, spa.n_metas as usize) };
     for meta in metas {
-        if meta.kind == abi::SPA_META_HEADER && !meta.data.is_null() {
+        // The size is checked the way spa's own accessor checks it: a header that is
+        // smaller than the struct it claims to be is not one.
+        if meta.kind == abi::SPA_META_HEADER
+            && meta.size as usize >= std::mem::size_of::<SpaMetaHeader>()
+            && !meta.data.is_null()
+        {
             // Safety: the header metadata is a `spa_meta_header` and this is its
             // type; the library keeps it alive for the buffer's lifetime.
             let header = unsafe { &*(meta.data as *const SpaMetaHeader) };

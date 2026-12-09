@@ -107,6 +107,13 @@ fn one_mapping_serves_every_frame_of_its_buffer() {
         1,
         "four frames from one buffer take one mapping, not four"
     );
+    assert_eq!(session.mappings(), 1);
+    session.remove_buffer(1);
+    assert_eq!(
+        session.mappings(),
+        0,
+        "a removed buffer's mapping is released, not left for the process"
+    );
 }
 
 #[test]
@@ -190,19 +197,13 @@ fn a_dma_buf_frame_is_never_mapped() {
         Pixels::DmaBuf(planes) => {
             assert_eq!(
                 planes,
-                [
-                    DmaBufPlane {
-                        fd: 11,
-                        offset: 0,
-                        stride: 16
-                    },
-                    DmaBufPlane {
-                        fd: 12,
-                        offset: 0,
-                        stride: 16
-                    }
-                ]
-                .as_slice()
+                [DmaBufPlane {
+                    fd: 11,
+                    offset: 0,
+                    stride: 16
+                }]
+                .as_slice(),
+                "one plane per chunk, so no plane is described without a region"
             );
         }
         other => panic!("a DMA-BUF frame is descriptors, got {other:?}"),

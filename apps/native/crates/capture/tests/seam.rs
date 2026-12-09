@@ -77,6 +77,7 @@ impl Backend for Fake {
         Ok(Box::new(Recording {
             frames: vec![(0, 1), (16_666_667, 2)],
             end: None,
+            delivered: pm_capture::Stats::default(),
         }))
     }
 }
@@ -122,9 +123,14 @@ fn nothing() -> OwnedFd {
 struct Recording {
     frames: Vec<(i64, u8)>,
     end: Option<End>,
+    delivered: pm_capture::Stats,
 }
 
 impl Frames for Recording {
+    fn stats(&self) -> pm_capture::Stats {
+        self.delivered
+    }
+
     fn run(&mut self, sink: &mut dyn Sink) -> End {
         for (clock_ns, level) in self.frames.clone() {
             let bytes = vec![level; 16];
@@ -141,6 +147,7 @@ impl Frames for Recording {
                 ColorMetadata::BT709,
             )
             .expect("a frame the importer accepts");
+            self.delivered.frames += 1;
             if !sink.frame(frame) {
                 return End::Stopped;
             }
@@ -376,10 +383,23 @@ fn frames_reach_a_sink_with_their_time_and_colour() {
 }
 
 #[test]
+fn a_stream_reports_what_it_delivered_and_a_caller_can_read_it() {
+    let mut recording = Recording {
+        frames: vec![(0, 1), (1, 2)],
+        end: None,
+        delivered: pm_capture::Stats::default(),
+    };
+    let mut sink = collector(10);
+    recording.run(&mut sink);
+    assert_eq!(recording.stats().frames, 2);
+}
+
+#[test]
 fn a_sink_that_has_had_enough_stops_the_stream() {
     let mut recording = Recording {
         frames: vec![(0, 1), (1, 2), (2, 3)],
         end: None,
+        delivered: pm_capture::Stats::default(),
     };
     let mut sink = collector(2);
     assert_eq!(recording.run(&mut sink), End::Stopped);
@@ -391,6 +411,7 @@ fn a_stream_that_cannot_be_read_says_why_it_ended() {
     let mut recording = Recording {
         frames: vec![],
         end: Some(End::Failed(StreamError::NoFormat)),
+        delivered: pm_capture::Stats::default(),
     };
     assert_eq!(
         recording.run(&mut collector(1)),

@@ -76,6 +76,11 @@ impl Mapping {
         }
     }
 
+    /// How many buffers are mapped right now.
+    pub fn live(&self) -> usize {
+        self.slots.len()
+    }
+
     /// How many times the kernel has been asked to map something, which is one per
     /// buffer however many frames it carried.
     pub fn maps(&self) -> u64 {

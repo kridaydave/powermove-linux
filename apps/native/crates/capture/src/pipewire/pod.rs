@@ -97,25 +97,83 @@ pub(crate) fn video_info(pod: &[u8]) -> Option<VideoInfo> {
 ///
 /// A stream's format is negotiated from these pods, so asking for nothing means
 /// accepting whatever the adapter arrives at — which on a capture node with no
-/// default is nothing at all. Two of these, one per readable format, are passed to
+/// default is nothing at all. One of these per readable format is passed to
 /// `pw_stream_connect` as its alternatives.
 pub(crate) fn enum_format(format: VideoFormat) -> Vec<u8> {
-    let mut props = Vec::new();
-    // `format` as a `SPA_TYPE_Id`.
-    props.extend(abi::SPA_FORMAT_VIDEO_FORMAT.to_ne_bytes());
-    props.extend(0u32.to_ne_bytes());
-    props.extend(4u32.to_ne_bytes());
-    props.extend(abi::SPA_TYPE_ID.to_ne_bytes());
-    props.extend(format.code().to_ne_bytes());
+    object(
+        abi::SPA_PARAM_ENUM_FORMAT,
+        abi::SPA_TYPE_OBJECT_FORMAT,
+        &[(
+            abi::SPA_FORMAT_VIDEO_FORMAT,
+            abi::SPA_TYPE_ID,
+            format.code().to_ne_bytes().to_vec(),
+        )],
+    )
+}
 
-    // `spa_pod::size` counts the object header and the properties, not the header of
-    // the pod itself.
+/// The `SPA_PARAM_Meta` pod that asks for a buffer's `SPA_META_Header`.
+///
+/// Metadata is a request, not a given: a consumer that never asks gets
+/// `spa_buffer::n_metas == 0` and therefore no presentation time at all, because a
+/// video buffer's time stamp lives in that header and nowhere else.
+pub(crate) fn meta_header() -> Vec<u8> {
+    object(
+        abi::SPA_PARAM_META,
+        abi::SPA_TYPE_OBJECT_PARAM_META,
+        &[
+            (
+                abi::SPA_PARAM_META_TYPE_KEY,
+                abi::SPA_TYPE_ID,
+                abi::SPA_META_HEADER.to_ne_bytes().to_vec(),
+            ),
+            (
+                abi::SPA_PARAM_META_SIZE_KEY,
+                abi::SPA_TYPE_INT,
+                abi::SPA_META_HEADER_SIZE.to_ne_bytes().to_vec(),
+            ),
+        ],
+    )
+}
+
+/// The `SPA_PARAM_Buffers` pod that names the memory this stream can read: the
+/// descriptor kinds `memory_of` knows, and no pointer memory it would have to copy.
+pub(crate) fn buffers() -> Vec<u8> {
+    let kinds: u32 = (1 << abi::SPA_DATA_MEMFD) | (1 << abi::SPA_DATA_DMABUF);
+    object(
+        abi::SPA_PARAM_BUFFERS,
+        abi::SPA_TYPE_OBJECT_PARAM_BUFFERS,
+        &[(
+            abi::SPA_PARAM_BUFFERS_DATA_TYPE_KEY,
+            abi::SPA_TYPE_INT,
+            kinds.to_ne_bytes().to_vec(),
+        )],
+    )
+}
+
+/// A `SPA_TYPE_Object` pod: `spa_pod_object_body` (its object type and the param id
+/// it is) followed by properties, each padded to eight bytes as
+/// `spa_pod_builder` writes them.
+fn object(id: u32, object_type: u32, props: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend(object_type.to_ne_bytes());
+    body.extend(id.to_ne_bytes());
+    for (key, kind, value) in props {
+        let start = body.len();
+        body.extend(key.to_ne_bytes());
+        body.extend(0u32.to_ne_bytes());
+        body.extend((value.len() as u32).to_ne_bytes());
+        body.extend(kind.to_ne_bytes());
+        body.extend(value);
+        while (body.len() - start) % 8 != 0 {
+            body.push(0);
+        }
+    }
     let mut pod = Vec::new();
-    pod.extend(((props.len() + 8) as u32).to_ne_bytes());
+    // `spa_pod::size` counts the body — the object header and the properties — and
+    // not the eight bytes of `spa_pod` itself.
+    pod.extend((body.len() as u32).to_ne_bytes());
     pod.extend(abi::SPA_TYPE_OBJECT.to_ne_bytes());
-    pod.extend(abi::SPA_TYPE_OBJECT_FORMAT.to_ne_bytes());
-    pod.extend(abi::SPA_PARAM_ENUM_FORMAT.to_ne_bytes());
-    pod.extend(props);
+    pod.extend(body);
     pod
 }
 
@@ -227,6 +285,7 @@ mod tests {
         let bytes = enum_format(VideoFormat::Bgra);
         let size = u32::from_ne_bytes(bytes[0..4].try_into().unwrap()) as usize;
         assert_eq!(size, bytes.len() - 8, "the size counts the body");
+        assert_eq!(bytes.len(), 40, "a one-word value is padded to eight bytes");
         assert_eq!(
             u32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
             abi::SPA_TYPE_OBJECT
@@ -259,6 +318,51 @@ mod tests {
             12,
             "the BGRA code, as spa numbers it"
         );
+    }
+
+    #[test]
+    fn the_header_metadata_a_stream_asks_for_is_a_meta_object() {
+        let bytes = meta_header();
+        assert_eq!(
+            u32::from_ne_bytes(bytes[8..12].try_into().unwrap()),
+            abi::SPA_TYPE_OBJECT_PARAM_META
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[12..16].try_into().unwrap()),
+            abi::SPA_PARAM_META,
+            "a metadata request is what makes a time stamp exist"
+        );
+        // First property: the metadata type, `SPA_META_Header`.
+        assert_eq!(
+            u32::from_ne_bytes(bytes[16..20].try_into().unwrap()),
+            abi::SPA_PARAM_META_TYPE_KEY
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[32..36].try_into().unwrap()),
+            abi::SPA_META_HEADER
+        );
+        // Two properties, each padded to eight bytes, under one object header.
+        assert_eq!(bytes.len(), 64);
+    }
+
+    #[test]
+    fn the_buffers_a_stream_asks_for_are_the_kinds_it_can_read() {
+        let bytes = buffers();
+        assert_eq!(
+            u32::from_ne_bytes(bytes[8..12].try_into().unwrap()),
+            abi::SPA_TYPE_OBJECT_PARAM_BUFFERS
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[12..16].try_into().unwrap()),
+            abi::SPA_PARAM_BUFFERS
+        );
+        let mask = u32::from_ne_bytes(bytes[32..36].try_into().unwrap());
+        assert_eq!(
+            mask,
+            (1 << abi::SPA_DATA_MEMFD) | (1 << abi::SPA_DATA_DMABUF),
+            "descriptor memory, not a pointer this crate would have to copy"
+        );
+        assert_eq!(bytes.len(), 40);
     }
 
     #[test]

@@ -204,6 +204,9 @@ pub enum StreamError {
     Import { buffer: u32, why: Import },
     /// The buffer's memory could not be mapped.
     Unmapped,
+    /// The stream refused the parameters this crate needs to read it: the metadata a
+    /// time stamp arrives in, or the buffer kinds it can map.
+    Params,
 }
 
 impl StreamError {
@@ -226,6 +229,9 @@ impl StreamError {
             }
             Self::Import { why, .. } => why.to_string(),
             Self::Unmapped => "The screen frame's memory could not be mapped.".to_owned(),
+            Self::Params => {
+                "The screen stream refused the parameters a recording needs.".to_owned()
+            }
         }
     }
 }
@@ -299,6 +305,12 @@ impl Session {
         self.info
     }
 
+    /// How many buffers are mapped right now, which is how a caller sees that a
+    /// buffer the producer removed took its mapping with it.
+    pub fn mappings(&self) -> usize {
+        self.mapping.live()
+    }
+
     /// What the stream has delivered so far.
     pub fn stats(&self) -> Stats {
         Stats {
@@ -360,6 +372,12 @@ impl Session {
             self.stats.skipped += 1;
             return Ok(None);
         }
+        // Every frame that reaches a sink, neutral or not, has to move the clock
+        // forwards: a recorder that encoded a gap with an earlier time stamp than the
+        // frame before it would write a video whose clock runs backwards.
+        if !self.advance(clock_ns) {
+            return Ok(None);
+        }
         let slot = self
             .slots
             .iter()
@@ -382,16 +400,6 @@ impl Session {
         }
         let chunk = chunks[0];
         let memory = slot.memory.clone();
-
-        // A time stamp that goes backwards would make the recording's clock run
-        // backwards, so the frame is dropped rather than reordered by guesswork.
-        if clock_ns != SPA_TIME_INVALID {
-            if self.last_ns.is_some_and(|last| clock_ns < last) {
-                self.stats.late += 1;
-                return Ok(None);
-            }
-            self.last_ns = Some(clock_ns);
-        }
 
         let frame = match memory {
             Memory::Mapped {
@@ -431,12 +439,15 @@ impl Session {
                     self.stats.frames += 1;
                     return Ok(Some(Frame::unchanged(clock_ns, info.size, info.colour)));
                 }
+                // One plane per chunk: a buffer's data entries and its planes are the
+                // same list, and a plane without a chunk has no valid region to name.
                 self.planes.clear();
-                self.planes.extend(fds.iter().map(|fd| DmaBufPlane {
-                    fd: *fd,
-                    offset: chunk.offset,
-                    stride: chunk.stride,
-                }));
+                self.planes
+                    .extend(fds.iter().take(chunks.len()).map(|fd| DmaBufPlane {
+                        fd: *fd,
+                        offset: chunk.offset,
+                        stride: chunk.stride,
+                    }));
                 Frame::dma(clock_ns, &self.planes, info.size, info.colour)
             }
         };
@@ -457,6 +468,23 @@ impl Session {
 
 /// `SPA_TIME_INVALID`, the only time stamp that is not a reading.
 const SPA_TIME_INVALID: i64 = i64::MIN;
+
+impl Session {
+    /// Whether a frame with this time stamp may be delivered, and if so, moves the
+    /// stream's clock to it. A reading that is not a reading leaves the clock alone;
+    /// one that goes backwards is refused and counted.
+    fn advance(&mut self, clock_ns: i64) -> bool {
+        if clock_ns == SPA_TIME_INVALID {
+            return true;
+        }
+        if self.last_ns.is_some_and(|last| clock_ns < last) {
+            self.stats.late += 1;
+            return false;
+        }
+        self.last_ns = Some(clock_ns);
+        true
+    }
+}
 
 /// The two refusals that can be applied to a DMA-BUF chunk without mapping it.
 fn check_chunk(chunk: Chunk) -> Result<(), Import> {

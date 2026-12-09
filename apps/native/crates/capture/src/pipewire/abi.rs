@@ -133,11 +133,30 @@ pub(crate) const SPA_META_HEADER_FLAG_CORRUPTED: u32 = 1 << 1;
 pub(crate) const SPA_META_HEADER: u32 = 1;
 /// `SPA_TIME_INVALID`.
 pub(crate) const SPA_TIME_INVALID: i64 = i64::MIN;
+/// `SPA_POD_MAX_SIZE`: the largest body a pod may claim. A pod whose own size word
+/// is larger is not a pod this crate will turn into a slice.
+pub(crate) const SPA_POD_MAX_SIZE: u32 = 1 << 20;
 
 /// `SPA_PARAM_Format`, from `spa/param/param.h`.
 pub(crate) const SPA_PARAM_FORMAT: u32 = 4;
 /// `SPA_PARAM_EnumFormat`: what a stream offers as its candidate formats.
 pub(crate) const SPA_PARAM_ENUM_FORMAT: u32 = 3;
+/// `SPA_PARAM_Buffers`: the memory types and counts this stream can take.
+pub(crate) const SPA_PARAM_BUFFERS: u32 = 5;
+/// `SPA_PARAM_Meta`: the buffer metadata this stream asks for.
+pub(crate) const SPA_PARAM_META: u32 = 6;
+/// `SPA_PARAM_META_type`: the metadata its owning object names.
+pub(crate) const SPA_PARAM_META_TYPE_KEY: u32 = 1;
+/// `SPA_PARAM_META_size`: how many bytes of it.
+pub(crate) const SPA_PARAM_META_SIZE_KEY: u32 = 2;
+/// `SPA_PARAM_BUFFERS_dataType`: the `SPA_DATA_*` types as a bit mask.
+pub(crate) const SPA_PARAM_BUFFERS_DATA_TYPE_KEY: u32 = 6;
+/// `SPA_TYPE_OBJECT_ParamBuffers`.
+pub(crate) const SPA_TYPE_OBJECT_PARAM_BUFFERS: u32 = 262_148;
+/// `SPA_TYPE_OBJECT_ParamMeta`.
+pub(crate) const SPA_TYPE_OBJECT_PARAM_META: u32 = 262_149;
+/// `sizeof(struct spa_meta_header)`, which is what a `SPA_PARAM_Meta` names.
+pub(crate) const SPA_META_HEADER_SIZE: u32 = 32;
 /// `SPA_TYPE_OBJECT_Format`: the object a `SPA_PARAM_*Format` pod is.
 pub(crate) const SPA_TYPE_OBJECT_FORMAT: u32 = 262_147;
 /// `SPA_TYPE_Long`: the type `SPA_FORMAT_VIDEO_modifier` is carried as.
@@ -160,6 +179,8 @@ pub(crate) const SPA_FORMAT_VIDEO_PRIMARIES: u32 = 0x2_000f;
 
 /// `SPA_TYPE_Id`.
 pub(crate) const SPA_TYPE_ID: u32 = 3;
+/// `SPA_TYPE_Int`.
+pub(crate) const SPA_TYPE_INT: u32 = 4;
 /// `SPA_TYPE_Rectangle`.
 pub(crate) const SPA_TYPE_RECTANGLE: u32 = 10;
 /// `SPA_TYPE_Object`.
@@ -197,3 +218,53 @@ const _: () = {
     assert!(std::mem::size_of::<StreamEvents>() == 96);
     assert!(std::mem::size_of::<Hook>() >= 48);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The transcribed numbers, pinned. Each one is a value `spa`'s or PipeWire's
+    /// headers define, and a library that changes one would otherwise be read with
+    /// the wrong meaning rather than failing here.
+    #[test]
+    fn the_transcribed_constants_are_the_headers_own() {
+        assert_eq!(PW_VERSION_STREAM_EVENTS, 2);
+        assert_eq!(PW_DIRECTION_INPUT, 0);
+        assert_eq!(PW_STREAM_FLAG_AUTOCONNECT, 1);
+        assert_eq!(PW_STREAM_STATE_ERROR, -1);
+        assert_eq!(PW_STREAM_STATE_UNCONNECTED, 0);
+        assert_eq!(PW_STREAM_STATE_PAUSED, 2);
+        assert_eq!(PW_STREAM_STATE_STREAMING, 3);
+        assert_eq!(SPA_DATA_MEMPTR, 1);
+        assert_eq!(SPA_DATA_MEMFD, 2);
+        assert_eq!(SPA_DATA_DMABUF, 3);
+        assert_eq!(SPA_META_HEADER, 1);
+        assert_eq!(SPA_META_HEADER_FLAG_CORRUPTED, 1 << 1);
+        assert_eq!(SPA_META_HEADER_FLAG_GAP, 1 << 4);
+        assert_eq!(SPA_TIME_INVALID, i64::MIN);
+        assert_eq!(SPA_POD_MAX_SIZE, 1 << 20);
+        assert_eq!(SPA_PARAM_FORMAT, 4);
+        assert_eq!(SPA_PARAM_ENUM_FORMAT, 3);
+        assert_eq!(SPA_PARAM_BUFFERS, 5);
+        assert_eq!(SPA_PARAM_META, 6);
+        assert_eq!(SPA_PARAM_META_TYPE_KEY, 1);
+        assert_eq!(SPA_PARAM_META_SIZE_KEY, 2);
+        assert_eq!(SPA_PARAM_BUFFERS_DATA_TYPE_KEY, 6);
+        assert_eq!(SPA_META_HEADER_SIZE, 32);
+        assert_eq!(SPA_TYPE_ID, 3);
+        assert_eq!(SPA_TYPE_INT, 4);
+        assert_eq!(SPA_TYPE_LONG, 5);
+        assert_eq!(SPA_TYPE_RECTANGLE, 10);
+        assert_eq!(SPA_TYPE_OBJECT, 15);
+        assert_eq!(SPA_TYPE_OBJECT_FORMAT, 262_147);
+        assert_eq!(SPA_TYPE_OBJECT_PARAM_BUFFERS, 262_148);
+        assert_eq!(SPA_TYPE_OBJECT_PARAM_META, 262_149);
+        assert_eq!(SPA_FORMAT_VIDEO_FORMAT, 0x2_0001);
+        assert_eq!(SPA_FORMAT_VIDEO_MODIFIER, 0x2_0002);
+        assert_eq!(SPA_FORMAT_VIDEO_SIZE, 0x2_0003);
+        assert_eq!(SPA_FORMAT_VIDEO_COLOR_RANGE, 0x2_000c);
+        assert_eq!(SPA_FORMAT_VIDEO_COLOR_MATRIX, 0x2_000d);
+        assert_eq!(SPA_FORMAT_VIDEO_TRANSFER, 0x2_000e);
+        assert_eq!(SPA_FORMAT_VIDEO_PRIMARIES, 0x2_000f);
+    }
+}
