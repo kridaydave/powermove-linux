@@ -618,6 +618,20 @@ pub struct Packet {
     pub key: bool,
 }
 
+/// Restores the 8-byte ProRes frame header (`frame_size`, then `icpf`) that
+/// Matroska does not store, as `matroska_parse_prores` does for every packet
+/// FFmpeg demuxes. Samples that already carry it are left alone.
+pub(crate) fn restore_prores_frame_header(data: &mut Vec<u8>) {
+    if data.get(4..8) == Some(&b"icpf"[..]) {
+        return;
+    }
+    let mut framed = Vec::with_capacity(data.len() + 8);
+    framed.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+    framed.extend_from_slice(b"icpf");
+    framed.append(data);
+    *data = framed;
+}
+
 /// One demuxed packet's facts (demux scans and cross-checks).
 #[derive(Clone, Debug)]
 pub struct DemuxPacket {
@@ -807,7 +821,7 @@ impl PacketReader {
             return Ok(vec![]);
         };
         let strip = idx.config.strip_prefix.as_deref().unwrap_or(&[]);
-        match idx.samples[first].loc {
+        let mut out = match idx.samples[first].loc {
             Loc::File { .. } => which
                 .iter()
                 .map(|&i| {
@@ -841,9 +855,19 @@ impl PacketReader {
                         key: s.key,
                     })
                 })
-                .collect(),
-            Loc::Demux { .. } => self.read_demuxed(idx, which),
+                .collect::<Result<Vec<Packet>>>()?,
+            Loc::Demux { .. } => self.read_demuxed(idx, which)?,
+        };
+        // Matroska stores ProRes frames without the 8-byte frame header a
+        // ProRes decoder requires (`frame_size`, then `icpf`): FFmpeg's
+        // Matroska demuxer restores it per packet, and this index reads the
+        // blocks itself, so the reader restores it for every backend.
+        if idx.config.codec_id.as_deref() == Some("V_PRORES") {
+            for p in &mut out {
+                restore_prores_frame_header(&mut p.data);
+            }
         }
+        Ok(out)
     }
 
     fn read_demuxed(

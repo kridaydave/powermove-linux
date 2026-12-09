@@ -718,12 +718,10 @@ mod macos_impl {
             let data: &[u8] = if self.annexb {
                 converted = annexb_to_length_prefixed(&p.data);
                 &converted
-            } else if self.prores_header && p.data.get(4..8) != Some(b"icpf") {
-                let mut v = Vec::with_capacity(p.data.len() + 8);
-                v.extend_from_slice(&((p.data.len() + 8) as u32).to_be_bytes());
-                v.extend_from_slice(b"icpf");
-                v.extend_from_slice(&p.data);
-                converted = v;
+            } else if self.prores_header && p.data.get(4..8) != Some(&b"icpf"[..]) {
+                let mut framed = p.data.clone();
+                crate::ff::restore_prores_frame_header(&mut framed);
+                converted = framed;
                 &converted
             } else {
                 &p.data
