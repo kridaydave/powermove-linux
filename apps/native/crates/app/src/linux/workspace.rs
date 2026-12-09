@@ -402,6 +402,7 @@ impl Integration for Bridge {
                 .clone()
                 .map(|canvas| canvas.into_any_element()),
             "inspector" => Some(editor.inspector_view(true, cx).into_any_element()),
+            "captions" => Some(editor.captions_panel_element(window, cx)),
             "timeline" => editor
                 .timeline_surface
                 .clone()

@@ -7,6 +7,7 @@ mod c11;
 mod c12a;
 mod c12b;
 mod canvas_text;
+mod captions;
 mod engine;
 pub(crate) mod entry;
 mod export;
@@ -349,6 +350,7 @@ struct Editor {
     shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     sheet_host: sheet::LinuxSheetHost,
+    captions: captions::CaptionsState,
     alert_host: alert::LinuxAlertHost,
     action_toast: Option<Entity<crate::action_toast::ToastView>>,
     project_preview: Option<c11::ProjectPreview>,
@@ -835,6 +837,7 @@ impl Editor {
             shell: None,
             menu_bar,
             sheet_host,
+            captions: captions::CaptionsState::default(),
             alert_host,
             action_toast: None,
             project_preview: None,
@@ -4542,6 +4545,9 @@ impl Editor {
         if command == "addDefaultTransition" && self.transition_refusal().is_some() {
             return false;
         }
+        if command.starts_with("captions.cue:") || command.starts_with("captions.layer:") {
+            return self.published.is_some();
+        }
         if command.starts_with("openRecentProject:") {
             return self.ready && !self.busy;
         }
@@ -4568,6 +4574,12 @@ impl Editor {
             "newProject" => self.ready && !self.busy && self.new_project_sheet.is_none(),
             "errorLog" | "backgroundTasks" => true,
             "importSequence" | "importFolder" => self.published.is_some() && !self.busy,
+            "addCaption" | "importCaptions" | "exportCaptions" | "generateCaptions" => {
+                self.published.is_some()
+            }
+            "deleteCaptions" | "splitCaption" => {
+                self.published.is_some() && !self.captions.selection.cues.is_empty()
+            }
             "newComposition" | "compositionSettings" => {
                 self.published.is_some() && !self.busy && self.composition_sheet.is_none()
             }
@@ -4657,6 +4669,9 @@ impl Editor {
                 },
                 cx,
             );
+            return true;
+        }
+        if self.captions_command(command, cx) {
             return true;
         }
         match crate::command_matrix::route(command, args, self.playing.is_some()) {
@@ -5493,6 +5508,295 @@ mod tests {
                     .unwrap_or(0)
             })
             .unwrap_or(0)
+    }
+
+    fn captions_document(fixture: &OpenedEditor) -> Option<crate::captions_panel::Doc> {
+        fixture
+            .kernel
+            .published(&fixture.session.project)
+            .and_then(|published| crate::captions_panel::read(&published))
+    }
+
+    fn refresh_editor(fixture: &OpenedEditor, cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| editor.refresh(cx));
+        });
+    }
+
+    fn wait_for_captions(
+        fixture: &OpenedEditor,
+        cx: &mut gpui::TestAppContext,
+        ready: impl Fn(&crate::captions_panel::Doc) -> bool,
+    ) -> crate::captions_panel::Doc {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            refresh_editor(fixture, cx);
+            if let Some(doc) = captions_document(fixture)
+                && ready(&doc)
+            {
+                return doc;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the captions kernel edit did not publish")
+    }
+
+    fn wait_for_caption_layer_selection(
+        fixture: &OpenedEditor,
+        cx: &mut gpui::TestAppContext,
+        layer: &str,
+    ) {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            refresh_editor(fixture, cx);
+            if fixture
+                .kernel
+                .published(&fixture.session.project)
+                .is_some_and(|published| published.selection.layers() == [layer])
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the captions layer selection did not publish")
+    }
+
+    fn write_captions(fixture: &OpenedEditor, name: &str, text: &str) -> std::path::PathBuf {
+        let path = fixture._temporary.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn import_test_captions(
+        fixture: &OpenedEditor,
+        cx: &mut gpui::TestAppContext,
+        name: &str,
+        at: f64,
+    ) -> crate::captions_panel::Doc {
+        let path = write_captions(
+            fixture,
+            name,
+            "1\n00:00:00,500 --> 00:00:02,000\nOriginal caption\n\n",
+        );
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.import_caption_file(path, at, cx);
+            });
+        });
+        wait_for_captions(fixture, cx, |doc| {
+            doc.layers.len() == 1 && doc.layers[0].cues.len() == 1
+        })
+    }
+
+    #[gpui::test]
+    fn dropped_caption_file_imports_through_the_file_drop_lease(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let root = fixture._temporary.path().join("incoming-captions");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("dropped.srt");
+        std::fs::write(
+            &path,
+            "1\n00:00:00,000 --> 00:00:01,250\nDropped caption\n\n",
+        )
+        .unwrap();
+        let second = root.join("dropped.vtt");
+        std::fs::write(
+            &second,
+            "WEBVTT\n\n00:00.000 --> 00:01.250\nSecond dropped caption\n\n",
+        )
+        .unwrap();
+        let owner = crate::seams::file_drop::publish_materialized(
+            root.clone(),
+            vec![path.clone(), second.clone()],
+        )
+        .unwrap();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.import_caption_files(vec![path.clone(), second.clone()], 0.75, cx);
+            });
+        });
+        drop(owner);
+
+        let doc = wait_for_captions(&fixture, cx, |doc| {
+            doc.layers.len() == 2 && doc.layers.iter().all(|layer| layer.cues.len() == 1)
+        });
+        assert!(
+            doc.layers
+                .iter()
+                .any(|layer| layer.cues[0].text == "Dropped caption")
+        );
+        assert!(
+            doc.layers
+                .iter()
+                .any(|layer| layer.cues[0].text == "Second dropped caption")
+        );
+        assert!(doc.layers.iter().all(|layer| layer.from == 0.75));
+        assert!(
+            !path.exists() && !second.exists(),
+            "the unretained materialized drops were cleaned up"
+        );
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn caption_text_and_timing_edits_write_kernel_cues(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let doc = import_test_captions(&fixture, cx, "edit-me.srt", 1.0);
+        let layer = doc.layers[0].clone();
+        let cue = layer.cues[0].clone();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.captions_select(
+                    layer.clone(),
+                    &cue.id,
+                    pm_services::surfaces::captions::SelectionMode::Replace,
+                    cx,
+                );
+            });
+        });
+        wait_for_caption_layer_selection(&fixture, cx, &layer.id);
+
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.begin_caption_edit(&layer, &cue.id, cx);
+            });
+        });
+        let view = cx.update(|cx| {
+            fixture
+                .editor
+                .update(cx, |editor, _| editor.caption_editing_view_for_test())
+        });
+        let view = view.expect("the caption composer opened");
+        cx.update(|cx| {
+            view.update(cx, |field, cx| field.set_value("Edited caption", cx));
+            fixture.editor.update(cx, |editor, cx| {
+                editor.finish_caption_composer(true, cx);
+            });
+        });
+        let doc = wait_for_captions(&fixture, cx, |doc| {
+            doc.layers
+                .first()
+                .and_then(|layer| layer.cues.first())
+                .is_some_and(|cue| cue.text == "Edited caption")
+        });
+        let layer = doc.layers[0].clone();
+        let cue = layer.cues[0].clone();
+
+        let (start, end) = cx.update(|cx| {
+            fixture
+                .editor
+                .update(cx, |editor, cx| editor.timing_editor(&layer, &cue, cx))
+        });
+        cx.update(|cx| {
+            start.update(cx, |field, cx| field.set_value("2.25", cx));
+            end.update(cx, |field, cx| field.set_value("4.00", cx));
+            fixture.editor.update(cx, |editor, cx| {
+                editor.commit_caption_timing(cx);
+            });
+        });
+        let doc = wait_for_captions(&fixture, cx, |doc| {
+            doc.layers
+                .first()
+                .and_then(|layer| layer.cues.first())
+                .is_some_and(|cue| {
+                    (cue.start - 1.25).abs() < 0.001 && (cue.end - 3.0).abs() < 0.001
+                })
+        });
+        assert_eq!(doc.layers[0].cues[0].text, "Edited caption");
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn caption_add_split_and_delete_reach_the_kernel(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let doc = import_test_captions(&fixture, cx, "edit-ops.srt", 1.0);
+        let layer = doc.layers[0].clone();
+        let first = layer.cues[0].id.clone();
+
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.time = 5.0;
+                editor.add_caption(cx);
+            });
+        });
+        wait_for_captions(&fixture, cx, |doc| {
+            doc.layers.len() == 1 && doc.layers[0].cues.len() == 2
+        });
+
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.captions_select(
+                    layer.clone(),
+                    &first,
+                    pm_services::surfaces::captions::SelectionMode::Replace,
+                    cx,
+                );
+            });
+        });
+        wait_for_caption_layer_selection(&fixture, cx, &layer.id);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.time = 2.0;
+                assert!(editor.split_caption_at_playhead(cx));
+            });
+        });
+        wait_for_captions(&fixture, cx, |doc| {
+            doc.layers.len() == 1 && doc.layers[0].cues.len() == 3
+        });
+
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(editor.delete_captions(cx));
+            });
+        });
+        let doc = wait_for_captions(&fixture, cx, |doc| {
+            doc.layers.len() == 1 && doc.layers[0].cues.len() == 1
+        });
+        assert_eq!(doc.layers[0].cues[0].text, "Caption");
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn generate_captions_is_truthfully_unavailable_before_c18(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(editor.captions_command("generateCaptions", cx));
+                assert_eq!(editor.status, "Transcription isn’t available here.");
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn malformed_caption_import_is_refused_visibly_without_a_layer(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        let path = write_captions(
+            &fixture,
+            "malformed.srt",
+            "not captions\n00:xx --> nowhere\n",
+        );
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.import_caption_file(path, 0.0, cx);
+            });
+        });
+        let mut status = String::new();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            status = cx.update(|cx| fixture.editor.update(cx, |editor, _| editor.status.clone()));
+            if status.contains("No captions found") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            status.contains("No captions found"),
+            "status was {status:?}"
+        );
+        refresh_editor(&fixture, cx);
+        assert!(captions_document(&fixture).is_none_or(|doc| doc.layers.is_empty()));
+        fixture.actor.shutdown();
     }
 
     #[test]
