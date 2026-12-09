@@ -2,6 +2,8 @@
 
 mod bootstrap;
 mod captions_panel;
+#[cfg(target_os = "linux")]
+mod notes_panel;
 mod command_matrix;
 #[cfg(target_os = "linux")]
 mod agent_commands;

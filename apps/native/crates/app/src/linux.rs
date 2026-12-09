@@ -16,6 +16,7 @@ mod export;
 mod home;
 mod instance;
 mod key_prompt;
+mod native_panels;
 pub(crate) mod mcp_host;
 pub(crate) mod panel_input;
 pub(crate) mod panel_view;
@@ -382,6 +383,7 @@ struct Editor {
     menu_bar: Entity<pm_shell::linux::MenuBar>,
     sheet_host: sheet::LinuxSheetHost,
     captions: captions::CaptionsState,
+    notes: crate::notes_panel::State,
     alert_host: alert::LinuxAlertHost,
     action_toast: Option<Entity<crate::action_toast::ToastView>>,
     project_preview: Option<c11::ProjectPreview>,
@@ -1043,6 +1045,7 @@ impl Editor {
             menu_bar,
             sheet_host,
             captions: captions::CaptionsState::default(),
+            notes: crate::notes_panel::State::default(),
             alert_host,
             action_toast: None,
             project_preview: None,

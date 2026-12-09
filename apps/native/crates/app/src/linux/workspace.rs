@@ -378,7 +378,13 @@ impl Integration for Bridge {
             .collect()
     }
 
-    fn panel(&self, id: &str, _: Rect, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    fn panel(
+        &self,
+        id: &str,
+        bounds: Rect,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
         if id == "viewer" {
             self.0
                 .update(cx, |editor, cx| editor.sync_preview_device(window, cx));
@@ -394,6 +400,7 @@ impl Integration for Bridge {
                 .map(|canvas| canvas.into_any_element()),
             "inspector" => Some(editor.inspector_view(true, cx).into_any_element()),
             "captions" => Some(editor.captions_panel_element(window, cx)),
+            "notes" => editor.notes_panel(id, bounds, window, cx),
             "timeline" => editor
                 .timeline_surface
                 .clone()
@@ -495,9 +502,9 @@ mod tests {
     }
 
     use super::{Bridge, quit_command};
-    use gpui::{AppContext as _, EmptyView, TestAppContext};
+    use gpui::{AppContext as _, EmptyView, Entity, IntoElement as _, TestAppContext};
     use pm_kernel::KernelActor;
-    use pm_shell::integration::Integration;
+    use pm_shell::{integration::Integration, layout::Rect};
     use std::rc::Rc;
 
     #[test]
@@ -524,6 +531,49 @@ mod tests {
         let home =
             cx.new(|cx| super::super::home::LinuxHome::new_with_port(port, profile, owner, cx));
         (Bridge(editor, home), actor, temporary)
+    }
+
+    struct NativePanelRoot {
+        editor: Entity<super::super::Editor>,
+        welcome: Entity<pm_shell::welcome_view::WelcomeView>,
+        mounted: Rc<std::cell::Cell<bool>>,
+    }
+
+    impl gpui::Render for NativePanelRoot {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let bridge = Bridge(self.editor.clone(), self.welcome.clone());
+            let bounds = Rect {
+                x: 0.,
+                y: 0.,
+                w: 320.,
+                h: 240.,
+            };
+            if let Some(panel) = bridge.panel("notes", bounds, window, cx) {
+                self.mounted.set(true);
+                panel
+            } else {
+                gpui::div().into_any_element()
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_notes_panel_mounts_through_the_workspace_integration(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let mounted = Rc::new(std::cell::Cell::new(false));
+        let root = NativePanelRoot {
+            editor: bridge.0.clone(),
+            welcome: bridge.1.clone(),
+            mounted: mounted.clone(),
+        };
+        let _window = cx.add_window(move |_, _| root);
+        cx.run_until_parked();
+        assert!(mounted.get(), "the workspace panel factory mounted Notes");
+        actor.shutdown();
     }
 
     #[gpui::test]

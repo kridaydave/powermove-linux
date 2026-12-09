@@ -229,6 +229,7 @@ pub struct TextInputView {
     pub number: Option<NumberFacts>,
     drag: Option<NumberDrag>,
     pub tokens: pm_design::Tokens,
+    fill: bool,
     saved: Zeroizing<String>,
     anchor: usize,
     cursor: usize,
@@ -285,6 +286,7 @@ impl TextInputView {
             number: None,
             drag: None,
             tokens,
+            fill: false,
             anchor: len,
             cursor: len,
             marked: None,
@@ -330,6 +332,12 @@ impl TextInputView {
         self.label = label.to_owned();
     }
 
+    /// Draw the shell field fill behind the text. Most dense hosts already
+    /// paint their own well; multiline document fields set this themselves.
+    pub fn set_fill(&mut self, fill: bool) {
+        self.fill = fill;
+    }
+
     pub fn set_placeholder(&mut self, placeholder: &str) {
         self.placeholder = placeholder.to_owned();
     }
@@ -372,6 +380,12 @@ impl TextInputView {
         let lines = lines.max(1);
         self.min_lines = lines;
         self.max_lines = lines;
+    }
+
+    /// Clamp a multiline field's height between these line counts.
+    pub fn set_line_bounds(&mut self, min_lines: usize, max_lines: usize) {
+        self.min_lines = min_lines.max(1);
+        self.max_lines = max_lines.max(self.min_lines);
     }
 
     /// Mark one UTF-16 position with an underline in `rgb`; `None` clears it.
@@ -1202,6 +1216,9 @@ impl Render for TextInputView {
                 e.h(px((lines * tokens.typography.body * 1.3
                     + tokens.space.xs * 2.)
                     .max(tokens.metrics.field)))
+            })
+            .when(self.fill, |e| {
+                e.bg(rgb(tokens.colors.field)).rounded(px(6.))
             })
             .relative()
             .overflow_hidden()
