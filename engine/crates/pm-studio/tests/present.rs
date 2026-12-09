@@ -27,12 +27,11 @@ fn read(r: &Renderer, texture: &wgpu::Texture) -> Vec<u8> {
     r.queue().submit([enc.finish()]);
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
-    let out = buffer
+    buffer
         .slice(..)
         .get_mapped_range()
         .expect("mapped")
-        .to_vec();
-    out
+        .to_vec()
 }
 
 #[test]

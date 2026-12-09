@@ -448,7 +448,7 @@ impl World {
             m.validate()?;
         }
         if let Some(s) = self.sky {
-            if [
+            let invalid = [
                 s.elevation,
                 s.azimuth,
                 s.turbidity,
@@ -465,8 +465,8 @@ impl World {
                 || s.intensity < 0.
                 || s.sun_intensity < 0.
                 || !color_valid(s.ground_albedo)
-                || !(0. ..=1.).contains(&s.overcast)
-            {
+                || !(0. ..=1.).contains(&s.overcast);
+            if invalid {
                 return Err("invalid sky parameters".into());
             }
         }
@@ -591,198 +591,6 @@ pub fn light_power(l: &GpuLight) -> f64 {
         _ => 4. * PI * l.u[0] * l.u[0],
     };
     lum * area as f64
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn retained_image_paths_decode_by_content_and_keep_linear_hdr_values() {
-        let root = std::env::temp_dir().join(format!("pm-studio-env-image-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(root.clone());
-        let png = root.join("retained-ldr.bin");
-        image::RgbImage::from_pixel(1, 1, image::Rgb([128, 128, 128]))
-            .save_with_format(&png, image::ImageFormat::Png)
-            .unwrap();
-        let map = EnvironmentMap::load(&png).unwrap();
-        assert!(
-            (map.pixels[0].x - 0.2158605).abs() < 0.00001,
-            "sRGB PNG must become linear radiance"
-        );
-        let hdr = root.join("retained-hdr.bin");
-        std::fs::write(
-            &hdr,
-            b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x40\x20\x83",
-        )
-        .unwrap();
-        let map = EnvironmentMap::load(&hdr).unwrap();
-        assert_eq!(
-            map.pixels[0],
-            v3(4., 2., 1.),
-            "floating HDR must keep energy above one"
-        );
-        let large = root.join("large.bin");
-        image::RgbImage::from_pixel(2050, 2, image::Rgb([0, 0, 0]))
-            .save_with_format(&large, image::ImageFormat::Png)
-            .unwrap();
-        let (map, dimensions) = EnvironmentMap::load_with_dimensions(&large).unwrap();
-        assert_eq!(dimensions, [2050, 2]);
-        assert_eq!(map.width, 2048);
-    }
-    #[test]
-    fn sky_is_finite_nonnegative_and_sun_is_small() {
-        for name in [
-            "clear-noon",
-            "golden-hour",
-            "overcast",
-            "blue-hour",
-            "night",
-        ] {
-            let s = Sky::preset(name).unwrap();
-            let map = s.bake(32, 16);
-            map.validate().unwrap();
-            if let Some(l) = s.sun() {
-                assert!(l.u[0] > 0.9999);
-                assert!(l.radiance.iter().all(|x| x.is_finite()));
-            }
-            assert!(map.pixels.iter().any(|p| p.length() > 0.));
-        }
-        let s = Sky::default();
-        let c = s.radiance(Vec3::Y);
-        assert!(c.z > c.x, "Rayleigh sky must be blue: {c:?}");
-    }
-    #[test]
-    fn sky_ground_energy_horizon_and_portable_parity() {
-        let s = Sky::default();
-        let p = s.bake(8, 4).pixels[24];
-        // Same texel checked in environment.test.ts, allowing f32 atmosphere math.
-        assert!(
-            (p - v3(0.88669, 0.85869, 0.76560)).length() < 0.005,
-            "{p:?}"
-        );
-        let no_sun = Sky {
-            sun_intensity: 0.,
-            ..s
-        }
-        .bake(8, 4)
-        .pixels[24];
-        assert!(p.x > no_sun.x * 5.);
-        let cloud = Sky {
-            overcast: 1.,
-            sun_intensity: 0.,
-            ..s
-        }
-        .bake(8, 4)
-        .pixels[24];
-        assert!((cloud.x - 0.12032).abs() < 0.0001);
-        let colored = Sky {
-            ground_albedo: v3(0.6, 0.1, 0.02),
-            ..s
-        }
-        .bake(8, 4)
-        .pixels[24];
-        assert!(colored.x / colored.z > 10.);
-        let doubled = Sky { intensity: 2., ..s }.bake(8, 4).pixels[24];
-        assert!((doubled - p * 2.).length() < 1e-5);
-        let above = s.radiance(v3(1., 0.00001, 0.).normalize());
-        let below = s.radiance(v3(1., -0.00001, 0.).normalize());
-        assert!(
-            (above - below).length() < 0.005,
-            "horizon {above:?} {below:?}"
-        );
-        let night = Sky {
-            elevation: -20.,
-            sun_intensity: 0.,
-            ..s
-        }
-        .bake(8, 4)
-        .pixels[24];
-        assert!(night.x < p.x / 100.);
-    }
-    #[test]
-    fn changing_sun_disc_size_keeps_integrated_power() {
-        let a = Sky {
-            sun_radius: 0.1,
-            ..Default::default()
-        }
-        .sun()
-        .unwrap();
-        let b = Sky {
-            sun_radius: 1.,
-            ..Default::default()
-        }
-        .sun()
-        .unwrap();
-        assert!((light_power(&a) / light_power(&b) - 1.).abs() < 1e-4);
-    }
-    #[test]
-    fn map_pdf_integrates_to_one_including_poles() {
-        let mut m = EnvironmentMap {
-            width: 16,
-            height: 8,
-            pixels: vec![Vec3::splat(1.); 128],
-            ..Default::default()
-        };
-        m.pixels[7] = Vec3::splat(10000.);
-        let d = m.distribution();
-        let integral: f64 = d
-            .iter()
-            .enumerate()
-            .map(|(i, p)| p[1] as f64 * m.solid_angle(i))
-            .sum();
-        assert!((integral - 1.).abs() < 1e-6);
-        assert_eq!(d.last().unwrap()[0], 1.);
-        assert!(
-            (m.pixels
-                .iter()
-                .enumerate()
-                .map(|(i, _)| m.solid_angle(i))
-                .sum::<f64>()
-                - 4. * std::f64::consts::PI)
-                .abs()
-                < 1e-12
-        );
-    }
-    #[test]
-    fn hg_normalizes_and_has_expected_forward_mean() {
-        for g in [-0.8, 0., 0.8] {
-            let n = 100000;
-            let mut sum = 0.;
-            let mut mean = 0.;
-            for i in 0..n {
-                let mu = -1. + 2. * (i as f32 + 0.5) / n as f32;
-                let p = hg(mu, g) * 4. * PI / n as f32;
-                sum += p;
-                mean += p * mu;
-            }
-            assert!((sum - 1.).abs() < 0.001);
-            assert!((mean - g).abs() < 0.001);
-        }
-    }
-    #[test]
-    fn light_distribution_preserves_power_ratios() {
-        let a = GpuLight::sphere(Vec3::ZERO, 1., Vec3::splat(1.));
-        let b = GpuLight::sphere(Vec3::ZERO, 1., Vec3::splat(9.));
-        let p = World::default().pack(&[a, b]);
-        let at = p[4][2] as usize;
-        assert!((p[at][1] - 0.1).abs() < 1e-5);
-        assert_eq!(p[at + 1][0], 1.);
-    }
-    #[test]
-    fn old_world_defaults_roundtrip_and_rejects_invalid_data() {
-        let w: World = serde_json::from_str("{}").unwrap();
-        w.validate().unwrap();
-        assert_eq!(w.pack(&[])[0][0], 735031.);
-        let mut w = w;
-        w.atmosphere.density = -1.;
-        assert!(w.validate().is_err());
-    }
 }
 
 /// Validate optional GPU trailers before accepting untrusted binary uploads.
@@ -987,4 +795,197 @@ pub fn packed_has_media(data: &[[f32; 4]], lights: usize, instances: usize) -> b
         data.get(base + offset + i * 3 + 1)
             .is_some_and(|v| v[3] > 0.)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retained_image_paths_decode_by_content_and_keep_linear_hdr_values() {
+        let root = std::env::temp_dir().join(format!("pm-studio-env-image-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let png = root.join("retained-ldr.bin");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([128, 128, 128]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        let map = EnvironmentMap::load(&png).unwrap();
+        assert!(
+            (map.pixels[0].x - 0.2158605).abs() < 0.00001,
+            "sRGB PNG must become linear radiance"
+        );
+        let hdr = root.join("retained-hdr.bin");
+        std::fs::write(
+            &hdr,
+            b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x40\x20\x83",
+        )
+        .unwrap();
+        let map = EnvironmentMap::load(&hdr).unwrap();
+        assert_eq!(
+            map.pixels[0],
+            v3(4., 2., 1.),
+            "floating HDR must keep energy above one"
+        );
+        let large = root.join("large.bin");
+        image::RgbImage::from_pixel(2050, 2, image::Rgb([0, 0, 0]))
+            .save_with_format(&large, image::ImageFormat::Png)
+            .unwrap();
+        let (map, dimensions) = EnvironmentMap::load_with_dimensions(&large).unwrap();
+        assert_eq!(dimensions, [2050, 2]);
+        assert_eq!(map.width, 2048);
+    }
+    #[test]
+    fn sky_is_finite_nonnegative_and_sun_is_small() {
+        for name in [
+            "clear-noon",
+            "golden-hour",
+            "overcast",
+            "blue-hour",
+            "night",
+        ] {
+            let s = Sky::preset(name).unwrap();
+            let map = s.bake(32, 16);
+            map.validate().unwrap();
+            if let Some(l) = s.sun() {
+                assert!(l.u[0] > 0.9999);
+                assert!(l.radiance.iter().all(|x| x.is_finite()));
+            }
+            assert!(map.pixels.iter().any(|p| p.length() > 0.));
+        }
+        let s = Sky::default();
+        let c = s.radiance(Vec3::Y);
+        assert!(c.z > c.x, "Rayleigh sky must be blue: {c:?}");
+    }
+    #[test]
+    fn sky_ground_energy_horizon_and_portable_parity() {
+        let s = Sky::default();
+        let p = s.bake(8, 4).pixels[24];
+        // Same texel checked in environment.test.ts, allowing f32 atmosphere math.
+        assert!(
+            (p - v3(0.88669, 0.85869, 0.76560)).length() < 0.005,
+            "{p:?}"
+        );
+        let no_sun = Sky {
+            sun_intensity: 0.,
+            ..s
+        }
+        .bake(8, 4)
+        .pixels[24];
+        assert!(p.x > no_sun.x * 5.);
+        let cloud = Sky {
+            overcast: 1.,
+            sun_intensity: 0.,
+            ..s
+        }
+        .bake(8, 4)
+        .pixels[24];
+        assert!((cloud.x - 0.12032).abs() < 0.0001);
+        let colored = Sky {
+            ground_albedo: v3(0.6, 0.1, 0.02),
+            ..s
+        }
+        .bake(8, 4)
+        .pixels[24];
+        assert!(colored.x / colored.z > 10.);
+        let doubled = Sky { intensity: 2., ..s }.bake(8, 4).pixels[24];
+        assert!((doubled - p * 2.).length() < 1e-5);
+        let above = s.radiance(v3(1., 0.00001, 0.).normalize());
+        let below = s.radiance(v3(1., -0.00001, 0.).normalize());
+        assert!(
+            (above - below).length() < 0.005,
+            "horizon {above:?} {below:?}"
+        );
+        let night = Sky {
+            elevation: -20.,
+            sun_intensity: 0.,
+            ..s
+        }
+        .bake(8, 4)
+        .pixels[24];
+        assert!(night.x < p.x / 100.);
+    }
+    #[test]
+    fn changing_sun_disc_size_keeps_integrated_power() {
+        let a = Sky {
+            sun_radius: 0.1,
+            ..Default::default()
+        }
+        .sun()
+        .unwrap();
+        let b = Sky {
+            sun_radius: 1.,
+            ..Default::default()
+        }
+        .sun()
+        .unwrap();
+        assert!((light_power(&a) / light_power(&b) - 1.).abs() < 1e-4);
+    }
+    #[test]
+    fn map_pdf_integrates_to_one_including_poles() {
+        let mut m = EnvironmentMap {
+            width: 16,
+            height: 8,
+            pixels: vec![Vec3::splat(1.); 128],
+            ..Default::default()
+        };
+        m.pixels[7] = Vec3::splat(10000.);
+        let d = m.distribution();
+        let integral: f64 = d
+            .iter()
+            .enumerate()
+            .map(|(i, p)| p[1] as f64 * m.solid_angle(i))
+            .sum();
+        assert!((integral - 1.).abs() < 1e-6);
+        assert_eq!(d.last().unwrap()[0], 1.);
+        assert!(
+            (m.pixels
+                .iter()
+                .enumerate()
+                .map(|(i, _)| m.solid_angle(i))
+                .sum::<f64>()
+                - 4. * std::f64::consts::PI)
+                .abs()
+                < 1e-12
+        );
+    }
+    #[test]
+    fn hg_normalizes_and_has_expected_forward_mean() {
+        for g in [-0.8, 0., 0.8] {
+            let n = 100000;
+            let mut sum = 0.;
+            let mut mean = 0.;
+            for i in 0..n {
+                let mu = -1. + 2. * (i as f32 + 0.5) / n as f32;
+                let p = hg(mu, g) * 4. * PI / n as f32;
+                sum += p;
+                mean += p * mu;
+            }
+            assert!((sum - 1.).abs() < 0.001);
+            assert!((mean - g).abs() < 0.001);
+        }
+    }
+    #[test]
+    fn light_distribution_preserves_power_ratios() {
+        let a = GpuLight::sphere(Vec3::ZERO, 1., Vec3::splat(1.));
+        let b = GpuLight::sphere(Vec3::ZERO, 1., Vec3::splat(9.));
+        let p = World::default().pack(&[a, b]);
+        let at = p[4][2] as usize;
+        assert!((p[at][1] - 0.1).abs() < 1e-5);
+        assert_eq!(p[at + 1][0], 1.);
+    }
+    #[test]
+    fn old_world_defaults_roundtrip_and_rejects_invalid_data() {
+        let w: World = serde_json::from_str("{}").unwrap();
+        w.validate().unwrap();
+        assert_eq!(w.pack(&[])[0][0], 735031.);
+        let mut w = w;
+        w.atmosphere.density = -1.;
+        assert!(w.validate().is_err());
+    }
 }

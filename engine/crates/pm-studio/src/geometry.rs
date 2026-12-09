@@ -126,6 +126,10 @@ impl Scene {
         Ok(s)
     }
 }
+// The three loops below transpose a 4×4 matrix into rows of three: each
+// index reads the same column of every row, which an iterator over one row
+// would not express.
+#[allow(clippy::needless_range_loop)]
 pub fn prepare(s: &Scene) -> Prepared {
     let transforms: Vec<_> = s.instances.iter().map(matrix).collect();
     let local_bounds: Vec<_> = s.objects.iter().map(|o| o.mesh.bounds()).collect();
