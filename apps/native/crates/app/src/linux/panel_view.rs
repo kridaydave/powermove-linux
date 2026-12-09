@@ -22,7 +22,7 @@ use std::{
     sync::Arc,
 };
 
-pub(super) struct PanelView {
+pub(crate) struct PanelView {
     runtime: Arc<Builtins>,
     publication: Publication,
     table: TokenTable,

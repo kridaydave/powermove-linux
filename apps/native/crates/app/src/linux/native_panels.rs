@@ -3,13 +3,14 @@ use super::Editor;
 use crate::{
     mixer_panel::{ChannelTap, MixerLevels, MixerPanelController},
     notes_panel::NotesPanelController,
+    panel_library::{LibraryFacts, linux_library::PanelLibraryController},
     perf_panel::{PerfFacts, PerfPanelController},
     shader_panel::ShaderPanelController,
     takes_panel::TakesPanelController,
 };
 use gpui::{AnyElement, Context, Window};
 use pm_kernel::{KernelHandle, Published};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 impl NotesPanelController for Editor {
     fn notes_kernel(&self) -> KernelHandle {
@@ -212,6 +213,88 @@ impl MixerPanelController for Editor {
     }
 }
 
+impl PanelLibraryController for Editor {
+    fn library_facts(&self) -> LibraryFacts {
+        use std::collections::{BTreeMap, BTreeSet};
+        let store = self.workspace_store();
+        let mut contributed = vec![("panel-library".to_owned(), "Panel Library".to_owned())];
+        let remembered: std::collections::HashMap<String, String> =
+            crate::panel_titles::remembered_titles(&self.profile)
+                .into_iter()
+                .collect();
+        let known = |id: &str| pm_shell::layout::PANELS.contains(&id) || id == "panel-library";
+        let mut placed = BTreeSet::new();
+        let mut generated = BTreeSet::new();
+        let records: Vec<_> = store
+            .project
+            .iter()
+            .chain(store.offered())
+            .cloned()
+            .collect();
+        for record in &records {
+            for (id, _) in pm_shell::workspace::generated(record) {
+                generated.insert(id);
+            }
+            for id in pm_shell::workspace::layout(record).open_panels() {
+                placed.insert(id.to_owned());
+            }
+        }
+        for id in &placed {
+            if known(id) || generated.contains(id) {
+                continue;
+            }
+            if !contributed.iter().any(|(c, _)| c == id) {
+                let title = remembered.get(id).cloned().unwrap_or_else(|| id.clone());
+                contributed.push((id.clone(), title));
+            }
+        }
+        let mut unavailable = BTreeMap::new();
+        let candidates: Vec<String> = pm_shell::layout::PANELS
+            .iter()
+            .map(|id| id.to_string())
+            .chain(contributed.iter().map(|(id, _)| id.clone()))
+            .chain(generated.iter().cloned())
+            .collect();
+        for id in candidates {
+            if let Some(reason) = crate::panel_library::linux_library::unavailable_reason(&id) {
+                unavailable.insert(id, reason);
+            }
+        }
+        LibraryFacts {
+            store,
+            contributed,
+            store_panels: Default::default(),
+            extra_builtins: ["panel-library".to_owned()].into_iter().collect(),
+            unavailable,
+        }
+    }
+
+    fn library_shell(&self) -> Option<gpui::WeakEntity<pm_shell::view::Editor>> {
+        self.shell.clone()
+    }
+
+    fn library_state(&mut self) -> &mut crate::panel_library::linux_library::State {
+        &mut self.library
+    }
+
+    fn library_tokens(&self) -> pm_design::Tokens {
+        pm_shell::scale().clone()
+    }
+
+    fn library_preview_seed(&self) -> Option<(KernelHandle, Option<String>, PathBuf)> {
+        let project = self.session.as_ref().map(|session| session.project.clone());
+        let dir = self.profile.join("media-cache").join("panel-covers-v1");
+        Some((self.kernel.clone(), project, dir))
+    }
+
+    fn library_shell_command(&mut self, command: String, cx: &mut Context<Self>) {
+        if let Some(host) = &self.panels.host {
+            host.borrow().send_command(&command, vec![]);
+        }
+        cx.notify();
+    }
+}
+
 impl ShaderPanelController for Editor {
     fn shader_kernel(&self) -> KernelHandle {
         self.kernel.clone()
@@ -338,6 +421,16 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         crate::shader_panel::panel(self, id, bounds, window, cx)
+    }
+
+    pub(super) fn panel_library_panel(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        crate::panel_library::linux_library::panel(self, id, bounds, window, cx)
     }
 
     pub(super) fn mixer_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {

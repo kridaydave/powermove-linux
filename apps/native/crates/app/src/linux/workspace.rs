@@ -466,6 +466,7 @@ impl Integration for Bridge {
             "takes" => editor.takes_panel(id, bounds, cx),
             "mixer" => editor.mixer_panel(id, bounds, cx),
             "shader" => editor.shader_panel(id, bounds, window, cx),
+            "panel-library" => editor.panel_library_panel(id, bounds, window, cx),
             "timeline" => editor
                 .timeline_surface
                 .clone()
@@ -526,6 +527,14 @@ impl Integration for Bridge {
 
     fn workspaces(&self, cx: &App) -> Option<Rc<pm_shell::workspace::Store>> {
         Some(self.0.read(cx).workspace_store())
+    }
+
+    fn contributed_panels(&self, _cx: &App) -> Vec<(String, String)> {
+        vec![("panel-library".into(), "Panel Library".into())]
+    }
+
+    fn remembered_panel_titles(&self, cx: &App) -> Vec<(String, String)> {
+        crate::panel_titles::remembered_titles(&self.0.read(cx).profile)
     }
 
     fn write_workspace(&self, write: pm_shell::workspace::Write, cx: &mut App) {
@@ -736,6 +745,48 @@ mod tests {
                 .unwrap();
             assert!(accepted, "{command} is routed");
         }
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_panel_library_mounts_through_the_workspace_integration(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let mounted = Rc::new(std::cell::Cell::new(false));
+        let root = NativePanelRoot {
+            editor: bridge.0.clone(),
+            welcome: bridge.1.clone(),
+            mounted: mounted.clone(),
+            id: "panel-library",
+        };
+        let _window = cx.add_window(move |_, _| root);
+        cx.run_until_parked();
+        assert!(
+            mounted.get(),
+            "the workspace panel factory mounted the Panel Library"
+        );
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_panel_library_menu_command_dispatches_through_the_workspace_bridge(
+        cx: &mut TestAppContext,
+    ) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let window = cx.add_window(|_, _| EmptyView);
+        let accepted = window
+            .update(cx, |_, window, cx| {
+                bridge.command(
+                    &pm_shell::Command {
+                        name: "panelLibrary".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(accepted, "panelLibrary is routed");
         actor.shutdown();
     }
 

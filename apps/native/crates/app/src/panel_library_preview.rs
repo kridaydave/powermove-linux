@@ -2,6 +2,7 @@
 //! system per capture pass; no native window, no recurring timer, and
 //! progressive per-panel streaming so covers appear immediately.
 use super::panel_library::{Origin, PanelCard, panel_size};
+#[cfg(target_os = "macos")]
 use crate::v4_view::{Natives, SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
@@ -80,6 +81,7 @@ pub(super) fn capture_streaming(
         .and_then(|thread| thread.join().ok());
 }
 
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn capture_covers(
     kernel: pm_kernel::KernelHandle,
@@ -255,7 +257,7 @@ fn capture_covers(
                         pixels.extend_from_slice(&raw[i..i + 4]);
                     }
                 }
-                crate::mcp_services::png(&pixels, nw, nh).ok()
+                encode_png(&pixels, nw, nh).ok()
             });
             if let Some(png) = png {
                 if publication.is_none() && std::fs::write(&path, &png).is_ok() {
@@ -268,10 +270,12 @@ fn capture_covers(
     });
 }
 
+#[cfg(target_os = "macos")]
 struct Frame {
     view: Entity<SurfaceView>,
     fill: u32,
 }
+#[cfg(target_os = "macos")]
 impl Render for Frame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -280,6 +284,222 @@ impl Render for Frame {
             .font_family(pm_design::TEXT_FONT)
             .child(self.view.clone())
     }
+}
+
+/// Linux cold covers share one `Builtins` runtime and one headless GPUI
+/// context with the wgpu surface-free renderer; the disk cache is the macOS
+/// one (same stamp), so a cover drawn on either platform serves both.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn capture_covers(
+    kernel: pm_kernel::KernelHandle,
+    project: Option<String>,
+    cards: Vec<PanelCard>,
+    mut live: HashMap<String, Publication>,
+    tokens: pm_design::Tokens,
+    dir: PathBuf,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    mut on_image: impl FnMut(String, Vec<u8>),
+) {
+    let theme_key = format!(
+        "{:?}:{}",
+        tokens.scheme, tokens.accessibility.increase_contrast
+    );
+    let version = cache_stamp(Builtins::cover_version(), &theme_key, &[]);
+    let _ = std::fs::create_dir_all(&dir);
+
+    let mut pending: Vec<(PanelCard, PathBuf, PathBuf, Option<Publication>)> = Vec::new();
+    for card in cards.into_iter().take(64) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if card.origin != Origin::BuiltIn && !live.contains_key(&card.id) {
+            continue;
+        }
+        let path = dir.join(format!("{}.png", blake3::hash(card.id.as_bytes()).to_hex()));
+        let stamp_path = path.with_extension("stamp");
+        let publication = live.remove(&card.id);
+        if publication.is_none()
+            && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(version.as_str())
+            && std::fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                on_image(card.id, bytes);
+                continue;
+            }
+        }
+        pending.push((card, path, stamp_path, publication));
+    }
+
+    if pending.is_empty() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+
+    let mut runtime = match project.as_deref() {
+        Some(project) => Builtins::new(kernel.clone(), project, || {}).ok(),
+        None => Builtins::application(kernel.clone(), || {}, None).ok(),
+    };
+    let Some(ref mut rt) = runtime else {
+        return;
+    };
+    let mut mounted_tickets = Vec::new();
+    for (card, _, _, publication) in &pending {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        if publication.is_none()
+            && let Ok(ticket) = rt.mount(&card.id)
+        {
+            mounted_tickets.push((card.id.clone(), ticket));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut initial_pubs: HashMap<String, Publication> = HashMap::new();
+    for (_, ticket) in mounted_tickets {
+        while ticket.try_take().is_none() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for p in rt.take_publications() {
+            initial_pubs.insert(p.panel.clone(), p);
+        }
+    }
+    for p in rt.take_publications() {
+        initial_pubs.insert(p.panel.clone(), p);
+    }
+    let runtime = Arc::new(runtime.unwrap());
+    let mut cx = HeadlessAppContext::with_platform(
+        linux_cover_text_system(),
+        Arc::new(()),
+        || {
+            gpui_wgpu::WgpuHeadlessRenderer::new()
+                .ok()
+                .map(|r| Box::new(r) as Box<dyn PlatformHeadlessRenderer>)
+        },
+    );
+
+    for (card, path, stamp_path, publication) in pending {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let png = (|| -> Option<Vec<u8>> {
+            let first = publication
+                .clone()
+                .or_else(|| initial_pubs.remove(&card.id))
+                .or_else(|| {
+                    runtime
+                        .take_publications()
+                        .into_iter()
+                        .rev()
+                        .find(|p| p.panel == card.id)
+                })?;
+            let (w, h) = panel_size(&card.id);
+            let window = cx
+                .open_window(size(px(w.min(960.)), px(h.min(720.))), |_, cx| {
+                    let view = cx.new(|_| {
+                        crate::linux::panel_view::PanelView::new(
+                            runtime.clone(),
+                            first,
+                            tokens.clone(),
+                            false,
+                        )
+                    });
+                    cx.new(|_| LinuxFrame {
+                        view,
+                        fill: tokens.colors.panel,
+                    })
+                })
+                .ok()?;
+            let settle_deadline = Instant::now() + Duration::from_millis(220);
+            for tick in 0..24 {
+                cx.run_until_parked();
+                if publication.is_none() {
+                    for p in runtime.take_publications() {
+                        if p.panel == card.id {
+                            let _ = window.update(&mut cx, |frame, _, cx| {
+                                frame.view.update(cx, |v, cx| v.install(p, cx))
+                            });
+                        }
+                    }
+                }
+                if tick >= 1 || Instant::now() >= settle_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            cx.run_until_parked();
+            let image = cx.capture_screenshot(window.into()).ok()?;
+            let _ = window.update(&mut cx, |_, window, _| window.remove_window());
+            let (nw, nh) = ((w.min(960.) * 0.8) as u32, (h.min(720.) * 0.8) as u32);
+            let src_w = image.width();
+            let src_h = image.height();
+            if src_w == 0 || src_h == 0 || nw == 0 || nh == 0 {
+                return None;
+            }
+            let raw = image.as_raw();
+            let mut pixels = Vec::with_capacity((nw * nh * 4) as usize);
+            for y in 0..nh {
+                let sy = ((y as usize) * (src_h as usize) / (nh as usize)) * (src_w as usize);
+                for x in 0..nw {
+                    let sx = (x as usize) * (src_w as usize) / (nw as usize);
+                    let i = (sy + sx) * 4;
+                    pixels.extend_from_slice(&raw[i..i + 4]);
+                }
+            }
+            encode_png(&pixels, nw, nh).ok()
+        })();
+        if let Some(png) = png {
+            if publication.is_none() && std::fs::write(&path, &png).is_ok() {
+                let _ = std::fs::write(&stamp_path, &version);
+            }
+            on_image(card.id, png);
+        }
+    }
+    runtime.close();
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cover_text_system() -> Arc<gpui_parley::ParleyTextSystem> {
+    static TEXT: OnceLock<Arc<gpui_parley::ParleyTextSystem>> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        Arc::new(
+            gpui_parley::ParleyTextSystem::new_with_system_font(
+                gpui_parley::SystemFonts::Load,
+                "IBM Plex Sans",
+            )
+            .with_automatic_optical_sizing(),
+        )
+    })
+    .clone()
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxFrame {
+    view: Entity<crate::linux::panel_view::PanelView>,
+    fill: u32,
+}
+#[cfg(target_os = "linux")]
+impl Render for LinuxFrame {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(rgb(self.fill))
+            .font_family(pm_design::TEXT_FONT)
+            .child(self.view.clone())
+    }
+}
+
+/// The cover raster's encoding: RGBA8 PNG, the same bytes `mcp_services`
+/// writes (one encoder, one setting), shared so Linux has no macOS dependency.
+fn encode_png(pixels: &[u8], width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    let mut encoder = ::png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(::png::ColorType::Rgba);
+    encoder.set_depth(::png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(pixels)?;
+    Ok(bytes)
 }
 
 fn cache_stamp(bundle: &str, theme: &str, document: &[u8]) -> String {
@@ -297,13 +517,13 @@ mod tests {
     #[test]
     fn a_flat_cover_is_blank() {
         let flat = vec![250u8; 40 * 30 * 4];
-        let png = crate::mcp_services::png(&flat, 40, 30).unwrap();
+        let png = super::encode_png(&flat, 40, 30).unwrap();
         assert!(super::blank(&png));
         let mut drawn = flat.clone();
         for p in drawn.chunks_exact_mut(4).take(400) {
             p[0] = 0;
         }
-        let png = crate::mcp_services::png(&drawn, 40, 30).unwrap();
+        let png = super::encode_png(&drawn, 40, 30).unwrap();
         assert!(!super::blank(&png));
     }
     /// Covers keep their panel's proportions: a tall panel stays tall.
@@ -389,7 +609,7 @@ pub(super) fn fit_web(id: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
             rgba.push(if channels == 4 { buffer[i + 3] } else { 255 });
         }
     }
-    crate::mcp_services::png(&rgba, nw, nh).ok()
+    encode_png(&rgba, nw, nh).ok()
 }
 
 pub(super) fn crop_drawn(
@@ -420,5 +640,5 @@ pub(super) fn crop_drawn(
             cover.extend_from_slice(&rgba[i..i + 4]);
         }
     }
-    crate::mcp_services::png(&cover, nw, nh).ok()
+    encode_png(&cover, nw, nh).ok()
 }

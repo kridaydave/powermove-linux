@@ -855,7 +855,7 @@ impl pm_shell::integration::Integration for Bridge {
         v.extensions.host.as_ref().is_some_and(|host| !host.publication().settled)
     }
     fn remembered_panel_titles(&self, cx: &App) -> Vec<(String, String)> {
-        crate::extensions::remembered_titles(&self.0.read(cx).profile)
+        crate::panel_titles::remembered_titles(&self.0.read(cx).profile)
     }
     fn panel_closed(&self, id: &str, cx: &mut App) {
         self.0.update(cx, |v, cx| {

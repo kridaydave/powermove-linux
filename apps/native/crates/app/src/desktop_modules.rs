@@ -124,6 +124,7 @@ mod speed_sheet;
 mod region_attach;
 mod settings_window;
 mod shader_panel;
+mod panel_titles;
 mod shape_tool;
 mod sheets;
 mod shuttle;
