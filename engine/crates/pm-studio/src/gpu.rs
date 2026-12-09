@@ -2005,12 +2005,11 @@ impl Renderer {
         self.shutter_guides = true;
     }
 
-    #[allow(clippy::type_complexity)]
     fn post(
         &mut self,
         passes: u32,
         readback: bool,
-        denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
+        denoise: Option<SharedGuideDenoise<'_>>,
         present: Option<PresentTarget<'_>>,
     ) -> (Vec<u8>, f64) {
         let start = Instant::now();
