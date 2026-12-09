@@ -1654,6 +1654,19 @@ fn frozen_queue_paths(value: &Value, missing: &str) -> Result<std::collections::
         .collect()
 }
 
+fn frozen_record_path(path: &Path) -> Value {
+    path.to_str()
+        .map(|path| json!(path))
+        .unwrap_or_else(|| linux_queue_path_value(path))
+}
+
+fn frozen_record_paths(paths: &std::collections::BTreeMap<String, PathBuf>) -> Value {
+    json!(paths
+        .iter()
+        .map(|(id, path)| (id.clone(), frozen_record_path(path)))
+        .collect::<std::collections::BTreeMap<_, _>>())
+}
+
 /// Migrate the current Linux queue snapshot into the shared frozen-job shape.
 /// Queued Linux jobs pin every asset they draw to an immutable file before the
 /// record is written; those pinned files become the shared catalog's originals.
@@ -1671,7 +1684,11 @@ pub(crate) fn migrate_linux_queue_record(record: &Value) -> Result<Value, String
         if source["kind"].as_str() != Some("file") {
             return Err("Queued export media is not a pinned file; restore it with the Linux queue decoder".into());
         }
-        let path = linux_queue_path(&source["path"]["bytes"], &source["path"]["display"], "Queued media has no file")?;
+        let path = if source["path"].is_object() {
+            linux_queue_path(&source["path"]["bytes"], &source["path"]["display"], "Queued media has no file")?
+        } else {
+            linux_queue_path(&Value::Null, &source["path"], "Queued media has no file")?
+        };
         originals.insert(id, path);
     }
     let mut migrated = record.clone();
@@ -1693,9 +1710,9 @@ impl Frozen {
         let name = comp.and_then(|c| c.get("name")).or_else(|| root.get("name")).and_then(crate::node_string).unwrap_or("Untitled");
         Ok(json!({"name":name,
             "project": self.publication.project, "document": pm_model::json::to_canonical_string(root),
-            "options": self.options, "originals": self.media.originals, "proxies":self.media.proxies,
+            "options": self.options, "originals": frozen_record_paths(&self.media.originals), "proxies":frozen_record_paths(&self.media.proxies),
             "resources":self.resources, "extensionBundle":self.extensions.queued(),
-            "playhead":self.playhead, "destination":self.destination,
+            "playhead":self.playhead, "destination":frozen_record_path(&self.destination),
             "replace": self.replace, "withoutOffline":self.without_offline}))
     }
     fn restore(record: &Value, template: &pm_kernel::Published, id: u64) -> Result<Self, String> {
@@ -2007,20 +2024,26 @@ mod frozen_queue_tests {
         serde_json::from_str(include_str!("fixtures/c24-linux-queue/record.json")).unwrap()
     }
 
-    fn materialize_captured_pin(record: &Value) -> PathBuf {
-        let path = PathBuf::from(record["media"][0]["source"]["path"]["display"].as_str().unwrap());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fn materialize_captured_pin(record: &mut Value, directory: &Path) -> PathBuf {
+        let path = directory.join("pinned-image-0");
         std::fs::copy(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0"),
             &path,
         ).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            record["media"][0]["source"]["path"]["bytes"] = json!(path.as_os_str().as_bytes());
+        }
+        record["media"][0]["source"]["path"]["display"] = json!(path.to_string_lossy());
         path
     }
 
     #[test]
     fn current_linux_queue_records_migrate_to_the_shared_frozen_shape() {
-        let record = captured_linux_queue_record();
-        let pinned = materialize_captured_pin(&record);
+        let mut record = captured_linux_queue_record();
+        let pin_dir = tempfile::tempdir().unwrap();
+        let pinned = materialize_captured_pin(&mut record, pin_dir.path());
         let migrated = migrate_linux_queue_record(&record).unwrap();
         assert_eq!(migrate_linux_queue_record(&migrated).unwrap(), migrated);
         assert_eq!(frozen_queue_path(&migrated["originals"]["image-bytes"], "missing").unwrap(), pinned);
@@ -2040,6 +2063,19 @@ mod frozen_queue_tests {
         assert!(!restored.replace);
     }
 
+    #[test]
+    fn linux_queue_migration_accepts_legacy_plain_string_media_paths() {
+        let mut record = captured_linux_queue_record();
+        let pin_dir = tempfile::tempdir().unwrap();
+        let pinned = materialize_captured_pin(&mut record, pin_dir.path());
+        record["media"][0]["source"]["path"] = json!(pinned.to_string_lossy());
+        let migrated = migrate_linux_queue_record(&record).unwrap();
+        assert_eq!(
+            frozen_queue_path(&migrated["originals"]["image-bytes"], "missing").unwrap(),
+            pinned,
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn linux_queue_migration_decodes_paths_by_bytes_before_display() {
@@ -2050,6 +2086,17 @@ mod frozen_queue_tests {
         assert_eq!(linux_queue_path(&json!(path.as_os_str().as_bytes()), &display, "missing").unwrap(), path);
         let encoded = linux_queue_path_value(&path);
         assert_eq!(frozen_queue_path(&encoded, "missing").unwrap(), path);
+        assert_eq!(frozen_queue_path(&json!("/tmp/plain-string"), "missing").unwrap(), PathBuf::from("/tmp/plain-string"));
+
+        let (_actor, publication) = test_publication();
+        let mut media = pm_engine_service::MediaCatalog::default();
+        media.originals.insert("clip".into(), path.clone());
+        let frozen = Frozen { publication, queue:None, options:Options::new(640, 360, 30.),
+            media, resources:Arc::default(), extensions:Arc::default(), playhead:0.,
+            destination:path.clone(), replace:false, without_offline:false };
+        let roundtrip = Frozen::restore(&frozen.record().unwrap(), &frozen.publication, 9).unwrap();
+        assert_eq!(roundtrip.destination, path);
+        assert_eq!(roundtrip.media.originals["clip"], path);
     }
 
 }

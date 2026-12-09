@@ -1508,20 +1508,22 @@ mod tests {
         (actor, publication)
     }
 
-    fn materialize_captured_c24_pin(record: &Value) -> PathBuf {
-        let path = PathBuf::from(record["media"][0]["source"]["path"]["display"].as_str().unwrap());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fn materialize_captured_c24_pin(record: &mut Value, directory: &Path) -> PathBuf {
+        let path = directory.join("pinned-image-0");
         std::fs::copy(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0"),
             &path,
         ).unwrap();
+        record["media"][0]["source"]["path"]["bytes"] = json!(path.as_os_str().as_bytes());
+        record["media"][0]["source"]["path"]["display"] = json!(path.to_string_lossy());
         path
     }
 
     #[test]
     fn exact_captured_linux_queue_fixture_keeps_its_prior_delivery_reason() {
-        let record = captured_c24_exact_queue_record();
-        materialize_captured_c24_pin(&record);
+        let mut record = captured_c24_exact_queue_record();
+        let pin_dir = tempfile::tempdir().unwrap();
+        materialize_captured_c24_pin(&mut record, pin_dir.path());
         let (_actor, template) = captured_c24_template();
         let frozen = FrozenExport::restore(&record, &template, 24).unwrap();
         let output = tempfile::tempdir().unwrap();
@@ -1536,9 +1538,11 @@ mod tests {
     // This record uses the queue format captured from the current Linux writer;
     // its renderable copy adds only the composition work area needed by mp4 delivery.
     #[test]
+    #[ignore = "requires a usable GPU adapter"]
     fn current_linux_queue_fixture_restores_and_renders_offscreen() {
-        let record = captured_c24_queue_record();
-        let pinned = materialize_captured_c24_pin(&record);
+        let mut record = captured_c24_queue_record();
+        let pin_dir = tempfile::tempdir().unwrap();
+        let pinned = materialize_captured_c24_pin(&mut record, pin_dir.path());
         assert_eq!(
             std::fs::read(&pinned).unwrap(),
             std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0")).unwrap(),
