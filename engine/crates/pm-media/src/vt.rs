@@ -512,7 +512,9 @@ pub fn annexb_nals(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-#[cfg(not(target_os = "linux"))]
+// The VideoToolbox path builds the AVCC record; Linux builds hvcC from the
+// same samples. Kept compiled everywhere so it cannot rot untested.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn annexb_to_avcc(extradata: &[u8]) -> Result<Vec<u8>> {
     let nals = annexb_nals(extradata);
     let sps: Vec<&[u8]> = nals.iter().copied().filter(|n| n[0] & 0x1F == 7).collect();
@@ -984,15 +986,6 @@ mod tests {
         ];
         let v = annexb_to_length_prefixed(&au);
         assert_eq!(v, vec![0, 0, 0, 4, 0x65, 9, 9, 9]);
-    }
-
-    /// The AVCC record the VideoToolbox path builds from the same sample.
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn annexb_rewrites_to_avcc_without_parameter_sets() {
-        let au = [
-            0, 0, 0, 1, 0x67, 0x64, 0, 0x1F, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9, 9,
-        ];
         let avcc = annexb_to_avcc(&au[..13]).unwrap();
         assert_eq!(
             avcc,
