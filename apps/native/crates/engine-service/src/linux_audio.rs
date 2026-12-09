@@ -10,6 +10,7 @@ use pm_protocol::{
     common::{HostMicros, PlaybackRate, TICKS_PER_SECOND, Ticks},
 };
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 pub struct Audio {
     commands: mpsc::Sender<Control>,
     clock: Arc<Mutex<OutputClock>>,
+    meters: Arc<Mutex<Option<pm_audio::meter::Meters>>>,
     owner: Arc<AtomicU64>,
 }
 
@@ -82,6 +84,13 @@ enum Control {
     Pause {
         run: u64,
     },
+    Project {
+        snapshot: Snapshot,
+        media: AudioMedia,
+    },
+    PreviewLevels {
+        document: Arc<pm_model::Document>,
+    },
     SetLoop {
         run: u64,
         range: Option<(Ticks, Ticks)>,
@@ -92,6 +101,8 @@ enum Control {
         time: Ticks,
     },
     AudioScrub(bool),
+    Solo(Vec<String>),
+    PollMeters,
 }
 
 impl Audio {
@@ -100,6 +111,8 @@ impl Audio {
         let clock = Arc::new(Mutex::new(OutputClock::Unavailable));
         let owner = Arc::new(AtomicU64::new(0));
         let published = clock.clone();
+        let published_meters = Arc::new(Mutex::new(None));
+        let thread_meters = published_meters.clone();
         std::thread::Builder::new()
             .name("powermove-audio".into())
             .spawn(move || {
@@ -107,6 +120,8 @@ impl Audio {
                 let mut playing_media = None;
                 let mut transport_run = None;
                 let mut scrub_enabled = false;
+                let mut monitor_solo = None;
+                let mut playing_comp: Option<String> = None;
                 let mut scrub_bound: Option<(u64, u64)> = None;
                 while let Ok(control) = pending.recv() {
                     match control {
@@ -124,6 +139,8 @@ impl Audio {
                                 start(&mut output, &snapshot, &media, time, rate, loop_range);
                             let mut published = published.lock().unwrap();
                             if let Ok(device) = result.as_ref() {
+                                device.set_monitor_solo(monitor_solo.clone());
+                                playing_comp = Some(snapshot.render_comp());
                                 playing_media = Some(media);
                                 if matches!(*published, OutputClock::Starting(id) if id == run) {
                                     *published = device.stream().map_or(
@@ -149,6 +166,23 @@ impl Audio {
                                 if let Some(output) = &output {
                                     let _ = output.command(TransportCommand::Pause);
                                 }
+                            }
+                        }
+                        Control::Project { snapshot, media } => {
+                            if output.is_some() {
+                                if bind(&mut output, &snapshot, &media).is_ok() {
+                                    playing_comp = Some(snapshot.render_comp());
+                                    playing_media = Some(media);
+                                }
+                            }
+                        }
+                        Control::PreviewLevels { document } => {
+                            if let (Some(output), Some(media), Some(comp)) = (
+                                output.as_ref(),
+                                playing_media.as_ref(),
+                                playing_comp.as_ref(),
+                            ) {
+                                let _ = output.preview_levels(document, comp, &*media.paths);
                             }
                         }
                         Control::SetLoop { run, range } => {
@@ -199,6 +233,18 @@ impl Audio {
                                 let _ = output.command(TransportCommand::AudioScrub { enabled });
                             }
                         }
+                        Control::Solo(strips) => {
+                            monitor_solo = (!strips.is_empty())
+                                .then(|| strips.into_iter().collect::<HashSet<_>>());
+                            if let Some(output) = &output {
+                                output.set_monitor_solo(monitor_solo.clone());
+                            }
+                        }
+                        Control::PollMeters => {
+                            if let Some(output) = &output {
+                                *thread_meters.lock().unwrap() = output.meters();
+                            }
+                        }
                     }
                 }
                 drop(output);
@@ -207,6 +253,7 @@ impl Audio {
         Ok(Self {
             commands,
             clock,
+            meters: published_meters,
             owner,
         })
     }
@@ -247,6 +294,19 @@ impl Audio {
         run
     }
 
+    /// Replace the playing project in place when a kernel edit publishes.
+    /// The playback clock and media cursor are the mix graph's own and stay
+    /// running across the replacement.
+    pub fn set_project(&self, snapshot: Snapshot, media: AudioMedia) {
+        let _ = self.commands.send(Control::Project { snapshot, media });
+    }
+
+    /// Apply a temporary gain-only mix preview. The audio worker uses the
+    /// media and composition of its current run; without one this is a no-op.
+    pub fn preview_levels(&self, document: Arc<pm_model::Document>) {
+        let _ = self.commands.send(Control::PreviewLevels { document });
+    }
+
     pub fn set_loop(&self, run: u64, range: Option<(Ticks, Ticks)>) {
         if self.owner() == Some(run) {
             let _ = self.commands.send(Control::SetLoop { run, range });
@@ -278,6 +338,20 @@ impl Audio {
 
     pub fn audio_scrub(&self, enabled: bool) {
         let _ = self.commands.send(Control::AudioScrub(enabled));
+    }
+
+    /// The mixer's monitor solo: only these top-level layers are heard
+    /// (empty: every strip). Meters still read every strip.
+    pub fn set_monitor_solo(&self, strips: Vec<String>) {
+        let _ = self.commands.send(Control::Solo(strips));
+    }
+
+    /// The latest meters the audio worker published. Asking polls the worker;
+    /// the answer is used by the next sample, so the caller never blocks the
+    /// window thread on the device thread.
+    pub fn meters(&self) -> Option<pm_audio::meter::Meters> {
+        let _ = self.commands.send(Control::PollMeters);
+        self.meters.lock().unwrap().clone()
     }
 
     pub fn owner(&self) -> Option<u64> {

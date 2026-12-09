@@ -1,6 +1,7 @@
 //! Native kernel-backed panels shared with the macOS session shell.
 use super::Editor;
 use crate::{
+    mixer_panel::{ChannelTap, MixerLevels, MixerPanelController},
     notes_panel::NotesPanelController,
     perf_panel::{PerfFacts, PerfPanelController},
     takes_panel::TakesPanelController,
@@ -89,6 +90,107 @@ impl TakesPanelController for Editor {
     }
 }
 
+impl MixerPanelController for Editor {
+    fn mixer_kernel(&self) -> KernelHandle {
+        self.kernel.clone()
+    }
+
+    fn mixer_session_project(&self) -> Option<String> {
+        self.session.as_ref().map(|session| session.project.clone())
+    }
+
+    fn mixer_published(&self) -> Option<Arc<Published>> {
+        self.published.clone()
+    }
+
+    fn mixer_time(&self) -> f64 {
+        self.time
+    }
+
+    fn mixer_tokens(&self) -> pm_design::Tokens {
+        pm_shell::scale().clone()
+    }
+
+    fn mixer_state(&mut self) -> &mut crate::mixer_panel::State {
+        &mut self.mixer
+    }
+
+    fn mixer_levels(&self) -> Option<MixerLevels> {
+        let tap = |levels: &[pm_audio::meter::Level]| ChannelTap {
+            peak: levels.iter().map(|level| level.peak).collect(),
+            rms: levels.iter().map(|level| level.rms).collect(),
+        };
+        self.audio.meters().map(|meters| MixerLevels {
+            master: tap(&meters.master),
+            strips: meters
+                .strips
+                .iter()
+                .map(|(id, levels)| (id.clone(), tap(levels)))
+                .collect(),
+        })
+    }
+
+    fn mixer_playing(&self) -> bool {
+        self.viewer_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.status().playing)
+    }
+
+    fn mixer_monitor_solo(&mut self, heard: Vec<String>) {
+        self.audio.set_monitor_solo(heard);
+    }
+
+    fn mixer_gain_preview(&mut self, preview: pm_engine_service::audio::GainPreview) {
+        use pm_engine_service::audio::GainPreview;
+        match preview {
+            GainPreview::Sample {
+                base_revision,
+                commands,
+                ..
+            } => {
+                let Some(published) = &self.published else {
+                    return;
+                };
+                if base_revision.is_some_and(|base| base != published.revision()) {
+                    return;
+                }
+                let mut preview = (*published.snapshot.document).clone();
+                for command in commands {
+                    let Some(root) = preview.root() else {
+                        return;
+                    };
+                    let Ok(ops) = command.plan(root, pm_kernel::Origin::Interface) else {
+                        return;
+                    };
+                    if preview.apply_ops(&ops).is_err() {
+                        return;
+                    }
+                }
+                self.audio.preview_levels(Arc::new(preview));
+            }
+            GainPreview::Finish { revision, .. } => {
+                // A committed gesture ends when the kernel publication replaces
+                // the playing project. Only a refused write restores the last
+                // committed document explicitly.
+                if revision.is_none()
+                    && let Some(published) = &self.published
+                {
+                    self.audio
+                        .preview_levels(published.snapshot.document.clone());
+                }
+            }
+        }
+    }
+
+    fn mixer_select_layer(&mut self, id: String, cx: &mut Context<Self>) {
+        self.select(id, false, cx);
+    }
+
+    fn mixer_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message(message, cx);
+    }
+}
+
 impl Editor {
     pub(super) fn notes_panel(
         &mut self,
@@ -111,6 +213,27 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         crate::takes_panel::panel(self, id, bounds, cx)
+    }
+
+    pub(super) fn mixer_panel(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        crate::mixer_panel::panel(self, id, bounds, cx)
+    }
+
+    pub(super) fn mixer_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
+        MixerPanelController::mixer_toggle_mute(self, id, cx);
+    }
+
+    pub(super) fn mixer_toggle_solo(&mut self, id: &str, cx: &mut Context<Self>) {
+        MixerPanelController::mixer_toggle_solo(self, id, cx);
+    }
+
+    pub(super) fn mixer_reset_level(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        MixerPanelController::mixer_reset_level(self, id, cx);
     }
 
     pub(super) fn save_take(&mut self, cx: &mut Context<Self>) {

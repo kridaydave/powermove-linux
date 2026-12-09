@@ -1450,8 +1450,21 @@ pub mod linux_adapter {
             if changed {
                 state.media = None;
             }
+            let audio_update = if state.playback.is_some() && !changed {
+                let snapshot = state.snapshot.clone();
+                if let Some(media) = state.media.as_ref() {
+                    Some((snapshot, media.audio.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Inner::bump(&mut state);
             drop(state);
+            if let Some((snapshot, media)) = audio_update {
+                self.inner.audio.set_project(snapshot, media);
+            }
             self.inner.notify();
             Ok(())
         }

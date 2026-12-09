@@ -321,6 +321,40 @@ impl Integration for Bridge {
             if crate::takes_panel::dispatch(&command.name, || editor.save_take(cx)) {
                 return true;
             }
+            if command.name == "mixerToggleMute" {
+                if let Some(id) = editor.selected_layer() {
+                    editor.mixer_toggle_mute(&id, cx);
+                }
+                return true;
+            }
+            if let Some(id) = command.name.strip_prefix("mixerMute:") {
+                editor.mixer_toggle_mute(id, cx);
+                return true;
+            }
+            if command.name == "mixerToggleSolo" {
+                if let Some(id) = editor.selected_layer() {
+                    editor.mixer_toggle_solo(&id, cx);
+                }
+                return true;
+            }
+            if let Some(id) = command.name.strip_prefix("mixerSolo:") {
+                editor.mixer_toggle_solo(id, cx);
+                return true;
+            }
+            if command.name == "mixerResetLevel" {
+                if let Some(id) = editor.selected_layer() {
+                    editor.mixer_reset_level(Some(&id), cx);
+                }
+                return true;
+            }
+            if command.name == "mixerResetMasterLevel" {
+                editor.mixer_reset_level(None, cx);
+                return true;
+            }
+            if let Some(id) = command.name.strip_prefix("mixerResetLevel:") {
+                editor.mixer_reset_level(Some(id), cx);
+                return true;
+            }
             if editor.command_available(&command.name, cx) {
                 editor.edit_command(&command.name, &command.args, window, cx);
                 true
@@ -414,6 +448,7 @@ impl Integration for Bridge {
             "notes" => editor.notes_panel(id, bounds, window, cx),
             "perf" => editor.perf_panel(id, cx),
             "takes" => editor.takes_panel(id, bounds, cx),
+            "mixer" => editor.mixer_panel(id, bounds, cx),
             "timeline" => editor
                 .timeline_surface
                 .clone()
@@ -627,10 +662,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_mixer_panel_mounts_through_the_workspace_integration(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let mounted = Rc::new(std::cell::Cell::new(false));
+        let root = NativePanelRoot {
+            editor: bridge.0.clone(),
+            welcome: bridge.1.clone(),
+            mounted: mounted.clone(),
+            id: "mixer",
+        };
+        let _window = cx.add_window(move |_, _| root);
+        cx.run_until_parked();
+        assert!(mounted.get(), "the workspace panel factory mounted Mixer");
+        actor.shutdown();
+    }
+
+    #[gpui::test]
     fn take_commands_dispatch_through_the_workspace_bridge(cx: &mut TestAppContext) {
         let (bridge, actor, _temporary) = bridge_fixture(cx);
         let window = cx.add_window(|_, _| EmptyView);
         for command in ["native.saveTake", "takeRestore:take-1", "takeDelete:take-1"] {
+            let accepted = window
+                .update(cx, |_, window, cx| {
+                    bridge.command(
+                        &pm_shell::Command {
+                            name: command.into(),
+                            args: vec![],
+                            token: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert!(accepted, "{command} is routed");
+        }
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn mixer_commands_dispatch_through_the_workspace_bridge(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let window = cx.add_window(|_, _| EmptyView);
+        for command in [
+            "mixerMute:layer-1",
+            "mixerSolo:layer-1",
+            "mixerResetLevel:layer-1",
+            "mixerResetMasterLevel",
+            "mixerToggleMute",
+            "mixerToggleSolo",
+            "mixerResetLevel",
+        ] {
             let accepted = window
                 .update(cx, |_, window, cx| {
                     bridge.command(

@@ -4,6 +4,7 @@
 //! ballistics; they sample only while the panel is painted. Levels, mute and
 //! the level keyframe write the document as today's mixer does; Solo is the
 //! engine's monitor solo, a listening aid that is never saved.
+#[cfg(target_os = "macos")]
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_engine_service::audio::GainPreview;
@@ -109,11 +110,11 @@ pub struct State {
     drawn: Option<(u64, u64)>,
 }
 
-pub fn panel(
-    v: &mut Controller,
+pub(crate) fn panel<H: MixerPanelController>(
+    v: &mut H,
     id: &str,
     bounds: pm_shell::layout::Rect,
-    cx: &mut Context<Controller>,
+    cx: &mut Context<H>,
 ) -> Option<AnyElement> {
     (id == "mixer").then(|| render(v, bounds, cx))
 }
@@ -172,18 +173,48 @@ impl MixerSource for Source<'_> {
     }
 }
 
-impl Controller {
+/// Peak/RMS taps in the shape the mixer meters need. This small neutral
+/// shape keeps the panel independent of whether the host's engine reports
+/// contract-6 levels (macOS) or pm-audio's native meter windows (Linux).
+#[derive(Clone, Default)]
+pub(crate) struct MixerLevels {
+    pub(crate) master: ChannelTap,
+    pub(crate) strips: Vec<(String, ChannelTap)>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct ChannelTap {
+    pub(crate) peak: Vec<f32>,
+    pub(crate) rms: Vec<f32>,
+}
+
+/// The host surface the Mixer panel needs. The strip reducer, edit planning,
+/// meter ballistics and view are shared; implementations carry publication,
+/// selection, engine monitoring and feedback.
+pub(crate) trait MixerPanelController: Sized + 'static {
+    fn mixer_kernel(&self) -> pm_kernel::KernelHandle;
+    fn mixer_session_project(&self) -> Option<String>;
+    fn mixer_published(&self) -> Option<std::sync::Arc<Published>>;
+    fn mixer_time(&self) -> f64;
+    fn mixer_tokens(&self) -> pm_design::Tokens;
+    fn mixer_state(&mut self) -> &mut State;
+    fn mixer_levels(&self) -> Option<MixerLevels>;
+    fn mixer_playing(&self) -> bool;
+    fn mixer_monitor_solo(&mut self, heard: Vec<String>);
+    fn mixer_gain_preview(&mut self, preview: GainPreview);
+    fn mixer_select_layer(&mut self, id: String, cx: &mut Context<Self>);
+    fn mixer_message(&mut self, message: String, cx: &mut Context<Self>);
+
     /// The strips and the Master level at the playhead, from the cached JSON
     /// of the current revision.
     fn mixer_strips(&mut self) -> Option<(Vec<Strip>, f64)> {
-        let published = self.published.clone()?;
+        let published = self.mixer_published()?;
         let stamp = (published.snapshot.doc_id, published.revision());
-        if self
-            .mixer
+        let stale = self
+            .mixer_state()
             .cache
             .as_ref()
-            .is_none_or(|c| (c.0, c.1) != stamp)
-        {
+            .is_none_or(|c| (c.0, c.1) != stamp);
+        if stale {
             let root = published.snapshot.root()?;
             let open = published.snapshot.open_comp();
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
@@ -196,10 +227,10 @@ impl Controller {
                 .and_then(wire)
                 .and_then(|c| serde_json::from_value(c).ok())
                 .unwrap_or_default();
-            self.mixer.cache = Some((stamp.0, stamp.1, comp, comps));
+            self.mixer_state().cache = Some((stamp.0, stamp.1, comp, comps));
         }
-        let (_, _, comp, comps) = self.mixer.cache.as_ref()?;
-        let time = self.time();
+        let time = self.mixer_time();
+        let (_, _, comp, comps) = self.mixer_state().cache.as_ref()?;
         let source = Source {
             published: &published,
             layers: comp["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]),
@@ -223,24 +254,24 @@ impl Controller {
         gesture: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = &self.session else {
+        let Some(project) = self.mixer_session_project() else {
             if let Some(gesture) = gesture {
-                self.audio_gain_preview(GainPreview::Finish {
+                self.mixer_gain_preview(GainPreview::Finish {
                     gesture,
                     revision: None,
                 });
             }
             return;
         };
-        let revision = self.published.as_ref().map(|p| p.revision());
+        let revision = self.mixer_published().as_ref().map(|p| p.revision());
         let call = Call::Transact {
             label: Some(label.into()),
             expected_revision: revision,
             body: WriteBody::Commands(commands),
         };
         let pending = self
-            .kernel
-            .call(&session.project, Request::new(Caller::native(), call));
+            .mixer_kernel()
+            .call(&project, Request::new(Caller::native(), call));
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |v, cx| {
@@ -251,18 +282,18 @@ impl Controller {
                         }
                         _ => None,
                     };
-                    v.audio_gain_preview(GainPreview::Finish { gesture, revision });
+                    v.mixer_gain_preview(GainPreview::Finish { gesture, revision });
                 }
                 match result {
                     Some(Ok(ack)) => {
                         if let Reply::Throw(e) = ack.reply {
-                            v.message = e.to_string();
+                            v.mixer_message(e.to_string(), cx);
+                        } else {
+                            cx.notify();
                         }
-                        cx.notify();
                     }
                     _ => {
-                        v.message = "Couldn’t change the level".into();
-                        cx.notify();
+                        v.mixer_message("Couldn’t change the level".into(), cx);
                     }
                 }
             });
@@ -271,7 +302,7 @@ impl Controller {
     }
 
     fn mixer_drag_to(&mut self, key: &str, y: Pixels, snap: bool, cx: &mut Context<Self>) {
-        let Some(rail) = self.mixer.rails.get(key).copied() else {
+        let Some(rail) = self.mixer_state().rails.get(key).copied() else {
             return;
         };
         let height = f32::from(rail.size.height).max(1.);
@@ -280,13 +311,13 @@ impl Controller {
         if snap && db.abs() < DETENT_DB {
             db = 0.;
         }
-        let Some(drag) = self.mixer.drag.as_mut() else {
+        let Some(drag) = self.mixer_state().drag.as_mut() else {
             return;
         };
         drag.gain = backing::db_to_gain(db);
         if let Some(command) = drag.command() {
             let gesture = drag.gesture;
-            self.audio_gain_preview(GainPreview::Sample {
+            self.mixer_gain_preview(GainPreview::Sample {
                 gesture,
                 base_revision: None,
                 commands: vec![command],
@@ -296,7 +327,7 @@ impl Controller {
     }
 
     fn mixer_release(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.mixer.drag.take() else {
+        let Some(drag) = self.mixer_state().drag.take() else {
             return;
         };
         if let Some(command) = drag.command() {
@@ -307,7 +338,7 @@ impl Controller {
                 cx,
             );
         } else {
-            self.audio_gain_preview(GainPreview::Finish {
+            self.mixer_gain_preview(GainPreview::Finish {
                 gesture: drag.gesture,
                 revision: None,
             });
@@ -315,11 +346,11 @@ impl Controller {
         cx.notify();
     }
 
-    pub(crate) fn mixer_cancel(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.mixer.drag.take() else {
+    fn mixer_cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.mixer_state().drag.take() else {
             return false;
         };
-        self.audio_gain_preview(GainPreview::Finish {
+        self.mixer_gain_preview(GainPreview::Finish {
             gesture: drag.gesture,
             revision: None,
         });
@@ -329,12 +360,10 @@ impl Controller {
 
     /// The engine hears exactly the soloed strips (or every strip).
     fn mixer_monitor(&mut self) {
-        let heard: Vec<String> = self.mixer.listening.solo.iter().cloned().collect();
-        if heard != self.mixer.heard {
-            if let Some(viewer) = &self.viewer {
-                let _ = viewer.monitor_solo(heard.clone());
-            }
-            self.mixer.heard = heard;
+        let heard: Vec<String> = self.mixer_state().listening.solo.iter().cloned().collect();
+        if heard != self.mixer_state().heard {
+            self.mixer_monitor_solo(heard.clone());
+            self.mixer_state().heard = heard;
         }
     }
 
@@ -342,16 +371,12 @@ impl Controller {
     fn mixer_sample(&mut self, strips: &[Strip]) {
         let now = Instant::now();
         let dt = self
-            .mixer
+            .mixer_state()
             .sampled
             .map_or(0., |at| now.duration_since(at).as_secs_f64());
-        self.mixer.sampled = Some(now);
-        let status = self.viewer.as_ref().map(|viewer| viewer.status());
-        let levels = status.as_ref().and_then(|s| s.levels.as_ref());
-        let playing = status.as_ref().is_some_and(|s| {
-            s.clock
-                .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
-        });
+        self.mixer_state().sampled = Some(now);
+        let levels = self.mixer_levels();
+        let playing = self.mixer_playing();
         let step = |meters: &mut [Meter; 2], peak: &[f32], rms: &[f32]| {
             for (i, meter) in meters.iter_mut().enumerate() {
                 // Mono feeds both sides, as the taps upmix it.
@@ -364,59 +389,203 @@ impl Controller {
                 let _ = meter.step(p, r, dt);
             }
         };
-        let master = levels.map(|l| (l.master.peak.clone(), l.master.rms.clone()));
-        let (peak, rms) = master.unwrap_or_default();
-        step(&mut self.mixer.master, &peak, &rms);
+        let master = levels
+            .as_ref()
+            .map(|l| l.master.clone())
+            .unwrap_or_default();
+        step(&mut self.mixer_state().master, &master.peak, &master.rms);
         let ids: BTreeSet<String> = strips.iter().map(|s| s.id.clone()).collect();
-        self.mixer.meters.retain(|id, _| ids.contains(id));
+        self.mixer_state().meters.retain(|id, _| ids.contains(id));
         for strip in strips {
-            let tap = levels.and_then(|l| l.strips.iter().find(|s| s.id == strip.id));
-            let (peak, rms) = tap.map_or((vec![], vec![]), |t| {
-                (t.levels.peak.clone(), t.levels.rms.clone())
-            });
+            let tap = levels
+                .as_ref()
+                .and_then(|l| l.strips.iter().find(|s| s.0 == strip.id))
+                .map(|(_, tap)| tap.clone())
+                .unwrap_or_default();
             step(
-                self.mixer.meters.entry(strip.id.clone()).or_default(),
-                &peak,
-                &rms,
+                self.mixer_state()
+                    .meters
+                    .entry(strip.id.clone())
+                    .or_default(),
+                &tap.peak,
+                &tap.rms,
             );
         }
+    }
+
+    /// Toggle a strip's document mute through the same backing command as the
+    /// panel button. Command dispatch uses this path too, so the action does
+    /// not depend on pointer input.
+    fn mixer_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some((strips, _)) = self.mixer_strips() else {
+            return;
+        };
+        let Some(strip) = strips.iter().find(|strip| strip.id == id).cloned() else {
+            return;
+        };
+        if let Ok(command) = backing::mute_command(&strip, self.mixer_time())
+            && let Some(command) = kernel_command(&command)
+        {
+            self.mixer_apply(
+                if strip.muted { "Unmute" } else { "Mute" },
+                vec![command],
+                cx,
+            );
+        }
+    }
+
+    /// Toggle the monitor solo of a strip. This is a listening aid only and
+    /// is never written to the document.
+    fn mixer_toggle_solo(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.mixer_state().listening.toggle(id, false);
+        self.mixer_monitor();
+        cx.notify();
+    }
+
+    /// Return a strip (or Master with `None`) to 0 dB as one Undo step.
+    fn mixer_reset_level(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        let Some((strips, _)) = self.mixer_strips() else {
+            return;
+        };
+        let strip = id.and_then(|id| strips.iter().find(|strip| strip.id == id).cloned());
+        if id.is_some() && strip.is_none() {
+            return;
+        }
+        if let Ok(command) = backing::level_command(strip.as_ref(), 1., self.mixer_time())
+            && let Some(command) = kernel_command(&command)
+        {
+            self.mixer_apply(level_label(strip.as_ref()), vec![command], cx);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MixerPanelController for Controller {
+    fn mixer_kernel(&self) -> pm_kernel::KernelHandle {
+        self.kernel.clone()
+    }
+
+    fn mixer_session_project(&self) -> Option<String> {
+        self.session.as_ref().map(|session| session.project.clone())
+    }
+
+    fn mixer_published(&self) -> Option<std::sync::Arc<Published>> {
+        self.published.clone()
+    }
+
+    fn mixer_time(&self) -> f64 {
+        self.time()
+    }
+
+    fn mixer_tokens(&self) -> pm_design::Tokens {
+        self.host.borrow().tokens.clone()
+    }
+
+    fn mixer_state(&mut self) -> &mut State {
+        &mut self.mixer
+    }
+
+    fn mixer_levels(&self) -> Option<MixerLevels> {
+        let levels = self.viewer.as_ref()?.status().levels?;
+        Some(MixerLevels {
+            master: ChannelTap {
+                peak: levels.master.peak.clone(),
+                rms: levels.master.rms.clone(),
+            },
+            strips: levels
+                .strips
+                .iter()
+                .map(|strip| {
+                    (
+                        strip.id.clone(),
+                        ChannelTap {
+                            peak: strip.levels.peak.clone(),
+                            rms: strip.levels.rms.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    fn mixer_playing(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| {
+            viewer
+                .status()
+                .clock
+                .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
+        })
+    }
+
+    fn mixer_monitor_solo(&mut self, heard: Vec<String>) {
+        if let Some(viewer) = &self.viewer {
+            let _ = viewer.monitor_solo(heard);
+        }
+    }
+
+    fn mixer_gain_preview(&mut self, preview: GainPreview) {
+        self.audio_gain_preview(preview);
+    }
+
+    fn mixer_select_layer(&mut self, id: String, cx: &mut Context<Self>) {
+        self.call(
+            pm_kernel::SelectionCall::Layers {
+                ids: vec![id],
+                add: false,
+            }
+            .user()
+            .into(),
+            cx,
+        );
+    }
+
+    fn mixer_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message = message;
+        cx.notify();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Controller {
+    /// Escape during a fader drag restores through the kernel gesture that
+    /// drag owns. Kept as an inherent method for the session shell's gesture
+    /// cancellation path; the behaviour lives in the shared controller trait.
+    pub(crate) fn mixer_cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        MixerPanelController::mixer_cancel(self, cx)
     }
 }
 
 /// Ticks while the panel is painted; ends itself (and the monitor solo,
 /// which belongs to an open Mixer) once it isn't.
-fn start(cx: &mut Context<Controller>) {
+fn start<H: MixerPanelController>(cx: &mut Context<H>) {
     cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(TICK).await;
             let alive = this.update(cx, |v, cx| {
-                if v.mixer.painted.is_none_or(|p| p.elapsed() > HIDDEN) {
-                    v.mixer.running = false;
-                    v.mixer.listening.panel_shown = false;
-                    v.mixer.listening.solo.clear();
+                if v.mixer_state().painted.is_none_or(|p| p.elapsed() > HIDDEN) {
+                    v.mixer_state().running = false;
+                    v.mixer_state().listening.panel_shown = false;
+                    v.mixer_state().listening.solo.clear();
                     v.mixer_cancel(cx);
                     v.mixer_monitor();
                     return false;
                 }
-                let moving = v
-                    .mixer
-                    .meters
-                    .values()
-                    .chain(std::iter::once(&v.mixer.master))
-                    .flatten()
-                    .any(|m| m.peak_db > -119. || m.hold_db > -119.);
-                let playing = v.viewer.as_ref().is_some_and(|viewer| {
-                    viewer
-                        .status()
-                        .clock
-                        .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
-                });
+                let moving = {
+                    let state = v.mixer_state();
+                    state
+                        .meters
+                        .values()
+                        .chain(std::iter::once(&state.master))
+                        .flatten()
+                        .any(|m| m.peak_db > -119. || m.hold_db > -119.)
+                };
+                let playing = v.mixer_playing();
                 let stamp = v
-                    .published
+                    .mixer_published()
                     .as_ref()
                     .map(|p| (p.snapshot.doc_id, p.revision()));
                 // An edit, undo or another panel's change redraws the strips.
-                if playing || moving || stamp != v.mixer.drawn {
+                if playing || moving || stamp != v.mixer_state().drawn {
                     cx.notify();
                 }
                 true
@@ -429,20 +598,20 @@ fn start(cx: &mut Context<Controller>) {
     .detach();
 }
 
-fn render(
-    v: &mut Controller,
+fn render<H: MixerPanelController>(
+    v: &mut H,
     bounds: pm_shell::layout::Rect,
-    cx: &mut Context<Controller>,
+    cx: &mut Context<H>,
 ) -> AnyElement {
-    let t = v.host.borrow().tokens.clone();
-    v.mixer.painted = Some(Instant::now());
-    v.mixer.drawn = v
-        .published
+    let t = v.mixer_tokens();
+    v.mixer_state().painted = Some(Instant::now());
+    v.mixer_state().drawn = v
+        .mixer_published()
         .as_ref()
         .map(|p| (p.snapshot.doc_id, p.revision()));
-    v.mixer.listening.panel_shown = true;
-    if !v.mixer.running {
-        v.mixer.running = true;
+    v.mixer_state().listening.panel_shown = true;
+    if !v.mixer_state().running {
+        v.mixer_state().running = true;
         start(cx);
     }
     let height = (bounds.h - t.metrics.header).max(0.);
@@ -458,11 +627,11 @@ fn render(
             .into_any_element();
     };
     let ids: BTreeSet<String> = strips.iter().map(|s| s.id.clone()).collect();
-    v.mixer.listening.reconcile(&ids);
+    v.mixer_state().listening.reconcile(&ids);
     v.mixer_monitor();
     v.mixer_sample(&strips);
     let selected: BTreeSet<String> = v
-        .published
+        .mixer_published()
         .as_ref()
         .map(|p| p.selection.layers().iter().cloned().collect())
         .unwrap_or_default();
@@ -483,7 +652,7 @@ fn render(
         .overflow_x_scroll();
     // A live drag follows the pointer anywhere in the window and always
     // sees its release, as the gizmos do.
-    if v.mixer.drag.is_some() || v.mixer.cancelled_press {
+    if v.mixer_state().drag.is_some() || v.mixer_state().cancelled_press {
         let this = this.clone();
         row = row.child(
             canvas(
@@ -496,11 +665,11 @@ fn render(
                         }
                         pressed.update(cx, |v, cx| {
                             if e.button == MouseButton::Left {
-                                v.mixer.cancelled_press = false;
+                                v.mixer_state().cancelled_press = false;
                             } else if e.button == MouseButton::Right
-                                && (v.mixer.cancelled_press || v.mixer_cancel(cx))
+                                && (v.mixer_state().cancelled_press || v.mixer_cancel(cx))
                             {
-                                v.mixer.cancelled_press = true;
+                                v.mixer_state().cancelled_press = true;
                                 cx.stop_propagation();
                             }
                         });
@@ -509,11 +678,11 @@ fn render(
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
                             moved.update(cx, |v, cx| {
-                                if v.mixer.cancelled_press && e.pressed_button.is_some() {
+                                if v.mixer_state().cancelled_press && e.pressed_button.is_some() {
                                     cx.stop_propagation();
                                     return;
                                 }
-                                let key = v.mixer.drag.as_ref().map(|d| {
+                                let key = v.mixer_state().drag.as_ref().map(|d| {
                                     d.strip
                                         .as_ref()
                                         .map_or_else(|| "master".to_owned(), |s| s.id.clone())
@@ -530,9 +699,11 @@ fn render(
                             return;
                         }
                         released.update(cx, |v, cx| match e.button {
-                            MouseButton::Right if v.mixer.cancelled_press => cx.stop_propagation(),
+                            MouseButton::Right if v.mixer_state().cancelled_press => {
+                                cx.stop_propagation()
+                            }
                             MouseButton::Left => {
-                                if std::mem::take(&mut v.mixer.cancelled_press) {
+                                if std::mem::take(&mut v.mixer_state().cancelled_press) {
                                     cx.stop_propagation();
                                 } else {
                                     v.mixer_release(cx);
@@ -571,14 +742,14 @@ fn render(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn strip_view(
-    v: &mut Controller,
+fn strip_view<H: MixerPanelController>(
+    v: &mut H,
     strip: Option<Strip>,
     gain: f64,
     t: &pm_design::Tokens,
     selected: bool,
-    this: Entity<Controller>,
-    cx: &mut Context<Controller>,
+    this: Entity<H>,
+    cx: &mut Context<H>,
 ) -> AnyElement {
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
     let key = strip
@@ -588,14 +759,19 @@ fn strip_view(
         .as_ref()
         .map_or("Master".to_owned(), |s| s.name.clone().unwrap_or_default());
     // A drag shows its own level until the kernel publishes it.
-    let gain = match &v.mixer.drag {
+    let gain = match &v.mixer_state().drag {
         Some(d) if d.strip.as_ref().map(|s| &s.id) == strip.as_ref().map(|s| &s.id) => d.gain,
         _ => gain,
     };
     let db = backing::gain_to_db(gain);
     let meters = match &strip {
-        Some(s) => v.mixer.meters.get(&s.id).cloned().unwrap_or_default(),
-        None => v.mixer.master.clone(),
+        Some(s) => v
+            .mixer_state()
+            .meters
+            .get(&s.id)
+            .cloned()
+            .unwrap_or_default(),
+        None => v.mixer_state().master.clone(),
     };
     let clipped = meters.iter().any(|m| m.clipped);
     let quiet = strip.as_ref().and_then(|s| {
@@ -606,8 +782,8 @@ fn strip_view(
                 Some(Silence::Off) => Some("Switched off on the timeline"),
                 Some(Silence::Remap) => Some("Time remapping mutes the sound"),
                 Some(Silence::TimelineSolo) => Some("Silenced by a soloed layer"),
-                None => (!v.mixer.listening.solo.is_empty()
-                    && !v.mixer.listening.solo.contains(&s.id))
+                None => (!v.mixer_state().listening.solo.is_empty()
+                    && !v.mixer_state().listening.solo.contains(&s.id))
                 .then_some("Silenced by solo"),
             }
         }
@@ -677,7 +853,7 @@ fn strip_view(
                         let command = pm_kernel::KeyframeCommand::Toggle {
                             layer_id: s2.id.clone(),
                             channel: format!("c.{}", s2.gain_key()),
-                            time: v.time(),
+                            time: v.mixer_time(),
                             key_id: pm_kernel::new_id("k"),
                             value: None,
                         };
@@ -789,7 +965,7 @@ fn strip_view(
                     let key = rail_key.clone();
                     move |bounds, _, cx| {
                         this.update(cx, |v, _| {
-                            v.mixer.rails.insert(key, bounds);
+                            v.mixer_state().rails.insert(key, bounds);
                         })
                     }
                 },
@@ -807,15 +983,15 @@ fn strip_view(
                         // Double-click returns to 0 dB as one step.
                         v.mixer_cancel(cx);
                         if let Ok(command) =
-                            backing::level_command(drag_strip.as_ref(), 1., v.time())
+                            backing::level_command(drag_strip.as_ref(), 1., v.mixer_time())
                             && let Some(command) = kernel_command(&command)
                         {
                             v.mixer_apply(level_label(drag_strip.as_ref()), vec![command], cx);
                         }
                         return;
                     }
-                    let at = v.time();
-                    v.mixer.drag = Some(Drag {
+                    let at = v.mixer_time();
+                    v.mixer_state().drag = Some(Drag {
                         gesture: GainPreview::gesture(),
                         strip: drag_strip.clone(),
                         at,
@@ -861,9 +1037,9 @@ fn strip_view(
         ))
         .on_click(cx.listener(move |v, _, _, cx| {
             let meters = if clip_key == "master" {
-                Some(&mut v.mixer.master)
+                Some(&mut v.mixer_state().master)
             } else {
-                v.mixer.meters.get_mut(&clip_key)
+                v.mixer_state().meters.get_mut(&clip_key)
             };
             for meter in meters.into_iter().flatten() {
                 meter.clear_clip();
@@ -900,7 +1076,7 @@ fn strip_view(
             toggle("mute", "M", format!("Mute {name}"), s.muted, false)
                 .tooltip(pm_shell::view::tooltip(t, tip))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    if let Ok(command) = backing::mute_command(&mute, v.time())
+                    if let Ok(command) = backing::mute_command(&mute, v.mixer_time())
                         && let Some(command) = kernel_command(&command)
                     {
                         v.mixer_apply(
@@ -912,12 +1088,12 @@ fn strip_view(
                 })),
         );
         let solo = s.id.clone();
-        let soloed = v.mixer.listening.solo.contains(&s.id);
+        let soloed = v.mixer_state().listening.solo.contains(&s.id);
         buttons = buttons.child(
             toggle("solo", "S", format!("Solo {name}"), soloed, true)
                 .tooltip(pm_shell::view::tooltip(t, "Option-click to hear only this"))
                 .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
-                    v.mixer.listening.toggle(&solo, e.modifiers().alt);
+                    v.mixer_state().listening.toggle(&solo, e.modifiers().alt);
                     v.mixer_monitor();
                     cx.notify();
                 })),
@@ -939,15 +1115,7 @@ fn strip_view(
         .when_some(quiet, |d, why| d.tooltip(pm_shell::view::tooltip(t, why)))
         .when_some(select, |d, id| {
             d.on_click(cx.listener(move |v, _, _, cx| {
-                v.call(
-                    pm_kernel::SelectionCall::Layers {
-                        ids: vec![id.clone()],
-                        add: false,
-                    }
-                    .user()
-                    .into(),
-                    cx,
-                );
+                v.mixer_select_layer(id.clone(), cx);
             }))
         });
     div()
@@ -990,9 +1158,11 @@ fn diamond(area: Bounds<Pixels>, color: Rgba, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Kind, MARKS, Strip, backing, fader_db, fader_position, format_db, kernel_command,
-        level_label,
+        Command, Kind, MARKS, MixerSource, Strip, backing, fader_db, fader_position, format_db,
+        kernel_command, level_label,
     };
+    use pm_kernel::{Call, Caller, KernelActor, OpenSource, Request, WriteBody};
+    use serde_json::{Value, json};
 
     #[test]
     fn the_fader_law_and_readout_match_todays_mixer() {
@@ -1049,5 +1219,121 @@ mod tests {
         assert_eq!(patch.visible, Some(false));
         assert_eq!(level_label(None), "Master level");
         assert_eq!(level_label(Some(&strip)), "Gain");
+    }
+
+    struct Identity;
+    impl MixerSource for Identity {
+        fn evaluate(&self, _: &Value, raw: &Value, _: f64, _: &str) -> pm_services::Result<Value> {
+            Ok(raw.clone())
+        }
+
+        fn key_at(&self, _: &Value, _: &Value, _: f64) -> pm_services::Result<bool> {
+            Ok(false)
+        }
+
+        fn group_ancestors(&self, _: &Value) -> pm_services::Result<Vec<Value>> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn strips_read_gain_mute_and_silence_from_the_project() {
+        let project = json!({"layers":[
+            {"id":"a","type":"audio","name":"Music","from":0,"dur":4,"on":true,"d":{"asset":"music","gain":0.5},"p":{},"fx":[]},
+            {"id":"v","type":"video","name":"Picture","from":0,"dur":4,"on":false,"d":{"asset":"clip","embeddedAudio":true,"audioGain":1,"audioMuted":true},"p":{},"fx":[]}
+        ]});
+        let strips = backing::strips(&project, &Default::default(), &Identity, 1.).unwrap();
+        assert_eq!(strips.len(), 2);
+        assert_eq!(strips[0].id, "a");
+        assert_eq!(strips[0].gain, 0.5);
+        assert!(!strips[0].muted);
+        assert_eq!(strips[1].id, "v");
+        assert!(strips[1].muted);
+        assert_eq!(strips[1].silence, Some(super::Silence::Off));
+    }
+
+    fn transact(actor: &KernelActor, command: Command) {
+        let ack = actor
+            .handle()
+            .call(
+                "mixer-test",
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        label: Some("Mixer test".into()),
+                        expected_revision: None,
+                        body: WriteBody::Commands(vec![command]),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)));
+    }
+
+    fn project_json(actor: &KernelActor) -> Value {
+        let published = actor.handle().published("mixer-test").unwrap();
+        serde_json::from_str(&pm_model::json::to_canonical_string(
+            &published.snapshot.root().unwrap().to_value(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn gain_mute_solo_and_master_commands_round_trip_through_the_kernel() {
+        let actor = KernelActor::spawn(Default::default());
+        let project = pm_model::json::parse(
+            r##"{"id":"mixer-doc","compId":"c","w":640,"h":360,"fps":30,"dur":4,"bg":"#000000","assets":{"music":{"kind":"audio","dur":4}},"comps":{},"layers":[{"id":"a","type":"audio","name":"Music","from":0,"dur":4,"on":true,"d":{"asset":"music","gain":1},"p":{},"fx":[]}]}"##,
+        )
+        .unwrap();
+        actor
+            .handle()
+            .open("mixer-test", OpenSource::Untitled(project))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let strip = Strip {
+            id: "a".into(),
+            name: Some("Music".into()),
+            kind: Kind::Audio,
+            gain: 1.,
+            animated: false,
+            key_at_time: false,
+            muted: false,
+            mute_animated: false,
+            locked: false,
+            silence: None,
+        };
+
+        let gain = kernel_command(&backing::level_command(Some(&strip), 0.5, 1.).unwrap()).unwrap();
+        transact(&actor, gain);
+        assert_eq!(
+            project_json(&actor)["comps"]["c"]["layers"][0]["d"]["gain"],
+            json!(0.5)
+        );
+
+        let mute = kernel_command(&backing::mute_command(&strip, 1.).unwrap()).unwrap();
+        transact(&actor, mute);
+        assert_eq!(
+            project_json(&actor)["comps"]["c"]["layers"][0]["on"],
+            json!(false)
+        );
+
+        let master = kernel_command(&backing::level_command(None, 2., 1.).unwrap()).unwrap();
+        transact(&actor, master);
+        assert_eq!(
+            project_json(&actor)["comps"]["c"]["audioGain"].as_f64(),
+            Some(2.)
+        );
+
+        // Solo is monitor-only: switching it is an engine control and leaves
+        // the document unchanged.
+        let before = project_json(&actor);
+        let mut listening = super::Listening::default();
+        listening.toggle("a", false);
+        assert!(listening.solo.contains("a"));
+        assert_eq!(project_json(&actor), before);
+        actor.shutdown();
     }
 }
