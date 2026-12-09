@@ -932,7 +932,9 @@ pub fn open_window(source: Option<SessionSource>, cx: &mut App) -> anyhow::Resul
 fn restored_window_bounds(
     geometry: Option<session_store::StoredWindowGeometry>,
     fallback: Bounds<gpui::Pixels>,
+    displays: &[session_store::DisplayFrame],
 ) -> WindowBounds {
+    let geometry = geometry.and_then(|geometry| session_store::clamp_geometry(geometry, displays));
     let frame = geometry
         .map(|geometry| {
             let origin = match (geometry.x, geometry.y) {
@@ -947,6 +949,8 @@ fn restored_window_bounds(
         .unwrap_or(fallback);
     if geometry.is_some_and(|geometry| geometry.fullscreen) {
         WindowBounds::Fullscreen(frame)
+    } else if geometry.is_some_and(|geometry| geometry.maximized) {
+        WindowBounds::Maximized(frame)
     } else {
         WindowBounds::Windowed(frame)
     }
@@ -971,7 +975,20 @@ fn open_window_with_geometry(
         )
     };
     let fallback = Bounds::centered(None, size(px(1190.), px(770.)), cx);
-    let window_bounds = restored_window_bounds(geometry, fallback);
+    let displays: Vec<_> = cx
+        .displays()
+        .iter()
+        .map(|display| {
+            let bounds = display.visible_bounds();
+            session_store::DisplayFrame {
+                x: bounds.origin.x.into(),
+                y: bounds.origin.y.into(),
+                width: bounds.size.width.into(),
+                height: bounds.size.height.into(),
+            }
+        })
+        .collect();
+    let window_bounds = restored_window_bounds(geometry, fallback, &displays);
     let options = WindowOptions {
         window_bounds: Some(window_bounds),
         app_id: Some(pm_shell::linux::APP_ID.into()),
@@ -979,7 +996,7 @@ fn open_window_with_geometry(
     };
     let (window, editor) =
         workspace::open(options, kernel, profile, fonts, audio, mcp, source, cx)?;
-    if let Some(geometry) = geometry.filter(|geometry| geometry.fullscreen) {
+    if let Some(geometry) = geometry.filter(|geometry| geometry.fullscreen || geometry.maximized) {
         editor.update(cx, |editor, _| {
             if let Some(host) = &editor.panels.host {
                 host.borrow_mut().set_restore_frame([
@@ -2509,14 +2526,23 @@ mod tests {
             origin: gpui::point(px(1.), px(2.)),
             size: size(px(3.), px(4.)),
         };
+        let displays = [session_store::DisplayFrame {
+            x: 0.,
+            y: 0.,
+            width: 1920.,
+            height: 1080.,
+        }];
         let geometry = session_store::StoredWindowGeometry {
             x: Some(120.5),
             y: Some(80.25),
             width: 900.,
             height: 640.,
             fullscreen: false,
+            maximized: false,
         };
-        let WindowBounds::Windowed(frame) = restored_window_bounds(Some(geometry), fallback) else {
+        let WindowBounds::Windowed(frame) =
+            restored_window_bounds(Some(geometry), fallback, &displays)
+        else {
             panic!("windowed geometry stays windowed");
         };
         assert_eq!(frame.origin.x, px(120.5));
@@ -2528,7 +2554,8 @@ mod tests {
             fullscreen: true,
             ..geometry
         };
-        let WindowBounds::Fullscreen(frame) = restored_window_bounds(Some(geometry), fallback)
+        let WindowBounds::Fullscreen(frame) =
+            restored_window_bounds(Some(geometry), fallback, &displays)
         else {
             panic!("fullscreen geometry restores fullscreen with its windowed frame");
         };
@@ -2540,7 +2567,8 @@ mod tests {
             y: None,
             ..geometry
         };
-        let WindowBounds::Fullscreen(frame) = restored_window_bounds(Some(positionless), fallback)
+        let WindowBounds::Fullscreen(frame) =
+            restored_window_bounds(Some(positionless), fallback, &displays)
         else {
             panic!("positionless fullscreen geometry still restores size and mode");
         };

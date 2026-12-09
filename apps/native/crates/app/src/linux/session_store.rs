@@ -27,6 +27,8 @@ pub struct StoredWindowGeometry {
     pub width: f64,
     pub height: f64,
     pub fullscreen: bool,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl StoredWindowGeometry {
@@ -42,6 +44,88 @@ impl StoredWindowGeometry {
             && self.width >= 160.
             && self.height >= 120.
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+fn intersection_area(a: [f64; 4], b: DisplayFrame) -> (f64, f64, f64) {
+    let width = (a[0] + a[2]).min(b.x + b.width) - a[0].max(b.x);
+    let height = (a[1] + a[3]).min(b.y + b.height) - a[1].max(b.y);
+    (
+        width.max(0.),
+        height.max(0.),
+        width.max(0.) * height.max(0.),
+    )
+}
+
+/// Clamp a saved frame to the currently connected displays. An off-screen
+/// frame, or one whose visible part is too small to be useful, is ignored so
+/// the caller uses its default centered bounds instead.
+pub fn clamp_geometry(
+    geometry: StoredWindowGeometry,
+    displays: &[DisplayFrame],
+) -> Option<StoredWindowGeometry> {
+    if !geometry.valid() {
+        return None;
+    }
+    let displays: Vec<_> = displays
+        .iter()
+        .copied()
+        .filter(|display| {
+            display.x.is_finite()
+                && display.y.is_finite()
+                && display.width.is_finite()
+                && display.height.is_finite()
+                && display.width > 0.
+                && display.height > 0.
+        })
+        .collect();
+    if displays.is_empty() {
+        return None;
+    }
+    let max_width = displays
+        .iter()
+        .map(|display| display.width)
+        .fold(0., f64::max);
+    let max_height = displays
+        .iter()
+        .map(|display| display.height)
+        .fold(0., f64::max);
+    let mut clamped = geometry;
+    clamped.width = clamped.width.min(max_width).max(1.);
+    clamped.height = clamped.height.min(max_height).max(1.);
+    let (Some(x), Some(y)) = (clamped.x, clamped.y) else {
+        return Some(clamped);
+    };
+    let frame = [x, y, clamped.width, clamped.height];
+    let Some(display) = displays.iter().max_by(|a, b| {
+        intersection_area(frame, **a)
+            .2
+            .total_cmp(&intersection_area(frame, **b).2)
+    }) else {
+        return None;
+    };
+    let (visible_width, visible_height, visible_area) = intersection_area(frame, *display);
+    if visible_area <= 0. || visible_width < 32. || visible_height < 32. {
+        return None;
+    }
+    clamped.x = Some(if clamped.width >= display.width {
+        display.x
+    } else {
+        x.clamp(display.x, display.x + display.width - clamped.width)
+    });
+    clamped.y = Some(if clamped.height >= display.height {
+        display.y
+    } else {
+        y.clamp(display.y, display.y + display.height - clamped.height)
+    });
+    Some(clamped)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,6 +225,7 @@ mod tests {
                     width: 900.,
                     height: 640.,
                     fullscreen: false,
+                    maximized: false,
                 }),
             },
             StoredWindow {
@@ -178,6 +263,7 @@ mod tests {
             width: 1188.5,
             height: 768.,
             fullscreen: true,
+            maximized: false,
         };
         let mut window = StoredWindow {
             project: StoredProject::Library {
@@ -194,5 +280,56 @@ mod tests {
         });
         save(&profile, &[window]).unwrap();
         assert_eq!(load(&profile)[0].geometry, None);
+    }
+
+    #[test]
+    fn geometry_clamps_to_connected_displays_and_drops_offscreen_frames() {
+        let display = DisplayFrame {
+            x: 0.,
+            y: 0.,
+            width: 1920.,
+            height: 1080.,
+        };
+        let geometry = StoredWindowGeometry {
+            x: Some(1800.),
+            y: Some(1000.),
+            width: 2400.,
+            height: 1200.,
+            fullscreen: false,
+            maximized: false,
+        };
+        let clamped = clamp_geometry(geometry, &[display]).unwrap();
+        assert_eq!(clamped.width, 1920.);
+        assert_eq!(clamped.height, 1080.);
+        assert_eq!(clamped.x, Some(0.));
+        assert_eq!(clamped.y, Some(0.));
+
+        let inside = StoredWindowGeometry {
+            x: Some(1500.),
+            y: Some(700.),
+            width: 500.,
+            height: 400.,
+            fullscreen: false,
+            maximized: true,
+        };
+        let clamped = clamp_geometry(inside, &[display]).unwrap();
+        assert_eq!(clamped.x, Some(1420.));
+        assert_eq!(clamped.y, Some(680.));
+        assert!(clamped.maximized);
+
+        let offscreen = StoredWindowGeometry {
+            x: Some(5000.),
+            y: Some(5000.),
+            ..inside
+        };
+        assert_eq!(clamp_geometry(offscreen, &[display]), None);
+        assert_eq!(clamp_geometry(inside, &[]), None);
+
+        let positionless = StoredWindowGeometry {
+            x: None,
+            y: None,
+            ..inside
+        };
+        assert_eq!(clamp_geometry(positionless, &[display]), Some(positionless));
     }
 }

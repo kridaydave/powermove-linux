@@ -25,6 +25,7 @@ pub struct Host {
     title: RefCell<Option<String>>,
     frame: [f64; 4],
     restore_frame: [f64; 4],
+    maximized: bool,
     window: Option<AnyWindowHandle>,
     scale_factor: f32,
     mouse: Cell<(f32, f32)>,
@@ -113,6 +114,7 @@ impl Host {
             title: RefCell::new(None),
             frame: [0.; 4],
             restore_frame: [0.; 4],
+            maximized: false,
             window: None,
             scale_factor: 1.,
             mouse: Cell::new((0., 0.)),
@@ -150,9 +152,14 @@ impl Host {
         let mouse = window.mouse_position();
         self.mouse.set((mouse.x.into(), mouse.y.into()));
         self.fullscreen = window.is_fullscreen();
-        if !self.fullscreen {
-            self.restore_frame = self.frame;
-        }
+        self.maximized = window.is_maximized();
+        let restore = window.window_bounds().get_bounds();
+        self.restore_frame = [
+            restore.origin.x.into(),
+            restore.origin.y.into(),
+            restore.size.width.into(),
+            restore.size.height.into(),
+        ];
         self.active = window.is_window_active();
         if let Some(title) = self.title.borrow().as_deref()
             && title != window.window_title()
@@ -201,6 +208,9 @@ impl Host {
     }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen
+    }
+    pub fn is_maximized(&self) -> bool {
+        self.maximized
     }
     pub fn is_key(&self) -> bool {
         self.active

@@ -1878,7 +1878,7 @@ impl Editor {
         };
         let geometry = self.panels.host.as_ref().map(|host| {
             let host = host.borrow();
-            let frame = if host.is_fullscreen() {
+            let frame = if host.is_fullscreen() || host.is_maximized() {
                 host.restore_frame()
             } else {
                 host.frame()
@@ -1892,6 +1892,7 @@ impl Editor {
                 width: frame[2],
                 height: frame[3],
                 fullscreen: host.is_fullscreen(),
+                maximized: host.is_maximized(),
             }
         });
         Some(session_store::StoredWindow { project, geometry })
