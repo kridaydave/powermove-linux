@@ -20,7 +20,8 @@
 //!   a plane count the format does not have — fails the call.
 
 use crate::frame::{
-    CHUNK_FLAG_CORRUPTED, Chunk, ColorMetadata, DmaBufPlane, Frame, Import, Pixels,
+    CHUNK_FLAG_CORRUPTED, CHUNK_FLAG_EMPTY, Chunk, ColorMetadata, DmaBufPlane, Frame, Import,
+    Pixels,
 };
 use crate::mapped::Mapping;
 
@@ -32,6 +33,22 @@ pub struct VideoInfo {
     /// rectangle, which differs on a scaled monitor.
     pub size: (i32, i32),
     pub colour: ColorMetadata,
+    /// `SPA_FORMAT_VIDEO_modifier`: the DRM modifier of a DMA-BUF format, `0` when
+    /// the stream declared none. A tiled buffer read as linear is a scrambled
+    /// picture, so it is carried rather than dropped.
+    pub modifier: u64,
+}
+
+impl VideoInfo {
+    /// A format with no DRM modifier, which is what every host-memory format has.
+    pub fn new(format: VideoFormat, size: (i32, i32), colour: ColorMetadata) -> Self {
+        Self {
+            format,
+            size,
+            colour,
+            modifier: 0,
+        }
+    }
 }
 
 /// The pixel formats this crate reads. `spa_video_format` numbers are kept, so a
@@ -134,6 +151,35 @@ pub enum Memory {
     },
     /// `SPA_DATA_DmaBuf`: not mapped at all. Each frame carries the descriptors.
     DmaBuf(Vec<i32>),
+}
+
+/// One buffer as it arrived: its chunks, the producer's clock, and the two marks a
+/// video buffer carries in its `SPA_META_Header` metadata rather than in its bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Arrival<'a> {
+    /// `spa_meta_header.pts`: nanoseconds in the stream's own clock.
+    pub clock_ns: i64,
+    /// The buffer's planes, one chunk each, as the producer filled them.
+    pub chunks: &'a [Chunk],
+    /// `SPA_META_HEADER_FLAG_GAP`: the buffer carries neutral content and no
+    /// picture, so the previous frame stands.
+    pub gap: bool,
+    /// `SPA_META_HEADER_FLAG_CORRUPTED`: the producer says these bytes are not to
+    /// be trusted.
+    pub corrupted: bool,
+}
+
+impl<'a> Arrival<'a> {
+    /// A buffer with no header metadata at all, which is what a producer that sends
+    /// none has.
+    pub fn at(chunks: &'a [Chunk], clock_ns: i64) -> Self {
+        Self {
+            clock_ns,
+            chunks,
+            gap: false,
+            corrupted: false,
+        }
+    }
 }
 
 /// Why a stream could not go on.
@@ -301,15 +347,29 @@ impl Session {
     pub fn take(
         &mut self,
         id: u32,
-        chunks: &[Chunk],
-        clock_ns: i64,
+        arrival: Arrival<'_>,
     ) -> Result<Option<Frame<'_>>, StreamError> {
+        let Arrival {
+            clock_ns,
+            chunks,
+            gap,
+            corrupted,
+        } = arrival;
         let info = self.info.ok_or(StreamError::NoFormat)?;
+        if corrupted {
+            self.stats.skipped += 1;
+            return Ok(None);
+        }
         let slot = self
             .slots
             .iter()
             .find(|slot| slot.id == id)
             .ok_or(StreamError::UnknownBuffer(id))?;
+        if gap {
+            self.stats.neutral += 1;
+            self.stats.frames += 1;
+            return Ok(Some(Frame::unchanged(clock_ns, info.size, info.colour)));
+        }
         // One packed plane is what a video screencast produces; more would mean the
         // format is planar and this crate would be reading luma as if it were RGB.
         if chunks.len() != 1 {
@@ -363,6 +423,14 @@ impl Session {
                     self.stats.skipped += 1;
                     return Ok(None);
                 }
+                // A DMA-BUF chunk marked empty is neutral content in a buffer that
+                // still has descriptors behind it: the same picture-unchanged answer
+                // the mapped path gives.
+                if chunk.flags & CHUNK_FLAG_EMPTY != 0 || chunk.size == 0 {
+                    self.stats.neutral += 1;
+                    self.stats.frames += 1;
+                    return Ok(Some(Frame::unchanged(clock_ns, info.size, info.colour)));
+                }
                 self.planes.clear();
                 self.planes.extend(fds.iter().map(|fd| DmaBufPlane {
                     fd: *fd,
@@ -379,7 +447,11 @@ impl Session {
         self.stats.frames += 1;
         // The picture is exactly the rows the format has: a producer's final row may
         // be padded out to the stride, and those padding bytes are not pixels.
-        Ok(Some(shrink(frame, info)))
+        let frame = shrink(frame, info);
+        Ok(Some(Frame {
+            modifier: info.modifier,
+            ..frame
+        }))
     }
 }
 
@@ -406,6 +478,7 @@ fn shrink<'a>(frame: Frame<'a>, info: VideoInfo) -> Frame<'a> {
         stride,
         size,
         colour,
+        modifier,
     } = frame;
     let (Pixels::Bytes(bytes), Some(row)) = (pixels, info.format.row_bytes(size.0)) else {
         return frame;
@@ -425,5 +498,6 @@ fn shrink<'a>(frame: Frame<'a>, info: VideoInfo) -> Frame<'a> {
         stride,
         size,
         colour,
+        modifier,
     }
 }

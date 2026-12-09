@@ -25,7 +25,11 @@ pub(crate) fn video_info(pod: &[u8]) -> Option<VideoInfo> {
     if kind != abi::SPA_TYPE_OBJECT {
         return None;
     }
-    let end = (8 + word(pod, 0)? as usize).min(pod.len());
+    // `spa_pod::size` is the body's length, not the pod's: the header is not in it.
+    let end = 8 + word(pod, 0)? as usize;
+    if end > pod.len() {
+        return None;
+    }
     // `spa_pod_object_body` is the object's type and id, and the properties follow.
     let mut cursor = 16;
     let mut format = None;
@@ -34,6 +38,7 @@ pub(crate) fn video_info(pod: &[u8]) -> Option<VideoInfo> {
     let mut transfer = 0;
     let mut matrix = 0;
     let mut range = 0;
+    let mut modifier = 0u64;
     while cursor + 16 <= end {
         let key = word(pod, cursor)?;
         let value = cursor + 8;
@@ -61,6 +66,11 @@ pub(crate) fn video_info(pod: &[u8]) -> Option<VideoInfo> {
                 (abi::SPA_FORMAT_VIDEO_PRIMARIES, abi::SPA_TYPE_ID) => {
                     primaries = word(pod, body)?;
                 }
+                (abi::SPA_FORMAT_VIDEO_MODIFIER, abi::SPA_TYPE_LONG) => {
+                    let low = word(pod, body)?;
+                    let high = word(pod, body + 4)?;
+                    modifier = u64::from(low) | (u64::from(high) << 32);
+                }
                 _ => {}
             }
         }
@@ -77,7 +87,36 @@ pub(crate) fn video_info(pod: &[u8]) -> Option<VideoInfo> {
         format: VideoFormat::from_spa(format?),
         size: size?,
         colour,
+        modifier,
     })
+}
+
+/// The `SPA_PARAM_EnumFormat` pod a stream is asked with: one candidate pixel
+/// format, so the producer picks a layout this crate can read rather than one it
+/// would have to be refused for.
+///
+/// A stream's format is negotiated from these pods, so asking for nothing means
+/// accepting whatever the adapter arrives at — which on a capture node with no
+/// default is nothing at all. Two of these, one per readable format, are passed to
+/// `pw_stream_connect` as its alternatives.
+pub(crate) fn enum_format(format: VideoFormat) -> Vec<u8> {
+    let mut props = Vec::new();
+    // `format` as a `SPA_TYPE_Id`.
+    props.extend(abi::SPA_FORMAT_VIDEO_FORMAT.to_ne_bytes());
+    props.extend(0u32.to_ne_bytes());
+    props.extend(4u32.to_ne_bytes());
+    props.extend(abi::SPA_TYPE_ID.to_ne_bytes());
+    props.extend(format.code().to_ne_bytes());
+
+    // `spa_pod::size` counts the object header and the properties, not the header of
+    // the pod itself.
+    let mut pod = Vec::new();
+    pod.extend(((props.len() + 8) as u32).to_ne_bytes());
+    pod.extend(abi::SPA_TYPE_OBJECT.to_ne_bytes());
+    pod.extend(abi::SPA_TYPE_OBJECT_FORMAT.to_ne_bytes());
+    pod.extend(abi::SPA_PARAM_ENUM_FORMAT.to_ne_bytes());
+    pod.extend(props);
+    pod
 }
 
 /// A little-endian `u32` at `offset`, or `None` when the pod ends first.
@@ -110,6 +149,8 @@ mod tests {
             }
         }
         let mut pod = Vec::new();
+        // `spa_pod::size` counts the body — the object header written below plus the
+        // properties — and not the eight bytes of `spa_pod` itself.
         pod.extend(((body.len() + 8) as u32).to_ne_bytes());
         pod.extend(abi::SPA_TYPE_OBJECT.to_ne_bytes());
         pod.extend(15u32.to_ne_bytes());
@@ -119,6 +160,10 @@ mod tests {
     }
 
     fn id(value: u32) -> Vec<u8> {
+        value.to_ne_bytes().to_vec()
+    }
+
+    fn long(value: u64) -> Vec<u8> {
         value.to_ne_bytes().to_vec()
     }
 
@@ -178,6 +223,45 @@ mod tests {
     }
 
     #[test]
+    fn the_format_a_stream_asks_for_is_a_format_object_it_can_read() {
+        let bytes = enum_format(VideoFormat::Bgra);
+        let size = u32::from_ne_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(size, bytes.len() - 8, "the size counts the body");
+        assert_eq!(
+            u32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+            abi::SPA_TYPE_OBJECT
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[8..12].try_into().unwrap()),
+            abi::SPA_TYPE_OBJECT_FORMAT
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[12..16].try_into().unwrap()),
+            abi::SPA_PARAM_ENUM_FORMAT,
+            "an EnumFormat is what a stream is asked with"
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[16..20].try_into().unwrap()),
+            abi::SPA_FORMAT_VIDEO_FORMAT
+        );
+        // The property's value: a four-byte `SPA_TYPE_Id`, then the format code.
+        assert_eq!(
+            u32::from_ne_bytes(bytes[24..28].try_into().unwrap()),
+            4,
+            "the value is one word"
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[28..32].try_into().unwrap()),
+            abi::SPA_TYPE_ID
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[32..36].try_into().unwrap()),
+            12,
+            "the BGRA code, as spa numbers it"
+        );
+    }
+
+    #[test]
     fn a_choice_is_not_read_as_its_type_code() {
         // A `Choice` value's first word is the choice's own type, so reading it as
         // a format would turn a format menu into a pixel format of nonsense.
@@ -197,6 +281,42 @@ mod tests {
             video_info(&bytes).is_none(),
             "a format that is only a menu is not a format"
         );
+    }
+
+    #[test]
+    fn a_tiled_dma_buf_keeps_its_modifier() {
+        const DRM_FORMAT_MOD_INTEL_TILED: u64 = 0x0100_0000_0000_0001;
+        let bytes = pod(&[
+            (abi::SPA_FORMAT_VIDEO_FORMAT, abi::SPA_TYPE_ID, id(8)),
+            (
+                abi::SPA_FORMAT_VIDEO_MODIFIER,
+                5,
+                long(DRM_FORMAT_MOD_INTEL_TILED),
+            ),
+            (
+                abi::SPA_FORMAT_VIDEO_SIZE,
+                abi::SPA_TYPE_RECTANGLE,
+                size(800, 600),
+            ),
+        ]);
+        let info = video_info(&bytes).expect("a format with a modifier");
+        assert_eq!(
+            info.modifier, DRM_FORMAT_MOD_INTEL_TILED,
+            "a tiled buffer read as linear is a scrambled picture"
+        );
+    }
+
+    #[test]
+    fn a_pod_with_no_modifier_has_none() {
+        let bytes = pod(&[
+            (abi::SPA_FORMAT_VIDEO_FORMAT, abi::SPA_TYPE_ID, id(8)),
+            (
+                abi::SPA_FORMAT_VIDEO_SIZE,
+                abi::SPA_TYPE_RECTANGLE,
+                size(800, 600),
+            ),
+        ]);
+        assert_eq!(video_info(&bytes).expect("a format").modifier, 0);
     }
 
     #[test]

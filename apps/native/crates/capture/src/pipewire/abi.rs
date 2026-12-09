@@ -124,16 +124,29 @@ pub(crate) const SPA_DATA_MEMFD: u32 = 2;
 /// `SPA_DATA_DmaBuf`: memory behind a descriptor that is not to be mapped.
 pub(crate) const SPA_DATA_DMABUF: u32 = 3;
 
-/// `SPA_META_Header`, where a video buffer's presentation time lives.
+/// `SPA_META_HEADER_FLAG_GAP`: the buffer is neutral content, the picture stands.
+pub(crate) const SPA_META_HEADER_FLAG_GAP: u32 = 1 << 4;
+/// `SPA_META_HEADER_FLAG_CORRUPTED`: the producer says these bytes are not to be
+/// trusted.
+pub(crate) const SPA_META_HEADER_FLAG_CORRUPTED: u32 = 1 << 1;
+/// `SPA_META_Header`, where a video buffer's presentation time and marks live.
 pub(crate) const SPA_META_HEADER: u32 = 1;
 /// `SPA_TIME_INVALID`.
 pub(crate) const SPA_TIME_INVALID: i64 = i64::MIN;
 
 /// `SPA_PARAM_Format`, from `spa/param/param.h`.
 pub(crate) const SPA_PARAM_FORMAT: u32 = 4;
+/// `SPA_PARAM_EnumFormat`: what a stream offers as its candidate formats.
+pub(crate) const SPA_PARAM_ENUM_FORMAT: u32 = 3;
+/// `SPA_TYPE_OBJECT_Format`: the object a `SPA_PARAM_*Format` pod is.
+pub(crate) const SPA_TYPE_OBJECT_FORMAT: u32 = 262_147;
+/// `SPA_TYPE_Long`: the type `SPA_FORMAT_VIDEO_modifier` is carried as.
+pub(crate) const SPA_TYPE_LONG: u32 = 5;
 
 /// `SPA_FORMAT_VIDEO_format`, a `SPA_TYPE_Id` carrying a `spa_video_format`.
 pub(crate) const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x2_0001;
+/// `SPA_FORMAT_VIDEO_modifier`, a `SPA_TYPE_Long` that only DMA-BUF formats have.
+pub(crate) const SPA_FORMAT_VIDEO_MODIFIER: u32 = 0x2_0002;
 /// `SPA_FORMAT_VIDEO_size`, a `SPA_TYPE_Rectangle`.
 pub(crate) const SPA_FORMAT_VIDEO_SIZE: u32 = 0x2_0003;
 /// `SPA_FORMAT_VIDEO_colorRange`.

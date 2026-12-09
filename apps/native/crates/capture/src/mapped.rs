@@ -17,9 +17,14 @@ use std::io;
 
 /// One buffer's mapping, held until the buffer is removed.
 struct Slot {
+    /// The mapping's own start, which is what `munmap` must be given: page-aligned,
+    /// unlike the region the caller asked for.
     base: *mut u8,
-    /// Bytes mapped from `base`: the producer's maximum, which is what its chunk
-    /// offsets wrap within.
+    /// The mapping's whole length, offset included.
+    mapped: usize,
+    /// Where the region the caller asked for starts inside the mapping.
+    skip: usize,
+    /// The caller's length, which is what a chunk's offsets wrap within.
     len: usize,
 }
 
@@ -56,9 +61,11 @@ impl Mapping {
     /// removed.
     pub fn region(&self, id: u32) -> Option<&[u8]> {
         let slot = self.slots.get(&id)?;
-        // Safety: `base` is a live mapping of `len` bytes owned by this value, and
-        // the borrow ties the slice to `&self`, so it cannot outlive the mapping.
-        Some(unsafe { std::slice::from_raw_parts(slot.base, slot.len) })
+        // Safety: `base + skip` is inside the live mapping of `mapped` bytes owned by
+        // this value, `len` bytes of it are the producer's region, and the borrow
+        // ties the slice to `&self`, so it cannot outlive the mapping.
+        let start = unsafe { slot.base.add(slot.skip) };
+        Some(unsafe { std::slice::from_raw_parts(start, slot.len) })
     }
 
     /// Drops one buffer's mapping. Removing a buffer that is not mapped is not an
@@ -124,20 +131,20 @@ mod imp {
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        // Safety: `base` is a fresh mapping of `len` bytes, and the region the
-        // caller asked for starts `delta` into it.
-        let data = unsafe { (base as *mut u8).add(delta) };
         Ok(Slot {
-            base: data,
+            base: base as *mut u8,
+            mapped: len,
+            skip: delta,
             len: size,
         })
     }
 
     pub(super) fn unmap(slot: Slot) {
-        // Safety: `base` is the mapping this `Slot` created, of exactly this length,
-        // and it is dropped once.
+        // Safety: `base` and `mapped` are the mapping this `Slot` created, and it is
+        // unmapped once. `base` is what `mmap` returned, so it is page-aligned as
+        // `munmap` requires; the region's own offset lives in `skip`.
         unsafe {
-            libc::munmap(slot.base as *mut libc::c_void, slot.len);
+            libc::munmap(slot.base as *mut libc::c_void, slot.mapped);
         }
     }
 }

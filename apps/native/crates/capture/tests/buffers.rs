@@ -11,8 +11,8 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use pm_capture::{
-    Chunk, ColorMetadata, Frame, Import, Memory, Pixels, Session, StreamError, VideoFormat,
-    VideoInfo,
+    Arrival, Chunk, ColorMetadata, DmaBufPlane, Frame, Import, Memory, Pixels, Session,
+    StreamError, VideoFormat, VideoInfo,
 };
 
 /// A file with `bytes` in it, on a descriptor the session can map. Stands in for
@@ -46,6 +46,14 @@ impl Scratch {
         Self { file, path }
     }
 
+    /// Writes `bytes` at `offset`, so a mapped region can be recognised by content.
+    fn mark(&mut self, offset: u64, bytes: &[u8]) {
+        use std::io::{Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(offset)).expect("a seek");
+        self.file.write_all(bytes).expect("the mark bytes");
+        self.file.flush().expect("the mark flushed");
+    }
+
     fn memory(&self, size: usize) -> Memory {
         Memory::Mapped {
             fd: self.file.as_raw_fd(),
@@ -62,11 +70,7 @@ impl Drop for Scratch {
 }
 
 fn info(format: VideoFormat, size: (i32, i32)) -> VideoInfo {
-    VideoInfo {
-        format,
-        size,
-        colour: ColorMetadata::BT709,
-    }
+    VideoInfo::new(format, size, ColorMetadata::BT709)
 }
 
 fn chunk(offset: u32, size: u32, stride: i32) -> Chunk {
@@ -90,7 +94,7 @@ fn one_mapping_serves_every_frame_of_its_buffer() {
     for frame in 0..4 {
         let clock = i64::from(frame) * 16_666_667;
         let taken = session
-            .take(1, &[chunk(0, 32, 8)], clock)
+            .take(1, Arrival::at(&[chunk(0, 32, 8)], clock))
             .expect("a readable buffer")
             .expect("a picture");
         assert_eq!(taken.clock_ns, clock);
@@ -116,7 +120,7 @@ fn a_frame_is_the_rows_the_format_has_and_not_its_padding() {
         .expect("a readable format");
     session.add_buffer(1, scratch.memory(64)).expect("a buffer");
     let frame = session
-        .take(1, &[chunk(0, 24, 8)], 0)
+        .take(1, Arrival::at(&[chunk(0, 24, 8)], 0))
         .expect("a readable buffer")
         .expect("a picture");
     assert_eq!(
@@ -124,6 +128,49 @@ fn a_frame_is_the_rows_the_format_has_and_not_its_padding() {
         Some(2 * 8 + 4),
         "two full rows and the last row's pixels"
     );
+}
+
+#[test]
+fn a_region_that_starts_inside_a_page_is_read_from_where_it_starts() {
+    // `spa_data.mapoffset` must be page-aligned, but a producer that hands a
+    // non-aligned one must still read the right bytes — and the mapping is released
+    // by its own start, which `munmap` refuses to take any other way.
+    let mut scratch = Scratch::new("offset", 8192);
+    scratch.mark(24, b"PIXELS");
+    let mut session = Session::new(7);
+    session
+        .format(info(VideoFormat::Bgra, (2, 2)))
+        .expect("a readable format");
+    session
+        .add_buffer(
+            1,
+            Memory::Mapped {
+                fd: scratch.file.as_raw_fd(),
+                offset: 24,
+                maxsize: 16,
+            },
+        )
+        .expect("a buffer");
+    let frame = session
+        .take(
+            1,
+            Arrival::at(
+                &[Chunk {
+                    offset: 0,
+                    size: 6,
+                    stride: 6,
+                    flags: 0,
+                }],
+                0,
+            ),
+        )
+        .expect("a readable buffer")
+        .expect("a picture");
+    assert_eq!(
+        frame.bytes().map(|bytes| &bytes[..6]),
+        Some(b"PIXELS".as_slice())
+    );
+    session.remove_buffer(1);
 }
 
 #[test]
@@ -136,7 +183,7 @@ fn a_dma_buf_frame_is_never_mapped() {
         .add_buffer(9, Memory::DmaBuf(vec![11, 12]))
         .expect("a buffer");
     let frame = session
-        .take(9, &[chunk(0, 64, 16)], 5)
+        .take(9, Arrival::at(&[chunk(0, 64, 16)], 5))
         .expect("a readable buffer")
         .expect("a picture");
     match frame.pixels {
@@ -144,12 +191,12 @@ fn a_dma_buf_frame_is_never_mapped() {
             assert_eq!(
                 planes,
                 [
-                    pm_capture::DmaBufPlane {
+                    DmaBufPlane {
                         fd: 11,
                         offset: 0,
                         stride: 16
                     },
-                    pm_capture::DmaBufPlane {
+                    DmaBufPlane {
                         fd: 12,
                         offset: 0,
                         stride: 16
@@ -168,6 +215,82 @@ fn a_dma_buf_frame_is_never_mapped() {
 }
 
 #[test]
+fn a_gap_is_a_neutral_frame_and_a_corrupt_buffer_is_skipped() {
+    let scratch = Scratch::new("marks", 64);
+    let mut session = Session::new(7);
+    session
+        .format(info(VideoFormat::Bgra, (2, 2)))
+        .expect("a readable format");
+    session.add_buffer(1, scratch.memory(64)).expect("a buffer");
+
+    let chunks = [chunk(0, 32, 8)];
+    let mut gap = Arrival::at(&chunks, 10);
+    gap.gap = true;
+    let frame = session
+        .take(1, gap)
+        .expect("a gap is not a failure")
+        .expect("a frame");
+    assert_eq!(frame.pixels, Pixels::Neutral, "a gap carries no picture");
+    assert_eq!(session.stats().neutral, 1);
+
+    let mut corrupt = Arrival::at(&chunks, 20);
+    corrupt.corrupted = true;
+    assert!(
+        session
+            .take(1, corrupt)
+            .expect("a marked buffer is not a broken stream")
+            .is_none()
+    );
+    assert_eq!(session.stats().skipped, 1);
+}
+
+#[test]
+fn an_empty_dma_buf_chunk_is_neutral_rather_than_a_frame_of_nothing() {
+    let mut session = Session::new(7);
+    session
+        .format(info(VideoFormat::Bgrx, (4, 4)))
+        .expect("a readable format");
+    session
+        .add_buffer(1, Memory::DmaBuf(vec![7]))
+        .expect("a buffer");
+    let empty = Chunk {
+        offset: 0,
+        size: 0,
+        stride: 16,
+        flags: 1 << 1,
+    };
+    let frame = session
+        .take(1, Arrival::at(&[empty], 0))
+        .expect("a readable buffer")
+        .expect("a frame");
+    assert_eq!(frame.pixels, Pixels::Neutral);
+}
+
+#[test]
+fn a_tiled_formats_modifier_travels_with_the_frame() {
+    let mut session = Session::new(7);
+    session
+        .format(VideoInfo {
+            format: VideoFormat::Bgrx,
+            size: (4, 4),
+            colour: ColorMetadata::BT709,
+            modifier: 0x0100_0000_0000_0001,
+        })
+        .expect("a readable format");
+    session
+        .add_buffer(1, Memory::DmaBuf(vec![7]))
+        .expect("a buffer");
+    let frame = session
+        .take(1, Arrival::at(&[chunk(0, 64, 16)], 0))
+        .expect("a readable buffer")
+        .expect("a picture");
+    assert_eq!(
+        frame.modifier, 0x0100_0000_0000_0001,
+        "a consumer must not read a tiled plane as linear"
+    );
+}
+
+#[test]
 fn a_time_stamp_that_goes_backwards_is_dropped_rather_than_delivered() {
     let scratch = Scratch::new("late", 64);
     let mut session = Session::new(7);
@@ -178,20 +301,20 @@ fn a_time_stamp_that_goes_backwards_is_dropped_rather_than_delivered() {
 
     assert!(
         session
-            .take(1, &[chunk(0, 32, 8)], 1_000_000)
+            .take(1, Arrival::at(&[chunk(0, 32, 8)], 1_000_000))
             .expect("readable")
             .is_some()
     );
     assert!(
         session
-            .take(1, &[chunk(0, 32, 8)], 900_000)
+            .take(1, Arrival::at(&[chunk(0, 32, 8)], 900_000))
             .expect("readable")
             .is_none(),
         "an earlier time stamp is not the next frame"
     );
     assert!(
         session
-            .take(1, &[chunk(0, 32, 8)], 1_000_000)
+            .take(1, Arrival::at(&[chunk(0, 32, 8)], 1_000_000))
             .expect("readable")
             .is_some(),
         "the same time stamp is a frame of its own"
@@ -209,7 +332,7 @@ fn a_buffer_that_carries_no_time_stamp_still_produces_a_frame() {
         .expect("a readable format");
     session.add_buffer(1, scratch.memory(64)).expect("a buffer");
     let frame = session
-        .take(1, &[chunk(0, 32, 8)], i64::MIN)
+        .take(1, Arrival::at(&[chunk(0, 32, 8)], i64::MIN))
         .expect("readable")
         .expect("a picture");
     assert_eq!(frame.pts(), None);
@@ -235,7 +358,7 @@ fn a_neutral_frame_is_delivered_as_the_picture_it_is_not() {
         flags: 1 << 1,
     };
     let frame = session
-        .take(1, &[neutral], 0)
+        .take(1, Arrival::at(&[neutral], 0))
         .expect("readable")
         .expect("a frame");
     assert_eq!(frame.pixels, Pixels::Neutral);
@@ -258,14 +381,14 @@ fn a_corrupted_chunk_is_skipped_and_the_stream_goes_on() {
     };
     assert!(
         session
-            .take(1, &[corrupt], 0)
+            .take(1, Arrival::at(&[corrupt], 0))
             .expect("one bad chunk is not a broken stream")
             .is_none()
     );
     assert_eq!(session.stats().skipped, 1);
     assert!(
         session
-            .take(1, &[chunk(0, 32, 8)], 1)
+            .take(1, Arrival::at(&[chunk(0, 32, 8)], 1))
             .expect("readable")
             .is_some(),
         "the next frame still arrives"
@@ -281,7 +404,7 @@ fn a_plane_count_a_packed_format_cannot_have_ends_the_stream() {
         .expect("a readable format");
     session.add_buffer(1, scratch.memory(64)).expect("a buffer");
     let refusal = session
-        .take(1, &[chunk(0, 16, 8), chunk(16, 16, 8)], 0)
+        .take(1, Arrival::at(&[chunk(0, 16, 8), chunk(16, 16, 8)], 0))
         .expect_err("two planes under a packed format are not readable");
     assert_eq!(
         refusal,
@@ -316,7 +439,7 @@ fn a_frame_before_a_format_is_a_stream_that_said_nothing() {
         .add_buffer(1, Memory::DmaBuf(vec![4]))
         .expect("a buffer");
     assert_eq!(
-        session.take(1, &[chunk(0, 16, 8)], 0),
+        session.take(1, Arrival::at(&[chunk(0, 16, 8)], 0)),
         Err(StreamError::NoFormat)
     );
 }
@@ -328,7 +451,7 @@ fn a_buffer_the_stream_never_created_is_not_a_frame() {
         .format(info(VideoFormat::Bgra, (2, 2)))
         .expect("a readable format");
     assert_eq!(
-        session.take(4, &[chunk(0, 16, 8)], 0),
+        session.take(4, Arrival::at(&[chunk(0, 16, 8)], 0)),
         Err(StreamError::UnknownBuffer(4))
     );
     session
@@ -340,7 +463,7 @@ fn a_buffer_the_stream_never_created_is_not_a_frame() {
     );
     session.remove_buffer(4);
     assert_eq!(
-        session.take(4, &[chunk(0, 16, 8)], 0),
+        session.take(4, Arrival::at(&[chunk(0, 16, 8)], 0)),
         Err(StreamError::UnknownBuffer(4)),
         "a removed buffer is gone"
     );
@@ -364,7 +487,7 @@ fn a_buffer_whose_memory_cannot_be_mapped_is_skipped() {
         .expect("a buffer the producer claims");
     assert!(
         session
-            .take(1, &[chunk(0, 16, 8)], 0)
+            .take(1, Arrival::at(&[chunk(0, 16, 8)], 0))
             .expect("an unreadable buffer is not a broken stream")
             .is_none()
     );
@@ -376,17 +499,17 @@ fn a_buffer_whose_memory_cannot_be_mapped_is_skipped() {
 fn the_format_survives_into_every_frame() {
     let mut session = Session::new(7);
     session
-        .format(VideoInfo {
-            format: VideoFormat::Rgb,
-            size: (3, 1),
-            colour: ColorMetadata::BT709,
-        })
+        .format(VideoInfo::new(
+            VideoFormat::Rgb,
+            (3, 1),
+            ColorMetadata::BT709,
+        ))
         .expect("a readable format");
     session
         .add_buffer(1, Memory::DmaBuf(vec![5]))
         .expect("a buffer");
     let frame: Frame<'_> = session
-        .take(1, &[chunk(0, 9, 9)], 42)
+        .take(1, Arrival::at(&[chunk(0, 9, 9)], 42))
         .expect("readable")
         .expect("a picture");
     assert_eq!(frame.stride, 9);

@@ -20,7 +20,7 @@ use std::time::Duration;
 /// `SPA_CHUNK_FLAG_CORRUPTED`: the producer marked this chunk's data broken.
 pub(crate) const CHUNK_FLAG_CORRUPTED: i32 = 1;
 /// `SPA_CHUNK_FLAG_EMPTY`: the chunk carries neutral content and no payload.
-const CHUNK_FLAG_EMPTY: i32 = 1 << 1;
+pub(crate) const CHUNK_FLAG_EMPTY: i32 = 1 << 1;
 
 /// Where one plane's pixels sit inside the buffer it arrived in, mirroring
 /// `spa_chunk`.
@@ -74,8 +74,9 @@ impl std::fmt::Display for Import {
 /// One frame, borrowed from the buffer it arrived in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
-    /// `spa_buffer::pts` exactly as the producer wrote it: nanoseconds in the
-    /// stream's own clock, **not** time since the first frame. A caller that wants
+    /// `spa_meta_header.pts` exactly as the producer wrote it — the buffer's
+    /// `SPA_META_Header` metadata, since `spa_buffer` has no time stamp of its own —
+    /// in nanoseconds in the stream's own clock, **not** time since the first frame. A caller that wants
     /// elapsed time subtracts its own origin. `SPA_TIME_INVALID` is `i64::MIN`,
     /// and a producer may write a negative reading before its clock starts.
     pub clock_ns: i64,
@@ -89,6 +90,12 @@ pub struct Frame<'a> {
     pub size: (i32, i32),
     /// The colour space the frame reports.
     pub colour: ColorMetadata,
+    /// The DRM format modifier of the frame's planes, `0` when there is none: host
+    /// memory has no tiling, and a DMA-BUF producer that tiles its planes — a tiled
+    /// or compressed layout — says which one here. A consumer that reads a tiled
+    /// buffer as linear gets a scrambled picture, so this travels with the frame
+    /// rather than being assumed away.
+    pub modifier: u64,
 }
 
 /// Where a frame's picture is, which decides how a caller gets at it.
@@ -123,7 +130,7 @@ pub struct DmaBufPlane {
 }
 
 impl<'a> Frame<'a> {
-    /// Reads one plane out of `buffer`: `clock_ns` is `spa_buffer::pts`, `chunk`
+    /// Reads one plane out of `buffer`: `clock_ns` is `spa_meta_header.pts`, `chunk`
     /// is the plane's `spa_chunk` as the producer wrote it, and `size` and
     /// `colour` come from the stream's `spa_video_info_raw`.
     ///
@@ -151,6 +158,7 @@ impl<'a> Frame<'a> {
                 stride,
                 size,
                 colour,
+                modifier: 0,
             });
         }
         let maxsize = buffer.len();
@@ -173,7 +181,21 @@ impl<'a> Frame<'a> {
             stride,
             size,
             colour,
+            modifier: 0,
         })
+    }
+
+    /// A frame whose picture is the previous one, as a `SPA_META_HEADER_FLAG_GAP`
+    /// buffer or a neutral chunk says.
+    pub fn unchanged(clock_ns: i64, size: (i32, i32), colour: ColorMetadata) -> Self {
+        Self {
+            clock_ns,
+            pixels: Pixels::Neutral,
+            stride: 0,
+            size,
+            colour,
+            modifier: 0,
+        }
     }
 
     /// A frame whose picture is the producer's DMA-BUF, still on the GPU: nothing
@@ -191,6 +213,7 @@ impl<'a> Frame<'a> {
             stride: usize::try_from(planes.first().map_or(0, |plane| plane.stride)).unwrap_or(0),
             size,
             colour,
+            modifier: 0,
         }
     }
 
@@ -217,7 +240,7 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// `spa_buffer::pts` in nanoseconds, as a duration in the stream's clock. A
+/// `spa_meta_header.pts` in nanoseconds, as a duration in the stream's clock. A
 /// negative reading — `SPA_TIME_INVALID` is `i64::MIN` — is the producer's "no
 /// time stamp yet", and stays `None` rather than wrapping into a huge one.
 pub fn pts(nanoseconds: i64) -> Option<Duration> {

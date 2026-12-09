@@ -43,6 +43,7 @@ type ContextConnectFd =
 type ContextDestroy = unsafe extern "C" fn(*mut Context);
 type CoreDisconnect = unsafe extern "C" fn(*mut Core) -> c_int;
 type StreamNew = unsafe extern "C" fn(*mut Core, *const c_char, *mut Properties) -> *mut Stream;
+type PropertiesNewString = unsafe extern "C" fn(*const c_char) -> *mut Properties;
 type StreamConnect =
     unsafe extern "C" fn(*mut Stream, c_int, u32, u32, *const *const c_void, u32) -> c_int;
 type StreamAddListener =
@@ -62,6 +63,7 @@ pub(crate) struct Api {
     pub(crate) context_connect_fd: ContextConnectFd,
     pub(crate) context_destroy: ContextDestroy,
     pub(crate) core_disconnect: CoreDisconnect,
+    pub(crate) properties_new_string: PropertiesNewString,
     pub(crate) stream_new: StreamNew,
     pub(crate) stream_connect: StreamConnect,
     pub(crate) stream_add_listener: StreamAddListener,
@@ -159,6 +161,7 @@ unsafe fn resolve(
             context_connect_fd: symbol(handle, c"pw_context_connect_fd")?,
             context_destroy: symbol(handle, c"pw_context_destroy")?,
             core_disconnect: symbol(handle, c"pw_core_disconnect")?,
+            properties_new_string: symbol(handle, c"pw_properties_new_string")?,
             stream_new: symbol(handle, c"pw_stream_new")?,
             stream_connect: symbol(handle, c"pw_stream_connect")?,
             stream_add_listener: symbol(handle, c"pw_stream_add_listener")?,

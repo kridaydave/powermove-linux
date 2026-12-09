@@ -54,7 +54,7 @@ pub use frame::{
 };
 pub use portal::RestoreToken;
 pub use seam::{Backend, End, Frames, Sink};
-pub use session::{Memory, Session, Stats, StreamError, VideoFormat, VideoInfo};
+pub use session::{Arrival, Memory, Session, Stats, StreamError, VideoFormat, VideoInfo};
 
 mod support;
 

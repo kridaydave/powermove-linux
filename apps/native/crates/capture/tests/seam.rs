@@ -15,7 +15,7 @@ use pm_capture::portal::{
     self, Cursor, Error, Invalid, Negotiated, Persist, Plan, Request, Stream,
 };
 use pm_capture::{
-    Backend, Caps, Chunk, ColorMetadata, CursorKinds, End, Frame, Frames, Memory, Pixels,
+    Arrival, Backend, Caps, Chunk, ColorMetadata, CursorKinds, End, Frame, Frames, Memory, Pixels,
     RestoreToken, Session, Sink, SourceKinds, StreamError, Support, Unsupported, VideoFormat,
     VideoInfo,
 };
@@ -91,6 +91,11 @@ fn caps(version: u32) -> Caps {
 
 /// A grant naming one monitor on node 7, with a real descriptor behind it.
 fn grant() -> Negotiated {
+    grant_with(Cursor::Embedded)
+}
+
+/// The same grant, carrying the cursor mode a plan settled on.
+fn grant_with(cursor: Cursor) -> Negotiated {
     Negotiated::new(
         vec![Stream {
             node_id: 7,
@@ -101,7 +106,7 @@ fn grant() -> Negotiated {
         }],
         None,
         nothing(),
-        Cursor::Embedded,
+        cursor,
     )
 }
 
@@ -291,7 +296,11 @@ fn a_cursor_mode_the_desktop_did_not_offer_falls_back_to_hidden() {
     };
     let plan = portal::plan(&request, &caps(4), None).expect("a plan");
     assert_eq!(plan.cursor, Cursor::Hidden);
-    assert_eq!(plan.cursor, Cursor::Hidden, "and the grant reports it");
+    assert_eq!(
+        grant_with(plan.cursor).cursor(),
+        Cursor::Hidden,
+        "the mode the plan settled on is the one a grant reports"
+    );
 }
 
 #[test]
@@ -435,11 +444,11 @@ fn a_session_reads_frames_from_a_buffer_it_was_given() {
     // the driver: a session is what a fake stream drives, and what a real one does.
     let mut session = Session::new(7);
     session
-        .format(VideoInfo {
-            format: VideoFormat::Bgrx,
-            size: (2, 2),
-            colour: ColorMetadata::BT709,
-        })
+        .format(VideoInfo::new(
+            VideoFormat::Bgrx,
+            (2, 2),
+            ColorMetadata::BT709,
+        ))
         .expect("a readable format");
     session
         .add_buffer(1, Memory::DmaBuf(vec![3]))
@@ -447,13 +456,15 @@ fn a_session_reads_frames_from_a_buffer_it_was_given() {
     let frame = session
         .take(
             1,
-            &[Chunk {
-                offset: 0,
-                size: 16,
-                stride: 8,
-                flags: 0,
-            }],
-            1_000,
+            Arrival::at(
+                &[Chunk {
+                    offset: 0,
+                    size: 16,
+                    stride: 8,
+                    flags: 0,
+                }],
+                1_000,
+            ),
         )
         .expect("a frame")
         .expect("a picture");

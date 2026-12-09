@@ -28,7 +28,12 @@ use crate::Unsupported;
 use crate::frame::Chunk;
 use crate::portal::{Error, Negotiated};
 use crate::seam::{End, Frames, Sink};
-use crate::session::{Memory, Session, StreamError};
+use crate::session::{Arrival, Memory, Session, StreamError, VideoFormat};
+
+/// What the stream announces itself as. `media.type` is mandatory here: a stream
+/// without it is not a video stream, and a capture node has no default to fall back
+/// on.
+const PROPERTIES: &std::ffi::CStr = c"media.type = Video\nmedia.category = Capture";
 
 /// The most planes one buffer may offer. A packed video frame has one; the spare
 /// room keeps a surprising producer from being truncated silently.
@@ -206,7 +211,10 @@ impl Driver {
         // borrowed.
         let sink: *mut (dyn Sink + 'static) =
             unsafe { std::mem::transmute::<*mut dyn Sink, *mut (dyn Sink + 'static)>(sink) };
-        let mut hub = Box::new(Hub {
+        // Owned through a raw pointer from here: every callback reaches the hub
+        // through one, so nothing in this function holds a reference to it at the
+        // same time as the library does.
+        let hub = Box::into_raw(Box::new(Hub {
             api,
             loop_,
             sink,
@@ -218,20 +226,40 @@ impl Driver {
                 .collect(),
             next_id: 0,
             end: None,
-        });
+        }));
+        // The formats this crate can read, as the stream's own candidates. A capture
+        // node has no default format, so asking for nothing asks for nothing.
+        let formats = [VideoFormat::Bgra, VideoFormat::Bgrx];
+        let params: Vec<Vec<u8>> = formats
+            .iter()
+            .map(|format| pod::enum_format(*format))
+            .collect();
+        let candidates: Vec<*const c_void> = params
+            .iter()
+            .map(|param| param.as_ptr() as *const c_void)
+            .collect();
         for (index, node) in self.sources.iter().enumerate() {
-            if hub.end.is_some() {
+            // Safety: `hub` is the hub created just above.
+            if unsafe { (*hub).end.is_some() } {
                 break;
             }
-            // Safety: `core` is live, and the properties are the library's optional
-            // ones: NULL leaves its defaults, which is what a capture stream wants.
-            let stream = unsafe { (api.stream_new)(core, c"pm-capture".as_ptr(), ptr::null_mut()) };
+            // Safety: `core` is live, and the properties are a string the library
+            // parses and takes ownership of. `media.type` is not a default: without
+            // it the stream is not a video stream and nothing negotiates a format.
+            let stream = unsafe {
+                (api.stream_new)(
+                    core,
+                    c"pm-capture".as_ptr(),
+                    (api.properties_new_string)(PROPERTIES.as_ptr()),
+                )
+            };
             if stream.is_null() {
-                hub.halt(End::Lost);
+                // Safety: as above.
+                unsafe { (*hub).halt(End::Lost) };
                 break;
             }
             let mut link = Box::new(Link {
-                hub: &mut *hub as *mut Hub,
+                hub,
                 index,
                 stream,
                 hook: Hook::new(),
@@ -247,38 +275,50 @@ impl Driver {
                     &mut *link as *mut Link as *mut c_void,
                 );
             }
-            hub.links.push(link);
-            // Safety: the stream is live and the target is the portal's node; NULL
-            // parameters accept the format the producer offers, which is the one it
-            // can hand over without converting.
+            // Safety: `hub` is live, and `link` is in it before the stream can call
+            // back into the loop.
+            unsafe { (*hub).links.push(link) };
+            // Safety: the stream is live, the target is the portal's node, and every
+            // candidate pod in `candidates` is a live `param` that outlives this call.
             let connected = unsafe {
                 (api.stream_connect)(
                     stream,
                     abi::PW_DIRECTION_INPUT,
                     *node,
                     abi::PW_STREAM_FLAG_AUTOCONNECT,
-                    ptr::null(),
-                    0,
+                    candidates.as_ptr(),
+                    candidates.len() as u32,
                 )
             };
             if connected < 0 {
-                hub.halt(End::Lost);
+                // Safety: as above.
+                unsafe { (*hub).halt(End::Lost) };
                 break;
             }
         }
-        if hub.end.is_none() {
-            // Safety: this is the loop the callbacks quit through `halt`.
+        // Safety: `hub` is live and its loop is the one the callbacks quit.
+        if unsafe { (*hub).end.is_none() } {
             unsafe { (api.main_loop_run)(loop_) };
         }
         // Safety: every stream in the hub was created above and is destroyed once.
-        for link in hub.links.drain(..) {
-            unsafe { (api.stream_destroy)(link.stream) };
+        // The borrow of the link list ends before the library is called, so a
+        // callback that fires during teardown writes its own fields of the hub and
+        // never aliases this iteration.
+        let streams: Vec<*mut Stream> =
+            unsafe { (*hub).links.iter().map(|link| link.stream).collect() };
+        for stream in streams {
+            unsafe { (api.stream_destroy)(stream) };
         }
         // Safety: the core is the connection opened above, disconnected once.
         unsafe {
             (api.core_disconnect)(core);
         }
-        hub.end.unwrap_or(End::Lost)
+        // Safety: `hub` is live until it is dropped here.
+        let end = unsafe { (*hub).end.unwrap_or(End::Lost) };
+        // Safety: the hub was created with `Box::into_raw` above, holds its links
+        // until now, and no pointer to it is used past this point.
+        unsafe { drop(Box::from_raw(hub)) };
+        end
     }
 }
 
@@ -391,10 +431,12 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     let api = hub.api;
     // Safety: the stream is live and its buffers are dequeued one at a time.
     let buffer = unsafe { (api.stream_dequeue)(link.stream) };
-    if buffer.is_null() {
-        hub.halt(End::Lost);
+    // NULL is "no buffer this cycle", which happens before the first `add_buffer` and
+    // after a renegotiation; the stream is not over, so the loop simply comes back.
+    let Some(buffer) = std::ptr::NonNull::new(buffer) else {
         return;
-    }
+    };
+    let buffer = buffer.as_ptr();
     // Safety: a dequeued buffer's `spa_buffer` is live until it is queued again.
     let spa = unsafe { (*buffer).buffer.as_ref() };
     let Some(spa) = spa else {
@@ -404,7 +446,13 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     // Safety: as above; `user_data` is the id written in `on_add_buffer`.
     let id = unsafe { (*buffer).user_data as usize as u32 };
     // Safety: `spa` is live for this call and its metadata is the library's.
-    let clock_ns = unsafe { header_pts(spa) };
+    let header = unsafe { header_of(spa) };
+    if spa.n_datas == 0 || spa.datas.is_null() {
+        // A buffer with no planes is not a frame; the next process callback gets the
+        // next one.
+        unsafe { (api.stream_queue)(link.stream, buffer) };
+        return;
+    }
     let mut chunks = [Chunk {
         offset: 0,
         size: 0,
@@ -428,6 +476,12 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         };
     }
 
+    let arrival = Arrival {
+        clock_ns: header.pts,
+        chunks: &chunks[..count],
+        gap: header.flags & abi::SPA_META_HEADER_FLAG_GAP != 0,
+        corrupted: header.flags & abi::SPA_META_HEADER_FLAG_CORRUPTED != 0,
+    };
     // Borrowed separately so a frame can be read out of the session while the hub's
     // own stop flag is written: the two are different fields of one value.
     let Hub {
@@ -439,7 +493,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         ..
     } = hub;
     let index = link.index;
-    match sessions[index].take(id, &chunks[..count], clock_ns) {
+    match sessions[index].take(id, arrival) {
         Ok(Some(frame)) => {
             // Safety: the sink is the one `run` was given, and `frame` borrows the
             // session only for the length of this call.
@@ -486,14 +540,15 @@ unsafe fn memory_of(spa: &SpaBuffer) -> Option<Memory> {
     }
 }
 
-/// The buffer's presentation time, from its `SPA_META_Header` metadata, or
-/// [`SPA_TIME_INVALID`](abi::SPA_TIME_INVALID) when it carries none.
+/// The buffer's `SPA_META_Header` metadata, which is where a video buffer's
+/// presentation time, gap and corruption marks live — none of them is a field on
+/// `spa_buffer`. A buffer with no such metadata is a buffer with no time stamp.
 ///
 /// # Safety
 /// `spa` must be the library's live buffer description.
-unsafe fn header_pts(spa: &SpaBuffer) -> i64 {
+unsafe fn header_of(spa: &SpaBuffer) -> Header {
     if spa.n_metas == 0 || spa.metas.is_null() {
-        return abi::SPA_TIME_INVALID;
+        return Header::ABSENT;
     }
     // Safety: `metas` holds `n_metas` entries for the life of the buffer.
     let metas = unsafe { std::slice::from_raw_parts(spa.metas, spa.n_metas as usize) };
@@ -502,8 +557,25 @@ unsafe fn header_pts(spa: &SpaBuffer) -> i64 {
             // Safety: the header metadata is a `spa_meta_header` and this is its
             // type; the library keeps it alive for the buffer's lifetime.
             let header = unsafe { &*(meta.data as *const SpaMetaHeader) };
-            return header.pts;
+            return Header {
+                pts: header.pts,
+                flags: header.flags,
+            };
         }
     }
-    abi::SPA_TIME_INVALID
+    Header::ABSENT
+}
+
+/// The two fields of `spa_meta_header` this crate acts on.
+struct Header {
+    pts: i64,
+    flags: u32,
+}
+
+impl Header {
+    /// No header metadata at all: no time stamp, no mark.
+    const ABSENT: Self = Self {
+        pts: abi::SPA_TIME_INVALID,
+        flags: 0,
+    };
 }
