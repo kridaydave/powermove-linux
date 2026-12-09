@@ -15,7 +15,7 @@ use crate::linux::{
     WaylandClientStatePtr,
     platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout_limit, read_secure_fd_with_timeout_limit},
 };
-use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, ClipboardReadError, Image, ImageFormat, hash};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -36,6 +36,18 @@ const SECURE_CLIPBOARD_READ_LIMIT: usize = 4 * 1024;
 
 fn refuse_owned_secure_clipboard_read(owns_clipboard: bool, self_mime_offered: bool) -> bool {
     owns_clipboard && self_mime_offered
+}
+
+pub(crate) enum PendingReadKind {
+    Text {
+        metadata: Option<filedescriptor::FileDescriptor>,
+    },
+    Image(ImageFormat),
+}
+
+pub(crate) struct PendingClipboardRead {
+    pub(crate) content: filedescriptor::FileDescriptor,
+    pub(crate) kind: PendingReadKind,
 }
 
 pub(crate) struct Clipboard {
@@ -363,6 +375,107 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    /// Starts the compositor transfer and returns only its pipe endpoints. The
+    /// potentially slow waits happen on a background executor, not in the UI
+    /// event loop. Reading the cached internal item remains synchronous because
+    /// no clipboard owner round trip is involved.
+    pub fn start_read(&mut self) -> Option<Result<PendingClipboardRead, ClipboardItem>> {
+        let offer = self.current_offer.as_ref()?;
+        if let Some(cached) = self.cached_read.clone() {
+            return Some(Err(cached));
+        }
+        if self.owns_clipboard() && offer.has_mime_type(&self.self_mime) {
+            return self.contents.clone().map(Err);
+        }
+
+        let text_mime = offer.mime_types.iter().find(|mime_type| {
+            ALLOWED_TEXT_MIME_TYPES
+                .iter()
+                .any(|allowed| allowed == *mime_type)
+        });
+        if let Some(text_mime) = text_mime {
+            let content_pipe = Pipe::new().unwrap();
+            offer.inner.receive_data(text_mime.clone(), unsafe {
+                BorrowedFd::borrow_raw(content_pipe.write.as_raw_fd())
+            });
+            let metadata = if offer.has_mime_type(METADATA_MIME_TYPE) {
+                let pipe = Pipe::new().unwrap();
+                offer.inner.receive_data(METADATA_MIME_TYPE.to_string(), unsafe {
+                    BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+                });
+                Some(pipe.read)
+            } else {
+                None
+            };
+            self.connection.flush().ok()?;
+            return Some(Ok(PendingClipboardRead {
+                content: content_pipe.read,
+                kind: PendingReadKind::Text { metadata },
+            }));
+        }
+
+        for format in ImageFormat::iter() {
+            let mime_type = format.mime_type();
+            if !offer.has_mime_type(mime_type) {
+                continue;
+            }
+            let pipe = Pipe::new().unwrap();
+            offer.inner.receive_data(mime_type.to_string(), unsafe {
+                BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+            });
+            self.connection.flush().ok()?;
+            return Some(Ok(PendingClipboardRead {
+                content: pipe.read,
+                kind: PendingReadKind::Image(format),
+            }));
+        }
+        None
+    }
+
+    pub fn finish_read(pending: PendingClipboardRead) -> Option<ClipboardItem> {
+        let bytes = read_fd_with_timeout_limit(
+            pending.content,
+            PIPE_READ_TIMEOUT,
+            CLIPBOARD_READ_LIMIT,
+        )
+        .ok()?;
+        match pending.kind {
+            PendingReadKind::Image(format) => {
+                let id = hash(&bytes);
+                Some(ClipboardItem {
+                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+                })
+            }
+            PendingReadKind::Text { metadata } => {
+                let text_content = String::from_utf8(bytes).ok()?;
+                let text = text_content.replace("\r\n", "\n");
+                let metadata = metadata.and_then(|fd| {
+                    read_fd_with_timeout_limit(fd, PIPE_READ_TIMEOUT, CLIPBOARD_READ_LIMIT)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                });
+                Some(match metadata {
+                    Some(metadata) => ClipboardItem::new_string_with_metadata(text, metadata),
+                    None => ClipboardItem::new_string(text),
+                })
+            }
+        }
+    }
+
+    pub fn read_async(
+        &mut self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> gpui::Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let pending = self.start_read();
+        executor.spawn(async move {
+            match pending {
+                Some(Ok(pending)) => Ok(Self::finish_read(pending)),
+                Some(Err(item)) => Ok(Some(item)),
+                None => Ok(None),
+            }
+        })
     }
 
     pub fn read_text_uncached_zeroizing(&mut self) -> Option<Zeroizing<String>> {

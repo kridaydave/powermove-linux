@@ -1826,7 +1826,7 @@ impl LinuxClient for X11Client {
         self.0
             .borrow()
             .clipboard
-            .is_owner(clipboard::ClipboardKind::Clipboard)
+            .is_owner_cached(clipboard::ClipboardKind::Clipboard)
     }
 
     fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
@@ -1844,6 +1844,17 @@ impl LinuxClient for X11Client {
             .get_any(clipboard::ClipboardKind::Clipboard)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
+    }
+
+    fn read_from_clipboard_async(
+        &self,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let state = self.0.borrow();
+        state.clipboard.read_async(
+            clipboard::ClipboardKind::Clipboard,
+            state.clipboard_item.clone(),
+            &state.common.background_executor,
+        )
     }
 
     fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {

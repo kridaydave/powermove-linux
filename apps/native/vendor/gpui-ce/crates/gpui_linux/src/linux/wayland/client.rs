@@ -1473,6 +1473,13 @@ impl LinuxClient for WaylandClient {
         self.0.borrow_mut().clipboard.read()
     }
 
+    fn read_from_clipboard_async(
+        &self,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let executor = self.0.borrow().common.background_executor.clone();
+        self.0.borrow_mut().clipboard.read_async(&executor)
+    }
+
     fn read_secure_text_from_clipboard(&self) -> Option<Zeroizing<String>> {
         self.0
             .borrow_mut()

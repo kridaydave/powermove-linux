@@ -189,6 +189,7 @@ impl XContext {
 #[derive(Default)]
 struct Selection {
     data: RwLock<Option<Vec<ClipboardData>>>,
+    owned: AtomicBool,
     /// Mutex around nothing to use with the below condvar.
     mutex: Mutex<()>,
     /// A condvar that is notified when the contents of this clipboard are changed.
@@ -378,6 +379,9 @@ impl Inner {
             .map_err(|_| Error::ClipboardOccupied)?;
 
         self.server.conn.flush().map_err(into_unknown)?;
+        self.selection_of(selection)
+            .owned
+            .store(true, Ordering::Relaxed);
 
         // Just setting the data, and the `serve_requests` will take care of the rest.
         let selection = self.selection_of(selection);
@@ -1001,6 +1005,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
                 if let Some(selection) = context.kind_of(event.selection) {
                     let selection = context.selection_of(selection);
+                    selection.owned.store(false, Ordering::Relaxed);
                     let mut data_guard = selection.data.write();
                     *data_guard = None;
 
@@ -1291,6 +1296,35 @@ impl Clipboard {
 
     pub fn is_owner(&self, selection: ClipboardKind) -> bool {
         self.inner.is_owner(selection).unwrap_or(false)
+    }
+
+    /// Ownership observed by this process without an X round trip. Writes set
+    /// it and the selection-clear event clears it, so menu rendering never
+    /// waits on the X server or another clipboard owner.
+    pub fn is_owner_cached(&self, selection: ClipboardKind) -> bool {
+        self.inner
+            .selection_of(selection)
+            .owned
+            .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn read_async(
+        &self,
+        selection: ClipboardKind,
+        owned_item: Option<ClipboardItem>,
+        executor: &gpui::BackgroundExecutor,
+    ) -> gpui::Task<Result<Option<ClipboardItem>, gpui::ClipboardReadError>> {
+        let clipboard = Self {
+            inner: Arc::clone(&self.inner),
+        };
+        executor.spawn(async move {
+            let item = if clipboard.is_owner(selection) {
+                owned_item
+            } else {
+                clipboard.get_any(selection).ok()
+            };
+            Ok(item)
+        })
     }
 }
 
