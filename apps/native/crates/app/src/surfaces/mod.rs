@@ -16,5 +16,5 @@ pub mod recovery;
 
 // Alerts are attached, except saving over a changed file, which needs a watcher.
 // Notices, popouts and pickers wait for the shell's document tabs.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 pub mod documents;

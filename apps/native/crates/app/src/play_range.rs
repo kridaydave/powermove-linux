@@ -6,11 +6,11 @@
 use crate::session::Controller;
 #[cfg(target_os = "macos")]
 use gpui::Context;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use pm_protocol::clock::TransportCommand;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use pm_protocol::common::PlaybackRate;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use pm_protocol::common::{TICKS_PER_SECOND, TickRange, Ticks};
 use std::path::{Path, PathBuf};
 
@@ -50,12 +50,12 @@ pub fn work_area(p: &pm_kernel::Published) -> Option<[f64; 2]> {
     let number = |i| work.at(i).and_then(|n| n.to_value().as_f64());
     Some([number(0)?, number(1)?])
 }
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 fn ticks(seconds: f64) -> Ticks {
     Ticks::new((seconds * TICKS_PER_SECOND as f64).round() as i64).unwrap_or(Ticks::ZERO)
 }
 /// The engine's loop for a run.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 pub fn loop_command(run: &Run) -> TransportCommand {
     TransportCommand::SetLoop {
         range: run.repeat.map(|[start, end]| TickRange {
@@ -83,7 +83,7 @@ pub fn save(profile: &Path, looping: bool) -> std::io::Result<()> {
 }
 
 /// Loop Playback and the run it shaped.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 pub struct Playback {
     pub looping: bool,
     /// A loop is set in the engine for the run in progress.
@@ -91,7 +91,7 @@ pub struct Playback {
     /// Where the run in progress stops (Loop off).
     pub stop: Option<f64>,
 }
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 impl Default for Playback {
     fn default() -> Self {
         Self {

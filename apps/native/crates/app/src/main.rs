@@ -65,6 +65,88 @@ fn node_string(node: &pm_model::Node) -> Option<&str> {
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod compile_shell;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod session;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/alert.rs"]
+mod alert;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod access;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/builtins.rs"]
+mod builtins;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/cloud_media.rs"]
+mod cloud_media;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/colour.rs"]
+mod colour;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/entry.rs"]
+mod entry;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/extensions.rs"]
+mod extensions;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/first_run.rs"]
+mod first_run;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/generated_panel.rs"]
+mod generated_panel;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/lifecycle.rs"]
+mod lifecycle;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/linked_sync.rs"]
+mod linked_sync;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/media.rs"]
+mod media;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/media_refresh.rs"]
+mod media_refresh;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/panels.rs"]
+mod panels;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/pages.rs"]
+mod pages;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/poster.rs"]
+mod poster;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/pro_media.rs"]
+mod pro_media;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/project_library.rs"]
+mod project_library;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/raster_overrides.rs"]
+mod raster_overrides;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/render_frames.rs"]
+mod render_frames;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/shader_panel.rs"]
+mod shader_panel;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/store_window.rs"]
+mod store_window;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/studio_panes.rs"]
+mod studio_panes;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/svg_source.rs"]
+mod svg_source;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/telemetry.rs"]
+mod telemetry;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/viewer2.rs"]
+mod viewer2;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/workspaces.rs"]
+mod workspaces;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod export_coordinator;
 #[cfg(target_os = "linux")]
 mod action_toast;

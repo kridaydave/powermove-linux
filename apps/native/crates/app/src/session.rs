@@ -2,7 +2,11 @@ use crate::shader_panel::ShaderPanelController as _;
 use crate::seams::file_drop::FileDrops;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
-use pm_engine_service::{EngineService, MediaCatalog, Viewer, ViewerConfig};
+use pm_engine_service::MediaCatalog;
+#[cfg(target_os = "macos")]
+use pm_engine_service::{EngineService, Viewer, ViewerConfig};
+#[cfg(target_os = "linux")]
+use pm_engine_service::runtime::{EngineHost, ViewerRuntime};
 use pm_kernel::{
     session::*,
     state::{StateOp, StateTransaction},
@@ -192,12 +196,16 @@ thread_local! {
 pub struct Controller {
     pub builtins: crate::builtins::Host,
     pub extensions: crate::extensions::Extensions,
+    #[cfg(target_os = "macos")]
     pub(crate) project_extension_scope: Option<(u64, pm_compat_runner::host::ProjectScope)>,
     pub font_broker: Option<pm_text::host::FontBroker>,
     /// Per-composition navigation view, scoped to the live document identity.
     composition_views: std::collections::BTreeMap<(u64, String), CompositionView>,
     pub kernel: KernelHandle,
+    #[cfg(target_os = "macos")]
     pub engine: Arc<EngineService>,
+    #[cfg(target_os = "linux")]
+    pub engine: Arc<dyn EngineHost>,
     pub host: Rc<RefCell<Host>>,
     pub profile: PathBuf,
     /// The original app's profile, when this Mac has one. A file it might hold
@@ -208,7 +216,10 @@ pub struct Controller {
     pub(crate) waiting_folders: Vec<pm_first_launch::WaitingFolder>,
     pub session: Option<SessionHandle>,
     pub published: Option<Arc<Published>>,
+    #[cfg(target_os = "macos")]
     pub viewer: Option<Viewer>,
+    #[cfg(target_os = "linux")]
+    pub viewer: Option<Arc<dyn ViewerRuntime>>,
     /// The viewer last told whether its window can be seen, and what.
     viewer_shown: Option<(u64, bool)>,
     /// The extension host last told whether the window can be seen, and what.
@@ -226,7 +237,10 @@ pub struct Controller {
     /// Proxies, optimized media and their Background Tasks.
     pub pro_media: Arc<crate::pro_media::ProMedia>,
     /// Window ▸ Background Tasks, while open.
+    #[cfg(target_os = "macos")]
     pub tasks_window: Option<Entity<crate::tasks_window::TasksWindow>>,
+    #[cfg(target_os = "linux")]
+    pub tasks_window: Option<()>,
     pub opening: bool,
     /// True when the current project was created via `+ New Project` and has
     /// never been explicitly saved by the user; closing untouched or choosing
@@ -236,7 +250,10 @@ pub struct Controller {
     pub(crate) recovery_cancel: Option<async_channel::Sender<()>>,
     /// Held while a project opens and its panels settle: no App Nap or
     /// background throttling.
+    #[cfg(target_os = "macos")]
     pub(crate) busy: Option<crate::platform::Busy>,
+    #[cfg(target_os = "linux")]
+    pub(crate) busy: Option<()>,
     /// The project an open is reading, shown until it lands or fails, and
     /// then until the panels have drawn it (`settling`).
     pub opening_name: Option<String>,
@@ -288,7 +305,7 @@ pub struct Controller {
     /// View › Viewer Media for this editor's viewers.
     pub media_mode: pm_engine_service::MediaMode,
     /// Preview Resolution (viewer bar) for this editor's viewers.
-    pub quality: pm_engine_service::Quality,
+    pub quality: pm_engine_service::policy::Quality,
     /// Currently focused group layer id (isolated in viewer and timeline like a composition).
     pub focus_group: Option<String>,
     /// What the open project delivers (Settings › Project › Output).
@@ -315,13 +332,19 @@ pub struct Controller {
     pub(crate) workspace_json: crate::generated_panel::WorkspaceJson,
     /// Generated panels' Off/On toggles: the system's segmented control per
     /// `panel#index`, kept while the control is shown.
+    #[cfg(target_os = "macos")]
     pub(crate) generated_switches:
         std::collections::HashMap<String, Entity<pm_shell::native_control::NativeControl>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) generated_switches: std::collections::HashMap<String, ()>,
     /// This window's shell view (its live layout).
     pub(crate) shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     /// Cloud media offered and downloading in this window.
     pub cloud: crate::cloud_media::State,
+    #[cfg(target_os = "macos")]
     pub captions: crate::captions_panel::State,
+    #[cfg(target_os = "linux")]
+    pub captions: (),
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
     pub notes: crate::notes_panel::State,
@@ -345,6 +368,7 @@ pub struct Controller {
     pub popout: Option<crate::viewer2::Popout>,
     /// Studio 3D views beyond the first (3d-studio.md §2).
     pub studio_panes: Vec<crate::studio_panes::Pane>,
+    #[cfg(target_os = "macos")]
     pub studio_pane_targets: Vec<objc2::rc::Retained<objc2_foundation::NSObject>>,
     pub studio_pane_sender: Option<async_channel::Sender<(usize, isize)>>,
     pub(crate) studio_pane_scenes: crate::studio_panes::PaneScenes,
@@ -355,7 +379,7 @@ pub struct Controller {
     /// window (the editor's, the popout's) is attached and follows them.
     pub resource_feed: pm_engine_service::resources::ResourceFeed,
     /// The editor viewer's last configured output (size, display, headroom).
-    pub main_output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
+    pub main_output: Rc<std::cell::Cell<Option<pm_engine_service::policy::Output>>>,
     pub selected: Option<String>,
     pub message: String,
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
@@ -424,7 +448,10 @@ pub struct Controller {
     pub closing_note: Option<String>,
     pub close_window: Option<gpui::AnyWindowHandle>,
     pub close_operation: Option<crate::mcp::Operation>,
+    #[cfg(target_os = "macos")]
     pub gizmo_layer: Option<crate::gizmo_layer::GizmoLayer>,
+    #[cfg(target_os = "linux")]
+    pub gizmo_layer: Option<()>,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
@@ -646,6 +673,7 @@ fn earlier_copy_alert(file: &str, copies: &[String]) -> crate::alert::Alert<bool
 }
 
 pub struct Bridge(pub Entity<Controller>);
+#[cfg(target_os = "macos")]
 impl pm_shell::integration::Integration for Bridge {
     fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
         cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
@@ -1069,6 +1097,7 @@ fn left_at(clock: Option<f64>, asked: Option<f64>) -> f64 {
 }
 /// Shown while an Undo or a save waits for an agent's edit to finish.
 pub(crate) const UNDO_WAITING: &str = "Undo waits for the agent's edit to finish";
+#[cfg(target_os = "macos")]
 impl Controller {
     /// Toggles that are on: menu checkmarks, and `list_commands` for agents.
     pub(crate) fn checked_commands(&self, cx: &App) -> std::collections::BTreeSet<String> {
@@ -1195,6 +1224,7 @@ mod first_save_tests {
     }
 }
 /// A background project has a question: the editor in front says so once.
+#[cfg(target_os = "macos")]
 pub(crate) fn tell_front_waiting(asking: gpui::EntityId, name: &str, cx: &mut App) {
     let shown = crate::entry::editors(cx)
         .into_iter()
@@ -1290,6 +1320,7 @@ mod raw_error_tests {
         }
     }
 }
+#[cfg(target_os = "macos")]
 impl Controller {
     /// A program's error value left in the status line goes to the Error Log
     /// and reads as [`RAW_ERROR_NOTE`] until the next edit (PM-476).
@@ -6174,6 +6205,390 @@ impl Controller {
         true
     }
 }
+
+#[cfg(target_os = "linux")]
+impl Controller {
+    /// Linux compile-closure constructor. This is the real session owner: it
+    /// keeps the kernel session/publication and controller state, while the
+    /// platform viewer/runtime remains behind the C09 object seam. Extension
+    /// execution and pro-media generation stay capability-gated off.
+    pub fn new(
+        kernel: KernelHandle,
+        engine: Arc<dyn EngineHost>,
+        profile: PathBuf,
+        electron: Option<PathBuf>,
+        mcp: Arc<crate::mcp::Host>,
+        host: Rc<RefCell<Host>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        crate::diag::EDITORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pro_media = Arc::new(crate::pro_media::ProMedia::new(
+            profile.clone(),
+            crate::media::objects_dir(&profile),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        let mut builtins = crate::builtins::Host::default();
+        builtins.export_tasks = crate::export_coordinator::tasks();
+        let extensions = crate::extensions::Extensions::default();
+        let resource_feed =
+            pm_engine_service::resources::ResourceFeed::new(extensions.resources.clone());
+        Self {
+            builtins,
+            extensions,
+            font_broker: None,
+            composition_views: Default::default(),
+            kernel,
+            engine,
+            profile,
+            electron,
+            waiting_folders: vec![],
+            host,
+            session: None,
+            published: None,
+            viewer: None,
+            viewer_shown: None,
+            extensions_shown: None,
+            media: MediaCatalog::default(),
+            linked_sync: Default::default(),
+            media_refresh: Default::default(),
+            thumbs: Default::default(),
+            media_base: MediaCatalog::default(),
+            media_resolved: false,
+            pro_media,
+            tasks_window: None,
+            opening: false,
+            unsaved_new: false,
+            recovery_cancel: None,
+            busy: None,
+            opening_name: None,
+            ghost_aspect: None,
+            ghost_picture: None,
+            ghost_retired: Vec::new(),
+            viewer_poster: None,
+            last_frame_watch: Default::default(),
+            opening_workspace: None,
+            front_restore: false,
+            ghosted: Default::default(),
+            revealed: Default::default(),
+            settling: None,
+            open_timer: Default::default(),
+            telemetry_open: None,
+            telemetry_panels: None,
+            after_open: Default::default(),
+            settling_open: 0,
+            rows: Default::default(),
+            saving_note: false,
+            output_mode: crate::viewer2::OutputMode::from_env(),
+            media_mode: Default::default(),
+            quality: Default::default(),
+            focus_group: None,
+            project_output: pm_protocol::color::ProjectOutput::Sdr,
+            scopes: Default::default(),
+            perf: Default::default(),
+            mixer: Default::default(),
+            workspace_store: Default::default(),
+            workspaces_status: String::new(),
+            generated_menu_layer: None,
+            agent_panel_sweep: false,
+            agent_panel_builds: Default::default(),
+            panel_builds: Default::default(),
+            panel_build_views: Default::default(),
+            workspace_json: Default::default(),
+            generated_switches: Default::default(),
+            shell: None,
+            cloud: Default::default(),
+            captions: Default::default(),
+            shader: Default::default(),
+            takes: Default::default(),
+            notes: Default::default(),
+            safe_areas: false,
+            guides: false,
+            channels: Default::default(),
+            part_focus: None,
+            rulers: false,
+            timeline_shown: None,
+            grid: false,
+            skimming: Default::default(),
+            shuttle: Default::default(),
+            playback: Default::default(),
+            popout: None,
+            studio_panes: vec![],
+            studio_pane_sender: None,
+            studio_pane_scenes: Default::default(),
+            render_wait: 0,
+            resource_feed,
+            main_output: Default::default(),
+            selected: None,
+            // The status bar holds facts, not instructions (review shell 2 #11).
+            message: "No project".into(),
+            raw_note_at: None,
+            action_toast: None,
+            svg_sources: Default::default(),
+            path: None,
+            recent: vec![],
+            frame_facts: Default::default(),
+            library: None,
+            home: false,
+            home_visible: false,
+            pages: Default::default(),
+            store: None,
+            page_drawn: false,
+            reopening: false,
+            restoring: false,
+            playback_wake: None,
+            errors: crate::error_log::shared(cx),
+            rate: pm_time::Rate::FPS_30,
+            dimensions: [1920., 1080.],
+            background: None,
+            keyframes: 0,
+            recovery_pending: false,
+            stop_offered: None,
+            reopening_stopped: false,
+            mcp,
+            job_overrides: Default::default(),
+            poster_revision: None,
+            window_key: 0,
+            close_pending: false,
+            closed_for_quit: false,
+            replace_with: None,
+            unprotected: false,
+            closing_note: None,
+            close_window: None,
+            close_operation: None,
+            gizmo_layer: None,
+            gizmo_marks: Vec::new(),
+            tool: "toolSelect".into(),
+            shape_variant: "rect".into(),
+            view: Default::default(),
+            view_write: None,
+            disabled: crate::layer_commands::disabled_indexed(
+                None,
+                &[],
+                &Default::default(),
+                false,
+            ),
+            command_rows: None,
+            studio_eligibility: StudioEligibility::default(),
+            transition_menu: Default::default(),
+            save_pending: false,
+            choosing_save_path: false,
+            close_after_save: None,
+            imports: Default::default(),
+            importing: None,
+            shortcut_recording: None,
+            shortcut_asked: None,
+            workspace_after_open: false,
+            keymap_revision: None,
+            keymap_seen: None,
+            shortcuts_page: serde_json::Value::Null,
+            nudge_mark: None,
+            nudge_idle: None,
+        }
+    }
+
+    /// Minimal publication refresh owned by the controller. Unlike the macOS
+    /// implementation this does not start viewers, extension runtimes or
+    /// media workers; those join seam by seam. It is still the same session
+    /// state, never a delegation to the legacy Linux editor.
+    pub(crate) fn refresh_compile_publication(&mut self) {
+        if let Some(session) = &self.session {
+            self.published = self.kernel.published(&session.project);
+            if let Some(p) = &self.published {
+                self.path = p.path.clone();
+                self.rate = published_rate(p);
+                self.dimensions = composition_size(
+                    p.snapshot.root().and_then(|r| r.get("w")).and_then(crate::node_number).unwrap_or(1920.),
+                    p.snapshot.root().and_then(|r| r.get("h")).and_then(crate::node_number).unwrap_or(1080.),
+                );
+                self.message = if p.dirty { "Edited".into() } else { "Saved".into() };
+            }
+        } else {
+            self.published = None;
+        }
+    }
+
+    /// Opens a kernel session through the controller path used by the compile
+    /// shell's fixture tests. Recovery questions remain unhandled in this
+    /// internal target and are reported as unavailable rather than silently
+    /// recovered or discarded.
+    pub fn compile_open(
+        &mut self,
+        id: &str,
+        source: SessionSource,
+    ) -> Result<(), String> {
+        let reply = self
+            .kernel
+            .shell(ShellCall::Open {
+                id: id.into(),
+                source,
+                electron_profile: self.electron.clone(),
+            })
+            .wait()
+            .ok_or("kernel stopped")?
+            .map_err(|error| error.to_string())?;
+        match reply {
+            ShellReply::Opened { session, .. } => {
+                self.session = Some(session);
+                self.refresh_compile_publication();
+                Ok(())
+            }
+            ShellReply::RecoveryRequired { .. } => Err("recovery requires a product shell decision".into()),
+            other => Err(format!("unexpected open reply: {other:?}")),
+        }
+    }
+
+    /// Saves the controller's owned session through the kernel shell path.
+    pub fn compile_save(&mut self) -> Result<(), String> {
+        let session = self.session.clone().ok_or("no project")?;
+        let reply = self
+            .kernel
+            .shell(ShellCall::Save(session))
+            .wait()
+            .ok_or("kernel stopped")?
+            .map_err(|error| error.to_string())?;
+        match reply {
+            ShellReply::Saved { .. } => {
+                self.refresh_compile_publication();
+                Ok(())
+            }
+            other => Err(format!("unexpected save reply: {other:?}")),
+        }
+    }
+
+    /// The store as this window sees it; the same `Rc` until it changes.
+    pub fn workspace_store(&self) -> Rc<pm_shell::workspace::Store> {
+        fn json(v: &pm_model::Value) -> serde_json::Value {
+            serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or_default()
+        }
+        let state = self.kernel.state();
+        let project = match &self.published {
+            Some(p) => Some(p.workspace.clone()),
+            None => self.opening_workspace.clone(),
+        };
+        let mut cache = self.workspace_store.0.borrow_mut();
+        if let Some((revision, seen, store)) = &*cache
+            && *revision == state.revision
+            && *seen == project
+        {
+            return store.clone();
+        }
+        let setting = |key: &str| {
+            state.settings.get(key).and_then(pm_model::Value::as_str).map(str::to_owned)
+        };
+        let stored = state.settings.get("workspaces").map(json)
+            .and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        let trashed = state.settings.get("workspaceTrash").map(json)
+            .and_then(|v| v.as_array().cloned()).unwrap_or_default()
+            .iter().filter_map(|w| w["id"].as_str().map(str::to_owned)).collect();
+        let store = Rc::new(pm_shell::workspace::Store {
+            trashed,
+            records: pm_shell::workspace::seeded(&stored),
+            current: setting("workspace"),
+            default: setting("defaultWorkspace"),
+            project: project.as_ref().map(json),
+            project_id: self.session.as_ref().map(|s| s.project.clone()),
+        });
+        *cache = Some((state.revision, project, store.clone()));
+        store
+    }
+
+    /// Sends `write` to the kernel. A project workspace is project data;
+    /// without a project it is profile state.
+    pub fn write_workspace(&self, write: pm_shell::workspace::Write) {
+        use pm_shell::workspace::Write;
+        fn model(v: &serde_json::Value) -> Option<pm_model::Value> {
+            pm_model::json::parse(&v.to_string()).ok()
+        }
+        let ops = match write {
+            Write::Active { before, after } => {
+                let (Some(expected), Some(next)) = (model(&before), model(&after)) else { return; };
+                if let Some(session) = &self.session {
+                    drop(self.kernel.call(
+                        &session.project,
+                        Request::new(Caller::native(), WorkspaceCall::Replace { expected, next }),
+                    ));
+                    return;
+                }
+                let id = after["id"].as_str().map(pm_model::Value::from);
+                vec![
+                    StateOp::Workspace { record: next, base: Some(expected) },
+                    StateOp::Setting { key: "workspace".into(), value: id },
+                ]
+            }
+            Write::Upsert(record) => match model(&record) {
+                Some(record) => vec![StateOp::Workspace { record, base: None }],
+                None => return,
+            },
+            Write::Archive(id) => vec![StateOp::ArchiveWorkspace {
+                id,
+                deleted_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0., |d| d.as_millis() as f64),
+            }],
+            Write::Default(id) => vec![StateOp::Setting {
+                key: "defaultWorkspace".into(),
+                value: Some(id.as_str().into()),
+            }],
+        };
+        drop(self.kernel.state_transaction(StateTransaction { expected_revision: None, ops }));
+    }
+
+    pub(crate) fn playing(&self) -> bool { false }
+    pub(crate) fn offline_count(&self) -> usize { 0 }
+    pub(crate) fn status_text(&self) -> String { self.message.clone() }
+
+    /// Compile-shell command surface. Real integration commands join as their
+    /// product seams converge; extension routes refuse through the capability
+    /// answer instead of reaching an absent host.
+    pub(crate) fn surface_command(
+        &mut self,
+        name: &str,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        if crate::seams::extensions::extension_route(name) {
+            self.message = crate::seams::extensions::LINUX_UNAVAILABLE.into();
+            return true;
+        }
+        if name == "compileShell.ping" {
+            self.message = "compile shell ping".into();
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl pm_shell::integration::Integration for Bridge {
+    fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
+        cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
+        let shell = cx.weak_entity();
+        self.0.update(cx, |v, _| v.shell = Some(shell));
+    }
+    fn command(&self, cmd: &ShellCommand, _w: &mut Window, cx: &mut App) -> bool {
+        self.0.update(cx, |v, cx| v.surface_command(&cmd.name, cx))
+    }
+    fn panel(&self, _id: &str, _bounds: pm_shell::layout::Rect, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
+    fn workspaces(&self, cx: &App) -> Option<Rc<pm_shell::workspace::Store>> {
+        Some(self.0.read(cx).workspace_store())
+    }
+    fn write_workspace(&self, write: pm_shell::workspace::Write, cx: &mut App) {
+        self.0.read(cx).write_workspace(write);
+    }
+    fn project_id(&self, cx: &App) -> Option<String> {
+        self.0.read(cx).session.as_ref().map(|s| s.project.clone())
+    }
+    fn status(&self, cx: &App) -> String {
+        self.0.read(cx).status_text()
+    }
+    fn status_trailing(&self, cx: &App) -> String {
+        let c = self.0.read(cx);
+        if c.published.is_none() { return String::new(); }
+        panels::format_facts(c.dimensions, c.rate.to_f64())
+    }
+    fn drop_paths(&self, _paths: Vec<PathBuf>, _cx: &mut App) {}
+}
+
 /// Where an open project comes from, to open it again.
 pub(crate) fn reopen_source(
     p: &pm_kernel::Published,
@@ -6311,17 +6726,21 @@ pub(crate) fn close_tab_target(page: bool, project: bool, tabs: bool, editors: u
 impl Drop for Controller {
     fn drop(&mut self) {
         crate::diag::EDITORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        self.end_region_pick();
-        if let Some(v) = &self.viewer {
-            v.retire();
-        }
-        if let Some(p) = self.popout.take() {
-            p.shutdown();
+        #[cfg(target_os = "macos")]
+        {
+            self.end_region_pick();
+            if let Some(v) = &self.viewer {
+                v.retire();
+            }
+            if let Some(p) = self.popout.take() {
+                p.shutdown();
+            }
         }
     }
 }
 /// Points the engine's disk render cache at Storage › Renders (and finds its
 /// frames again after Clear…), off the main thread.
+#[cfg(target_os = "macos")]
 pub(crate) fn sync_render_storage(
     pro_media: &Arc<crate::pro_media::ProMedia>,
     engine: &Arc<EngineService>,

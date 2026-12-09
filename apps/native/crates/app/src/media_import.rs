@@ -20,6 +20,13 @@ pub(crate) fn lookup_received_drop(
     system_file_drops().lease_for_paths(paths).map(lease_as_media)
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+/// An extension import token, preserved as data while execution is gated off.
+pub(crate) struct ExtensionImport {
+    pub answer: u64,
+    pub file: u64,
+}
+
 #[cfg(target_os = "macos")]
 /// An extension's `assets.import`: the realm promise to answer and the held file.
 pub(crate) struct ExtensionImport {

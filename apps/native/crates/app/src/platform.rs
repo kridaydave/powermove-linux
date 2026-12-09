@@ -141,3 +141,8 @@ pub(crate) use macos::*;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+pub(crate) fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {
+    // linux_compile_shell_history_labels: the converged menu seam owns this later.
+}

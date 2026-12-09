@@ -204,7 +204,7 @@ fn report_activation() {
 /// not paint or handle input.
 /// Live editor controllers, for the probe line: a closed window's editor
 /// must go (stability soak).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 pub static EDITORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(target_os = "macos")]
@@ -336,3 +336,14 @@ pub fn trace_unhide() {
     // Kept for the life of the process.
     std::mem::forget(token);
 }
+
+/// Compile-shell open milestones; tracing itself remains a macOS launch concern.
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[derive(Default)]
+pub struct OpenTimer;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+impl OpenTimer {
+    pub fn begin(&mut self) {}
+    pub fn mark(&self, _stage: &str, _extra: serde_json::Value) {}
+}
+// LINUX_COMPILE_OPEN_TIMER
