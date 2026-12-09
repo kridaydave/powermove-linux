@@ -1113,15 +1113,9 @@ async fn execute_inner(
     let hosting = crate::seams::extensions::ExtensionCapabilityGate::hosting(
         &crate::seams::extensions::MacExtensionCapability,
     );
-    let range = crate::seams::extensions::RenderRange::new(
-        pm_time::seconds_from_ticks(settings.range.start.get()),
-        pm_time::seconds_from_ticks(settings.range.end.get()),
-    )
-    .unwrap_or(crate::seams::extensions::RenderRange { start: 0., end: 1. });
     let extension_preflight = crate::seams::extensions::delivery_preflight(
         &frozen.publication.snapshot.document,
         frozen.publication.snapshot.render_comp().as_str(),
-        range,
         &hosting,
     );
     debug_assert!(extension_preflight.clean());

@@ -529,6 +529,7 @@ impl TimelineClient {
                     doc_id: p.snapshot.doc_id,
                     revision: document.revision(),
                     document: std::sync::Arc::new(document),
+                    extension_bundle: p.snapshot.extension_bundle.clone(),
                 },
                 gain_commands: preview.gain.then(|| commands.clone().into()),
                 trimmed,
@@ -595,6 +596,7 @@ impl TimelineClient {
                 doc_id: p.snapshot.doc_id,
                 revision,
                 document: std::sync::Arc::new(document),
+                extension_bundle: p.snapshot.extension_bundle.clone(),
             },
         });
         Ok(preview_ack(p.revision()))

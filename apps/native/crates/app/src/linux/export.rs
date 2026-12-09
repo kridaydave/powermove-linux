@@ -699,7 +699,7 @@ fn portable_staged_with_options(
     let output =
         AtomicOutput::new(destination, overwrite, None).map_err(|error| error.to_string())?;
     let staged = output.temp_path().to_path_buf();
-    let plan = store
+    let mut plan = store
         .prepare_save(
             SaveTarget::SaveAs {
                 path: staged,
@@ -708,6 +708,13 @@ fn portable_staged_with_options(
             options,
         )
         .map_err(|error| error.to_string())?;
+    // The untitled store has no envelope, so a portable copy would lose the
+    // source project's inert extension records without this.
+    if !snapshot.extension_bundle.is_empty() {
+        let manifest = snapshot.extension_bundle.get("extensions/manifest").cloned();
+        let files = snapshot.extension_bundle.get("extensions/files").cloned();
+        plan.set_export_extension_bundle(manifest, files);
+    }
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".into());
     }
@@ -738,25 +745,15 @@ fn portable_staged(
 fn rendered_delivery_preflight(
     snapshot: &pm_kernel::Snapshot,
     options: &Options,
-    playhead: f64,
 ) -> Result<(), String> {
     if options.format == Format::Json {
         // A portable project copies inert data; it renders no frames.
         return Ok(());
     }
-    let planned = pm_builtins::delivery::plan(snapshot, options, playhead)?;
-    let settings = planned.settings.ok_or("Missing render settings")?;
-    let Some(range) = crate::seams::extensions::RenderRange::new(
-        pm_time::seconds_from_ticks(settings.range.start.get()),
-        pm_time::seconds_from_ticks(settings.range.end.get()),
-    ) else {
-        return Err("Invalid export range".into());
-    };
     let hosting = LinuxExtensionCapability.hosting();
     let preflight = crate::seams::extensions::delivery_preflight(
         &snapshot.document,
         &snapshot.render_comp(),
-        range,
         &hosting,
     );
     match preflight.delivery_refusal() {
@@ -774,11 +771,7 @@ fn run_frozen_export(
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".into());
     }
-    rendered_delivery_preflight(
-        &frozen.publication.snapshot,
-        &frozen.options,
-        frozen.playhead,
-    )?;
+    rendered_delivery_preflight(&frozen.publication.snapshot, &frozen.options)?;
     let media = engine::Media::resolve(&frozen.publication.snapshot, frozen.media_table.clone())
         .map_err(|error| format!("{error:#}"))?;
     if frozen.options.format == Format::Json {
@@ -1017,11 +1010,9 @@ impl Editor {
                 )
             }
         };
-        if let Err(message) = rendered_delivery_preflight(
-            &request.publication.snapshot,
-            &request.options,
-            request.playhead,
-        ) {
+        if let Err(message) =
+            rendered_delivery_preflight(&request.publication.snapshot, &request.options)
+        {
             let _ = runtime.observe_export(json!({"phase":"failed","message":message}));
             self.message(message, cx);
             return;
@@ -1502,6 +1493,59 @@ mod tests {
         pm_kernel::DocumentStore::new_untitled(project).snapshot()
     }
 
+    #[test]
+    fn portable_export_preserves_the_source_projects_extension_bundle() {
+        use pm_kernel::project_io::{OpenOptions, SaveTarget, open_project};
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = pm_model::json::parse(
+            r#"{"version":1,"entries":[{"id":"toy","name":"Toy","version":"1.0","author":"Example","source":"store","storeId":"store-toy","hash":null,"bytes":0,"items":[],"status":"unavailable"}]}"#,
+        )
+        .unwrap();
+        let files = pm_model::json::parse(r#"{"toy":{"manifest.json":"e30="}}"#).unwrap();
+        let project = pm_model::json::parse(
+            r##"{"id":"P","name":"Film","compId":"main","w":64,"h":64,"fps":30,"dur":10,"work":[0,10],"layers":[],"assets":{}}"##,
+        )
+        .unwrap();
+        let mut authoring = pm_kernel::DocumentStore::new_untitled(project);
+        let authored = dir.path().join("authored.pmv");
+        let mut plan = authoring
+            .prepare_save(
+                SaveTarget::SaveAs {
+                    path: authored.clone(),
+                    replace: true,
+                },
+                pm_kernel::project_io::SaveOptions::default(),
+            )
+            .unwrap();
+        plan.set_export_extension_bundle(Some(manifest.clone()), Some(files.clone()));
+        authoring.finish_save(plan.run().unwrap()).unwrap();
+
+        // Opening the way a Linux session does, the snapshot carries the records.
+        let opened = open_project(&authored, OpenOptions::default()).unwrap();
+        let snapshot = pm_kernel::DocumentStore::open(opened).snapshot();
+        assert!(!snapshot.extension_bundle.is_empty());
+
+        // A portable copy keeps them instead of dropping them with the envelope.
+        let copy = dir.path().join("copy.pmv");
+        portable_staged(
+            &snapshot,
+            &Default::default(),
+            &copy,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let reopened = open_project(&copy, OpenOptions::default()).unwrap();
+        assert_eq!(
+            reopened.file.envelope.extra.get("extensions/manifest"),
+            Some(&manifest)
+        );
+        assert_eq!(
+            reopened.file.envelope.extra.get("extensions/files"),
+            Some(&files)
+        );
+    }
+
     // Immediate and queued exports both enter through this preflight; frozen
     // retries pass through it again inside run_frozen_export.
     #[test]
@@ -1510,7 +1554,7 @@ mod tests {
             r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
         );
         let options = Options::new(64, 64, 30.);
-        let refusal = rendered_delivery_preflight(&with_extension, &options, 0.).unwrap_err();
+        let refusal = rendered_delivery_preflight(&with_extension, &options).unwrap_err();
         assert!(refusal.contains("toy.effect"), "{refusal}");
         assert!(refusal.contains("extension behavior"), "{refusal}");
         assert!(refusal.contains("preserved"), "{refusal}");
@@ -1518,20 +1562,23 @@ mod tests {
         // A portable copy renders no frames: inert data is exported, never refused.
         let mut portable = Options::new(64, 64, 30.);
         portable.format = Format::Json;
-        assert!(rendered_delivery_preflight(&with_extension, &portable, 0.).is_ok());
+        assert!(rendered_delivery_preflight(&with_extension, &portable).is_ok());
 
-        // Outside the render range the same reference does not refuse: the
-        // work area is [0, 10) but the layer starts at second 20.
+        // The renderer's capability check is composition-wide: it routes a
+        // layer's enabled effects wherever the layer sits. So an extension
+        // reference outside the render range must refuse too — preflighting
+        // it through would only move the failure inside the render worker.
         let outside = preflight_snapshot(
             r##"{"id":"A","type":"shape","from":20,"dur":2,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
         );
-        assert!(rendered_delivery_preflight(&outside, &options, 0.).is_ok());
+        let refusal = rendered_delivery_preflight(&outside, &options).unwrap_err();
+        assert!(refusal.contains("toy.effect"), "{refusal}");
 
         // No extension reference, no refusal.
         let clean = preflight_snapshot(
             r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"blur","on":true,"p":{}}],"d":{}}"##,
         );
-        assert!(rendered_delivery_preflight(&clean, &options, 0.).is_ok());
+        assert!(rendered_delivery_preflight(&clean, &options).is_ok());
     }
 
     #[test]

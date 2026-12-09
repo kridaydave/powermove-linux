@@ -55,6 +55,27 @@ fn workspace_model(v: &serde_json::Value) -> Option<pm_model::Value> {
     pm_model::json::parse(&v.to_string()).ok()
 }
 
+
+/// The hosted workspace's one status line. A transient editor message says
+/// what just happened; behind it a persistent preview error or the extension
+/// degradation notice is the state that does not clear itself.
+pub(super) fn status_line(
+    status: &str,
+    preview_error: Option<&str>,
+    extension_notice: Option<&str>,
+) -> String {
+    if !status.is_empty() {
+        return status.to_owned();
+    }
+    if let Some(error) = preview_error {
+        return error.to_owned();
+    }
+    if let Some(notice) = extension_notice {
+        return notice.to_owned();
+    }
+    String::new()
+}
+
 impl Editor {
     /// The shell's workspace store is the kernel's, exactly as on macOS:
     /// named workspaces and defaults are kernel settings, while the active
@@ -450,12 +471,11 @@ impl Integration for Bridge {
 
     fn status(&self, cx: &App) -> String {
         let editor = self.0.read(cx);
-        editor
-            .preview_error
-            .as_deref()
-            .filter(|_| editor.status.is_empty())
-            .unwrap_or(&editor.status)
-            .to_owned()
+        status_line(
+            &editor.status,
+            editor.preview_error.as_deref(),
+            editor.extension_preview_notice.as_deref(),
+        )
     }
 
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
@@ -465,6 +485,15 @@ impl Integration for Bridge {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_status_line_prefers_transient_then_error_then_extension_notice() {
+        use super::status_line;
+        assert_eq!(status_line("Copied", Some("error"), Some("notice")), "Copied");
+        assert_eq!(status_line("", Some("error"), Some("notice")), "error");
+        assert_eq!(status_line("", None, Some("notice")), "notice");
+        assert_eq!(status_line("", None, None), "");
+    }
+
     use super::{Bridge, quit_command};
     use gpui::{AppContext as _, EmptyView, TestAppContext};
     use pm_kernel::KernelActor;

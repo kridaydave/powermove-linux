@@ -193,6 +193,7 @@ impl DocumentSource {
                 doc_id: 0,
                 revision: document.revision(),
                 document,
+                extension_bundle: Default::default(),
             },
             media,
             meshes: Mutex::default(),

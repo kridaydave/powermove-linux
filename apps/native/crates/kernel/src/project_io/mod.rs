@@ -297,6 +297,20 @@ impl MediaTable {
     }
 }
 
+/// The inert extension records of an opened file's envelope
+/// (`extensions/manifest` and `extensions/files`, absent members skipped).
+/// Extension entries are immutable for the life of an open document, so one
+/// extraction at open cannot go stale.
+pub fn extension_bundle(file: &ProjectFile) -> pm_model::json::Map {
+    let mut bundle = pm_model::json::Map::new();
+    for key in ["extensions/manifest", "extensions/files"] {
+        if let Some(value) = file.envelope.extra.get(key) {
+            bundle.insert(key, value.clone());
+        }
+    }
+    bundle
+}
+
 /// The saved document minus the project.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Envelope {

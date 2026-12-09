@@ -11,6 +11,7 @@ fn snapshot(cx: &Cx<'_>) -> crate::Snapshot {
         doc_id: 0,
         revision: 0,
         document: std::sync::Arc::new(pm_model::Document::from_root(Some(cx.root().clone()), 0)),
+        extension_bundle: Default::default(),
     }
 }
 pub(super) use pm_scene3d::geometry::RetainedAssets as AssetBounds;

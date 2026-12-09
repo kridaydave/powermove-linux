@@ -1206,6 +1206,7 @@ fn import(
                     Some(cx.root().clone()),
                     0,
                 )),
+                extension_bundle: Default::default(),
             };
             let args = pm_scene3d::to_model(&operation);
             let geometry = prepare_geometry(

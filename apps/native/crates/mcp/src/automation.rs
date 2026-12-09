@@ -1742,6 +1742,7 @@ mod retired_archive_projection_tests {
             doc_id: 0,
             revision: 0,
             document: std::sync::Arc::new(pm_model::Document::new(Some(value), 0)),
+            extension_bundle: Default::default(),
         };
         let p = super::document_json(&snapshot).unwrap();
         assert!(p.get("native3dHistoryArchive").is_none());

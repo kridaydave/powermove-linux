@@ -424,6 +424,7 @@ mod layer_reveal_tests {
             doc_id: 1,
             revision: 0,
             document: Arc::new(pm_model::Document::from_root(Some(root), 0)),
+            extension_bundle: Default::default(),
         };
         let mut model = TimelineModel::default();
         model.index = Arc::new(crate::TimelineIndex::from_snapshot(&snapshot));
@@ -461,6 +462,7 @@ mod layer_reveal_tests {
             doc_id: 1,
             revision: 0,
             document: Arc::new(pm_model::Document::from_root(Some(root), 0)),
+            extension_bundle: Default::default(),
         };
         let mut model = TimelineModel::default();
         model.index = Arc::new(crate::TimelineIndex::from_snapshot(&snapshot));
@@ -531,12 +533,14 @@ mod layer_reveal_tests {
             doc_id: pub0.snapshot.doc_id,
             revision: 0,
             document: Arc::new(pm_model::Document::from_root(Some(before), 0)),
+            extension_bundle: pub0.snapshot.extension_bundle.clone(),
         };
         let mut pub1 = pub0.clone();
         pub1.snapshot = pm_kernel::Snapshot {
             doc_id: pub0.snapshot.doc_id,
             revision: 1,
             document: Arc::new(pm_model::Document::from_root(Some(after), 1)),
+            extension_bundle: pub0.snapshot.extension_bundle.clone(),
         };
         let mut model = TimelineModel::default();
         model.sync(&pub0);

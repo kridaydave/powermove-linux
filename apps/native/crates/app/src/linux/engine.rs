@@ -149,18 +149,12 @@ pub fn export(
         draft_from_proxies: false,
         delivery: Default::default(),
     };
-    let range = crate::seams::extensions::RenderRange::new(
-        pm_time::seconds_from_ticks(settings.range.start.get()),
-        pm_time::seconds_from_ticks(settings.range.end.get()),
-    )
-    .context("Invalid export range")?;
     let hosting = crate::seams::extensions::ExtensionCapabilityGate::hosting(
         &crate::seams::extensions::LinuxExtensionCapability,
     );
     let preflight = crate::seams::extensions::delivery_preflight(
         &snapshot.document,
         &snapshot.render_comp(),
-        range,
         &hosting,
     );
     if let Some(message) = preflight.delivery_refusal() {

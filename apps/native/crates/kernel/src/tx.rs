@@ -1896,6 +1896,7 @@ impl Project {
                         doc_id: self.store.doc_id(),
                         revision: entry.before.revision(),
                         document: entry.before.clone(),
+                        extension_bundle: self.store.extension_bundle.clone(),
                     });
                     Reply::Before(before)
                 }
@@ -2711,6 +2712,7 @@ impl Project {
             doc_id: self.store.doc_id(),
             revision: entry.before.revision(),
             document: entry.before.clone(),
+            extension_bundle: self.store.extension_bundle.clone(),
         })
     }
 

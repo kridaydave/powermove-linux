@@ -45,6 +45,11 @@ pub struct Snapshot {
     pub doc_id: u64,
     pub revision: u64,
     pub document: Arc<Document>,
+    /// The opened file's inert extension records (`extensions/manifest`,
+    /// `extensions/files`), captured once at open. Extension entries are
+    /// immutable: no edit can change them, so they cannot go stale. Empty
+    /// for a new project.
+    pub extension_bundle: Arc<pm_model::json::Map>,
 }
 
 impl Snapshot {
@@ -294,6 +299,7 @@ pub struct DocumentStore {
     doc_id: u64,
     current: Arc<Document>,
     file: ProjectFile,
+    pub(crate) extension_bundle: Arc<pm_model::json::Map>,
     history: History,
     /// Whether the history now differs from the file's `history` member.
     history_owned: bool,
@@ -461,6 +467,7 @@ impl DocumentStore {
         if let Some(root) = current.root() {
             crate::media_versions::hydrate_embedded(root, &mut file.media);
         }
+        let extension_bundle = std::sync::Arc::new(crate::project_io::extension_bundle(&file));
         let queries = QueryContext::new(&current);
         let layer_index = model::LayerIndex::new(current.root());
         let token = history.state_token();
@@ -480,6 +487,7 @@ impl DocumentStore {
             doc_id: new_doc_id(),
             current,
             file,
+            extension_bundle,
             history,
             history_owned,
             archive_judged: Default::default(),
@@ -571,6 +579,7 @@ impl DocumentStore {
             doc_id: self.doc_id,
             revision: self.revision(),
             document: self.current.clone(),
+            extension_bundle: self.extension_bundle.clone(),
         }
     }
 

@@ -112,20 +112,6 @@ pub fn inspect_bundle(extra: &pm_model::Map) -> BundleCapability {
     }
 }
 
-/// Half-open seconds interval `[start, end)` of a rendered delivery.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RenderRange {
-    pub start: f64,
-    pub end: f64,
-}
-
-impl RenderRange {
-    pub fn new(start: f64, end: f64) -> Option<Self> {
-        (start.is_finite() && end.is_finite() && start >= 0. && end > start)
-            .then_some(Self { start, end })
-    }
-}
-
 /// The platform-neutral answer every preview and delivery path shares. When
 /// extension hosting is available this is intentionally inert: no findings,
 /// no degraded preview and no delivery refusal.
@@ -189,13 +175,6 @@ fn text<'a>(node: &'a pm_model::Node, key: &str) -> Option<&'a str> {
     }
 }
 
-fn number(node: &pm_model::Node, key: &str) -> Option<f64> {
-    match node.get(key)?.kind() {
-        pm_model::NodeKind::Number(n) => Some(*n),
-        _ => None,
-    }
-}
-
 fn missing_flag(node: &pm_model::Node) -> bool {
     matches!(
         node.get("missing").map(pm_model::Node::kind),
@@ -212,26 +191,6 @@ fn composition_node<'a>(root: &'a pm_model::Node, id: &str) -> Option<&'a pm_mod
         return Some(root);
     }
     root.get("comps")?.get(id)
-}
-
-fn overlaps(layer: &pm_model::Node, range: Option<RenderRange>) -> bool {
-    let Some(range) = range else {
-        return true;
-    };
-    if !(range.end > range.start) {
-        return true;
-    }
-    let from = number(layer, "from").unwrap_or(0.);
-    let duration = number(layer, "dur").unwrap_or(f64::INFINITY);
-    if !from.is_finite() || duration.is_sign_negative() || duration.is_nan() {
-        return true;
-    }
-    let end = if duration.is_finite() {
-        from + duration
-    } else {
-        f64::INFINITY
-    };
-    from < range.end && end > range.start
 }
 
 fn builtin_definitions() -> &'static std::collections::BTreeSet<(String, String)> {
@@ -264,10 +223,28 @@ fn extension_definition(kind: &str, definition: &str) -> bool {
         && !builtin_definitions().contains(&(kind.to_owned(), definition.to_owned()))
 }
 
+/// The renderer's own rule (`pm_render::effects::layer_features`): an effect
+/// switched off for good never draws, so it needs nothing from its provider.
+/// A keyframed switch can turn on inside the render and stays eligible.
+fn effect_switched_off(effect: &pm_model::Node) -> bool {
+    let on = effect.get("on");
+    if matches!(
+        on.map(pm_model::Node::kind),
+        Some(pm_model::NodeKind::Bool(false))
+    ) {
+        return true;
+    }
+    pm_eval::node::is_property(on)
+        && !pm_eval::node::has_kf_array(on)
+        && matches!(
+            on.and_then(|on| on.get("v")).map(pm_model::Node::kind),
+            Some(pm_model::NodeKind::Bool(false))
+        )
+}
+
 fn scan_composition(
     root: &pm_model::Node,
     composition: &str,
-    range: Option<RenderRange>,
     seen: &mut std::collections::BTreeSet<String>,
     missing: &mut std::collections::BTreeSet<Usage>,
 ) {
@@ -283,23 +260,15 @@ fn scan_composition(
     };
     for layer in layers.iter() {
         let layer_id = text(layer, "id").unwrap_or("").to_owned();
-        let in_range = overlaps(layer, range);
-        if in_range
-            && text(layer, "type") == Some("precomp")
+        if text(layer, "type") == Some("precomp")
             && let Some(target) = layer.get("d").and_then(|d| text(d, "comp"))
         {
-            // Time remapping, trims and source-range offsets make an exact
-            // nested interval a full evaluator problem. A precomp overlapping
-            // the delivery conservatively admits its nested references.
-            scan_composition(root, target, None, seen, missing);
-        }
-        if !in_range {
-            continue;
+            scan_composition(root, target, seen, missing);
         }
         if let Some(pm_model::NodeKind::Array(effects)) = layer.get("fx").map(pm_model::Node::kind)
         {
             for effect in effects.iter() {
-                if missing_flag(effect) {
+                if missing_flag(effect) || effect_switched_off(effect) {
                     continue;
                 }
                 if let Some(definition) = text(effect, "type")
@@ -347,16 +316,16 @@ fn scan_composition(
 }
 
 /// Inspect the open composition and the precomps it reaches for extension
-/// effects, transitions and generator layers the renderer would need. `range`
-/// filters only the open composition's layer spans; once an overlapping
-/// precomp admits a nested composition, nested references are conservatively
-/// included because trim/time-remap evaluation is outside this pure preflight.
-/// References already persisted as `missing` are explicit placeholders, not a
-/// silent omission, so they do not refuse delivery.
+/// effects, transitions and generator layers the renderer would need. The
+/// scan is composition-wide because the renderer's own capability check is:
+/// a reference outside the delivery range would still fail the export in the
+/// engine, so the model makes no render-range distinction. References already
+/// persisted as `missing` are explicit placeholders the engine bypasses on
+/// every platform, and statically switched-off effects never draw, so neither
+/// refuses delivery.
 pub fn preflight(
     document: &pm_model::Document,
     composition: &str,
-    range: Option<RenderRange>,
     hosting: &HostingAvailability,
 ) -> ExtensionPreflight {
     if hosting.available() {
@@ -369,7 +338,6 @@ pub fn preflight(
     scan_composition(
         root,
         composition,
-        range,
         &mut std::collections::BTreeSet::new(),
         &mut missing,
     );
@@ -384,17 +352,16 @@ pub fn preview_preflight(
     composition: &str,
     hosting: &HostingAvailability,
 ) -> ExtensionPreflight {
-    preflight(document, composition, None, hosting)
+    preflight(document, composition, hosting)
 }
 
-/// Rendered-delivery preflight for one export interval.
+/// Rendered-delivery preflight.
 pub fn delivery_preflight(
     document: &pm_model::Document,
     composition: &str,
-    range: RenderRange,
     hosting: &HostingAvailability,
 ) -> ExtensionPreflight {
-    preflight(document, composition, Some(range), hosting)
+    preflight(document, composition, hosting)
 }
 
 #[cfg(target_os = "macos")]
@@ -600,28 +567,50 @@ mod tests {
     }
 
     #[test]
-    fn an_extension_outside_the_render_range_does_not_refuse_delivery() {
+    fn the_scan_is_composition_wide_because_the_engine_capability_check_is() {
+        // The model makes no render-range distinction: the renderer's own
+        // capability scan covers the whole composition, so a reference outside
+        // the delivery range would fail the export in the engine anyway. The
+        // preflight refuses it first, with the same copy everywhere.
         let document = fixture(
-            r##"{"id":"A","type":"shape","from":5,"dur":2,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
+            r##"{"id":"A","type":"shape","from":20,"dur":2,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
             "",
         );
-        let outside = delivery_preflight(
-            &document,
-            "main",
-            RenderRange::new(0., 5.).unwrap(),
-            &unavailable(),
+        let report = delivery_preflight(&document, "main", &unavailable());
+        assert!(report.delivery_refused(), "{report:?}");
+    }
+
+    #[test]
+    fn statically_off_effects_never_draw_and_do_not_refuse() {
+        // Plain `on: false` is the one case the renderer's static routing
+        // skips (`pm_render::effects::layer_features`): it never draws, so it
+        // needs nothing from its provider.
+        let document = fixture(
+            r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":false,"p":{}}],"d":{}}"##,
+            "",
         );
-        assert!(outside.clean(), "{outside:?}");
-        let inside = delivery_preflight(
-            &document,
-            "main",
-            RenderRange::new(4.5, 5.5).unwrap(),
-            &unavailable(),
-        );
-        assert_eq!(inside.missing.len(), 1);
-        assert!(inside.delivery_refused());
-        let preview = preview_preflight(&document, "main", &unavailable());
-        assert!(preview.preview_degraded());
+        let report = delivery_preflight(&document, "main", &unavailable());
+        assert!(report.clean(), "{report:?}");
+
+        // Every property-shaped switch stays eligible, exactly like the
+        // renderer's routing: even `{"v":false}` without keys is routed
+        // (its `is_property` shape needs a `kf` array), and a keyframed
+        // switch can turn on inside the render.
+        for on in [
+            r#"{"v":false}"#,
+            r#"{"v":false,"kf":[]}"#,
+            r#"{"v":false,"kf":[{"t":0,"v":false},{"t":5,"v":true}]}"#,
+        ] {
+            let animated = fixture(
+                &format!(
+                    r##"{{"id":"A","type":"shape","from":0,"dur":10,"fx":[{{"type":"toy.effect","on":{on},"p":{{}}}}],"d":{{}}}}"##
+                ),
+                "",
+            );
+            let report = delivery_preflight(&animated, "main", &unavailable());
+            assert_eq!(report.missing.len(), 1, "{on}: {report:?}");
+            assert!(report.delivery_refused(), "{on}");
+        }
     }
 
     #[test]
@@ -630,12 +619,7 @@ mod tests {
             r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":true,"missing":true,"p":{}}],"transitionIn":{"type":"toy.transition","missing":true,"p":{}},"d":{}},{"id":"P","type":"precomp","from":0,"dur":2,"d":{"comp":"nested"}}"##,
             r##""nested":{"id":"nested","w":64,"h":64,"fps":30,"dur":10,"layers":[{"id":"N","type":"extension","from":8,"dur":1,"d":{"definition":"toy.generator"}}]}"##,
         );
-        let report = delivery_preflight(
-            &document,
-            "main",
-            RenderRange::new(0., 1.).unwrap(),
-            &unavailable(),
-        );
+        let report = delivery_preflight(&document, "main", &unavailable());
         assert_eq!(report.missing.len(), 1, "{report:?}");
         assert_eq!(report.missing[0].kind, "layer");
         assert_eq!(report.missing[0].composition, "nested");
