@@ -5,6 +5,7 @@
 //! handles, so they register with the picture at any zoom. Display only:
 //! nothing here reaches a render, a capture or an export.
 use super::{GizmoSurface, ViewFrame};
+use crate::viewer_model::{grid_step as step, guide_settle as settle};
 use gpui::*;
 
 /// A guide's direction: a horizontal guide is a line at a `y`.
@@ -30,30 +31,6 @@ pub struct Rulers {
     pub(super) original: Option<RulerGuide>,
     /// The pointer over the viewer, for the rulers' marks.
     pub pointer: Option<Point<Pixels>>,
-}
-
-/// The finest step in composition pixels (1, 2 or 5 × 10ⁿ) whose spacing
-/// on screen is at least `least` points at `scale`.
-pub fn step(scale: f64, least: f64) -> f64 {
-    let mut base = 1.;
-    while base < 1e7 {
-        for m in [1., 2., 5.] {
-            if base * m * scale >= least {
-                return base * m;
-            }
-        }
-        base *= 10.;
-    }
-    base
-}
-
-/// Where a guide let go at `at` lands: on the composition's edge or centre
-/// within `reach` pixels, else on a whole pixel.
-pub fn settle(at: f64, size: f64, reach: f64) -> f64 {
-    [0., size / 2., size]
-        .into_iter()
-        .find(|t| (at - t).abs() <= reach)
-        .unwrap_or(at.round())
 }
 
 impl GizmoSurface {
@@ -201,27 +178,24 @@ impl GizmoSurface {
         if self.rulers.grid {
             let alpha = (t.translucency.line * 255.).round() as u32;
             let grid = rgba(t.colors.viewer_grid << 8 | alpha);
-            let s = step(scale, t.metrics.hit as f64);
             let (left, top) = (x_of(0.).max(b.left()), y_of(0.).max(b.top()));
             let (right, bottom) = (
                 x_of(frame.size[0]).min(b.right()),
                 y_of(frame.size[1]).min(b.bottom()),
             );
-            let mut v = s;
-            while v < frame.size[0] {
+            for v in crate::viewer_model::grid_positions(frame.size[0], scale, t.metrics.hit as f64)
+            {
                 let x = x_of(v);
                 if x >= left && x <= right {
                     line_x(window, x, top, bottom, grid);
                 }
-                v += s;
             }
-            let mut v = s;
-            while v < frame.size[1] {
+            for v in crate::viewer_model::grid_positions(frame.size[1], scale, t.metrics.hit as f64)
+            {
                 let y = y_of(v);
                 if y >= top && y <= bottom {
                     line_y(window, y, left, right, grid);
                 }
-                v += s;
             }
         }
         if !self.rulers.shown {

@@ -1,0 +1,541 @@
+//! Portable viewer presentation model: output modes, composition-locked
+//! overlays, playback-quality policy mapping, rulers/grid geometry and the
+//! command-to-viewer-action table. Platform presenters own only their pixels.
+use pm_engine_service::{Channels, MediaMode, OverlayLine, color::Mastering};
+
+/// The viewer's output transform. SDR keeps the default extended-linear P3
+/// output (EDR values preserved); PQ and HLG relabel output BT.2100 and apply
+/// the engine's explicit mastering transform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputMode {
+    #[default]
+    Sdr,
+    /// An HDR project's light in the EDR output, up to the display's headroom.
+    Edr,
+    Pq,
+    Hlg,
+}
+/// Explicit mastering peaks (nits) of an SDR project; an HDR project's come
+/// from the project. Dynamic display headroom never edits authored light; it
+/// is telemetry for the display mapping.
+pub const SOURCE_PEAK: f32 = 1000.;
+pub const TARGET_PEAK: f32 = 1000.;
+impl OutputMode {
+    pub const ALL: [OutputMode; 4] = [
+        OutputMode::Sdr,
+        OutputMode::Edr,
+        OutputMode::Pq,
+        OutputMode::Hlg,
+    ];
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "sdr" | "linear" | "p3" => Some(Self::Sdr),
+            "edr" => Some(Self::Edr),
+            "pq" | "hdr10" | "st2084" => Some(Self::Pq),
+            "hlg" => Some(Self::Hlg),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sdr => "sdr",
+            Self::Edr => "edr",
+            Self::Pq => "pq",
+            Self::Hlg => "hlg",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR (Extended Linear P3)",
+            Self::Edr => "HDR EDR (Extended Linear P3)",
+            Self::Pq => "HDR PQ (BT.2100)",
+            Self::Hlg => "HDR HLG (BT.2100)",
+        }
+    }
+    pub fn mastering(self) -> Mastering {
+        match self {
+            Self::Sdr => Mastering::LinearP3,
+            Self::Edr => Mastering::Edr,
+            Self::Pq => Mastering::Pq {
+                source_peak: SOURCE_PEAK,
+                target_peak: TARGET_PEAK,
+            },
+            Self::Hlg => Mastering::Hlg {
+                source_peak: SOURCE_PEAK,
+                target_peak: TARGET_PEAK,
+            },
+        }
+    }
+    /// `PM_NATIVE_VIEWER_OUTPUT=sdr|edr|pq|hlg` selects the launch mode
+    /// (verification). Platforms still refuse modes outside their capability.
+    pub fn from_env() -> Self {
+        std::env::var("PM_NATIVE_VIEWER_OUTPUT")
+            .ok()
+            .and_then(|s| Self::parse(&s))
+            .unwrap_or_default()
+    }
+}
+
+/// The output modes Linux's SDR wgpu presentation implements today.
+pub const LINUX_OUTPUT_MODES: [OutputMode; 1] = [OutputMode::Sdr];
+
+/// An output mode the platform presenter truthfully refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputUnsupported(pub OutputMode);
+impl std::fmt::Display for OutputUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} output is not available on this platform",
+            self.0.label()
+        )
+    }
+}
+impl std::error::Error for OutputUnsupported {}
+
+/// SMPTE ST 2046-1 safe areas: action safe 93 %, title safe 90 % of each axis.
+pub const ACTION_SAFE: f32 = 0.93;
+pub const TITLE_SAFE: f32 = 0.90;
+/// Linear P3 RGBA. Neutral grey safe areas, accent-blue guides; both partly
+/// transparent so the picture stays readable under them.
+pub(crate) const SAFE_COLOR: [f32; 4] = [0.75, 0.75, 0.75, 0.7];
+pub(crate) const GUIDE_COLOR: [f32; 4] = [0.05, 0.35, 1.0, 0.7];
+
+fn rect(lines: &mut Vec<OverlayLine>, scale: f32, color: [f32; 4]) {
+    let (a, b) = ((1. - scale) / 2., (1. + scale) / 2.);
+    for ends in [[a, a, b, a], [b, a, b, b], [b, b, a, b], [a, b, a, a]] {
+        lines.push(OverlayLine { ends, color });
+    }
+}
+/// Normalized to the content viewport, so they register with the picture at
+/// any zoom, size or display.
+pub fn overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
+    let mut lines = vec![];
+    if safe {
+        rect(&mut lines, ACTION_SAFE, SAFE_COLOR);
+        rect(&mut lines, TITLE_SAFE, SAFE_COLOR);
+    }
+    if guides {
+        for third in [1. / 3., 2. / 3.] {
+            lines.push(OverlayLine {
+                ends: [third, 0., third, 1.],
+                color: GUIDE_COLOR,
+            });
+            lines.push(OverlayLine {
+                ends: [0., third, 1., third],
+                color: GUIDE_COLOR,
+            });
+        }
+        // Centre cross, 4 % of each axis.
+        lines.push(OverlayLine {
+            ends: [0.48, 0.5, 0.52, 0.5],
+            color: GUIDE_COLOR,
+        });
+        lines.push(OverlayLine {
+            ends: [0.5, 0.48, 0.5, 0.52],
+            color: GUIDE_COLOR,
+        });
+    }
+    lines
+}
+
+/// The finest step in composition pixels (1, 2 or 5 × 10ⁿ) whose spacing
+/// on screen is at least `least` points at `scale`.
+pub fn grid_step(scale: f64, least: f64) -> f64 {
+    let mut base = 1.;
+    while base < 1e7 {
+        for m in [1., 2., 5.] {
+            if base * m * scale >= least {
+                return base * m;
+            }
+        }
+        base *= 10.;
+    }
+    base
+}
+
+/// The grid's composition-pixel positions inside `[0, span]`, excluding the
+/// composition edge as the GPUI painter does.
+pub fn grid_positions(span: f64, scale: f64, least: f64) -> Vec<f64> {
+    let step = grid_step(scale, least);
+    let mut positions = Vec::new();
+    let mut at = step;
+    while at < span {
+        positions.push(at);
+        at += step;
+    }
+    positions
+}
+
+/// Where a guide let go at `at` lands: on the composition's edge or centre
+/// within `reach` pixels, else on a whole pixel.
+pub fn guide_settle(at: f64, size: f64, reach: f64) -> f64 {
+    [0., size / 2., size]
+        .into_iter()
+        .find(|t| (at - t).abs() <= reach)
+        .unwrap_or(at.round())
+}
+
+/// The Resolution pop-up (Preview Resolution), read from the same view state
+/// the panel writes. The engine renders at it; `Auto` adapts while playing.
+pub fn engine_quality(
+    chosen: pm_panel_viewerchrome::state::Quality,
+) -> pm_engine_service::policy::Quality {
+    use pm_engine_service::policy::Quality as Q;
+    use pm_panel_viewerchrome::state::Quality as Chosen;
+    match chosen {
+        Chosen::Auto => Q::Auto,
+        Chosen::Full => Q::Full,
+        Chosen::Half => Q::Half,
+        Chosen::Quarter => Q::Quarter,
+    }
+}
+
+/// Menu tags. Stable: automation names the same actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Output(OutputMode),
+    /// View › Channels: what the viewer shows of the picture.
+    Channels(Channels),
+    Rulers,
+    Grid,
+    ClearGuides,
+    LockGuides,
+    Snapping,
+    SafeAreas,
+    Guides,
+    Popout,
+    Media(MediaMode),
+    ToggleProxies,
+    ApplyLut,
+    /// An index of the camera-log table, or the file's own reading.
+    Interpret(Option<usize>),
+    /// The Interpret Footage sheet: every member of the clip's colour reading.
+    InterpretFootage,
+    CleanAperture,
+    RenderSelection,
+    KeepRendered,
+    DeleteRendered,
+    Skimming,
+    AudioSkimming,
+}
+/// View › Channels, in the order of the menu, with their palette commands
+/// and After Effects' keys (⌥1 to ⌥4; the overlay ⌥5).
+pub const CHANNELS: [(Channels, &str, &str); 7] = [
+    (Channels::Rgb, "RGB", "viewer.showRGB"),
+    (Channels::Red, "Red", "viewer.showRed"),
+    (Channels::Green, "Green", "viewer.showGreen"),
+    (Channels::Blue, "Blue", "viewer.showBlue"),
+    (Channels::Alpha, "Alpha", "viewer.showAlpha"),
+    (
+        Channels::AlphaOverlay,
+        "Alpha Overlay",
+        "viewer.showAlphaOverlay",
+    ),
+    (
+        Channels::RangeOverlay,
+        "Over-Range and Out-of-Gamut",
+        "viewer.showRangeOverlay",
+    ),
+];
+/// View › Viewer Media, in the order of the menu.
+pub(crate) const MEDIA_MODES: [(MediaMode, &str); 4] = [
+    (MediaMode::Automatic, "Automatic"),
+    (MediaMode::Originals, "Originals"),
+    (MediaMode::ProxyPreferred, "Proxy Preferred"),
+    (MediaMode::ProxyOnly, "Proxy Only"),
+];
+impl Action {
+    /// Every action the View menu can hold; an item's tag is its place here.
+    /// New actions go at the end, so earlier tags stay as they are.
+    pub(crate) const ALL: [Action; 40] = [
+        Action::Output(OutputMode::Sdr),
+        Action::Output(OutputMode::Pq),
+        Action::Output(OutputMode::Hlg),
+        Action::SafeAreas,
+        Action::Guides,
+        Action::Popout,
+        Action::Media(MediaMode::Automatic),
+        Action::Media(MediaMode::Originals),
+        Action::Media(MediaMode::ProxyPreferred),
+        Action::Media(MediaMode::ProxyOnly),
+        Action::ToggleProxies,
+        Action::Output(OutputMode::Edr),
+        Action::ApplyLut,
+        Action::Interpret(None),
+        Action::Interpret(Some(0)),
+        Action::Interpret(Some(1)),
+        Action::Interpret(Some(2)),
+        Action::Interpret(Some(3)),
+        Action::Interpret(Some(4)),
+        Action::Interpret(Some(5)),
+        Action::CleanAperture,
+        Action::RenderSelection,
+        Action::KeepRendered,
+        Action::DeleteRendered,
+        Action::Skimming,
+        Action::AudioSkimming,
+        Action::InterpretFootage,
+        Action::Channels(Channels::Rgb),
+        Action::Channels(Channels::Red),
+        Action::Channels(Channels::Green),
+        Action::Channels(Channels::Blue),
+        Action::Channels(Channels::Alpha),
+        Action::Channels(Channels::AlphaOverlay),
+        Action::Channels(Channels::RangeOverlay),
+        Action::Rulers,
+        Action::Grid,
+        Action::ClearGuides,
+        Action::LockGuides,
+        Action::Snapping,
+        Action::Interpret(Some(6)),
+    ];
+    pub(crate) fn tag(self) -> isize {
+        Self::ALL.iter().position(|a| *a == self).unwrap() as isize
+    }
+    pub(crate) fn from_tag(tag: isize) -> Option<Self> {
+        usize::try_from(tag)
+            .ok()
+            .and_then(|i| Self::ALL.get(i).copied())
+    }
+}
+
+pub(crate) const GUIDE_TOGGLES: [(&str, Action); 2] = [
+    ("Lock Guides", Action::LockGuides),
+    ("Viewer Snapping", Action::Snapping),
+];
+pub(crate) fn guide_checked(action: Action, locked: bool, snapping: bool) -> bool {
+    match action {
+        Action::LockGuides => locked,
+        Action::Snapping => snapping,
+        _ => false,
+    }
+}
+
+pub(crate) fn proxies_checked(media: MediaMode) -> bool {
+    matches!(media, MediaMode::ProxyPreferred | MediaMode::ProxyOnly)
+}
+
+/// Development builds: a View-menu render action by its menu title, for
+/// on-screen reviews that must not press a menu item.
+#[cfg(debug_assertions)]
+pub fn review_action(title: &str) -> Option<Action> {
+    match title {
+        "Render Selection" => Some(Action::RenderSelection),
+        "Keep Rendered" => Some(Action::KeepRendered),
+        "Delete Rendered Frames" => Some(Action::DeleteRendered),
+        _ => None,
+    }
+}
+
+/// The viewer action a palette or keyboard command names.
+pub fn command_action(command: &str) -> Option<Action> {
+    if let Some((mode, _, _)) = CHANNELS.iter().find(|(_, _, c)| *c == command) {
+        return Some(Action::Channels(*mode));
+    }
+    Some(match command {
+        "viewer.safeAreas" => Action::SafeAreas,
+        "viewer.rulers" => Action::Rulers,
+        "viewer.grid" => Action::Grid,
+        "viewer.clearGuides" => Action::ClearGuides,
+        "viewer.lockGuides" => Action::LockGuides,
+        "viewer.snapping" => Action::Snapping,
+        "viewer.guides" => Action::Guides,
+        "viewer.popout" => Action::Popout,
+        "viewer.toggleProxies" => Action::ToggleProxies,
+        "viewer.renderSelection" => Action::RenderSelection,
+        "viewer.keepRendered" => Action::KeepRendered,
+        "viewer.deleteRendered" => Action::DeleteRendered,
+        "viewer.applyLut" => Action::ApplyLut,
+        _ => return None,
+    })
+}
+
+/// `viewer.output` carries its mode as its first string argument.
+pub fn output_command(mode: OutputMode) -> (String, Vec<serde_json::Value>) {
+    ("viewer.output".into(), vec![serde_json::json!(mode.name())])
+}
+pub fn output_command_action(command: &str, args: &[serde_json::Value]) -> Option<Action> {
+    if command == "viewer.output" {
+        return args
+            .first()
+            .and_then(serde_json::Value::as_str)
+            .and_then(OutputMode::parse)
+            .map(Action::Output);
+    }
+    command
+        .strip_prefix("viewer.output.")
+        .and_then(OutputMode::parse)
+        .map(Action::Output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_modes_parse_and_carry_their_mastering() {
+        for mode in OutputMode::ALL {
+            assert_eq!(OutputMode::parse(mode.name()), Some(mode));
+            assert!(!mode.label().is_empty());
+        }
+        assert_eq!(OutputMode::parse("HDR10"), Some(OutputMode::Pq));
+        assert_eq!(OutputMode::parse("st2084"), Some(OutputMode::Pq));
+        assert_eq!(OutputMode::parse("linear"), Some(OutputMode::Sdr));
+        assert_eq!(OutputMode::parse("unknown"), None);
+        assert_eq!(OutputMode::Sdr.mastering(), Mastering::LinearP3);
+        assert_eq!(OutputMode::Edr.mastering(), Mastering::Edr);
+        assert!(matches!(
+            OutputMode::Pq.mastering(),
+            Mastering::Pq {
+                source_peak: SOURCE_PEAK,
+                target_peak: TARGET_PEAK
+            }
+        ));
+        assert!(matches!(
+            OutputMode::Hlg.mastering(),
+            Mastering::Hlg {
+                source_peak: SOURCE_PEAK,
+                target_peak: TARGET_PEAK
+            }
+        ));
+    }
+
+    #[test]
+    fn safe_areas_and_guides_are_centred_normalized_geometry_at_any_aspect() {
+        let lines = overlay_lines(true, true);
+        assert_eq!(lines.len(), 14);
+        for size in [
+            [1920., 1080.],
+            [1080., 1920.],
+            [2048., 858.],
+            [1000., 1000.],
+        ] {
+            let [w, h] = size;
+            let point = |[x, y]: [f32; 2]| [x as f64 * w, y as f64 * h];
+            let first = lines[0].ends;
+            let inset = point([first[0], first[1]]);
+            let opposite = point([first[2], first[3]]);
+            assert!((inset[0] - w * (1. - ACTION_SAFE as f64) / 2.).abs() < 1e-4);
+            assert!((inset[1] - h * (1. - ACTION_SAFE as f64) / 2.).abs() < 1e-4);
+            assert!((opposite[0] - w * (1. + ACTION_SAFE as f64) / 2.).abs() < 1e-4);
+            assert_eq!(inset[1], opposite[1], "first safe-area line is horizontal");
+        }
+        let action = overlay_lines(true, false);
+        assert_eq!(action.len(), 8);
+        assert!(
+            action
+                .iter()
+                .any(|line| { (line.ends[0] - (1. - TITLE_SAFE) / 2.).abs() < f32::EPSILON })
+        );
+        let guides = overlay_lines(false, true);
+        assert_eq!(guides.len(), 6);
+        assert!(
+            guides
+                .iter()
+                .any(|line| line.ends == [1. / 3., 0., 1. / 3., 1.])
+        );
+        assert!(
+            guides
+                .iter()
+                .any(|line| line.ends == [0., 2. / 3., 1., 2. / 3.])
+        );
+        assert!(
+            guides
+                .iter()
+                .any(|line| line.ends == [0.48, 0.5, 0.52, 0.5])
+        );
+    }
+
+    #[test]
+    fn grid_geometry_steps_and_positions_are_composition_pixels() {
+        assert_eq!(grid_step(1., 64.), 100.);
+        assert_eq!(grid_step(0.5, 64.), 200.);
+        assert_eq!(grid_step(0.25, 64.), 500.);
+        assert_eq!(grid_step(4., 64.), 20.);
+        assert_eq!(grid_step(8., 6.), 1.);
+        assert_eq!(grid_positions(250., 1., 64.), vec![100., 200.]);
+        assert_eq!(grid_positions(99., 1., 64.), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn quality_policy_mapping_is_total() {
+        use pm_engine_service::policy::Quality as Q;
+        use pm_panel_viewerchrome::state::Quality as Chosen;
+        for (chosen, engine) in [
+            (Chosen::Auto, Q::Auto),
+            (Chosen::Full, Q::Full),
+            (Chosen::Half, Q::Half),
+            (Chosen::Quarter, Q::Quarter),
+        ] {
+            assert_eq!(engine_quality(chosen), engine);
+        }
+    }
+
+    #[test]
+    fn palette_commands_map_to_viewer_actions() {
+        assert_eq!(command_action("viewer.safeAreas"), Some(Action::SafeAreas));
+        assert_eq!(command_action("viewer.guides"), Some(Action::Guides));
+        assert_eq!(command_action("viewer.grid"), Some(Action::Grid));
+        assert_eq!(
+            command_action("viewer.showAlpha"),
+            Some(Action::Channels(Channels::Alpha))
+        );
+        assert_eq!(command_action("viewer.applyLut"), Some(Action::ApplyLut));
+        assert_eq!(command_action("notACommand"), None);
+    }
+
+    #[test]
+    fn output_command_round_trips_through_arguments() {
+        let (name, args) = output_command(OutputMode::Sdr);
+        assert_eq!(
+            output_command_action(&name, &args),
+            Some(Action::Output(OutputMode::Sdr))
+        );
+        assert_eq!(
+            output_command_action(&name, &[serde_json::json!("pq")]),
+            Some(Action::Output(OutputMode::Pq))
+        );
+        assert_eq!(
+            output_command_action(&name, &[serde_json::json!("bogus")]),
+            None
+        );
+        assert_eq!(
+            output_command_action("viewer.output.hlg", &[]),
+            Some(Action::Output(OutputMode::Hlg))
+        );
+    }
+
+    #[test]
+    fn guide_toggles_follow_their_independent_states() {
+        assert!(matches!(
+            GUIDE_TOGGLES[0],
+            ("Lock Guides", Action::LockGuides)
+        ));
+        assert!(matches!(
+            GUIDE_TOGGLES[1],
+            ("Viewer Snapping", Action::Snapping)
+        ));
+        for locked in [false, true] {
+            for snapping in [false, true] {
+                assert_eq!(guide_checked(GUIDE_TOGGLES[0].1, locked, snapping), locked);
+                assert_eq!(
+                    guide_checked(GUIDE_TOGGLES[1].1, locked, snapping),
+                    snapping
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_proxies_check_follows_viewer_media_mode() {
+        for (mode, checked) in [
+            (MediaMode::Automatic, false),
+            (MediaMode::Originals, false),
+            (MediaMode::ProxyPreferred, true),
+            (MediaMode::ProxyOnly, true),
+        ] {
+            assert_eq!(proxies_checked(mode), checked, "{mode:?}");
+        }
+    }
+}
