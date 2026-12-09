@@ -4,21 +4,36 @@
 //! first), search, select-and-seek, inline edit, Add at Playhead, Split,
 //! Delete, Import (SRT/WebVTT picker or drop) and Export Captions….
 //! Every edit is one kernel transaction with today's Undo names.
+#[cfg(target_os = "macos")]
 use crate::seams::file_drop::FileDrops;
+#[cfg(target_os = "macos")]
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use gpui::{prelude::*, *};
-use pm_captions::{CaptionCue, CaptionFormat};
+#[cfg(any(target_os = "macos", test))]
+use pm_captions::CaptionCue;
+use pm_captions::CaptionFormat;
+use pm_kernel::Command;
 use pm_kernel::commands::captions::{
     AddCaptions, CaptionCommand, CaptionEdit, CaptionFormat as WireFormat, CueSource,
 };
-use pm_kernel::{Call, Caller, Command, Reply, Request, SelectionCall, WriteBody};
-use pm_services::surfaces::captions::{self as backing, Layer, Selection, SelectionMode};
+#[cfg(target_os = "macos")]
+use pm_kernel::{Call, Caller, Reply, Request, SelectionCall, WriteBody};
+use pm_services::surfaces::captions::{self as backing, Layer};
+#[cfg(target_os = "macos")]
+use pm_services::surfaces::captions::{Selection, SelectionMode};
+#[cfg(target_os = "macos")]
 use pm_shell::MenuEntry;
+#[cfg(target_os = "macos")]
 use pm_shell::text::{TextEvent, TextField, TextKind};
-use serde_json::{Value, json};
-use std::{path::PathBuf, rc::Rc};
+use serde_json::Value;
+#[cfg(any(target_os = "macos", test))]
+use serde_json::json;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+use std::rc::Rc;
 
-const CAPTION_EXTENSIONS: [&str; 2] = ["srt", "vtt"];
+pub(crate) const CAPTION_EXTENSIONS: [&str; 2] = ["srt", "vtt"];
 
 /// A file that imports as captions rather than media.
 pub fn is_caption_file(path: &std::path::Path) -> bool {
@@ -192,10 +207,10 @@ fn read_composition(
     }
 }
 
-fn model(value: Value) -> pm_model::Value {
+pub(crate) fn model(value: Value) -> pm_model::Value {
     pm_model::json::parse(&value.to_string()).unwrap_or(pm_model::Value::Null)
 }
-fn edit(layer: &str, edit: CaptionEdit) -> Command {
+pub(crate) fn edit(layer: &str, edit: CaptionEdit) -> Command {
     CaptionCommand::Edit {
         layer_id: layer.into(),
         edit,
@@ -323,6 +338,7 @@ pub fn sidecars(
         .collect()
 }
 
+#[cfg(target_os = "macos")]
 struct Editing {
     layer: String,
     cue: String,
@@ -331,6 +347,7 @@ struct Editing {
     _events: Subscription,
 }
 #[derive(Default)]
+#[cfg(target_os = "macos")]
 pub struct State {
     cache: Option<(u64, u64, Doc)>,
     chosen: Option<String>,
@@ -352,6 +369,7 @@ pub struct State {
     watching: bool,
 }
 
+#[cfg(target_os = "macos")]
 pub fn panel(
     v: &mut Controller,
     id: &str,
@@ -362,6 +380,7 @@ pub fn panel(
     (id == "captions").then(|| render(v, bounds, window, cx))
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     /// The open composition's captions layers at the current revision.
     pub fn captions_doc(&mut self) -> Option<Doc> {
@@ -988,6 +1007,7 @@ impl Controller {
         self.captions_apply("Edit Caption", vec![command], |_, _| {}, cx);
     }
 }
+#[cfg(target_os = "macos")]
 impl State {
     /// An added cue opens its editor on the next draw.
     fn pending_edit(&mut self, layer: String, cue: String) {
@@ -1000,6 +1020,7 @@ impl State {
 }
 /// While playing, redraws the panel only when the cue under the playhead
 /// changes (the mark and the follow), ten times a second at most.
+#[cfg(target_os = "macos")]
 fn watch(cx: &mut Context<Controller>) {
     cx.spawn(async move |this, cx| {
         loop {
@@ -1035,6 +1056,7 @@ fn watch(cx: &mut Context<Controller>) {
     .detach();
 }
 
+#[cfg(target_os = "macos")]
 fn render(
     v: &mut Controller,
     bounds: pm_shell::layout::Rect,

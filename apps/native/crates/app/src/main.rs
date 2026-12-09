@@ -1,6 +1,7 @@
 #![cfg_attr(test, recursion_limit = "256")]
 
 mod bootstrap;
+mod captions_panel;
 mod command_matrix;
 #[cfg(target_os = "linux")]
 mod agent_commands;
