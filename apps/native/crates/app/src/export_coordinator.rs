@@ -1107,6 +1107,24 @@ async fn execute_inner(
         });
     }
     let document = frozen.publication.snapshot.doc_id;
+    let settings = planned.settings.clone().ok_or("Missing render settings")?;
+    // macOS hosts extensions, so the shared preflight is deliberately inert
+    // here; Linux uses the same pure decision to degrade and refuse.
+    let hosting = crate::seams::extensions::ExtensionCapabilityGate::hosting(
+        &crate::seams::extensions::MacExtensionCapability,
+    );
+    let range = crate::seams::extensions::RenderRange::new(
+        pm_time::seconds_from_ticks(settings.range.start.get()),
+        pm_time::seconds_from_ticks(settings.range.end.get()),
+    )
+    .unwrap_or(crate::seams::extensions::RenderRange { start: 0., end: 1. });
+    let extension_preflight = crate::seams::extensions::delivery_preflight(
+        &frozen.publication.snapshot.document,
+        frozen.publication.snapshot.render_comp().as_str(),
+        range,
+        &hosting,
+    );
+    debug_assert!(extension_preflight.clean());
     #[cfg(test)]
     let request_began = std::time::Instant::now();
     let mut request = pm_engine_service::jobs::ExportRequest::new(
@@ -1115,7 +1133,7 @@ async fn execute_inner(
         JobSpec::Export {
             session: SessionId::new(document).map_err(|e| e.to_string())?,
             composition: frozen.publication.snapshot.render_comp().as_str().into(),
-            settings: planned.settings.clone().ok_or("Missing render settings")?,
+            settings,
         },
         frozen.media.clone(),
         frozen.destination.clone(),
