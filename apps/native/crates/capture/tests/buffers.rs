@@ -254,10 +254,11 @@ fn an_empty_dma_buf_chunk_is_neutral_rather_than_a_frame_of_nothing() {
     session
         .add_buffer(1, Memory::DmaBuf(vec![7]))
         .expect("a buffer");
+    // No stride, because a neutral chunk carries no rows.
     let empty = Chunk {
         offset: 0,
         size: 0,
-        stride: 16,
+        stride: 0,
         flags: 1 << 1,
     };
     let frame = session

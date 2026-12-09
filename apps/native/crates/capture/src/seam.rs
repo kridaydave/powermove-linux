@@ -48,9 +48,12 @@ pub trait Frames: Send {
     /// PipeWire's own loop, so callers run it off the frame that draws.
     fn run(&mut self, sink: &mut dyn Sink) -> End;
 
-    /// What the stream has delivered so far, readable while it runs and after it
-    /// ends: how many frames reached the sink, how many the producer marked neutral,
-    /// and how many were dropped and why. A stream that has not run reports zeros.
+    /// What the stream has delivered: how many frames reached the sink, how many the
+    /// producer marked neutral, and how many were dropped and why.
+    ///
+    /// A run holds the stream for its whole length, so this is read after it returns
+    /// — including after a stop or a failure, which is exactly when a caller wants to
+    /// know what it lost. A stream that has not run reports zeros.
     fn stats(&self) -> Stats;
 }
 

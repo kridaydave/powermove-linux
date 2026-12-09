@@ -262,6 +262,20 @@ pub struct Stats {
     pub maps: u64,
 }
 
+impl Stats {
+    /// One stream's counts added to another's, which is how a grant with several
+    /// sources reports all of them rather than whichever ran last.
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            frames: self.frames + other.frames,
+            neutral: self.neutral + other.neutral,
+            skipped: self.skipped + other.skipped,
+            late: self.late + other.late,
+            maps: self.maps + other.maps,
+        }
+    }
+}
+
 struct Slot {
     id: u32,
     memory: Memory,
@@ -486,10 +500,14 @@ impl Session {
     }
 }
 
-/// The two refusals that can be applied to a DMA-BUF chunk without mapping it.
+/// The two refusals that can be applied to a DMA-BUF chunk without mapping it. A
+/// neutral chunk is not one of them: it carries no rows, so it owes no stride.
 fn check_chunk(chunk: Chunk) -> Result<(), Import> {
     if chunk.flags & CHUNK_FLAG_CORRUPTED != 0 {
         return Err(Import::Corrupted);
+    }
+    if chunk.flags & CHUNK_FLAG_EMPTY != 0 || chunk.size == 0 {
+        return Ok(());
     }
     if chunk.stride <= 0 {
         return Err(Import::NoStride);

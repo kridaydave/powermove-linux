@@ -573,8 +573,11 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         Ok(None) => {}
         Err(why) => halt(api, *loop_, end, End::Failed(why)),
     }
+    let total = sessions.iter().fold(Stats::default(), |total, session| {
+        total.merge(session.stats())
+    });
     // Safety: `counters` is the running driver's own allocation.
-    unsafe { (**counters).publish(sessions[index].stats()) };
+    unsafe { (**counters).publish(total) };
     // Safety: the buffer was dequeued above and is queued back exactly once.
     unsafe { (api.stream_queue)(link.stream, buffer) };
 }
@@ -654,4 +657,28 @@ impl Header {
         pts: abi::SPA_TIME_INVALID,
         flags: 0,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Counters;
+    use crate::session::Stats;
+
+    #[test]
+    fn the_counters_a_caller_reads_are_the_ones_a_session_published() {
+        let counters = Counters::default();
+        let published = Stats {
+            frames: 7,
+            neutral: 1,
+            skipped: 2,
+            late: 3,
+            maps: 4,
+        };
+        counters.publish(published);
+        assert_eq!(
+            counters.read(),
+            published,
+            "every field lands where it belongs"
+        );
+    }
 }

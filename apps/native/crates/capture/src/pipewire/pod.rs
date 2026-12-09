@@ -25,6 +25,11 @@ pub(crate) fn video_info(pod: &[u8]) -> Option<VideoInfo> {
     if kind != abi::SPA_TYPE_OBJECT {
         return None;
     }
+    // The object names what it is: a `Format` object is the only one whose
+    // properties mean pixel formats.
+    if word(pod, 8)? != abi::SPA_TYPE_OBJECT_FORMAT {
+        return None;
+    }
     // `spa_pod::size` is the body's length, not the pod's: the header is not in it.
     let end = 8 + word(pod, 0)? as usize;
     if end > pod.len() {
@@ -192,8 +197,8 @@ fn align(length: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// A `SPA_TYPE_Object` pod holding the properties given, as `sspa_pod_builder`
-    /// would serialise them.
+    /// A `SPA_TYPE_OBJECT_FORMAT` pod holding the properties given, as
+    /// `spa_pod_builder` would serialise them.
     fn pod(props: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
         let mut body = Vec::new();
         for (key, kind, value) in props {
@@ -211,7 +216,7 @@ mod tests {
         // properties — and not the eight bytes of `spa_pod` itself.
         pod.extend(((body.len() + 8) as u32).to_ne_bytes());
         pod.extend(abi::SPA_TYPE_OBJECT.to_ne_bytes());
-        pod.extend(15u32.to_ne_bytes());
+        pod.extend(abi::SPA_TYPE_OBJECT_FORMAT.to_ne_bytes());
         pod.extend(abi::SPA_PARAM_FORMAT.to_ne_bytes());
         pod.extend(body);
         pod
