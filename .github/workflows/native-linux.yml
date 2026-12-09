@@ -189,8 +189,16 @@ jobs:
           # workspace whose baseline nobody has measured is noise, not a
           # standard. A warning is one source position, so the same code linted
           # through two targets (the lib and its test harness) counts once.
-          cargo +1.96.1 clippy --locked --manifest-path engine/Cargo.toml \
-            --workspace --all-targets --message-format=json > "$RUNNER_TEMP/clippy.json"
+          # --cap-lints warn keeps clippy's deny-by-default lints countable
+          # instead of failing the step; real compile errors still fail it.
+          # The log only sees JSON, so print the rendered errors on failure.
+          if ! cargo +1.96.1 clippy --locked --manifest-path engine/Cargo.toml \
+            --workspace --all-targets --message-format=json -- --cap-lints warn \
+            > "$RUNNER_TEMP/clippy.json"; then
+            jq -r 'select(.reason == "compiler-message" and .message.level == "error")
+              | .message.rendered' "$RUNNER_TEMP/clippy.json" >&2
+            exit 1
+          fi
           jq -n -r '
             inputs
             | select(.reason == "compiler-message" and .message.level == "warning")
