@@ -18,9 +18,9 @@
 use std::time::Duration;
 
 /// `SPA_CHUNK_FLAG_CORRUPTED`: the producer marked this chunk's data broken.
-const CHUNK_FLAG_CORRUPTED: i32 = 1;
+pub(crate) const CHUNK_FLAG_CORRUPTED: i32 = 1;
 /// `SPA_CHUNK_FLAG_EMPTY`: the chunk carries neutral content and no payload.
-const CHUNK_FLAG_EMPTY: i32 = 1 << 1;
+pub(crate) const CHUNK_FLAG_EMPTY: i32 = 1 << 1;
 
 /// Where one plane's pixels sit inside the buffer it arrived in, mirroring
 /// `spa_chunk`.
@@ -45,42 +45,92 @@ pub enum Import {
     NoStride,
     /// The mapping holds no bytes, so there is nothing to index.
     NoMapping,
+    /// The buffer carries a plane count a packed format does not have.
+    NotPacked { planes: usize },
+}
+
+impl Import {
+    /// Whether this refusal ends the stream rather than one frame. A corrupt or
+    /// empty chunk is one picture missing; a plane count the format cannot have
+    /// means the stream is sending something this crate does not understand.
+    pub fn fatal(self) -> bool {
+        matches!(self, Self::NotPacked { .. })
+    }
 }
 
 impl std::fmt::Display for Import {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Corrupted => "the producer flagged the frame's bytes as broken",
-            Self::NoStride => "the frame arrived with no row stride",
-            Self::NoMapping => "the frame arrived in an empty mapping",
-        })
+        match self {
+            Self::Corrupted => f.write_str("the producer flagged the frame's bytes as broken"),
+            Self::NoStride => f.write_str("the frame arrived with no row stride"),
+            Self::NoMapping => f.write_str("the frame arrived in an empty mapping"),
+            Self::NotPacked { planes } => {
+                write!(f, "the stream sent {planes} planes for a packed format")
+            }
+        }
     }
 }
 
 /// One frame, borrowed from the buffer it arrived in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
-    /// `spa_buffer::pts` exactly as the producer wrote it: nanoseconds in the
-    /// stream's own clock, **not** time since the first frame. A caller that wants
+    /// `spa_meta_header.pts` exactly as the producer wrote it — the buffer's
+    /// `SPA_META_Header` metadata, since `spa_buffer` has no time stamp of its own —
+    /// in nanoseconds in the stream's own clock, **not** time since the first frame. A caller that wants
     /// elapsed time subtracts its own origin. `SPA_TIME_INVALID` is `i64::MIN`,
     /// and a producer may write a negative reading before its clock starts.
     pub clock_ns: i64,
-    /// The pixels this frame carries, or `None` when there are none to read: the
-    /// producer marked the chunk neutral (`SPA_CHUNK_FLAG_EMPTY`, a black frame
-    /// for a video stream) or filled no bytes at all. The picture is then the
-    /// previous one, and the type says so — an importer has to branch before it
-    /// reads pixels, so a neutral frame cannot be drawn as if it were new.
-    pub pixels: Option<&'a [u8]>,
-    /// Distance between rows, in bytes.
+    /// What this frame's picture is, and where it lives.
+    pub pixels: Pixels<'a>,
+    /// Distance between rows, in bytes, of the frame's first plane. A DMA-BUF
+    /// plane carries its own stride in [`DmaBufPlane::stride`]; this repeats
+    /// plane 0 so a caller that only ever sees packed formats reads one field.
     pub stride: usize,
     /// Frame size in pixels, from the stream's video format.
     pub size: (i32, i32),
     /// The colour space the frame reports.
     pub colour: ColorMetadata,
+    /// The DRM format modifier of the frame's planes, `0` when there is none: host
+    /// memory has no tiling, and a DMA-BUF producer that tiles its planes — a tiled
+    /// or compressed layout — says which one here. A consumer that reads a tiled
+    /// buffer as linear gets a scrambled picture, so this travels with the frame
+    /// rather than being assumed away.
+    pub modifier: u64,
+}
+
+/// Where a frame's picture is, which decides how a caller gets at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pixels<'a> {
+    /// Host memory, read out of the buffer the producer filled. Imported without
+    /// a copy of its own: the bytes are the producer's buffer, reached through
+    /// one mapping per buffer rather than one per frame.
+    Bytes(&'a [u8]),
+    /// A DMA-BUF the producer still owns: no bytes were mapped and nothing was
+    /// copied, and the consumer takes these descriptors to its own GPU path. The
+    /// descriptors stay valid only for the call that received the frame.
+    DmaBuf(&'a [DmaBufPlane]),
+    /// The producer marked the chunk neutral (`SPA_CHUNK_FLAG_EMPTY`, a black
+    /// frame for a video stream) or filled no bytes at all. The picture is then
+    /// the previous one, and the type says so — an importer has to branch before
+    /// it reads pixels, so a neutral frame cannot be drawn as if it were new.
+    Neutral,
+}
+
+/// One plane of a DMA-BUF, as `spa_data` carries it with `SPA_DATA_DmaBuf`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufPlane {
+    /// The producer's descriptor for this plane's memory. Borrowed for the call
+    /// that received the frame; a consumer that outlives the call must duplicate
+    /// it.
+    pub fd: i32,
+    /// Offset of the valid data inside the plane.
+    pub offset: u32,
+    /// Distance between rows, in bytes.
+    pub stride: i32,
 }
 
 impl<'a> Frame<'a> {
-    /// Reads one plane out of `buffer`: `clock_ns` is `spa_buffer::pts`, `chunk`
+    /// Reads one plane out of `buffer`: `clock_ns` is `spa_meta_header.pts`, `chunk`
     /// is the plane's `spa_chunk` as the producer wrote it, and `size` and
     /// `colour` come from the stream's `spa_video_info_raw`.
     ///
@@ -104,10 +154,11 @@ impl<'a> Frame<'a> {
         if chunk.flags & CHUNK_FLAG_EMPTY != 0 {
             return Ok(Self {
                 clock_ns,
-                pixels: None,
+                pixels: Pixels::Neutral,
                 stride,
                 size,
                 colour,
+                modifier: 0,
             });
         }
         let maxsize = buffer.len();
@@ -117,22 +168,67 @@ impl<'a> Frame<'a> {
         let start = chunk.offset as usize % maxsize;
         let len = (chunk.size as usize).min(maxsize - start);
         // A chunk that clamps to nothing carries no new picture either, so it is
-        // the same `None` as the empty flag rather than an empty slice a caller
+        // the same `Neutral` as the empty flag rather than an empty slice a caller
         // could copy and treat as a frame.
-        let pixels = (len > 0).then(|| &buffer[start..start + len]);
+        let pixels = if len > 0 {
+            Pixels::Bytes(&buffer[start..start + len])
+        } else {
+            Pixels::Neutral
+        };
         Ok(Self {
             clock_ns,
             pixels,
             stride,
             size,
             colour,
+            modifier: 0,
         })
+    }
+
+    /// A frame whose picture is the previous one, as a `SPA_META_HEADER_FLAG_GAP`
+    /// buffer or a neutral chunk says.
+    pub fn unchanged(clock_ns: i64, size: (i32, i32), colour: ColorMetadata) -> Self {
+        Self {
+            clock_ns,
+            pixels: Pixels::Neutral,
+            stride: 0,
+            size,
+            colour,
+            modifier: 0,
+        }
+    }
+
+    /// A frame whose picture is the producer's DMA-BUF, still on the GPU: nothing
+    /// was mapped and nothing was copied. `stride` repeats plane 0's, for the same
+    /// reason [`Pixels::DmaBuf`] carries strides at all.
+    pub fn dma(
+        clock_ns: i64,
+        planes: &'a [DmaBufPlane],
+        size: (i32, i32),
+        colour: ColorMetadata,
+    ) -> Self {
+        Self {
+            clock_ns,
+            pixels: Pixels::DmaBuf(planes),
+            stride: usize::try_from(planes.first().map_or(0, |plane| plane.stride)).unwrap_or(0),
+            size,
+            colour,
+            modifier: 0,
+        }
     }
 
     /// Whether the producer sent this chunk as neutral content, so there are no
     /// pixels to draw and the picture stays the previous one.
     pub fn neutral(&self) -> bool {
-        self.pixels.is_none()
+        matches!(self.pixels, Pixels::Neutral)
+    }
+
+    /// The host-memory pixels, when there are any.
+    pub fn bytes(&self) -> Option<&'a [u8]> {
+        match self.pixels {
+            Pixels::Bytes(bytes) => Some(bytes),
+            Pixels::DmaBuf(_) | Pixels::Neutral => None,
+        }
     }
 
     /// The presentation time as a duration inside the stream's clock, or `None`
@@ -144,7 +240,7 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// `spa_buffer::pts` in nanoseconds, as a duration in the stream's clock. A
+/// `spa_meta_header.pts` in nanoseconds, as a duration in the stream's clock. A
 /// negative reading — `SPA_TIME_INVALID` is `i64::MIN` — is the producer's "no
 /// time stamp yet", and stays `None` rather than wrapping into a huge one.
 pub fn pts(nanoseconds: i64) -> Option<Duration> {

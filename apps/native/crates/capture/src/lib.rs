@@ -1,9 +1,9 @@
-//! What this desktop can hand over for a screen recording, and the frame shape
-//! it hands back once it can.
+//! What this desktop can hand over for a screen recording, and the frames it
+//! hands back once it can.
 //!
-//! The crate is the whole of B4's first half: nothing above it calls it yet, and
-//! the app's window and menu wiring waits. What it owes a caller is three things
-//! and no UI copy:
+//! The crate is the whole of B4 below the app: nothing above it calls it yet, and
+//! the window, menu and recorder wiring waits. What it owes a caller is three
+//! things and no UI copy:
 //!
 //! - [`support`], a state readable at any time: unknown until the probe lands,
 //!   then supported with the portal's version, its source kinds and its cursor
@@ -13,8 +13,17 @@
 //!   stream: the compositor's question to the person, a restore token that can
 //!   outlive the process, the node ids it selected, and the PipeWire remote to
 //!   open — and a session handle to close when the recording stops.
-//! - [`Frame`], what a stream hands over: when it was taken and what colour it
-//!   is in, with the codes it reported preserved rather than rounded away.
+//! - [`Frame`], what a stream hands over: when it was taken, where its pixels are
+//!   and what colour they are in, with the codes it reported preserved rather than
+//!   rounded away.
+//!
+//! Under those three sits the seam that makes the crate checkable on a machine
+//! with no compositor: [`Backend`] answers support, negotiates and opens, and
+//! [`Frames`] delivers into a [`Sink`]. [`system()`] is the backend that talks to
+//! D-Bus and PipeWire; a test's is a value that answers from memory. Between them
+//! sits [`Session`], which is everything the driver decides about a buffer —
+//! formats, mappings, time stamps and colour — as a state machine that needs
+//! neither.
 //!
 //! Two absences shape all three. A desktop may have no session bus, no ScreenCast
 //! portal, or one below version 3, where multiple streams arrive; persistence —
@@ -30,16 +39,28 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod frame;
+mod mapped;
 #[cfg(target_os = "linux")]
 pub mod pipewire;
-#[cfg(target_os = "linux")]
 pub mod portal;
+mod seam;
+pub mod session;
+#[cfg(target_os = "linux")]
+mod system;
 
-pub use frame::{Chunk, ColorMetadata, Frame, Import, Matrix, Primaries, Range, Transfer, pts};
+pub use frame::{
+    Chunk, ColorMetadata, DmaBufPlane, Frame, Import, Matrix, Pixels, Primaries, Range, Transfer,
+    pts,
+};
+pub use portal::RestoreToken;
+pub use seam::{Backend, End, Frames, Sink};
+pub use session::{Arrival, Memory, Session, Stats, StreamError, VideoFormat, VideoInfo};
 
 mod support;
 
 pub use support::{caps, support, supported};
+#[cfg(target_os = "linux")]
+pub use system::system;
 
 /// Multiple streams arrived in the ScreenCast portal's version 3. Below it a
 /// recording cannot be negotiated with more than one source.
@@ -90,6 +111,14 @@ impl SourceKinds {
     }
 }
 
+impl std::ops::BitOr for SourceKinds {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
 /// The cursor modes a portal offers, as a set. A backend can offer monitor
 /// capture and only some of these, and asking for a mode it did not advertise
 /// closes the session — so this is read before a mode is chosen.
@@ -126,6 +155,14 @@ impl CursorKinds {
     }
 }
 
+impl std::ops::BitOr for CursorKinds {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
 /// What the portal answered, once it answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
@@ -156,6 +193,18 @@ pub enum Support {
     Supported(Caps),
     /// It cannot, and this is why.
     Unsupported(Unsupported),
+}
+
+impl Support {
+    /// Why a recording cannot be negotiated here, or `None` when it can or when
+    /// that is not known yet. A caller that only needs the sentence reads this
+    /// rather than matching the enum.
+    pub fn unavailable(self) -> Option<Unsupported> {
+        match self {
+            Self::Unsupported(reason) => Some(reason),
+            Self::Unknown | Self::Supported(_) => None,
+        }
+    }
 }
 
 /// Why a recording cannot be negotiated here. Each of these is a clean answer to
