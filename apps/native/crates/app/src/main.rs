@@ -128,9 +128,6 @@ mod raster_overrides;
 #[path = "linux_compile/render_frames.rs"]
 mod render_frames;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/shader_panel.rs"]
-mod shader_panel;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/store_window.rs"]
 mod store_window;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
