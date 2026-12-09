@@ -777,6 +777,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** AlertHost, SheetHost, TextInput, SecretStore, Notifications, ShellWindow, AccessibilityAnnouncer.
 **Tests.** Fake agent runtime/account tests; consent reducers; attachment model tests; region geometry unit tests; no screen recording, real keyring or input injection. **GPU.** Preview thumbnails partly, offscreen only. **macOS risk.** Medium because agent flows are security-sensitive. No broadened access or changed consent behavior.
 
+**Status.** Linux now routes the shared Agent panel platform requests for attachments, attachment previews, deletion and full-access consent through AlertHost/PlatformIo; consent remains explicit and revocation-sensitive in the shared reducers. Region selection is a viewer-local geometry attachment only: it carries composition geometry/layer context and truthfully reports that pixels are unavailable until C22. Runtime-independent undo/speech paging helpers compile on Linux; transcription and caption generation remain unavailable until C18.
+
 ### C20 — ViewerSurface output controls and fuller runtime operations (S5 first half)
 
 **Goal.** Expand the C09 runtime into the real output-control path: output mode selection where supported, safe areas/guides overlay, LUT/CDL interactions, composition flowchart shell integration. Unsupported macOS viewer operations stay explicit capability gaps.
