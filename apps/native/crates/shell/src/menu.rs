@@ -754,7 +754,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
         // View rows; Linux's flat menu keeps the same end-of-menu placement.
         items.extend([
             sep(),
-            Item::command("SDR (Extended Linear P3)", "viewer.output.sdr", ""),
+            Item::command("SDR (sRGB)", "viewer.output.sdr", ""),
             Item::command("HDR EDR (Extended Linear P3)", "viewer.output.edr", ""),
             Item::command("HDR PQ (BT.2100)", "viewer.output.pq", ""),
             Item::command("HDR HLG (BT.2100)", "viewer.output.hlg", ""),
@@ -768,6 +768,8 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             Item::command("Toggle Viewer Snapping", "viewer.snapping", ""),
             sep(),
             Item::command("Apply LUT…", "viewer.applyLut", ""),
+            Item::command("Import CDL…", "color.importCdl", ""),
+            Item::command("Export CDL…", "color.exportCdl", ""),
         ]);
     }
     menus
@@ -1210,6 +1212,8 @@ mod every_menu_tests {
             "viewer.lockGuides",
             "viewer.snapping",
             "viewer.applyLut",
+            "color.importCdl",
+            "color.exportCdl",
         ] {
             assert!(
                 view.iter().any(|item| item.command == command),

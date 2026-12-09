@@ -3,9 +3,10 @@
 //! command-to-viewer-action table. Platform presenters own only their pixels.
 use pm_engine_service::{Channels, MediaMode, OverlayLine, color::Mastering};
 
-/// The viewer's output transform. SDR keeps the default extended-linear P3
-/// output (EDR values preserved); PQ and HLG relabel output BT.2100 and apply
-/// the engine's explicit mastering transform.
+/// The viewer's output transform. SDR keeps the platform's SDR output (the
+/// extended-linear P3 layer on macOS, the existing sRGB display path on Linux);
+/// PQ and HLG relabel output BT.2100 and apply the engine's explicit mastering
+/// transform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputMode {
     #[default]
@@ -46,6 +47,11 @@ impl OutputMode {
     }
     pub fn label(self) -> &'static str {
         match self {
+            // macOS presents the SDR view in its extended-linear P3 layer;
+            // Linux's display pass delivers the existing sRGB SDR path.
+            #[cfg(target_os = "linux")]
+            Self::Sdr => "SDR (sRGB)",
+            #[cfg(not(target_os = "linux"))]
             Self::Sdr => "SDR (Extended Linear P3)",
             Self::Edr => "HDR EDR (Extended Linear P3)",
             Self::Pq => "HDR PQ (BT.2100)",
@@ -383,6 +389,8 @@ mod tests {
         assert_eq!(OutputMode::parse("st2084"), Some(OutputMode::Pq));
         assert_eq!(OutputMode::parse("linear"), Some(OutputMode::Sdr));
         assert_eq!(OutputMode::parse("unknown"), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(OutputMode::Sdr.label(), "SDR (sRGB)");
         assert_eq!(OutputMode::Sdr.mastering(), Mastering::LinearP3);
         assert_eq!(OutputMode::Edr.mastering(), Mastering::Edr);
         assert!(matches!(

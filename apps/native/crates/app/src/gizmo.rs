@@ -255,6 +255,11 @@ pub trait Host: 'static {
     /// A layer picked with a click in the viewer: the timeline scrolls to it.
     fn reveal_in_timeline(&self, _layer: &str, _cx: &mut App) {}
     fn playing(&self, cx: &App) -> bool;
+    /// A platform surface's grid visibility when that surface owns it; the
+    /// gizmo's own state remains the compatibility default.
+    fn viewer_grid(&self, _: &App) -> Option<bool> {
+        None
+    }
     fn frame(&self, bounds: Bounds<Pixels>, cx: &App) -> Option<ViewFrame>;
     fn tool(&self, cx: &App) -> Tool;
     /// Layer 2: forward pointer/wheel/key events to an active v4 extension tool.

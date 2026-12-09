@@ -927,12 +927,15 @@ pub mod linux_adapter {
         }
 
         fn lookup(&self, id: ViewerId) -> Result<Arc<Inner>> {
-            self.viewers
+            let inner = self
+                .viewers
                 .lock()
                 .unwrap()
                 .get(&id)
                 .and_then(Weak::upgrade)
-                .context("viewer runtime is unknown or retired")
+                .context("viewer runtime is unknown or retired")?;
+            inner.live()?;
+            Ok(inner)
         }
     }
 
@@ -1822,6 +1825,27 @@ pub mod linux_adapter {
             assert!(!successor.capabilities().display_link_pacing);
             assert!(!successor.capabilities().popout_retargeting);
             assert!(!successor.capabilities().settled_frame_capture);
+        }
+
+        #[test]
+        fn public_replacement_uses_a_live_predecessor_only_once() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (old_id, _old) = host.open(request(snapshot()), &feed).unwrap();
+            let (_new_id, _successor) =
+                EngineHost::replace_viewer_fed(&host, old_id, request(snapshot()), feed.clone())
+                    .unwrap();
+
+            // The caller still holds the retired predecessor, so its weak registry
+            // entry can still upgrade; replacement must check the runtime's own
+            // retired state rather than object liveness.
+            let error = EngineHost::replace_viewer_fed(&host, old_id, request(snapshot()), feed)
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("viewer runtime is retired"),
+                "{error:#}"
+            );
         }
 
         #[test]

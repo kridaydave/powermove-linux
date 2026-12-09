@@ -4930,7 +4930,7 @@ impl Editor {
         if self.viewer.rulers {
             on.insert("viewer.rulers".to_owned());
         }
-        if self.viewer.grid {
+        if self.viewer.surface.grid() {
             on.insert("viewer.grid".to_owned());
         }
         if let Some(timeline) = &self.timeline_surface {
@@ -7853,7 +7853,7 @@ mod tests {
                 assert!(editor.viewer.guides);
                 assert_eq!(editor.viewer.surface.static_lines().len(), 14);
                 assert!(editor.viewer_command("viewer.grid", &[], false, cx));
-                assert!(editor.viewer.grid);
+                assert!(editor.viewer.surface.grid());
                 let checked = editor.checked_commands(cx);
                 assert!(checked.contains("viewer.safeAreas"));
                 assert!(checked.contains("viewer.guides"));
@@ -7870,7 +7870,7 @@ mod tests {
                     editor.viewer.surface.output_mode(),
                     crate::viewer_model::OutputMode::Sdr
                 );
-                assert!(editor.status.contains("SDR (Extended Linear P3)"));
+                assert!(editor.status.contains("SDR (sRGB)"));
 
                 assert!(editor.viewer_command(
                     "viewer.output",
@@ -7886,6 +7886,19 @@ mod tests {
                 assert!(editor.status.contains("capability gap"));
                 assert!(editor.viewer_command("viewer.output.hlg", &[], false, cx));
                 assert!(editor.status.contains("capability gap"));
+
+                assert!(editor.viewer_command("viewer.toggleProxies", &[], false, cx));
+                assert!(
+                    editor
+                        .status
+                        .contains("media mode selection is not available")
+                );
+                assert!(editor.viewer_command("viewer.renderSelection", &[], false, cx));
+                assert!(
+                    editor
+                        .status
+                        .contains("render-cache controls are not available")
+                );
             });
         });
         fixture.actor.shutdown();

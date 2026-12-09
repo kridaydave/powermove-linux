@@ -35,6 +35,7 @@ pub(super) struct LinuxViewerSurface {
 #[derive(Default)]
 struct LinuxSurfaceState {
     output_mode: crate::viewer_model::OutputMode,
+    grid: bool,
     static_lines: Vec<OverlayLine>,
     engine_overlay: Option<(Vec<OverlayLine>, OverlayGeometry)>,
     presented: Option<Presented>,
@@ -87,6 +88,14 @@ impl pm_engine_service::runtime::ViewerSurface for LinuxViewerSurface {
 impl LinuxViewerSurface {
     pub(super) fn output_mode(&self) -> crate::viewer_model::OutputMode {
         self.state.lock().unwrap().output_mode
+    }
+
+    pub(super) fn grid(&self) -> bool {
+        self.state.lock().unwrap().grid
+    }
+
+    pub(super) fn set_grid(&self, grid: bool) {
+        self.state.lock().unwrap().grid = grid;
     }
 
     /// Returns whether the mode changed. HDR modes are explicit capability
@@ -156,7 +165,6 @@ pub(super) struct Viewer {
     pub tool: String,
     shape_variant: String,
     pub(super) rulers: bool,
-    pub(super) grid: bool,
     pub(super) safe_areas: bool,
     pub(super) guides: bool,
     pub channels: Channels,
@@ -180,7 +188,6 @@ impl Default for Viewer {
             tool: String::new(),
             shape_variant: "rect".into(),
             rulers: false,
-            grid: false,
             safe_areas: false,
             guides: false,
             channels: Channels::default(),
@@ -681,6 +688,11 @@ impl Host for GizmoHost {
             .upgrade()
             .is_some_and(|e| e.read(cx).playing.is_some())
     }
+    fn viewer_grid(&self, cx: &App) -> Option<bool> {
+        self.owner
+            .upgrade()
+            .map(|e| e.read(cx).viewer.surface.grid())
+    }
     fn frame(&self, bounds: Bounds<Pixels>, cx: &App) -> Option<ViewFrame> {
         let owner = self.owner.upgrade()?;
         let editor = owner.read(cx);
@@ -1061,23 +1073,20 @@ impl Editor {
         shortcut: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(action) = crate::viewer_model::output_command_action(name, args) {
-            // Unsupported HDR modes are explicit refusals; their menu rows are
-            // disabled because `viewer_available` truthfully excludes them.
-            if matches!(action, crate::viewer_model::Action::Output(mode) if !crate::viewer_model::LINUX_OUTPUT_MODES.contains(&mode))
-            {
-                return self.viewer_action(action, shortcut, cx);
-            }
-        }
-        if !self.viewer_available(name) {
-            return false;
-        }
+        // Recognized viewer actions reach their handler even when the menu row
+        // is truthfully unavailable: unsupported macOS operations answer with
+        // their explicit Linux capability-gap refusal rather than disappearing
+        // at the availability gate. `viewer_action` still refuses supported
+        // canvas actions while no canvas exists.
         if let Some(action) = crate::viewer_model::command_action(name)
             .or_else(|| crate::viewer_model::output_command_action(name, args))
         {
             return self.viewer_action(action, shortcut, cx);
         }
         if name == "viewer.output" || name.starts_with("viewer.output.") {
+            return false;
+        }
+        if !self.viewer_available(name) {
             return false;
         }
         if tool(name).is_some() {
@@ -1203,9 +1212,9 @@ impl Editor {
                 if action == ViewerAction::Rulers {
                     self.viewer.rulers = !self.viewer.rulers;
                 } else {
-                    self.viewer.grid = !self.viewer.grid;
+                    self.viewer.surface.set_grid(!self.viewer.surface.grid());
                 }
-                let (rulers, grid) = (self.viewer.rulers, self.viewer.grid);
+                let (rulers, grid) = (self.viewer.rulers, self.viewer.surface.grid());
                 if let Some(canvas) = &self.viewer.canvas {
                     let gizmo = canvas.read(cx).gizmo.clone();
                     cx.defer(move |cx| {

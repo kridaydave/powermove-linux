@@ -174,8 +174,9 @@ impl GizmoSurface {
                     .background(color),
             );
         };
-        // The grid lies on the picture only.
-        if self.rulers.grid {
+        // The grid lies on the picture only. Linux's ViewerSurface owns its
+        // visibility; other presenters keep the gizmo's state.
+        if self.host.viewer_grid(cx).unwrap_or(self.rulers.grid) {
             let alpha = (t.translucency.line * 255.).round() as u32;
             let grid = rgba(t.colors.viewer_grid << 8 | alpha);
             let (left, top) = (x_of(0.).max(b.left()), y_of(0.).max(b.top()));
