@@ -108,6 +108,7 @@ vec3 lut_apply(vec3 v){
  }
  return lut_tetrahedral(p);
 }
+bool lut_unpremul_finite(float stored,float alpha,float x){return lut_finite(stored)&&lut_finite(x)&&abs(stored)<=alpha*3.4028235e38;}
 float lut_base(bool finite,float x,float result){if(finite)return x;return result;}
 float lut_mix(float base,float result,float amount){
  if(amount>=1.)return result;
@@ -121,13 +122,13 @@ float lut_channel(bool finite,float stored,float result,float same,float mixed){
 void main(){
 vec4 c=texture(u_tex,v_st);if(u_has_lut<.5||u_amount<=0.||c.a<=0.||!lut_finite(c.a)){o=c;return;}
  vec3 x=c.rgb/c.a;int from=int(u_inputSpace+.5),to=int(u_outputSpace+.5);
- bvec3 stored_finite=bvec3(lut_finite(c.r),lut_finite(c.g),lut_finite(c.b));
  vec3 e=lut_encode(x,from),graded=lut_apply(e),result=lut_decode(graded,to);
  // A channel the table leaves alone keeps its stored bits: no divide and multiply by alpha, no trip through the space.
  vec3 same=from==to?lut_decode(e,to):x;
  // A channel that is not a finite number has no original to blend with: it takes the table's value.
- vec3 base=vec3(lut_base(stored_finite.r,x.r,result.r),lut_base(stored_finite.g,x.g,result.g),lut_base(stored_finite.b,x.b,result.b));
+ bvec3 finite=bvec3(lut_unpremul_finite(c.r,c.a,x.r),lut_unpremul_finite(c.g,c.a,x.g),lut_unpremul_finite(c.b,c.a,x.b));
+ vec3 base=vec3(lut_base(finite.r,x.r,result.r),lut_base(finite.g,x.g,result.g),lut_base(finite.b,x.b,result.b));
  float amount=clamp(u_amount/100.,0.,1.);
  vec3 mixed=vec3(lut_mix(base.r,result.r,amount),lut_mix(base.g,result.g,amount),lut_mix(base.b,result.b,amount))*c.a;
- o=vec4(lut_channel(stored_finite.r,c.r,result.r,same.r,mixed.r),lut_channel(stored_finite.g,c.g,result.g,same.g,mixed.g),lut_channel(stored_finite.b,c.b,result.b,same.b,mixed.b),c.a);
+ o=vec4(lut_channel(finite.r,c.r,result.r,same.r,mixed.r),lut_channel(finite.g,c.g,result.g,same.g,mixed.g),lut_channel(finite.b,c.b,result.b,same.b,mixed.b),c.a);
 }

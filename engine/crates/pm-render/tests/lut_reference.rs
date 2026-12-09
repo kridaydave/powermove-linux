@@ -289,6 +289,7 @@ fn draw_lut_bits(
     amount: f64,
     input_space: f64,
     output_space: f64,
+    pixel: [f32; 4],
 ) -> Vec<f32> {
     use pm_eval::JsValue;
     use pm_render::effects::{plan::effect_step, resources::Asset};
@@ -341,7 +342,6 @@ fn draw_lut_bits(
         wgpu::TextureFormat::Rgba32Float,
         pm_gpu::target::working_usage(),
     );
-    let pixel = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0];
     let bytes: Vec<u8> = (0..usize::try_from(W * H).unwrap())
         .flat_map(|_| pixel)
         .flat_map(f32::to_le_bytes)
@@ -800,7 +800,14 @@ fn a_pixel_that_is_not_a_finite_number_has_a_stated_lookup() {
         let lut = reference::read(&text);
         let expected = reference::apply(&lut, [f64::INFINITY, f64::NEG_INFINITY, f64::NAN]);
         for amount in [100., 50.] {
-            let pixels = draw_lut_bits(&mut renderer, &text, amount, 0., 0.);
+            let pixels = draw_lut_bits(
+                &mut renderer,
+                &text,
+                amount,
+                0.,
+                0.,
+                [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0],
+            );
             for (i, out) in pixels.chunks_exact(4).enumerate() {
                 for c in 0..3 {
                     finite(
@@ -821,13 +828,26 @@ fn a_pixel_that_is_not_a_finite_number_has_a_stated_lookup() {
     // Through a camera encoding the same pixel still leaves finite.
     let text = format!("LUT_3D_SIZE 17\n{}", cube_rows(17, graded));
     for (name, index, _, _) in spaces() {
-        let pixels = draw_lut_bits(&mut renderer, &text, 100., index, index);
+        let pixels = draw_lut_bits(
+            &mut renderer,
+            &text,
+            100.,
+            index,
+            index,
+            [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0],
+        );
         assert!(
             pixels.iter().all(|v| v.is_finite()),
             "{name}: {:?}",
             &pixels[..4]
         );
     }
+    let pixels = draw_lut_bits(&mut renderer, &text, 50., 0., 0., [1e38, 1e38, 1e38, 0.125]);
+    assert!(
+        pixels.iter().all(|v| v.is_finite()),
+        "unpremultiplied overflow: {:?}",
+        &pixels[..4]
+    );
 }
 
 /// PQ is defined on codes 0..1. A table that answers with a code past either

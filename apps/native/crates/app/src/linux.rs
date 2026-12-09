@@ -6243,6 +6243,23 @@ mod tests {
             cx.run_until_parked();
             refresh_editor(fixture, cx);
             if ready() {
+                let barrier = fixture.kernel.call_blocking(
+                    &fixture.session.project,
+                    pm_kernel::Request::new(
+                        pm_kernel::Caller::native(),
+                        pm_kernel::Call::QueryTx {
+                            txid: pm_kernel::TxId {
+                                realm: u32::MAX,
+                                generation: u32::MAX,
+                                txid: u64::MAX,
+                            },
+                        },
+                    ),
+                );
+                assert!(barrier.is_ok(), "the kernel barrier failed: {barrier:?}");
+                cx.run_until_parked();
+                refresh_editor(fixture, cx);
+                assert!(ready(), "{failure}");
                 return;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
