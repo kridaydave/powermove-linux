@@ -1575,12 +1575,17 @@ pub mod linux_adapter {
             ViewerCapabilities {
                 atomic_replace: true,
                 caller_driven_frames: true,
+                popout_retargeting: true,
                 ..ViewerCapabilities::default()
             }
         }
 
         fn draw(&self, request: ViewerDrawRequest) -> Result<ViewerDraw> {
             self.inner.live()?;
+            ensure!(
+                self.inner.state.lock().unwrap().shown,
+                "viewer runtime is hidden"
+            );
             let mut media = None;
             let (snapshot, media, time, playing, quality_scale, run) = loop {
                 if media.is_none() {
@@ -1801,6 +1806,34 @@ pub mod linux_adapter {
         }
 
         #[test]
+        fn hidden_linux_runtime_refuses_caller_driven_frames_until_shown() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            let draw = || {
+                runtime.draw(ViewerDrawRequest {
+                    snapshot: None,
+                    presentation_size: [16, 16],
+                    channels: crate::Channels::Rgb,
+                    scrubbing: false,
+                })
+            };
+            runtime.set_shown(false).unwrap();
+            assert!(
+                draw()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("viewer runtime is hidden")
+            );
+            runtime.set_shown(true).unwrap();
+            assert!(
+                draw().is_ok(),
+                "showing the runtime resumes the caller-driven frame path"
+            );
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+
+        #[test]
         fn capability_bits_exactly_match_the_implemented_runtime_operations() {
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
@@ -1808,13 +1841,15 @@ pub mod linux_adapter {
             let expected = ViewerCapabilities {
                 atomic_replace: true,
                 caller_driven_frames: true,
+                popout_retargeting: true,
                 ..ViewerCapabilities::default()
             };
             assert_eq!(runtime.capabilities(), expected);
 
             // Every asserted bit names an operation this adapter really accepts:
             // replacement attaches the successor before retiring the predecessor,
-            // and caller-driven frames come back from `draw`. Every gap bit stays
+            // caller-driven frames come back from `draw`, and the shell can fan
+            // one caller-driven frame out to a popout surface. Every gap bit stays
             // false because the operation truthfully does not exist here.
             let (_new, successor) = host.replace(id, request(snapshot()), &feed).unwrap();
             assert!(successor.capabilities().atomic_replace);
@@ -1823,7 +1858,7 @@ pub mod linux_adapter {
             assert!(!successor.capabilities().hdr_output);
             assert!(!successor.capabilities().studio_navigation);
             assert!(!successor.capabilities().display_link_pacing);
-            assert!(!successor.capabilities().popout_retargeting);
+            assert!(successor.capabilities().popout_retargeting);
             assert!(!successor.capabilities().settled_frame_capture);
         }
 
