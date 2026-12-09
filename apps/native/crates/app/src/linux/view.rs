@@ -150,9 +150,10 @@ impl Render for Editor {
             } else {
                 self.home_view(false, cx)
             })
-            .when_some(self.sheet_host.modal_element(), |root, modal| {
-                root.child(modal)
-            })
+            .when_some(
+                self.sheet_host.modal_element_for(&self.window_ref()),
+                |root, modal| root.child(modal),
+            )
             .when_some(self.action_toast.clone(), |root, toast| root.child(toast))
             .when_some(self.project_preview_element(cx), |root, preview| {
                 root.child(preview)

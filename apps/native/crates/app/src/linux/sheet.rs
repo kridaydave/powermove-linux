@@ -339,12 +339,40 @@ impl LinuxSheetHost {
         )
     }
 
+    /// The active modal owned by one shell window. Floating panels host their
+    /// own questions; an editor must not also draw another owner's sheet.
+    pub fn modal_element_for(&self, owner: &WindowRef) -> Option<AnyElement> {
+        let content = {
+            let registry = self.registry.borrow();
+            registry
+                .modal_active
+                .get(&owner.key())
+                .and_then(|id| registry.modal_content.get(id).cloned())
+        }?;
+        Some(
+            div()
+                .id("linux-modal-slot")
+                .absolute()
+                .inset_0()
+                .child(content())
+                .into_any_element(),
+        )
+    }
+
     pub fn has_active_modal(&self) -> bool {
         let registry = self.registry.borrow();
         registry
             .modal_active
             .values()
             .any(|id| registry.modal_content.contains_key(id))
+    }
+
+    pub fn has_active_modal_for(&self, owner: &WindowRef) -> bool {
+        let registry = self.registry.borrow();
+        registry
+            .modal_active
+            .get(&owner.key())
+            .is_some_and(|id| registry.modal_content.contains_key(id))
     }
 
     pub fn swatch(&self, sheet: SheetId, id: &str) -> Option<String> {
@@ -1866,6 +1894,22 @@ mod tests {
         cx.update(|cx| host.dismiss(modal, cx));
         assert_eq!(host.active(&owner), None);
         assert!(!registry.borrow().modal_content.contains_key(&modal));
+    }
+
+    #[gpui::test]
+    fn modal_elements_are_scoped_to_their_owner_window(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let host = LinuxSheetHost::new(pm_shell::scale().clone(), cx);
+            let owner = WindowRef::new(31);
+            let other = WindowRef::new(32);
+            let mut modal = host.modal();
+            let id = modal.reserve(ModalPlacement::Sheet(owner.clone()));
+            modal.present(id, std::rc::Rc::new(|| div().into_any_element()), cx);
+            assert!(host.modal_element_for(&owner).is_some());
+            assert!(host.modal_element_for(&other).is_none());
+            assert!(host.has_active_modal_for(&owner));
+            assert!(!host.has_active_modal_for(&other));
+        });
     }
 
     #[gpui::test]

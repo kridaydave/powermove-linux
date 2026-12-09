@@ -195,10 +195,10 @@ impl AlertRegistry {
         self.states.get(&id).cloned()
     }
 
-    fn active_state(&self) -> Option<(ModalId, Rc<dyn AlertState>)> {
+    fn state_for_owner(&self, owner: u64) -> Option<(ModalId, Rc<dyn AlertState>)> {
         self.owners
-            .values()
-            .find_map(|id| self.state(*id).map(|state| (*id, state)))
+            .get(&owner)
+            .and_then(|id| self.state(*id).map(|state| (*id, state)))
     }
 
     fn owner_has_alerts(&self, owner: &WindowRef) -> bool {
@@ -770,7 +770,8 @@ impl AlertPresenter {
 
 impl Render for AlertPresenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some((id, state)) = self.registry.borrow().active_state() else {
+        let owner = window.window_handle().window_id().as_u64();
+        let Some((id, state)) = self.registry.borrow().state_for_owner(owner) else {
             self.focus_handles.clear();
             self.focus_order.clear();
             return div().into_any_element();

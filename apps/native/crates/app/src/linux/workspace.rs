@@ -448,11 +448,15 @@ impl Integration for Bridge {
     }
 
     fn modal(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        self.0.read(cx).sheet_host.modal_element()
+        let editor = self.0.read(cx);
+        let owner = editor.window_ref();
+        editor.sheet_host.modal_element_for(&owner)
     }
 
     fn modal_active(&self, cx: &App) -> bool {
-        self.0.read(cx).sheet_host.has_active_modal()
+        let editor = self.0.read(cx);
+        let owner = editor.window_ref();
+        editor.sheet_host.has_active_modal_for(&owner)
     }
 
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
