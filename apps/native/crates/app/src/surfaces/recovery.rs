@@ -1,7 +1,7 @@
 //! S001 recovery alert, design/surfaces/recovery.md (2026-11-01): the kernel's
 //! RecoveryRequired reply as an NSAlert sheet, and the answer as its decision.
 //! Discard requires a confirmed Recently Deleted archive capability (N4).
-use crate::alert::{Alert, Button};
+use crate::seams::alert::{Alert, Button};
 use pm_kernel::session::{RecoveryDecision, RecoveryResult, ShellCall, ShellReply};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,14 +159,12 @@ impl PreparedRecovery {
         let alert = match recovery {
             RecoveryResult::None => return None,
             RecoveryResult::Recovered { truncated }
-            | RecoveryResult::OfferCopy { truncated, .. } => {
-                ask_recovery(
-                    name,
-                    *truncated,
-                    archive_recently_deleted,
-                    crate::error_log::last_quit_by_signal(),
-                )
-            }
+            | RecoveryResult::OfferCopy { truncated, .. } => ask_recovery(
+                name,
+                *truncated,
+                archive_recently_deleted,
+                crate::error_log::last_quit_by_signal(),
+            ),
             RecoveryResult::Unrecoverable { lost, .. } => unrecoverable(name, saved_exists, lost),
             RecoveryResult::FromOtherFile {
                 name: from,

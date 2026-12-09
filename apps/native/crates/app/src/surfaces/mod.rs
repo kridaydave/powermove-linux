@@ -12,7 +12,6 @@ pub mod library_failure;
 pub mod new_project;
 pub mod speed_sheet_model;
 
-#[cfg(target_os = "macos")]
 pub mod recovery;
 
 // Alerts are attached, except saving over a changed file, which needs a watcher.

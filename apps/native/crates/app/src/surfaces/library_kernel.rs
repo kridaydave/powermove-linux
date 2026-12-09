@@ -44,6 +44,27 @@ pub struct KernelLibraryPort {
     rx: mpsc::Receiver<Completion>,
 }
 impl KernelLibraryPort {
+    /// A port with no worker behind it. `activate` replaces it in place when
+    /// the host first shows the library, so project windows that never show
+    /// Home do not each carry a library worker.
+    pub fn inactive() -> Self {
+        let (tx, _requests) = mpsc::sync_channel::<Request>(1);
+        let (_responses, rx) = mpsc::channel();
+        Self { tx, rx }
+    }
+
+    /// Start the worker behind an inactive port. The controller already holds
+    /// this port, so activation mutates it rather than replacing the controller.
+    pub fn activate(
+        &mut self,
+        kernel: KernelHandle,
+        profile: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<()> {
+        *self = Self::start(kernel, profile, wake)?;
+        Ok(())
+    }
+
     /// wake posts onto the UI executor; it must never call JS or wait for UI.
     /// No UI-thread file access, joins, or blocking sends (including Drop).
     pub fn start(
@@ -82,6 +103,17 @@ impl KernelLibraryPort {
         Ok(Self { tx, rx })
     }
 }
+#[cfg(test)]
+impl KernelLibraryPort {
+    /// A port whose requests stay queued for the test to inspect. No worker
+    /// thread or kernel IO runs behind it.
+    pub(crate) fn queued() -> (Self, mpsc::Receiver<Request>) {
+        let (tx, requests) = mpsc::sync_channel::<Request>(16);
+        let (_responses, rx) = mpsc::channel();
+        (Self { tx, rx }, requests)
+    }
+}
+
 impl LibraryPort for KernelLibraryPort {
     fn enqueue(&mut self, request: Request) -> Result<(), Failure> {
         self.tx.try_send(request).map_err(|e| match e {
