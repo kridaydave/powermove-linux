@@ -318,7 +318,9 @@ impl RegionPick {
     pub(super) fn rect(&self) -> Option<(f64, f64, f64, f64)> {
         let ([x0, y0], [x1, y1]) = (self.start?, self.current?);
         let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
-        if w < 1. && h < 1. {
+        // The platform pick treats movement under three points in both axes as
+        // a click (the composition or panel there), not as a degenerate drag.
+        if w < 3. && h < 3. {
             Some((x0, y0, 0., 0.))
         } else {
             Some((x0.min(x1), y0.min(y1), w, h))
@@ -4657,6 +4659,15 @@ impl Editor {
             "color.importCdl" => self.colour_file_command_available(false),
             "color.exportCdl" => self.colour_file_command_available(true),
             "text.editSelected" => self.selected_text_editable(),
+            "agent.pause" | "agent.stop" => {
+                self.session.is_some()
+                    && self.mcp.is_some()
+                    && self
+                        .panels
+                        .application
+                        .as_ref()
+                        .is_some_and(|mounted| mounted.runtime.agent_status().0)
+            }
             "save" | "saveAs" | "import" | "export" | "contextUndo" | "contextRedo" | "undo"
             | "redo" | "newSolid" | "newShape" | "workArea.set" | "play" | "gotoStart" | "gotoEnd" | "prevFrame"
             | "nextFrame" | "toggleLoop" | "stepFrames" | "gotoWorkIn" | "gotoWorkOut"
@@ -7127,6 +7138,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         fixture.actor.shutdown();
+    }
+
+    #[test]
+    fn region_pick_uses_the_shared_three_point_click_threshold() {
+        let pick = |start, current| RegionPick {
+            project: "project".into(),
+            thread: "thread".into(),
+            document: None,
+            start,
+            current,
+        };
+        assert_eq!(
+            pick(Some([10., 10.]), Some([12.99, 12.99])).rect(),
+            Some((10., 10., 0., 0.))
+        );
+        assert_eq!(
+            pick(Some([10., 10.]), Some([13., 12.99])).rect(),
+            Some((10., 10., 3., 2.99))
+        );
+        assert_eq!(
+            pick(Some([10., 10.]), Some([12.99, 13.])).rect(),
+            Some((10., 10., 2.99, 3.))
+        );
     }
 
     #[test]
