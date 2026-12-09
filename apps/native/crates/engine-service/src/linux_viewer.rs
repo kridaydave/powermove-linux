@@ -1,13 +1,15 @@
 //! SDR preview on the window renderer's wgpu device and queue; Auto's
 //! measured playback quality ([`PlaybackQuality`]).
 use crate::{Channels, Snapshot, policy, resources::ResourceSnapshot};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use pm_export::gpu_time::GpuSpan;
 use pm_export::render::{self, MediaPaths};
 use pm_gpu::target::Target;
 use pm_kernel::project_io::{MediaSource, MediaTable};
 use pm_protocol::{color::Precision, common::Ticks};
-use pm_render::{CommandBracket, RenderRequest, Renderer, text::host::RenderFonts};
+use pm_render::{
+    CommandBracket, OutputKind, RenderError, RenderRequest, Renderer, text::host::RenderFonts,
+};
 use std::{
     sync::{
         Arc,
@@ -63,6 +65,24 @@ fn bounded_presentation_size(presentation: [u32; 2], limit: u32) -> [u32; 2] {
         (f64::from(presentation[0]) * scale).round().max(1.0) as u32,
         (f64::from(presentation[1]) * scale).round().max(1.0) as u32,
     ]
+}
+
+/// One settled frame read back from the display-encoded RGBA8 presentation
+/// texture. Rows are tightly packed, top-down; colour is premultiplied by
+/// alpha. This is the editor composition's own frame, not desktop capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
+
+/// One exact-frame attempt: either the settled pixels or the in-flight work
+/// the caller waits for. Layer/render failures are fatal errors instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureAttempt {
+    Ready(CaptureImage),
+    Pending(String),
 }
 
 /// The measured cost of one presented preview frame.
@@ -214,6 +234,134 @@ impl Preview {
             .prewarm_programs_for(&snapshot.document, &snapshot.render_comp());
         self.prewarmed = Some((snapshot.doc_id, snapshot.revision, resources.clone()));
         Ok(())
+    }
+
+    /// Draw one exact final-output frame at `size` and copy its displayed
+    /// sRGB RGBA8 texels back to the CPU. Unlike the interactive preview this
+    /// never uses playback deadlines, scrub stand-ins or reduced quality.
+    /// Retriable in-flight states are reported as [`CaptureAttempt::Pending`]
+    /// so the runtime can wait for the frame to settle within its deadline.
+    pub fn capture_frame_once(
+        &mut self,
+        snapshot: &Snapshot,
+        media: &MediaPaths,
+        resources: &Arc<ResourceSnapshot>,
+        time: Ticks,
+        size: [u32; 2],
+    ) -> Result<CaptureAttempt> {
+        if resources.pending {
+            return Ok(CaptureAttempt::Pending(
+                "extensions are still loading".to_owned(),
+            ));
+        }
+        self.prewarm(snapshot, resources)?;
+        let missing = self.renderer.missing_effects();
+        ensure!(
+            missing.is_empty(),
+            "effects unavailable for settled frame capture: {}",
+            missing
+                .iter()
+                .map(|missing| missing.effect.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.fonts
+            .sync(&mut self.renderer, &mut self.installed_fonts);
+        let composition = snapshot.render_comp();
+        let limit = self.renderer.device().limits().max_texture_dimension_2d;
+        ensure!(
+            size[0] > 0 && size[1] > 0 && size[0] <= limit && size[1] <= limit,
+            "settled frame size {size:?} is outside this GPU's limits"
+        );
+        let mut request = RenderRequest::sized(
+            pm_protocol::common::Size::new(size[0], size[1]),
+            Precision::Float16,
+        );
+        request.output_kind = OutputKind::Final;
+        request.viewer = true;
+        request.read_ahead = false;
+
+        let target = Target::new(
+            self.renderer.device(),
+            "Powermove settled frame",
+            size[0],
+            size[1],
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let rendered = match self.renderer.render_into(
+            &snapshot.document,
+            &composition,
+            time,
+            &request,
+            media,
+            &target,
+            None,
+        ) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                let pending = match &error {
+                    RenderError::MediaPending => Some("an image file is being read".to_owned()),
+                    RenderError::CompatPending(needs) => {
+                        Some(format!("waiting for {} compatibility rasters", needs.len()))
+                    }
+                    RenderError::ShaderFallbackPending(draws) => Some(format!(
+                        "waiting for {} shader fallback layer draws",
+                        draws.len()
+                    )),
+                    RenderError::WatchdogPending => {
+                        Some("waiting for the GPU watchdog to judge an earlier frame".to_owned())
+                    }
+                    _ => None,
+                };
+                if let Some(pending) = pending {
+                    return Ok(CaptureAttempt::Pending(pending));
+                }
+                return Err(error.into());
+            }
+        };
+        if !rendered.stand_ins.is_empty() {
+            return Ok(CaptureAttempt::Pending(format!(
+                "{} video layers still show decoded stand-in frames",
+                rendered.stand_ins.len()
+            )));
+        }
+        if let Some(error) = self.fonts.after_render() {
+            bail!("settled frame capture font failure: {error}");
+        }
+        ensure!(
+            rendered.failures.is_empty(),
+            "settled frame capture would omit layers: {}",
+            rendered
+                .failures
+                .iter()
+                .map(|failure| format!("{}: {}", failure.layer, failure.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        if self.display.is_none() {
+            self.display = Some(display::Renderer::new(self.renderer.device()));
+        }
+        let display = self
+            .display
+            .as_mut()
+            .context("viewer display pass is unavailable")?;
+        let texture = display.render(
+            self.renderer.device(),
+            self.renderer.queue(),
+            &target.texture,
+            crate::Channels::Rgb,
+            size[0],
+            size[1],
+            None,
+        );
+        let rgba8 =
+            pm_gpu::readback::read_raw(self.renderer.device(), self.renderer.queue(), &texture)?;
+        Ok(CaptureAttempt::Ready(CaptureImage {
+            width: size[0],
+            height: size[1],
+            rgba8,
+        }))
     }
 
     pub fn frame(

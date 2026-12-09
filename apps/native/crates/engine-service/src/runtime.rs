@@ -9,12 +9,13 @@
 //! the predecessor, so no publication or feed attachment is dropped.
 
 use crate::{Snapshot, policy};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use pm_protocol::common::{PlaybackRate, Ticks};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
 
 pub use pm_protocol::clock::TransportCommand;
@@ -335,6 +336,82 @@ pub struct ViewerDraw {
     pub quality_changed: bool,
 }
 
+/// The CPU pixel format of [`SettledFrame`]. `Srgb8RgbaPremultiplied` is
+/// tightly packed top-down RGBA, one byte per channel, display-encoded sRGB,
+/// with colour premultiplied by alpha. It is the editor composition's own
+/// rendered frame, never a desktop/screen capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettledPixelFormat {
+    Srgb8RgbaPremultiplied,
+}
+
+/// One explicit composition-frame readback. The runtime waits, at most
+/// `timeout`, until the frame at `time` is settled: exact media decoded, no
+/// stand-in/placeholder layer, and no extension, compatibility-raster, shader
+/// fallback or still-read state still in flight. The pixels are then copied
+/// GPU → CPU in [`SettledPixelFormat::Srgb8RgbaPremultiplied`].
+#[derive(Clone, Debug)]
+pub struct SettledFrameRequest {
+    pub time: Ticks,
+    pub size: [u32; 2],
+    pub timeout: Duration,
+}
+
+impl SettledFrameRequest {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.size[0] > 0
+                && self.size[1] > 0
+                && self.size[0] <= pm_protocol::frame::MAX_OUTPUT_DIMENSION
+                && self.size[1] <= pm_protocol::frame::MAX_OUTPUT_DIMENSION,
+            "settled frame size {:?} is outside the output limits",
+            self.size
+        );
+        ensure!(
+            self.timeout <= Duration::from_secs(60),
+            "settled frame capture timeout exceeds one minute"
+        );
+        Ok(())
+    }
+}
+
+/// Pixels read back for a settled composition frame.
+#[derive(Clone, Debug)]
+pub struct SettledFrame {
+    pub time: Ticks,
+    pub size: [u32; 2],
+    pub format: SettledPixelFormat,
+    pub pixels: Vec<u8>,
+}
+
+impl SettledFrame {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.format == SettledPixelFormat::Srgb8RgbaPremultiplied,
+            "unsupported settled frame pixel format"
+        );
+        ensure!(
+            self.size[0] > 0
+                && self.size[1] > 0
+                && self.size[0] <= pm_protocol::frame::MAX_OUTPUT_DIMENSION
+                && self.size[1] <= pm_protocol::frame::MAX_OUTPUT_DIMENSION,
+            "settled frame size {:?} is outside the output limits",
+            self.size
+        );
+        let expected = (self.size[0] as usize)
+            .checked_mul(self.size[1] as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .context("settled frame size overflows the pixel buffer")?;
+        ensure!(
+            self.pixels.len() == expected,
+            "settled frame pixel length {} does not match {:?}",
+            self.pixels.len(),
+            self.size
+        );
+        Ok(())
+    }
+}
+
 /// A caller-driven frame request, used only by the legacy Linux adapter while
 /// its presentation loop still lives in the shell. `scrubbing` selects the
 /// interactive quality moment; it is presentation input, not a playback clock.
@@ -495,6 +572,13 @@ pub trait ViewerRuntime: Send + Sync {
     fn overlays(&self, stamp: policy::Stamp, time: Ticks, geometry: OverlayGeometry) -> Result<()>;
     fn status(&self) -> ViewerStatus;
     fn capabilities(&self) -> ViewerCapabilities;
+
+    /// Read back one settled composition frame. The default truthfully
+    /// refuses; `ViewerCapabilities::settled_frame_capture` is true only on
+    /// runtimes implementing this contract.
+    fn capture_settled_frame(&self, _request: SettledFrameRequest) -> Result<SettledFrame> {
+        bail!("settled frame capture is unsupported by this viewer runtime")
+    }
 
     /// Legacy presentation-loop compatibility. The default truthfully refuses;
     /// only adapters whose shell still requests frames implement it.
@@ -813,6 +897,14 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.to_string().contains("does not accept"));
+        let error = NoDraw
+            .capture_settled_frame(SettledFrameRequest {
+                time: Ticks::ZERO,
+                size: [2, 2],
+                timeout: Duration::from_millis(1),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported"));
     }
 }
 
@@ -1053,6 +1145,7 @@ pub mod linux_adapter {
         id: ViewerId,
         state: Mutex<State>,
         preview: Mutex<Option<(u64, linux_viewer::Preview)>>,
+        capture: Mutex<Option<(u64, linux_viewer::Preview)>>,
         quality_measure: Mutex<linux_viewer::PlaybackQuality>,
         gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
         fonts: RenderFonts,
@@ -1408,6 +1501,7 @@ pub mod linux_adapter {
                 id,
                 state: Mutex::new(state),
                 preview: Mutex::new(None),
+                capture: Mutex::new(None),
                 quality_measure: Mutex::new(linux_viewer::PlaybackQuality::new(
                     policy::Quality::Auto,
                 )),
@@ -1576,7 +1670,97 @@ pub mod linux_adapter {
                 atomic_replace: true,
                 caller_driven_frames: true,
                 popout_retargeting: true,
+                settled_frame_capture: true,
                 ..ViewerCapabilities::default()
+            }
+        }
+
+        fn capture_settled_frame(&self, request: SettledFrameRequest) -> Result<SettledFrame> {
+            request.validate()?;
+            self.inner.live()?;
+            ensure!(
+                self.inner.state.lock().unwrap().shown,
+                "viewer runtime is hidden; settled frame capture refused"
+            );
+            let mut resolved = None;
+            let (snapshot, media) = loop {
+                if resolved.is_none() {
+                    resolved = Some(self.inner.resolve_media()?);
+                }
+                let state = self.inner.state.lock().unwrap();
+                let current = Inner::cached_media(&state);
+                if current.as_ref().is_none_or(|cached| {
+                    cached.stamp != resolved.as_ref().unwrap().stamp
+                        || !Arc::ptr_eq(&cached.paths, &resolved.as_ref().unwrap().paths)
+                }) {
+                    resolved = None;
+                    drop(state);
+                    continue;
+                }
+                break (state.snapshot.clone(), resolved.clone().unwrap());
+            };
+            let (generation, device, queue) = {
+                let gpu = self.inner.gpu.lock().unwrap();
+                let (device, queue) = gpu
+                    .1
+                    .clone()
+                    .context("viewer runtime has no GPU surface device")?;
+                (gpu.0, device, queue)
+            };
+            let mut capture = self
+                .inner
+                .capture
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("another settled frame capture is in progress"))?;
+            if capture.as_ref().is_none_or(|(used, _)| *used != generation) {
+                *capture = Some((
+                    generation,
+                    linux_viewer::Preview::new(device, queue, self.inner.fonts.sibling()),
+                ));
+            }
+            let preview = &mut capture.as_mut().unwrap().1;
+            let deadline = Instant::now() + request.timeout;
+            let mut pending: String;
+            loop {
+                self.inner.live()?;
+                ensure!(
+                    self.inner.state.lock().unwrap().shown,
+                    "viewer runtime became hidden; settled frame capture refused"
+                );
+                let resources = self.inner.consumer.latest();
+                let attempt = if media.paths.resolving.is_empty() {
+                    preview.capture_frame_once(
+                        &snapshot,
+                        &media.paths,
+                        &resources,
+                        request.time,
+                        request.size,
+                    )?
+                } else {
+                    linux_viewer::CaptureAttempt::Pending(format!(
+                        "{} media paths are still resolving",
+                        media.paths.resolving.len()
+                    ))
+                };
+                match attempt {
+                    linux_viewer::CaptureAttempt::Ready(image) => {
+                        let frame = SettledFrame {
+                            time: request.time,
+                            size: [image.width, image.height],
+                            format: SettledPixelFormat::Srgb8RgbaPremultiplied,
+                            pixels: image.rgba8,
+                        };
+                        frame.validate()?;
+                        return Ok(frame);
+                    }
+                    linux_viewer::CaptureAttempt::Pending(reason) => {
+                        pending = reason;
+                        if Instant::now() >= deadline {
+                            bail!("timed out waiting for a settled frame: {pending}");
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
         }
 
@@ -1715,6 +1899,39 @@ pub mod linux_adapter {
             }
         }
 
+        fn solid_snapshot() -> Snapshot {
+            let root = pm_model::json::parse(
+                r##"{"id":"P","name":"P","compId":"C","compName":"C","w":16,"h":16,"fps":30,"dur":1,"bg":"#000000",
+                "layers":[{"id":"red","type":"solid","name":"red","from":0,"dur":1,"on":true,"solo":false,"mblur":false,
+                "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+                "fx":[],"masks":[],"d":{"color":"#FF0000","w":16,"h":16}}],
+                "comps":{},"assets":{},"markers":[],"work":[0,1],"params":{}}"##,
+            )
+            .unwrap();
+            Snapshot {
+                #[cfg(feature = "kernel")]
+                extension_bundle: Default::default(),
+                doc_id: 1,
+                revision: 1,
+                document: Arc::new(pm_model::Document::new(
+                    Some(pm_model::canonical::canonical_project(root)),
+                    1,
+                )),
+            }
+        }
+
+        fn capture(
+            runtime: &dyn ViewerRuntime,
+            size: [u32; 2],
+            timeout: Duration,
+        ) -> Result<SettledFrame> {
+            runtime.capture_settled_frame(SettledFrameRequest {
+                time: Ticks::ZERO,
+                size,
+                timeout,
+            })
+        }
+
         fn request(snapshot: Snapshot) -> ViewerRequest {
             ViewerRequest {
                 composition: snapshot.render_comp(),
@@ -1825,6 +2042,12 @@ pub mod linux_adapter {
                     .to_string()
                     .contains("viewer runtime is hidden")
             );
+            assert!(
+                capture(runtime.as_ref(), [16, 16], Duration::from_millis(20))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("hidden")
+            );
             runtime.set_shown(true).unwrap();
             assert!(
                 draw().is_ok(),
@@ -1842,6 +2065,7 @@ pub mod linux_adapter {
                 atomic_replace: true,
                 caller_driven_frames: true,
                 popout_retargeting: true,
+                settled_frame_capture: true,
                 ..ViewerCapabilities::default()
             };
             assert_eq!(runtime.capabilities(), expected);
@@ -1859,7 +2083,57 @@ pub mod linux_adapter {
             assert!(!successor.capabilities().studio_navigation);
             assert!(!successor.capabilities().display_link_pacing);
             assert!(successor.capabilities().popout_retargeting);
-            assert!(!successor.capabilities().settled_frame_capture);
+            assert!(successor.capabilities().settled_frame_capture);
+        }
+
+        #[test]
+        fn settled_frame_readback_returns_the_compositions_expected_pixels() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
+            assert!(runtime.capabilities().settled_frame_capture);
+            let frame = capture(runtime.as_ref(), [16, 16], Duration::from_secs(5)).unwrap();
+            frame.validate().unwrap();
+            assert_eq!(frame.format, SettledPixelFormat::Srgb8RgbaPremultiplied);
+            assert_eq!(frame.size, [16, 16]);
+            let close = |actual: u8, expected: u8| actual.abs_diff(expected) <= 3;
+            for pixel in frame.pixels.chunks_exact(4) {
+                assert!(
+                    close(pixel[0], 255) && close(pixel[1], 0) && close(pixel[2], 0),
+                    "unexpected settled pixel {pixel:?}"
+                );
+                assert_eq!(pixel[3], 255);
+            }
+            // A composition-space crop of the tightly packed readback keeps
+            // row order and pixel format; the attachment seam crops this way.
+            let mut crop = vec![];
+            for row in 4..12 {
+                let start = (row * 16 + 4) * 4;
+                crop.extend_from_slice(&frame.pixels[start..start + 8 * 4]);
+            }
+            assert_eq!(crop.len(), 8 * 8 * 4);
+            assert!(crop.chunks_exact(4).all(|pixel| close(pixel[0], 255)));
+            // See the teardown note in the caller-driven frame test: NVIDIA's
+            // pipeline worker must drain before the device is dropped.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+
+        #[test]
+        fn settled_frame_readback_times_out_instead_of_using_unsettled_resources() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            feed.publish(Arc::new(ResourceSnapshot {
+                generation: 1,
+                pending: true,
+                loading: vec![("extension".into(), "Extension".into())],
+                ..ResourceSnapshot::default()
+            }))
+            .unwrap();
+            let error = capture(runtime.as_ref(), [16, 16], Duration::from_millis(25)).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("timed out"), "{message}");
+            assert!(message.contains("extensions"), "{message}");
         }
 
         #[test]
