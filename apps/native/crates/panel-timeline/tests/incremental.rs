@@ -406,6 +406,7 @@ fn independent_layer_nodes_with_equal_revisions_are_read_again() {
             ),
             12,
         )),
+        extension_bundle: Default::default(),
     };
     let before = TimelineIndex::from_snapshot(&snapshot("Before"));
     let after = before.updated(&snapshot("After"));

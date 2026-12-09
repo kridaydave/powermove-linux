@@ -462,6 +462,8 @@ mod tests {
         );
         let root = pm_model::Node::from_value(pm_model::json::parse(&project).unwrap(), 0);
         let snapshot = crate::Snapshot {
+            #[cfg(feature = "kernel")]
+            extension_bundle: Default::default(),
             doc_id: 1,
             revision: 0,
             document: Arc::new(pm_model::Document::from_root(Some(root), 0)),

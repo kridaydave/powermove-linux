@@ -162,6 +162,7 @@ mod tests {
                 Some(Node::from_value(root, 1)),
                 1,
             )),
+            extension_bundle: Default::default(),
         };
         let mut model = TimelineModel::default();
         model.index = Arc::new(TimelineIndex::from_snapshot(&snapshot));

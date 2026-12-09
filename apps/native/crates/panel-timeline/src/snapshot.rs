@@ -1656,6 +1656,7 @@ mod part_keyframe_tests {
             doc_id: 1,
             revision: 1,
             document: Arc::new(pm_model::Document::from_root(Some(root), 1)),
+            extension_bundle: Default::default(),
         };
         let mut model = TimelineModel::default();
         model.index = Arc::new(TimelineIndex::from_snapshot(&snapshot));
