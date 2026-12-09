@@ -253,6 +253,7 @@ jobs:
             pm-fx-defs
             pm-geom3d
             pm-glsl
+            pm-media
             pm-memory
             pm-model
             pm-perf
