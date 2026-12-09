@@ -1,12 +1,12 @@
-use crate::seams::file_drop::FileDrops;
 use crate::shader_panel::ShaderPanelController as _;
+use crate::seams::file_drop::FileDrops;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
 use pm_engine_service::MediaCatalog;
-#[cfg(target_os = "linux")]
-use pm_engine_service::runtime::{EngineHost, ViewerRuntime};
 #[cfg(target_os = "macos")]
 use pm_engine_service::{EngineService, Viewer, ViewerConfig};
+#[cfg(target_os = "linux")]
+use pm_engine_service::runtime::{EngineHost, ViewerRuntime};
 use pm_kernel::{
     session::*,
     state::{StateOp, StateTransaction},
@@ -176,12 +176,8 @@ pub(crate) async fn recovery_answer<A>(
         if cancellation.as_mut().poll(cx).is_ready() {
             return std::task::Poll::Ready(Err(()));
         }
-        answer
-            .as_mut()
-            .poll(cx)
-            .map(|answer| Ok(answer.ok().flatten()))
-    })
-    .await
+        answer.as_mut().poll(cx).map(|answer| Ok(answer.ok().flatten()))
+    }).await
 }
 
 #[derive(Clone)]
@@ -553,11 +549,7 @@ fn restore_step(now: RestoreNow) -> RestoreStep {
     let open = !now.quitting
         && !now.busy
         && (now.shown || (now.spaced && (now.quiet || now.waited >= RESTORE_POSTPONE)));
-    if open {
-        RestoreStep::Open
-    } else {
-        RestoreStep::Wait
-    }
+    if open { RestoreStep::Open } else { RestoreStep::Wait }
 }
 
 /// Why a project opened as a copy, in user language (never the enum name):
@@ -1239,9 +1231,33 @@ impl Controller {
             self.time(),
         )
     }
+    fn history_allows(&self, undo: bool) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        self.kernel
+            .published(&session.project)
+            .as_ref()
+            .is_some_and(|published| {
+                if undo {
+                    published.history.can_undo
+                } else {
+                    published.history.can_redo
+                }
+            })
+    }
+
     pub(crate) fn unavailable_commands(&self) -> std::collections::BTreeSet<String> {
         let v = self;
         let mut off = v.disabled.clone();
+        if !v.history_allows(true) {
+            off.insert("undo".into());
+            off.insert("contextUndo".into());
+        }
+        if !v.history_allows(false) {
+            off.insert("redo".into());
+            off.insert("contextRedo".into());
+        }
         // Read at menu time so copies and pasteboard changes in another
         // window are visible without a fresh project publication here.
         if v.published.is_some() && crate::layer_commands::can_paste_per_frame() {
@@ -1307,10 +1323,7 @@ mod first_save_tests {
     #[test]
     fn a_save_to_a_chosen_place_says_where() {
         let note = super::saved_where(std::path::Path::new("/Users/someone/Movies/Paper.pmv"));
-        assert_eq!(
-            note,
-            "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it."
-        );
+        assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
     }
 }
 /// A background project has a question: the editor in front says so once.
@@ -1332,10 +1345,7 @@ fn waiting_note(name: &str) -> String {
 /// `Closed { id: 3 }` print.
 fn raw_error(text: &str) -> bool {
     let text = text.trim();
-    let name: String = text
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+    let name: String = text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     let rest = &text[name.len()..];
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         && !name.contains(' ')
@@ -1399,12 +1409,7 @@ mod raw_error_tests {
     }
     #[test]
     fn a_program_error_value_never_reads_as_status() {
-        for raw in [
-            r#"Storage("Kernel state changed")"#,
-            "GestureActive()",
-            "Closed { id: 3 }",
-            r#"Kernel("x")"#,
-        ] {
+        for raw in [r#"Storage("Kernel state changed")"#, "GestureActive()", "Closed { id: 3 }", r#"Kernel("x")"#] {
             assert!(super::raw_error(raw), "{raw}");
         }
         for plain in [
@@ -1480,10 +1485,9 @@ impl Controller {
             }
         }
         if unique.is_empty() {
-            self.action_toast =
-                Some(cx.new(|cx| {
-                    crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
-                }));
+            self.action_toast = Some(cx.new(|cx| {
+                crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
+            }));
         } else {
             let label = if unique.len() > 1 {
                 "Unlock All"
@@ -1560,10 +1564,7 @@ impl Controller {
                 layer.name.to_string_lossy(),
                 group.name.to_string_lossy()
             ),
-            (Some(layer), _) => format!(
-                "“{}” is locked — can't {action}",
-                layer.name.to_string_lossy()
-            ),
+            (Some(layer), _) => format!("“{}” is locked — can't {action}", layer.name.to_string_lossy()),
             _ => format!("That layer is locked — can't {action}"),
         };
         self.show_locked_toast(
@@ -1605,12 +1606,7 @@ impl Controller {
         if let Some(note) = &self.closing_note {
             return note.clone();
         }
-        if let Some(progress) = self
-            .builtins
-            .export_job
-            .as_ref()
-            .and_then(|run| run.status())
-        {
+        if let Some(progress) = self.builtins.export_job.as_ref().and_then(|run| run.status()) {
             return progress;
         }
         let preview_pause = self
@@ -1948,12 +1944,9 @@ impl Controller {
                 });
                 let Ok(current) = current else { break };
                 sequence = Some(current);
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(150))
-                    .await;
+                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
             }
-        })
-        .detach();
+        }).detach();
         self.load_recent(cx);
         match opening {
             Some(pending) => self.apply_pending(pending, cx),
@@ -2442,11 +2435,10 @@ impl Controller {
                 viewer_changed = true;
             }
         }
-        let focus_group = if document_changed
-            || previous.as_ref().is_some_and(|old| {
-                pm_panel_timeline::focused_group_from_ui(&old.ui_state)
-                    != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
-            }) {
+        let focus_group = if document_changed || previous.as_ref().is_some_and(|old| {
+            pm_panel_timeline::focused_group_from_ui(&old.ui_state)
+                != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
+        }) {
             crate::gizmo::focused_group(&p)
         } else {
             self.focus_group.clone()
@@ -2551,9 +2543,7 @@ impl Controller {
         if timeline_changed && let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |t, cx| t.published(cx));
         }
-        if (gizmos_changed || viewer_changed)
-            && let Some(gizmos) = &self.builtins.gizmos
-        {
+        if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));
         }
         if !view_only {
@@ -2772,14 +2762,12 @@ impl Controller {
             .map(|t| t.read(cx).copied_keys())
             .unwrap_or_default();
         let (clipboard, text, cut_layers) = if keys.is_empty() {
-            let Some((copied, ids)) =
-                layer_commands::copy_layers(&published, pressed, cut, &self.media.originals)
-            else {
+            let Some((copied, ids)) = layer_commands::copy_layers(
+                &published, pressed, cut, &self.media.originals,
+            ) else {
                 return false;
             };
-            let text = copied
-                .layers
-                .iter()
+            let text = copied.layers.iter()
                 .filter_map(|layer| layer.get("name").and_then(pm_model::Value::as_str))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2788,28 +2776,19 @@ impl Controller {
             if cut && self.disabled.contains("cutLayers") {
                 return false;
             }
-            (
-                Clipboard::Keys(keys),
-                "Powermove keyframes".to_owned(),
-                None,
-            )
+            (Clipboard::Keys(keys), "Powermove keyframes".to_owned(), None)
         };
         layer_commands::set_clipboard(clipboard);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if cut {
             if let Some(layer_ids) = cut_layers {
                 let time = self.time();
-                self.run_layer_plan(
-                    layer_commands::Plan {
-                        label: "Cut".into(),
-                        commands: vec![
-                            pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into(),
-                        ],
-                        select: Some(Vec::new()),
-                        count_keys: None,
-                    },
-                    cx,
-                );
+                self.run_layer_plan(layer_commands::Plan {
+                    label: "Cut".into(),
+                    commands: vec![pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into()],
+                    select: Some(Vec::new()),
+                    count_keys: None,
+                }, cx);
             } else if let Some(timeline) = self.builtins.timeline.clone() {
                 let time = self.time();
                 timeline.update(cx, |t, cx| t.command("delete", time, None, false, cx));
@@ -2885,14 +2864,7 @@ impl Controller {
             return;
         };
         let still = self.pro_media.preferences().still();
-        match pm_builtins::media_import::place_items(
-            published,
-            assets,
-            comps,
-            self.time(),
-            None,
-            still,
-        ) {
+        match pm_builtins::media_import::place_items(published, assets, comps, self.time(), None, still) {
             Ok((layers, commands)) if !commands.is_empty() => self.run_layer_plan(
                 crate::layer_commands::Plan {
                     label: "Add to Timeline".into(),
@@ -3048,14 +3020,7 @@ impl Controller {
                         return;
                     }
                     v.call(Call::OpenComposition { comp_id, document }, cx);
-                    v.call(
-                        SelectionCall::Layers {
-                            ids: layers,
-                            add: false,
-                        }
-                        .into(),
-                        cx,
-                    );
+                    v.call(SelectionCall::Layers { ids: layers, add: false }.into(), cx);
                 }
                 Some(Err(e)) => {
                     v.message = format!("{e:?}");
@@ -3270,8 +3235,9 @@ impl Controller {
         }
         crate::telemetry::note_source(&mut self.telemetry_open, &source);
         let received = match &source {
-            SessionSource::File(path) => crate::seams::file_drop::system_file_drops()
-                .lease_for_paths(std::slice::from_ref(path)),
+            SessionSource::File(path) => {
+                crate::seams::file_drop::system_file_drops().lease_for_paths(std::slice::from_ref(path))
+            }
             _ => None,
         };
         // One project per window: an open replaces the project shown, which
@@ -3557,36 +3523,20 @@ impl Controller {
                         v.recovery_pending = true;
                         v.recovery_cancel = Some(cancel);
                         let kind = match reply {
-                            ShellReply::RecoveryRequired {
-                                recovery: RecoveryResult::Recovered { .. },
-                                ..
-                            } => "recover",
-                            ShellReply::RecoveryRequired {
-                                recovery: RecoveryResult::OfferCopy { .. },
-                                ..
-                            } => "offer_copy",
-                            ShellReply::RecoveryRequired {
-                                recovery: RecoveryResult::Unrecoverable { .. },
-                                ..
-                            } => "unrecoverable",
-                            ShellReply::RecoveryRequired {
-                                recovery: RecoveryResult::FromOtherFile { .. },
-                                ..
-                            } => "other_file",
+                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Recovered { .. }, .. } => "recover",
+                            ShellReply::RecoveryRequired { recovery: RecoveryResult::OfferCopy { .. }, .. } => "offer_copy",
+                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Unrecoverable { .. }, .. } => "unrecoverable",
+                            ShellReply::RecoveryRequired { recovery: RecoveryResult::FromOtherFile { .. }, .. } => "other_file",
                             _ => "none",
                         };
-                        v.open_timer
-                            .mark("recovery_question", serde_json::json!({"kind":kind}));
+                        v.open_timer.mark("recovery_question", serde_json::json!({"kind":kind}));
                         v.mcp.awaiting_recovery(Some(name.clone()));
                         // Mark the project while its question waits for the front.
                         let hidden = !v.host.borrow().window.isKeyWindow();
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
-                        let answer = recovery
-                            .alert
-                            .clone()
-                            .background_sheet(&v.host.borrow().window, cx);
+                        let answer = recovery.alert.clone().background_sheet(&v.host.borrow().window, cx);
                         (answer, hidden)
                     });
                     // ... and the window in front says so, once.
@@ -3601,22 +3551,14 @@ impl Controller {
                                 cancelled = true;
                                 // Await acknowledgement before releasing the fence:
                                 // no prepared file lock can outlive this open.
-                                let _ = kernel
-                                    .shell(ShellCall::CancelRecovery {
-                                        ticket: ticket.clone(),
-                                    })
-                                    .await;
+                                let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
                                 None
                             }
                         },
                         Err(_) => {
-                            let _ = kernel
-                                .shell(ShellCall::CancelRecovery {
-                                    ticket: ticket.clone(),
-                                })
-                                .await;
+                            let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
                             None
-                        }
+                        },
                     };
                     let _ = this.update(cx, |v, _| {
                         v.mcp.awaiting_recovery(None);
@@ -3958,11 +3900,7 @@ impl Controller {
                     .iter()
                     .find_map(|(why, path)| path.clone().filter(|_| why != "trashed"))
                     .or(v.path.clone());
-                Some((
-                    alert.background_sheet(&v.host.borrow().window, cx),
-                    reveal,
-                    told,
-                ))
+                Some((alert.background_sheet(&v.host.borrow().window, cx), reveal, told))
             }) else {
                 return;
             };
@@ -5001,9 +4939,12 @@ impl Controller {
                 })
                 .await;
             let rx = this
-                .update(cx, |v, _| {
-                    platform::paths_named_in(&v.host.borrow().window, true, &name, Some(&folder))
-                })
+                .update(cx, |v, _| platform::paths_named_in(
+                    &v.host.borrow().window,
+                    true,
+                    &name,
+                    Some(&folder),
+                ))
                 .ok();
             let Some(rx) = rx else {
                 let _ = this.update(cx, |v, cx| {
@@ -5092,13 +5033,9 @@ impl Controller {
                 .is_some_and(|view| view.update(cx, |v, cx| v.cite_selection(window, cx)));
         }
         if matches!(cmd.name.as_str(), "copyLayers" | "contextCopy") && cmd.args.is_empty() {
-            if self
-                .builtins
-                .views
-                .get("agent")
-                .cloned()
-                .is_some_and(|view| view.update(cx, |v, cx| v.copy_selection(window, cx)))
-            {
+            if self.builtins.views.get("agent").cloned().is_some_and(|view| {
+                view.update(cx, |v, cx| v.copy_selection(window, cx))
+            }) {
                 return true;
             }
         }
@@ -5139,19 +5076,11 @@ impl Controller {
             self.dismiss_part_picker(id, cx);
             return true;
         }
-        if let Some(id) = cmd
-            .name
-            .strip_prefix("dismissAgentPicker:")
-            .and_then(|id| id.parse().ok())
-        {
+        if let Some(id) = cmd.name.strip_prefix("dismissAgentPicker:").and_then(|id| id.parse().ok()) {
             self.dismiss_agent_picker(id);
             return true;
         }
-        if let Some(id) = cmd
-            .name
-            .strip_prefix("dismissFontPicker:")
-            .and_then(|id| id.parse().ok())
-        {
+        if let Some(id) = cmd.name.strip_prefix("dismissFontPicker:").and_then(|id| id.parse().ok()) {
             self.dismiss_font_picker(id);
             return true;
         }
@@ -5201,17 +5130,8 @@ impl Controller {
             }
             return true;
         }
-        if matches!(
-            cmd.name.as_str(),
-            "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu"
-        ) {
-            return self.panel_vector_command(
-                &cmd.name,
-                &cmd.args,
-                cmd.token.is_some(),
-                window,
-                cx,
-            );
+        if matches!(cmd.name.as_str(), "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu") {
+            return self.panel_vector_command(&cmd.name, &cmd.args, cmd.token.is_some(), window, cx);
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
@@ -5227,12 +5147,7 @@ impl Controller {
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(
-                    published,
-                    id,
-                    self.time(),
-                    crate::layer_commands::can_paste(),
-                );
+                let rows = crate::layer_commands::layer_menu(published, id, self.time(), crate::layer_commands::can_paste());
                 let items = rows
                     .iter()
                     .find(|row| row["label"] == "Parent")
@@ -5376,22 +5291,11 @@ impl Controller {
             }
             return true;
         }
-        let point_editing = matches!(
-            self.tool.as_str(),
-            "toolEditPoints" | "toolBend" | "toolCut"
-        );
+        let point_editing = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
         let canvas = self.host.borrow().composition_canvas_focused();
-        if !self.home_visible
-            && let Some(gizmo) = self.builtins.gizmos.clone()
-        {
+        if !self.home_visible && let Some(gizmo) = self.builtins.gizmos.clone() {
             use crate::gizmo::PointKey;
-            let step = || {
-                cmd.args
-                    .first()
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(1)
-                    .signum()
-            };
+            let step = || cmd.args.first().and_then(serde_json::Value::as_i64).unwrap_or(1).signum();
             let action = match cmd.name.as_str() {
                 "vector.stepPoint" if point_editing && canvas => Some(PointKey::Step(step())),
                 "vector.keyPath" if point_editing && canvas => Some(PointKey::Key),
@@ -5399,19 +5303,10 @@ impl Controller {
                 "vector.ghosts" if point_editing && canvas => Some(PointKey::Ghosts),
                 "selectAll" | "contextSelectAll" if point_editing && canvas => Some(PointKey::All),
                 "delete" if point_editing && canvas => Some(PointKey::Delete),
-                "nudgeSelection" if point_editing && canvas => {
-                    Some(PointKey::Nudge([0, 1].map(|i| {
-                        cmd.args
-                            .get(i)
-                            .and_then(serde_json::Value::as_f64)
-                            .unwrap_or_default()
-                    })))
-                }
-                "undo" | "contextUndo"
-                    if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() =>
-                {
-                    Some(PointKey::Undo)
-                }
+                "nudgeSelection" if point_editing && canvas => Some(PointKey::Nudge(
+                    [0, 1].map(|i| cmd.args.get(i).and_then(serde_json::Value::as_f64).unwrap_or_default())
+                )),
+                "undo" | "contextUndo" if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() => Some(PointKey::Undo),
                 _ => None,
             };
             if let Some(action) = action {
@@ -5419,7 +5314,8 @@ impl Controller {
                 return true;
             }
             match cmd.name.as_str() {
-                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() => {
+                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() =>
+                {
                     self.host.borrow().send_command("vector.morphMenu", vec![]);
                     return true;
                 }
@@ -5436,17 +5332,10 @@ impl Controller {
                         return true;
                     }
                     if self.published.as_ref().is_some_and(|published| {
-                        let [id] = published.selection.layers() else {
-                            return false;
-                        };
+                        let [id] = published.selection.layers() else { return false };
                         published.snapshot.root().is_some_and(|root| {
-                            pm_kernel::model::list_layers(root, None)
-                                .iter()
-                                .any(|layer| {
-                                    layer.id == *id
-                                        && layer.kind == "shape"
-                                        && !layer.effectively_locked
-                                })
+                            pm_kernel::model::list_layers(root, None).iter().any(|layer|
+                                layer.id == *id && layer.kind == "shape" && !layer.effectively_locked)
                         })
                     }) {
                         if let Some(path) = cmd.args.first().and_then(serde_json::Value::as_str) {
@@ -5461,11 +5350,9 @@ impl Controller {
                     return true;
                 }
                 "vector.escape" if point_editing => {
-                    cx.defer(move |cx| {
-                        gizmo.update(cx, |g, cx| {
-                            g.cancel(cx);
-                        })
-                    });
+                    cx.defer(move |cx| gizmo.update(cx, |g, cx| {
+                        g.cancel(cx);
+                    }));
                     self.host.borrow().send_command("toolSelect", vec![]);
                     return true;
                 }
@@ -5612,11 +5499,7 @@ impl Controller {
         match crate::layer_commands::route(&cmd.name, &cmd.args) {
             Some(Route::Plan(name)) => return self.run_plan(name, &cmd.args, cx),
             Some(Route::Copy { cut }) => {
-                return self.copy_selection(
-                    cut,
-                    cmd.args.first().and_then(serde_json::Value::as_str),
-                    cx,
-                );
+                return self.copy_selection(cut, cmd.args.first().and_then(serde_json::Value::as_str), cx);
             }
             Some(Route::Paste) => return self.paste_clipboard(cx),
             Some(Route::Timeline { frames, shift }) => {
@@ -6383,24 +6266,27 @@ impl Controller {
                     return false;
                 }
                 use crate::command_matrix::PlaybackRoute;
-                let command =
-                    match crate::command_matrix::playback(&cmd.name, &cmd.args, self.running()) {
-                        Some(PlaybackRoute::Transport(command)) => {
-                            if cmd.name == "play" && !self.running() {
-                                pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
-                            }
-                            command
+                let command = match crate::command_matrix::playback(
+                    &cmd.name,
+                    &cmd.args,
+                    self.running(),
+                ) {
+                    Some(PlaybackRoute::Transport(command)) => {
+                        if cmd.name == "play" && !self.running() {
+                            pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
                         }
-                        Some(PlaybackRoute::GotoStart) => {
-                            self.seek(0.);
-                            return true;
-                        }
-                        Some(PlaybackRoute::GotoEnd) => {
-                            self.seek((self.duration() - 1. / self.rate.to_f64()).max(0.));
-                            return true;
-                        }
-                        None => return false,
-                    };
+                        command
+                    }
+                    Some(PlaybackRoute::GotoStart) => {
+                        self.seek(0.);
+                        return true;
+                    }
+                    Some(PlaybackRoute::GotoEnd) => {
+                        self.seek((self.duration() - 1. / self.rate.to_f64()).max(0.));
+                        return true;
+                    }
+                    None => return false,
+                };
                 // A step never leaves the composition: past its first or
                 // last frame it lands on that frame.
                 if let TransportCommand::Step { frames } = command {
@@ -6739,6 +6625,7 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |controller, cx| {
+                controller.refresh_compile_publication();
                 match result {
                     Some(Ok(ack)) => {
                         if let Reply::Throw(error) = ack.reply {
@@ -6748,7 +6635,6 @@ impl Controller {
                     Some(Err(error)) => controller.message = error.to_string(),
                     None => controller.message = "kernel stopped".into(),
                 }
-                controller.refresh_compile_publication();
                 cx.notify();
             });
         })
@@ -6769,13 +6655,13 @@ impl Controller {
             return true;
         }
         match name {
-            "undo" | "contextUndo" => self.compile_kernel_call(
+            "undo" | "contextUndo" if self.history_allows(true) => self.compile_kernel_call(
                 Call::History(HistoryCall::EditorUndo {
                     seal_left_open: false,
                 }),
                 cx,
             ),
-            "redo" | "contextRedo" => {
+            "redo" | "contextRedo" if self.history_allows(false) => {
                 self.compile_kernel_call(Call::History(HistoryCall::Redo), cx)
             }
             _ => false,
@@ -7251,33 +7137,17 @@ mod restore_tests {
     #[test]
     fn a_deferred_tab_opens_when_quiet_or_after_its_postponement() {
         assert_eq!(restore_step(now()), RestoreStep::Wait);
-        assert_eq!(
-            restore_step(RestoreNow {
-                quiet: true,
-                ..now()
-            }),
-            RestoreStep::Open
-        );
-        let late = RestoreNow {
-            waited: RESTORE_POSTPONE,
-            ..now()
-        };
+        assert_eq!(restore_step(RestoreNow { quiet: true, ..now() }), RestoreStep::Open);
+        let late = RestoreNow { waited: RESTORE_POSTPONE, ..now() };
         assert_eq!(restore_step(late), RestoreStep::Open, "quiet never came");
         assert_eq!(
-            restore_step(RestoreNow {
-                spaced: false,
-                ..late
-            }),
+            restore_step(RestoreNow { spaced: false, ..late }),
             RestoreStep::Wait,
             "inside another's spacing"
         );
         // Selected, it opens at once, quiet or not, spaced or not.
         assert_eq!(
-            restore_step(RestoreNow {
-                shown: true,
-                spaced: false,
-                ..now()
-            }),
+            restore_step(RestoreNow { shown: true, spaced: false, ..now() }),
             RestoreStep::Open
         );
     }
@@ -7286,38 +7156,16 @@ mod restore_tests {
     /// another open) defers them until it is answered (PM-453 review).
     #[test]
     fn a_quit_or_a_recover_question_holds_deferred_opens() {
-        let ready = RestoreNow {
-            quiet: true,
-            waited: RESTORE_POSTPONE,
-            ..now()
-        };
+        let ready = RestoreNow { quiet: true, waited: RESTORE_POSTPONE, ..now() };
         for held in [
-            RestoreNow {
-                quitting: true,
-                ..ready
-            },
-            RestoreNow {
-                quitting: true,
-                shown: true,
-                ..ready
-            },
-            RestoreNow {
-                busy: true,
-                ..ready
-            },
-            RestoreNow {
-                busy: true,
-                shown: true,
-                ..ready
-            },
+            RestoreNow { quitting: true, ..ready },
+            RestoreNow { quitting: true, shown: true, ..ready },
+            RestoreNow { busy: true, ..ready },
+            RestoreNow { busy: true, shown: true, ..ready },
         ] {
             assert_eq!(restore_step(held), RestoreStep::Wait);
         }
-        assert_eq!(
-            restore_step(ready),
-            RestoreStep::Open,
-            "the quit was cancelled"
-        );
+        assert_eq!(restore_step(ready), RestoreStep::Open, "the quit was cancelled");
     }
 }
 
@@ -7335,8 +7183,7 @@ fn delete_media_alert(
             "Remove",
         )
     } else {
-        let (title, detail) =
-            crate::project_actions::delete_media_question(name, count, references);
+        let (title, detail) = crate::project_actions::delete_media_question(name, count, references);
         (title, detail, "Delete")
     };
     Alert::new(

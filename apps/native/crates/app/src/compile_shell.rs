@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn bridge_undo_reaches_the_kernel_and_republication(cx: &mut TestAppContext) {
+    fn bridge_undo_and_redo_reach_the_kernel_and_republication(cx: &mut TestAppContext) {
         use pm_kernel::{Call, Caller, CompCommand, Request};
         fn published_width(published: &pm_kernel::Published) -> f64 {
             let root = published.snapshot.root().unwrap();
@@ -601,6 +601,29 @@ mod tests {
         });
         let session = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap());
         assert_eq!(cx.update(|cx| width(fixture.entity.read(cx))), 1920.);
+        let unavailable = cx.update(|cx| fixture.entity.read(cx).unavailable_commands());
+        for command in ["undo", "contextUndo", "redo", "contextRedo"] {
+            assert!(
+                unavailable.contains(command),
+                "{command} should start disabled"
+            );
+        }
+        let integration = fixture.integration.clone();
+        let rejected = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                integration.command(
+                    &Command {
+                        name: "undo".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(!rejected);
 
         let edit = Request::new(
             Caller::native(),
@@ -625,8 +648,10 @@ mod tests {
             .unwrap();
         let kernel_width = published_width(&fixture.kernel.published(&session.project).unwrap());
         assert_eq!(kernel_width, 640.);
+        let unavailable = cx.update(|cx| fixture.entity.read(cx).unavailable_commands());
+        assert!(!unavailable.contains("undo"));
+        assert!(unavailable.contains("redo"));
 
-        let integration = fixture.integration.clone();
         let accepted = fixture
             .window
             .update(cx, |_, window, cx| {
@@ -656,6 +681,27 @@ mod tests {
         });
         assert_eq!(controller_width, 1920.);
         assert_eq!(controller_revision, kernel.revision());
+        let unavailable = cx.update(|cx| fixture.entity.read(cx).unavailable_commands());
+        assert!(!unavailable.contains("redo"));
+        let accepted = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                integration.command(
+                    &Command {
+                        name: "redo".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(accepted);
+        fixture.kernel.sync().wait().unwrap();
+        cx.run_until_parked();
+        let kernel = fixture.kernel.published(&session.project).unwrap();
+        assert_eq!(published_width(&kernel), 640.);
     }
 
     #[gpui::test]
