@@ -241,6 +241,11 @@ pub(crate) trait ShaderPanelController: Sized + 'static {
                 v.shader_start(cx);
             }
             TextEvent::Committed(_) | TextEvent::Cancelled => v.shader_blur(cx),
+            // Linux's TextInput reports focus loss as Blurred; when the draft
+            // is back at its written text no Committed precedes it, and the
+            // gesture would stay open. macOS keeps its own commit/cancel pair.
+            #[cfg(target_os = "linux")]
+            TextEvent::Blurred => v.shader_blur(cx),
             _ => {}
         });
         self.shader_state().open = Some(Open {

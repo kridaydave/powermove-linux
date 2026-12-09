@@ -1,3 +1,4 @@
+use crate::shader_panel::ShaderPanelController as _;
 use crate::seams::file_drop::FileDrops;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
