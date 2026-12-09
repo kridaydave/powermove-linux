@@ -879,7 +879,7 @@ impl Evaluator {
         cx: &Comp<'_>,
         layer: &Node,
         path: &Node,
-    ) -> Option<channel_memo::KeptPathVertices> {
+    ) -> Option<KeptPathVertices> {
         if self.hooks.overrides_channels() || self.has_vertex_errors(cx, layer) {
             return None;
         }
@@ -892,7 +892,7 @@ impl Evaluator {
         cx: &Comp<'_>,
         layer: &Node,
         path: &Node,
-        vertices: channel_memo::KeptPathVertices,
+        vertices: KeptPathVertices,
     ) {
         if !self.hooks.overrides_channels() && !self.has_vertex_errors(cx, layer) {
             self.channel_memo
