@@ -112,6 +112,291 @@ pub fn inspect_bundle(extra: &pm_model::Map) -> BundleCapability {
     }
 }
 
+/// Half-open seconds interval `[start, end)` of a rendered delivery.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+impl RenderRange {
+    pub fn new(start: f64, end: f64) -> Option<Self> {
+        (start.is_finite() && end.is_finite() && start >= 0. && end > start)
+            .then_some(Self { start, end })
+    }
+}
+
+/// The platform-neutral answer every preview and delivery path shares. When
+/// extension hosting is available this is intentionally inert: no findings,
+/// no degraded preview and no delivery refusal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionPreflight {
+    /// Render references whose definitions are extension-provided, in
+    /// deterministic composition/layer/kind/definition order.
+    pub missing: Vec<Usage>,
+}
+
+impl ExtensionPreflight {
+    pub fn clean(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    pub fn preview_degraded(&self) -> bool {
+        !self.missing.is_empty()
+    }
+
+    pub fn delivery_refused(&self) -> bool {
+        !self.missing.is_empty()
+    }
+
+    pub fn preview_notice(&self) -> Option<String> {
+        if self.clean() {
+            return None;
+        }
+        Some(format!(
+            "Preview is degraded: this composition uses extension behavior that can’t run in this Linux build yet ({}). The project’s extension data is preserved.",
+            summarize_missing(&self.missing)
+        ))
+    }
+
+    pub fn delivery_refusal(&self) -> Option<String> {
+        if self.clean() {
+            return None;
+        }
+        Some(format!(
+            "This export needs extension behavior that can’t run in this Linux build yet: {}. The project’s extension data is preserved.",
+            summarize_missing(&self.missing)
+        ))
+    }
+}
+
+fn summarize_missing(missing: &[Usage]) -> String {
+    let mut parts: Vec<String> = missing
+        .iter()
+        .take(3)
+        .map(|usage| format!("{} “{}”", usage.kind, usage.definition))
+        .collect();
+    if missing.len() > 3 {
+        parts.push(format!("and {} more", missing.len() - 3));
+    }
+    parts.join(", ")
+}
+
+fn text<'a>(node: &'a pm_model::Node, key: &str) -> Option<&'a str> {
+    match node.get(key)?.kind() {
+        pm_model::NodeKind::String(s) => s.as_str(),
+        _ => None,
+    }
+}
+
+fn number(node: &pm_model::Node, key: &str) -> Option<f64> {
+    match node.get(key)?.kind() {
+        pm_model::NodeKind::Number(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn missing_flag(node: &pm_model::Node) -> bool {
+    matches!(
+        node.get("missing").map(pm_model::Node::kind),
+        Some(pm_model::NodeKind::Bool(true))
+    )
+}
+
+fn open_composition_id(root: &pm_model::Node) -> Option<&str> {
+    text(root, "compId").or_else(|| text(root, "id"))
+}
+
+fn composition_node<'a>(root: &'a pm_model::Node, id: &str) -> Option<&'a pm_model::Node> {
+    if open_composition_id(root) == Some(id) && root.get("layers").is_some() {
+        return Some(root);
+    }
+    root.get("comps")?.get(id)
+}
+
+fn overlaps(layer: &pm_model::Node, range: Option<RenderRange>) -> bool {
+    let Some(range) = range else {
+        return true;
+    };
+    if !(range.end > range.start) {
+        return true;
+    }
+    let from = number(layer, "from").unwrap_or(0.);
+    let duration = number(layer, "dur").unwrap_or(f64::INFINITY);
+    if !from.is_finite() || duration.is_sign_negative() || duration.is_nan() {
+        return true;
+    }
+    let end = if duration.is_finite() {
+        from + duration
+    } else {
+        f64::INFINITY
+    };
+    from < range.end && end > range.start
+}
+
+fn builtin_definitions() -> &'static std::collections::BTreeSet<(String, String)> {
+    use pm_protocol::definitions::DefinitionKind;
+    static SET: std::sync::LazyLock<std::collections::BTreeSet<(String, String)>> =
+        std::sync::LazyLock::new(|| {
+            pm_render::effects::versions::builtin_snapshot()
+                .definitions
+                .into_iter()
+                .map(|item| {
+                    let kind = match item.kind {
+                        DefinitionKind::Effect => "effect",
+                        DefinitionKind::Transition => "transition",
+                        DefinitionKind::Layer => "layer",
+                    };
+                    (kind.into(), item.id.as_str().into())
+                })
+                .chain(
+                    pm_protocol::definitions::BUILTIN_3D_IDS
+                        .into_iter()
+                        .map(|id| ("layer".into(), id.into())),
+                )
+                .collect()
+        });
+    &SET
+}
+
+fn extension_definition(kind: &str, definition: &str) -> bool {
+    !definition.is_empty()
+        && !builtin_definitions().contains(&(kind.to_owned(), definition.to_owned()))
+}
+
+fn scan_composition(
+    root: &pm_model::Node,
+    composition: &str,
+    range: Option<RenderRange>,
+    seen: &mut std::collections::BTreeSet<String>,
+    missing: &mut std::collections::BTreeSet<Usage>,
+) {
+    if !seen.insert(composition.to_owned()) {
+        return;
+    }
+    let Some(comp) = composition_node(root, composition) else {
+        return;
+    };
+    let Some(pm_model::NodeKind::Array(layers)) = comp.get("layers").map(pm_model::Node::kind)
+    else {
+        return;
+    };
+    for layer in layers.iter() {
+        let layer_id = text(layer, "id").unwrap_or("").to_owned();
+        let in_range = overlaps(layer, range);
+        if in_range
+            && text(layer, "type") == Some("precomp")
+            && let Some(target) = layer.get("d").and_then(|d| text(d, "comp"))
+        {
+            // Time remapping, trims and source-range offsets make an exact
+            // nested interval a full evaluator problem. A precomp overlapping
+            // the delivery conservatively admits its nested references.
+            scan_composition(root, target, None, seen, missing);
+        }
+        if !in_range {
+            continue;
+        }
+        if let Some(pm_model::NodeKind::Array(effects)) = layer.get("fx").map(pm_model::Node::kind)
+        {
+            for effect in effects.iter() {
+                if missing_flag(effect) {
+                    continue;
+                }
+                if let Some(definition) = text(effect, "type")
+                    && extension_definition("effect", definition)
+                {
+                    missing.insert(Usage {
+                        composition: composition.to_owned(),
+                        layer: layer_id.clone(),
+                        kind: "effect".into(),
+                        definition: definition.to_owned(),
+                    });
+                }
+            }
+        }
+        for key in ["transitionIn", "transitionOut"] {
+            let Some(transition) = layer.get(key) else {
+                continue;
+            };
+            if missing_flag(transition) {
+                continue;
+            }
+            if let Some(definition) = text(transition, "type")
+                && extension_definition("transition", definition)
+            {
+                missing.insert(Usage {
+                    composition: composition.to_owned(),
+                    layer: layer_id.clone(),
+                    kind: "transition".into(),
+                    definition: definition.to_owned(),
+                });
+            }
+        }
+        if text(layer, "type") == Some("extension")
+            && let Some(definition) = layer.get("d").and_then(|d| text(d, "definition"))
+            && extension_definition("layer", definition)
+        {
+            missing.insert(Usage {
+                composition: composition.to_owned(),
+                layer: layer_id,
+                kind: "layer".into(),
+                definition: definition.to_owned(),
+            });
+        }
+    }
+}
+
+/// Inspect the open composition and the precomps it reaches for extension
+/// effects, transitions and generator layers the renderer would need. `range`
+/// filters only the open composition's layer spans; once an overlapping
+/// precomp admits a nested composition, nested references are conservatively
+/// included because trim/time-remap evaluation is outside this pure preflight.
+/// References already persisted as `missing` are explicit placeholders, not a
+/// silent omission, so they do not refuse delivery.
+pub fn preflight(
+    document: &pm_model::Document,
+    composition: &str,
+    range: Option<RenderRange>,
+    hosting: &HostingAvailability,
+) -> ExtensionPreflight {
+    if hosting.available() {
+        return ExtensionPreflight::default();
+    }
+    let Some(root) = document.root() else {
+        return ExtensionPreflight::default();
+    };
+    let mut missing = std::collections::BTreeSet::new();
+    scan_composition(
+        root,
+        composition,
+        range,
+        &mut std::collections::BTreeSet::new(),
+        &mut missing,
+    );
+    ExtensionPreflight {
+        missing: missing.into_iter().collect(),
+    }
+}
+
+/// Whole-composition preview preflight.
+pub fn preview_preflight(
+    document: &pm_model::Document,
+    composition: &str,
+    hosting: &HostingAvailability,
+) -> ExtensionPreflight {
+    preflight(document, composition, None, hosting)
+}
+
+/// Rendered-delivery preflight for one export interval.
+pub fn delivery_preflight(
+    document: &pm_model::Document,
+    composition: &str,
+    range: RenderRange,
+    hosting: &HostingAvailability,
+) -> ExtensionPreflight {
+    preflight(document, composition, Some(range), hosting)
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 pub struct MacExtensionCapability;
@@ -243,6 +528,117 @@ mod tests {
             before, after,
             "capability inspection mutated stored entries"
         );
+    }
+
+    fn fixture(layers: &str, comps: &str) -> pm_model::Document {
+        let text = format!(
+            r##"{{"id":"P","name":"Film","compId":"main","w":64,"h":64,"fps":30,"dur":10,"work":[0,10],"layers":[{layers}],"assets":{{}},"comps":{{{comps}}}}}"##
+        );
+        pm_model::Document::new(
+            Some(pm_model::canonical::canonical_project(
+                pm_model::json::parse(&text).unwrap(),
+            )),
+            0,
+        )
+    }
+
+    fn unavailable() -> HostingAvailability {
+        LinuxExtensionCapability.hosting()
+    }
+
+    #[test]
+    fn preflight_is_clean_for_a_project_without_extensions() {
+        let document = fixture(
+            r##"{"id":"L","type":"shape","from":0,"dur":10,"fx":[{"type":"blur","on":true,"p":{}}],"d":{}}"##,
+            "",
+        );
+        let report = preview_preflight(&document, "main", &unavailable());
+        assert!(report.clean(), "{report:?}");
+        assert!(!report.preview_degraded());
+        assert!(!report.delivery_refused());
+    }
+
+    #[test]
+    fn preflight_is_inert_where_extension_hosting_is_available() {
+        let document = fixture(
+            r##"{"id":"L","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
+            "",
+        );
+        let report = preview_preflight(&document, "main", &HostingAvailability::Available);
+        assert!(report.clean(), "{report:?}");
+        assert_eq!(report.preview_notice(), None);
+        assert_eq!(report.delivery_refusal(), None);
+    }
+
+    #[test]
+    fn required_effects_transitions_and_layers_degrade_and_refuse_when_hosting_is_absent() {
+        let document = fixture(
+            r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":true,"p":{}}],"transitionIn":{"type":"toy.transition","dur":0.5,"p":{}},"d":{}},{"id":"B","type":"extension","from":0,"dur":10,"d":{"definition":"toy.generator"}}"##,
+            "",
+        );
+        let report = preview_preflight(&document, "main", &unavailable());
+        assert!(report.preview_degraded());
+        assert!(report.delivery_refused());
+        assert_eq!(
+            report
+                .missing
+                .iter()
+                .map(|usage| (usage.kind.as_str(), usage.definition.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("effect", "toy.effect"),
+                ("transition", "toy.transition"),
+                ("layer", "toy.generator")
+            ]
+        );
+        let notice = report.preview_notice().unwrap();
+        assert!(notice.contains("Preview is degraded"));
+        assert!(notice.contains("toy.effect"));
+        let refusal = report.delivery_refusal().unwrap();
+        assert!(refusal.contains("This export needs extension behavior"));
+        assert!(refusal.contains("toy.transition"));
+    }
+
+    #[test]
+    fn an_extension_outside_the_render_range_does_not_refuse_delivery() {
+        let document = fixture(
+            r##"{"id":"A","type":"shape","from":5,"dur":2,"fx":[{"type":"toy.effect","on":true,"p":{}}],"d":{}}"##,
+            "",
+        );
+        let outside = delivery_preflight(
+            &document,
+            "main",
+            RenderRange::new(0., 5.).unwrap(),
+            &unavailable(),
+        );
+        assert!(outside.clean(), "{outside:?}");
+        let inside = delivery_preflight(
+            &document,
+            "main",
+            RenderRange::new(4.5, 5.5).unwrap(),
+            &unavailable(),
+        );
+        assert_eq!(inside.missing.len(), 1);
+        assert!(inside.delivery_refused());
+        let preview = preview_preflight(&document, "main", &unavailable());
+        assert!(preview.preview_degraded());
+    }
+
+    #[test]
+    fn explicit_missing_placeholders_and_nested_references_follow_their_contracts() {
+        let document = fixture(
+            r##"{"id":"A","type":"shape","from":0,"dur":10,"fx":[{"type":"toy.effect","on":true,"missing":true,"p":{}}],"transitionIn":{"type":"toy.transition","missing":true,"p":{}},"d":{}},{"id":"P","type":"precomp","from":0,"dur":2,"d":{"comp":"nested"}}"##,
+            r##""nested":{"id":"nested","w":64,"h":64,"fps":30,"dur":10,"layers":[{"id":"N","type":"extension","from":8,"dur":1,"d":{"definition":"toy.generator"}}]}"##,
+        );
+        let report = delivery_preflight(
+            &document,
+            "main",
+            RenderRange::new(0., 1.).unwrap(),
+            &unavailable(),
+        );
+        assert_eq!(report.missing.len(), 1, "{report:?}");
+        assert_eq!(report.missing[0].kind, "layer");
+        assert_eq!(report.missing[0].composition, "nested");
     }
 
     #[test]
