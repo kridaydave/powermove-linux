@@ -222,6 +222,13 @@ impl WireOutput for Zeroizing<Vec<u8>> {
     }
 }
 
+const CLIPBOARD_READ_LIMIT: usize = 16 * 1024 * 1024;
+const CLIPBOARD_READ_WORDS: u32 = (CLIPBOARD_READ_LIMIT / 4 + 1) as u32;
+
+fn incomplete_property(reply: &GetPropertyReply) -> bool {
+    reply.bytes_after != 0
+}
+
 trait WireBuffer {
     type Output: WireOutput;
 
@@ -230,6 +237,7 @@ trait WireBuffer {
     fn new_accumulator() -> Self;
     fn reserve(&mut self, additional: usize);
     fn extend_from_wire(&mut self, wire: &mut Vec<u8>);
+    fn len(&self) -> usize;
     fn finish(self) -> Self::Output;
     fn wipe_wire_fragment(_wire: &mut Vec<u8>) {}
     fn get_property_reply(
@@ -264,6 +272,10 @@ impl WireBuffer for Vec<u8> {
 
     fn extend_from_wire(&mut self, wire: &mut Vec<u8>) {
         self.extend_from_slice(wire);
+    }
+
+    fn len(&self) -> usize {
+        self.len()
     }
 
     fn finish(self) -> Self::Output {
@@ -308,6 +320,10 @@ impl WireBuffer for SecureWireAccumulator {
         wire.zeroize();
         self.len += chunk.len();
         self.chunks.push(chunk);
+    }
+
+    fn len(&self) -> usize {
+        self.len
     }
 
     fn finish(mut self) -> Self::Output {
@@ -712,10 +728,14 @@ impl Inner {
                 event.property,
                 property_type,
                 0,
-                u32::MAX / 4,
+                CLIPBOARD_READ_WORDS,
             )
             .map_err(into_unknown)?;
         let mut reply = B::get_property_reply(cookie)?;
+        if incomplete_property(&reply) {
+            B::wipe_wire_fragment(&mut reply.value);
+            return Err(Error::ContentNotAvailable);
+        }
 
         // we found something
         if reply.type_ == self.atoms.INCR {
@@ -732,10 +752,14 @@ impl Inner {
                     event.property,
                     self.atoms.INCR,
                     0,
-                    u32::MAX / 4,
+                    CLIPBOARD_READ_WORDS,
                 )
                 .map_err(into_unknown)?;
             reply = B::get_property_reply(cookie)?;
+            if incomplete_property(&reply) {
+                B::wipe_wire_fragment(&mut reply.value);
+                return Err(Error::ContentNotAvailable);
+            }
             log::trace!("Receiving INCR segments");
             *using_incr = true;
             if reply.value_len == 4 {
@@ -743,11 +767,19 @@ impl Inner {
                     .value32()
                     .and_then(|mut vals| vals.next())
                     .unwrap_or(0);
+                if min_data_len as usize > CLIPBOARD_READ_LIMIT {
+                    B::wipe_wire_fragment(&mut reply.value);
+                    return Err(Error::ContentNotAvailable);
+                }
                 incr_data.reserve(min_data_len as usize);
             }
             B::wipe_wire_fragment(&mut reply.value);
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
+            if reply.value.len() > CLIPBOARD_READ_LIMIT {
+                B::wipe_wire_fragment(&mut reply.value);
+                return Err(Error::ContentNotAvailable);
+            }
             Ok(ReadSelNotifyResult::GotData(ClipboardData {
                 bytes: B::direct_from_wire(std::mem::take(&mut reply.value)),
                 format: reply.type_,
@@ -785,10 +817,14 @@ impl Inner {
                     target_format
                 },
                 0,
-                u32::MAX / 4,
+                CLIPBOARD_READ_WORDS,
             )
             .map_err(into_unknown)?;
         let mut reply = B::get_property_reply(cookie)?;
+        if incomplete_property(&reply) {
+            B::wipe_wire_fragment(&mut reply.value);
+            return Err(Error::ContentNotAvailable);
+        }
 
         // log::trace!("Received segment. value_len {}", reply.value_len,);
         if reply.value_len == 0 {
@@ -796,6 +832,9 @@ impl Inner {
             return Ok(true);
         }
         incr_data.extend_from_wire(&mut reply.value);
+        if incr_data.len() > CLIPBOARD_READ_LIMIT {
+            return Err(Error::ContentNotAvailable);
+        }
 
         // Let's reset our timeout, since we received a valid chunk.
         *timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
@@ -1513,7 +1552,7 @@ impl Error {
 mod tests {
     use super::{
         SecureWireAccumulator, WireBuffer, copy_str_zeroizing, decode_latin1_zeroizing,
-        parse_get_property_reply_wiping,
+        incomplete_property, parse_get_property_reply_wiping,
     };
     use x11rb::{protocol::xproto::GetPropertyReply, x11_utils::Serialize as _};
     use zeroize::Zeroize;
@@ -1585,6 +1624,25 @@ mod tests {
 
         assert_eq!(&decoded[..], "fake-secret");
         assert_eq!(decoded.capacity(), "fake-secret".len());
+    }
+
+    #[test]
+    fn truncated_property_replies_are_detected_before_clipboard_data_is_used() {
+        let reply = GetPropertyReply {
+            format: 8,
+            sequence: 1,
+            length: 1,
+            type_: 33,
+            bytes_after: 1,
+            value_len: 4,
+            value: b"fake".to_vec(),
+        };
+        assert!(incomplete_property(&reply));
+        let reply = GetPropertyReply {
+            bytes_after: 0,
+            ..reply
+        };
+        assert!(!incomplete_property(&reply));
     }
 
     #[test]

@@ -115,6 +115,8 @@ pub fn clamp_geometry(
     if visible_area <= 0. || visible_width < 32. || visible_height < 32. {
         return None;
     }
+    clamped.width = clamped.width.min(display.width);
+    clamped.height = clamped.height.min(display.height);
     clamped.x = Some(if clamped.width >= display.width {
         display.x
     } else {
@@ -331,5 +333,31 @@ mod tests {
             ..inside
         };
         assert_eq!(clamp_geometry(positionless, &[display]), Some(positionless));
+
+        let secondary = DisplayFrame {
+            x: 1920.,
+            y: 0.,
+            width: 1280.,
+            height: 1024.,
+        };
+        let wide = StoredWindowGeometry {
+            x: Some(2000.),
+            y: Some(20.),
+            width: 1600.,
+            height: 900.,
+            fullscreen: false,
+            maximized: false,
+        };
+        let clamped = clamp_geometry(wide, &[display, secondary]).unwrap();
+        assert_eq!(clamped.width, secondary.width);
+        assert_eq!(clamped.x, Some(secondary.x));
+        let chosen_secondary = StoredWindowGeometry {
+            x: Some(2100.),
+            width: 1500.,
+            ..wide
+        };
+        let clamped = clamp_geometry(chosen_secondary, &[secondary]).unwrap();
+        assert_eq!(clamped.width, secondary.width);
+        assert_eq!(clamped.x, Some(secondary.x));
     }
 }

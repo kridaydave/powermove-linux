@@ -153,13 +153,9 @@ impl Host {
         self.mouse.set((mouse.x.into(), mouse.y.into()));
         self.fullscreen = window.is_fullscreen();
         self.maximized = window.is_maximized();
-        let restore = window.window_bounds().get_bounds();
-        self.restore_frame = [
-            restore.origin.x.into(),
-            restore.origin.y.into(),
-            restore.size.width.into(),
-            restore.size.height.into(),
-        ];
+        if !self.fullscreen && !self.maximized {
+            self.restore_frame = self.frame;
+        }
         self.active = window.is_window_active();
         if let Some(title) = self.title.borrow().as_deref()
             && title != window.window_title()

@@ -137,8 +137,12 @@ impl MenuBar {
                         let state = clipboard_state(cx);
                         if bar.clipboard_state != Some(state) {
                             bar.clipboard_state = Some(state);
-                            cx.notify();
                         }
+                        // Foreign-to-foreign clipboard writes change neither
+                        // local ownership nor the local write generation. Redraw
+                        // while this transient menu is open so its async probe can
+                        // observe the current foreign clipboard.
+                        cx.notify();
                         true
                     })
                     .unwrap_or(false);

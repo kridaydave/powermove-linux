@@ -4637,6 +4637,15 @@ impl Editor {
             return;
         }
         let (stored, generation) = clipboard();
+        let stored = if gpui::guess_compositor() == "X11" {
+            // X11 ownership is cached for menu rendering, so it can lag the
+            // selection-clear event by a short race. Let the asynchronous read
+            // perform its real ownership check off-thread instead of trusting
+            // that cache for a mutation.
+            LinuxClipboard::Empty
+        } else {
+            stored
+        };
         match current_clipboard_payload(
             stored,
             crate::platform::linux::io(cx).owns_clipboard(),
@@ -4662,6 +4671,7 @@ impl Editor {
         };
         let target_document = published.snapshot.doc_id;
         let target_comp = published.snapshot.open_comp();
+        let read_generation = cx.clipboard_write_generation();
         let read = crate::platform::linux::io(cx).read_clipboard_async();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -4703,7 +4713,9 @@ impl Editor {
                     .published
                     .as_ref()
                     .map(|published| (published.snapshot.doc_id, published.snapshot.open_comp()));
-                if current != Some((target_document, target_comp)) {
+                if current != Some((target_document, target_comp))
+                    || cx.clipboard_write_generation() != read_generation
+                {
                     editor.message(COMMAND_CANCELLED, cx);
                     return;
                 }
