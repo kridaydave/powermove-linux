@@ -234,5 +234,7 @@ mod surfaces;
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "linux-compile-shell")]
+    std::hint::black_box(compile_shell::real_controller_linkage());
     linux::entry::run()
 }

@@ -77,6 +77,77 @@ pub fn extensions_are_capability_gated(extensions: &crate::extensions::Extension
     assert!(!crate::extensions::hosting_available());
 }
 
+/// Compiler-resolved references to the Linux compile-closure modules. Unlike
+/// the string inventory, this fails to compile when a listed module is absent
+/// or falls out of the crate graph.
+pub fn closure_module_references() -> usize {
+    let media_objects: fn(&std::path::Path) -> std::path::PathBuf = crate::media::objects_dir;
+    let format_facts: fn([f64; 2], f64) -> String = crate::panels::format_facts;
+    let render_frames_install: fn() = crate::render_frames::install;
+    media_objects as usize
+        + format_facts as usize
+        + render_frames_install as usize
+        + std::mem::size_of::<crate::access::Access>()
+        + std::mem::size_of::<crate::alert::Alert<bool>>()
+        + std::mem::size_of::<crate::builtins::Host>()
+        + std::mem::size_of::<crate::cloud_media::State>()
+        + std::mem::size_of::<crate::colour::Scopes>()
+        + std::mem::size_of::<crate::entry::Pending>()
+        + std::mem::size_of::<crate::extensions::Extensions>()
+        + std::mem::size_of::<crate::first_run::Flow>()
+        + std::mem::size_of::<crate::generated_panel::WorkspaceJson>()
+        + std::mem::size_of::<crate::lifecycle::Intent>()
+        + std::mem::size_of::<crate::linked_sync::Sync>()
+        + std::mem::size_of::<crate::media_refresh::Refresh>()
+        + std::mem::size_of::<crate::pages::Pages>()
+        + std::mem::size_of::<crate::poster::StillWatch>()
+        + std::mem::size_of::<crate::pro_media::ProMedia>()
+        + std::mem::size_of::<crate::project_library::ProjectLibrary>()
+        + std::mem::size_of::<crate::raster_overrides::OverrideWindows>()
+        + std::mem::size_of::<crate::shader_panel::State>()
+        + std::mem::size_of::<crate::store_window::StoreWindow>()
+        + std::mem::size_of::<crate::studio_panes::Pane>()
+        + std::mem::size_of::<crate::surfaces::documents::Action>()
+        + std::mem::size_of::<crate::svg_source::Watch>()
+        + std::mem::size_of::<crate::telemetry::Opening>()
+        + std::mem::size_of::<crate::viewer2::Popout>()
+        + std::mem::size_of::<crate::workspaces::Cache>()
+}
+
+/// Non-test linkage proof for the real controller and its shell bridge. The
+/// addresses keep their codegen units reachable in the feature-gated binary
+/// without constructing a window or starting product behavior.
+pub fn real_controller_linkage() -> bool {
+    type Controller = crate::session::Controller;
+    fn bridge_factory(entity: gpui::Entity<Controller>) -> Rc<dyn Integration> {
+        Rc::new(crate::session::Bridge(entity))
+    }
+    let constructor: fn(
+        pm_kernel::KernelHandle,
+        std::sync::Arc<dyn pm_engine_service::runtime::EngineHost>,
+        std::path::PathBuf,
+        Option<std::path::PathBuf>,
+        std::sync::Arc<crate::mcp::Host>,
+        Rc<RefCell<pm_shell::Host>>,
+        &mut gpui::Context<Controller>,
+    ) -> Controller = Controller::new;
+    let open: fn(&mut Controller, &str, pm_kernel::session::SessionSource) -> Result<(), String> =
+        Controller::compile_open;
+    let save: fn(&mut Controller) -> Result<(), String> = Controller::compile_save;
+    let close: fn(&mut Controller) -> Result<(), String> = Controller::compile_close;
+    let bridge: fn(gpui::Entity<Controller>) -> Rc<dyn Integration> = bridge_factory;
+    let addresses = [
+        constructor as usize,
+        open as usize,
+        save as usize,
+        close as usize,
+        bridge as usize,
+    ];
+    std::hint::black_box(addresses)
+        .into_iter()
+        .all(|address| address != 0)
+}
+
 /// The product-surface boundaries deliberately outside this compile prefix.
 /// These are compile-closure inventory entries, not hidden omissions: each one
 /// either waits for its own convergence chunk or is capability-gated off here.
@@ -235,6 +306,8 @@ mod tests {
             assert!(names.contains(&required), "missing {required}");
         }
         assert!(runtime_contract_compiled());
+        assert!(closure_module_references() != 0);
+        assert!(real_controller_linkage());
         assert!(
             remaining_prefix_boundaries()
                 .iter()
@@ -250,8 +323,9 @@ mod tests {
             if matches!(name, "runtime") {
                 continue;
             }
+            let declaration = format!("mod {name};");
             assert!(
-                main.contains(&format!("mod {name};")) || main.contains(&format!("mod {name}")),
+                main.lines().any(|line| line.trim() == declaration),
                 "inventory entry {name} is not a crate module"
             );
         }
@@ -290,6 +364,46 @@ mod tests {
                     "macOS-only type reference: {forbidden}"
                 );
             }
+        }
+        let target = match std::env::consts::ARCH {
+            "x86_64" => "x86_64-unknown-linux-gnu",
+            "aarch64" => "aarch64-unknown-linux-gnu",
+            arch => panic!("unsupported Linux test architecture: {arch}"),
+        };
+        let tree = std::process::Command::new(env!("CARGO"))
+            .args([
+                "tree",
+                "--locked",
+                "--target",
+                target,
+                "--features",
+                "linux-compile-shell",
+                "--edges",
+                "normal",
+                "-p",
+                "pm-native-app",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            tree.status.success(),
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&tree.stderr)
+        );
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        for forbidden in [
+            "objc2",
+            "gpui_ce_macos",
+            "gpui-macos",
+            "gpui_macos",
+            "pm-compat-runner",
+            "pm_compat_runner",
+        ] {
+            assert!(
+                !tree.contains(forbidden),
+                "macOS hosting crate in the Linux dependency graph: {forbidden}"
+            );
         }
         let session = include_str!("session.rs");
         assert!(session.contains("Arc<dyn EngineHost>"));
@@ -345,6 +459,34 @@ mod tests {
         profile: std::path::PathBuf,
         _actor: pm_kernel::KernelActor,
         _temp: tempfile::TempDir,
+    }
+
+    fn write_fixture_project(
+        path: &std::path::Path,
+        extensions: Option<(pm_model::Value, pm_model::Value)>,
+    ) {
+        use pm_kernel::project_io::{SaveOptions, SaveTarget};
+        let document = pm_model::json::parse(include_str!(
+            "../../kernel/src/project_io/fixtures/main-document.json"
+        ))
+        .unwrap()
+        .get("proj")
+        .unwrap()
+        .clone();
+        let mut store = pm_kernel::DocumentStore::new_untitled(document);
+        let mut plan = store
+            .prepare_save(
+                SaveTarget::SaveAs {
+                    path: path.to_path_buf(),
+                    replace: true,
+                },
+                SaveOptions::default(),
+            )
+            .unwrap();
+        if let Some((manifest, files)) = extensions {
+            plan.set_export_extension_bundle(Some(manifest), Some(files));
+        }
+        store.finish_save(plan.run().unwrap()).unwrap();
     }
 
     fn real_controller_fixture(cx: &mut TestAppContext) -> RealControllerFixture {
@@ -429,7 +571,7 @@ mod tests {
 
     #[gpui::test]
     fn extension_entries_round_trip_through_the_real_controller(cx: &mut TestAppContext) {
-        use pm_kernel::project_io::{OpenOptions, SaveOptions, SaveTarget, open_project};
+        use pm_kernel::project_io::{OpenOptions, open_project};
         let fixture = real_controller_fixture(cx);
         let manifest = pm_model::json::parse(
             r#"{"version":1,"entries":[{"id":"toy","name":"Toy","version":"1.0","author":"Example","source":"store","storeId":"store-toy","hash":null,"bytes":0,"items":[{"composition":"Main","layer":"L1","kind":"effect","definition":"toy.effect"}],"status":"unavailable"}]}"#,
@@ -437,26 +579,8 @@ mod tests {
         .unwrap();
         let files =
             pm_model::json::parse(r#"{"toy":{"manifest.json":"eyJ0b3kiOiB0cnVlfQ=="}}"#).unwrap();
-        let document = pm_model::json::parse(include_str!(
-            "../../kernel/src/project_io/fixtures/main-document.json"
-        ))
-        .unwrap()
-        .get("proj")
-        .unwrap()
-        .clone();
         let path = fixture.profile.join("extension-fixture.pmv");
-        let mut store = pm_kernel::DocumentStore::new_untitled(document);
-        let mut plan = store
-            .prepare_save(
-                SaveTarget::SaveAs {
-                    path: path.clone(),
-                    replace: true,
-                },
-                SaveOptions::default(),
-            )
-            .unwrap();
-        plan.set_export_extension_bundle(Some(manifest.clone()), Some(files.clone()));
-        store.finish_save(plan.run().unwrap()).unwrap();
+        write_fixture_project(&path, Some((manifest.clone(), files.clone())));
 
         fixture.entity.update(cx, |controller, _| {
             controller
@@ -500,6 +624,117 @@ mod tests {
                 .unwrap();
         });
         assert!(cx.update(|cx| fixture.entity.read(cx).published.is_some()));
+    }
+
+    #[gpui::test]
+    fn workspace_writes_are_read_from_the_latest_publication(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("workspace-fixture.pmv");
+        write_fixture_project(&path, None);
+        fixture.entity.update(cx, |controller, _| {
+            controller
+                .compile_open(
+                    "compile-shell-workspaces",
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                )
+                .unwrap();
+        });
+        let before = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .workspace_store()
+                .project
+                .clone()
+                .unwrap()
+        });
+        let mut after = before.clone();
+        after["id"] = "ws-compile-shell".into();
+        after["name"] = "Compile Shell".into();
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .write_workspace(pm_shell::workspace::Write::Active {
+                    before,
+                    after: after.clone(),
+                });
+        });
+        fixture.kernel.sync().wait().unwrap();
+        let project = cx.update(|cx| fixture.entity.read(cx).workspace_store().project.clone());
+        assert_eq!(
+            project
+                .as_ref()
+                .and_then(|w| w.get("id"))
+                .and_then(|id| id.as_str()),
+            Some("ws-compile-shell")
+        );
+        fixture
+            .entity
+            .update(cx, |controller, _| controller.compile_close().unwrap());
+    }
+
+    #[gpui::test]
+    fn compile_open_refuses_recovery_without_replaying_it(cx: &mut TestAppContext) {
+        use pm_kernel::{Call, Caller, CompCommand, Request};
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("recovery-fixture.pmv");
+        write_fixture_project(&path, None);
+        fixture.entity.update(cx, |controller, _| {
+            controller
+                .compile_open(
+                    "compile-shell-recovery",
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                )
+                .unwrap();
+        });
+        let session = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap());
+        let request = Request::new(
+            Caller::native(),
+            Call::Transact {
+                label: Some("Width".into()),
+                body: vec![
+                    CompCommand::Set {
+                        patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                            width: Some(640.),
+                            ..Default::default()
+                        }),
+                    }
+                    .into(),
+                ]
+                .into(),
+                expected_revision: None,
+            },
+        );
+        fixture
+            .kernel
+            .call_blocking(&session.project, request)
+            .unwrap();
+        let closed = fixture
+            .kernel
+            .shell(pm_kernel::session::ShellCall::DeferClose(session))
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            closed,
+            pm_kernel::session::ShellReply::Closed { .. }
+        ));
+        fixture.entity.update(cx, |controller, _| {
+            controller.session = None;
+            controller.published = None;
+        });
+        let outcome = fixture.entity.update(cx, |controller, _| {
+            controller.compile_open(
+                "compile-shell-recovery",
+                pm_kernel::session::SessionSource::File(path.clone()),
+            )
+        });
+        assert_eq!(
+            outcome.err().as_deref(),
+            Some("recovery requires a product shell decision")
+        );
+        assert!(cx.update(|cx| fixture.entity.read(cx).session.is_none()));
     }
 
     #[gpui::test]

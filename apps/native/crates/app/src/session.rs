@@ -6418,7 +6418,7 @@ impl Controller {
     ) -> Result<(), String> {
         let reply = self
             .kernel
-            .shell(ShellCall::Open {
+            .shell(ShellCall::PrepareOpen {
                 id: id.into(),
                 source,
                 electron_profile: self.electron.clone(),
@@ -6432,7 +6432,10 @@ impl Controller {
                 self.refresh_compile_publication();
                 Ok(())
             }
-            ShellReply::RecoveryRequired { .. } => Err("recovery requires a product shell decision".into()),
+            ShellReply::RecoveryRequired { ticket, .. } => {
+                drop(self.kernel.shell(ShellCall::CancelRecovery { ticket }).wait());
+                Err("recovery requires a product shell decision".into())
+            }
             other => Err(format!("unexpected open reply: {other:?}")),
         }
     }
@@ -6480,7 +6483,12 @@ impl Controller {
             serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or_default()
         }
         let state = self.kernel.state();
-        let project = match &self.published {
+        let published = self
+            .session
+            .as_ref()
+            .and_then(|session| self.kernel.published(&session.project))
+            .or_else(|| self.published.clone());
+        let project = match &published {
             Some(p) => Some(p.workspace.clone()),
             None => self.opening_workspace.clone(),
         };
