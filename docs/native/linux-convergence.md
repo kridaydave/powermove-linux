@@ -743,6 +743,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** TextInput, SheetHost, PlatformIo, FileDrop, NativeControl.
 **Tests.** Caption model/reducer tests; SRT/WebVTT fixtures; direct text-model edits; picker cancellation; kernel assertions. **GPU.** No. **macOS risk.** Low-medium.
 
+**Status note (2026-12-09, branch `linux/c15-captions`).** Linux mounts the Captions workspace panel with layer choice, search, cue selection/seek sync, add/split/delete, direct text editing and numeric timing edits through kernel transactions. SRT/WebVTT import uses the PlatformIo picker or panel FileDrop lease, malformed files refuse visibly through status plus the C17 Error Log, and export uses the Linux SheetHost route, a save picker with extension validation, per-project export-folder memory and atomic writes. Generate Captions remains explicitly unavailable until C18 rather than a silent no-op. macOS captions code is move-only cfg/import sharing.
+
 ### C16 — Settings facts/actions and first GPUI settings host slice (S6)
 
 **Goal.** Compile the settings model/actions needed for general/project rows, skimming, shortcuts customization and version/header facts. Implement the first Linux GPUI settings host behind `SettingsHost`; do not rewrite every settings page in one chunk.
