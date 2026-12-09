@@ -209,7 +209,8 @@ jobs:
           jq -n -r '
             inputs
             | select(.reason == "compiler-message" and .message.level == "warning")
-            | (.message.spans | map(select(.is_primary)) | first) as $span
+            | ((.message.spans | map(select(.is_primary)) | first)
+               // .message.spans[0]) as $span
             | [(.package_id | split("#")[0] | split("/") | last),
                ([($span.file_name // ""),
                  (($span.line_start // 0) | tostring),
@@ -271,7 +272,10 @@ jobs:
             pm-wasm
             pm-wasm-module
           )
-          if [ ! -s "$RUNNER_TEMP/clippy-counts.tsv" ]; then
+          # A missing file means the step above never finished measuring; an
+          # empty one means it measured no warnings at all, which is every gated
+          # crate at zero.
+          if [ ! -f "$RUNNER_TEMP/clippy-counts.tsv" ]; then
             echo "::error::no clippy counts from the step above; nothing was gated"
             exit 1
           fi
