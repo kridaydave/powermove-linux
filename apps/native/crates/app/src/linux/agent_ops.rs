@@ -6,6 +6,7 @@
 use super::Editor;
 use crate::platform::{OpenOutcome, PickKind, PlatformIo};
 use crate::seams::alert::{Alert, AlertHost, Button};
+use crate::seams::window::WindowRef;
 use gpui::{AppContext, Context, Render, Window, div, img, prelude::*, px, rgb, size};
 use pm_builtins::Builtins;
 use serde_json::{Value, json};
@@ -254,6 +255,8 @@ pub(super) fn attachment_preview_path(record: &Value) -> Result<PathBuf, String>
 #[derive(Clone)]
 struct PreviewItem {
     path: PathBuf,
+    thumbnail: Option<PathBuf>,
+    decodes: bool,
     name: String,
     mime: String,
     size: u64,
@@ -277,6 +280,23 @@ impl AgentPreview {
     }
 }
 
+/// Whether the image path is one GPUI can draw directly. This is checked
+/// where the preview payload is prepared, off the UI thread; unsupported or
+/// corrupt rasters then use their cached thumbnail or an explicit message
+/// rather than painting an empty surface.
+fn image_preview_decodes(path: &Path, mime: &str) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if mime == "image/svg+xml" {
+        return pm_media::image::svg::SvgDocument::from_data(&bytes).is_ok();
+    }
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/tiff"
+    ) && image::load_from_memory(&bytes).is_ok()
+}
+
 impl Render for AgentPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = pm_shell::scale();
@@ -294,13 +314,40 @@ impl Render for AgentPreview {
             .justify_center()
             .overflow_hidden()
             .bg(rgb(tokens.colors.viewer));
-        if image {
+        if image && item.decodes {
             body = body.child(
                 img(item.path.clone())
                     .max_w_full()
                     .max_h_full()
                     .object_fit(gpui::ObjectFit::Contain),
             );
+        } else if image {
+            let mut fallback = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(tokens.space.sm));
+            if let Some(thumbnail) = item.thumbnail.clone() {
+                fallback = fallback.child(
+                    img(thumbnail)
+                        .w(px(112.))
+                        .h(px(112.))
+                        .object_fit(gpui::ObjectFit::Cover),
+                );
+            } else {
+                fallback = fallback.child(div().text_size(px(32.)).child("Image"));
+            }
+            body = body.child(fallback.child(
+                div()
+                    .text_size(px(tokens.typography.body))
+                    .text_color(rgb(tokens.colors.secondary))
+                    .child(if item.thumbnail.is_some() {
+                        "This image can’t be decoded at full size on Linux; showing its thumbnail."
+                    } else {
+                        "This image can’t be decoded on Linux."
+                    }),
+            ));
         } else if text {
             let excerpt = std::fs::read(&item.path)
                 .ok()
@@ -392,13 +439,21 @@ fn preview_items(record: &Value) -> Result<(Vec<PreviewItem>, usize), String> {
     let make = |item: &Value| -> Result<PreviewItem, String> {
         let path = attachment_preview_path(item)?;
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mime = item["type"]
+            .as_str()
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let thumbnail = item["thumbnail"]
+            .as_str()
+            .and_then(crate::media_thumbs::resolve)
+            .filter(|path| path.is_file());
+        let decodes = mime.starts_with("image/") && image_preview_decodes(&path, &mime);
         Ok(PreviewItem {
             path,
+            thumbnail,
+            decodes,
             name: item["name"].as_str().unwrap_or("Attachment").to_owned(),
-            mime: item["type"]
-                .as_str()
-                .unwrap_or("application/octet-stream")
-                .to_owned(),
+            mime,
             size,
         })
     };
@@ -430,9 +485,76 @@ fn preview_items(record: &Value) -> Result<(Vec<PreviewItem>, usize), String> {
     }
 }
 
+fn iso_media_header(head: &[u8]) -> bool {
+    let Some(atom) = head.get(4..8) else {
+        return false;
+    };
+    if atom != b"ftyp" {
+        // Older QuickTime files may begin directly with one of these atoms.
+        return matches!(atom, b"moov" | b"mdat" | b"wide" | b"free");
+    }
+    // HEIC/HEIF and AVIF stills are ISO files too, but they are not the
+    // video/audio documents this route means to pass to the desktop opener.
+    !matches!(
+        head.get(8..12),
+        Some(
+            b"avif"
+                | b"avis"
+                | b"mif1"
+                | b"mif2"
+                | b"msf1"
+                | b"heic"
+                | b"heix"
+                | b"heim"
+                | b"heis"
+                | b"hevc"
+                | b"hevx"
+                | b"hevm"
+                | b"hevs"
+        )
+    )
+}
+
+fn media_content_matches(path: &Path, extension: &str) -> bool {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let head = &head[..];
+    use pm_media::image::ImageFormat;
+    match extension {
+        "png" => pm_media::image::sniff(head) == ImageFormat::Png,
+        "jpg" | "jpeg" => pm_media::image::sniff(head) == ImageFormat::Jpeg,
+        "gif" => pm_media::image::sniff(head) == ImageFormat::Gif,
+        "webp" => pm_media::image::sniff(head) == ImageFormat::WebP,
+        "bmp" => pm_media::image::sniff(head) == ImageFormat::Bmp,
+        "tif" | "tiff" => pm_media::image::sniff(head) == ImageFormat::Tiff,
+        "svg" => pm_media::image::svg::sniff(head),
+        "mp4" | "mov" | "m4v" | "m4a" => iso_media_header(head),
+        "webm" | "mkv" => head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        "wav" => head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE"),
+        "mp3" => {
+            head.starts_with(b"ID3")
+                || head
+                    .get(..2)
+                    .is_some_and(|b| b[0] == 0xff && (b[1] & 0xe0) == 0xe0)
+        }
+        "aac" => head
+            .get(..2)
+            .is_some_and(|b| b[0] == 0xff && (b[1] & 0xf6) == 0xf0),
+        "flac" => head.starts_with(b"fLaC"),
+        "ogg" => head.starts_with(b"OggS"),
+        _ => false,
+    }
+}
+
 /// Linux's counterpart of macOS `media_document`: a canonical regular file
-/// with no execute bit and a media extension. This is checked again at open
-/// time, even though the shared model already proved the reply named it.
+/// with no execute bit and media bytes matching its extension. This is checked
+/// again at open time, even though the shared model already proved the reply named it.
 fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
     use std::os::unix::fs::PermissionsExt;
     const MOVED: &str = "That file couldn’t be found. It may have moved.";
@@ -470,7 +592,9 @@ fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
             | "flac"
             | "ogg"
     );
-    media.then_some(resolved).ok_or(REFUSED)
+    (media && media_content_matches(&resolved, &extension))
+        .then_some(resolved)
+        .ok_or(REFUSED)
 }
 
 fn report_agent_error(editor: &mut Editor, message: String, cx: &mut Context<Editor>) {
@@ -550,6 +674,22 @@ impl Editor {
         true
     }
 
+    /// Agent questions belong to the floating Agent window while one is open;
+    /// embedded or absent panels use the editor.
+    fn agent_question_owner(&self, cx: &mut Context<Self>) -> WindowRef {
+        self.panels
+            .windows
+            .get("agent")
+            .and_then(|handle| {
+                let key = handle.window_id().as_u64();
+                cx.windows()
+                    .into_iter()
+                    .any(|window| window.window_id().as_u64() == key)
+                    .then(|| WindowRef::new(key))
+            })
+            .unwrap_or_else(|| self.window_ref())
+    }
+
     pub(super) fn agent_consent_request(
         &mut self,
         runtime: Arc<Builtins>,
@@ -565,7 +705,8 @@ impl Editor {
             ],
         )
         .critical();
-        let answer = self.alert_host.show(&self.window_ref(), alert, cx).answer;
+        let owner = self.agent_question_owner(cx);
+        let answer = self.alert_host.show(&owner, alert, cx).answer;
         cx.spawn(async move |this, cx| {
             let accepted = answer
                 .recv()
@@ -633,6 +774,15 @@ impl Editor {
     }
 
     pub(super) fn agent_attach_request(&mut self, runtime: Arc<Builtins>, cx: &mut Context<Self>) {
+        let target = self
+            .session
+            .as_ref()
+            .map(|session| session.project.clone())
+            .zip(runtime.agent_current_thread());
+        let Some((project, thread)) = target else {
+            report_agent_error(self, "The attachment's thread is unavailable.".into(), cx);
+            return;
+        };
         let chosen = crate::platform::linux::io(cx).pick(
             &self.window_ref(),
             PickKind::Files {
@@ -652,7 +802,7 @@ impl Editor {
                 .background_executor()
                 .spawn(async move {
                     let records = attachment_records(&paths)?;
-                    runtime.agent_attach(records)
+                    runtime.agent_attach_for(&project, &thread, records)
                 })
                 .await;
             if let Err(message) = outcome {
@@ -1022,8 +1172,21 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachment_preview_path, attachment_records, media_document};
+    use super::{
+        attachment_preview_path, attachment_records, image_preview_decodes, media_document,
+    };
     use serde_json::json;
+    use std::path::Path;
+
+    fn write_png(path: &Path) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 0, 0]).unwrap();
+        writer.finish().unwrap();
+    }
 
     #[test]
     fn chosen_files_become_main_shaped_attachment_records() {
@@ -1087,13 +1250,28 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("image.png");
-        std::fs::write(&image, b"png").unwrap();
+        write_png(&image);
         assert_eq!(
             media_document(&image).unwrap(),
             image.canonicalize().unwrap()
         );
-        let executable = dir.path().join("video.mp4");
-        std::fs::write(&executable, b"video").unwrap();
+        let video = dir.path().join("video.mp4");
+        std::fs::write(&video, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00").unwrap();
+        assert_eq!(
+            media_document(&video).unwrap(),
+            video.canonicalize().unwrap()
+        );
+        let quicktime = dir.path().join("legacy.mov");
+        std::fs::write(&quicktime, b"\x00\x00\x00\x18moovlegacy").unwrap();
+        assert_eq!(
+            media_document(&quicktime).unwrap(),
+            quicktime.canonicalize().unwrap()
+        );
+        let still = dir.path().join("still.mp4");
+        std::fs::write(&still, b"\x00\x00\x00\x18ftypheic").unwrap();
+        assert!(media_document(&still).is_err());
+        let executable = dir.path().join("executable.mp4");
+        std::fs::write(&executable, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00").unwrap();
         let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&executable, permissions).unwrap();
@@ -1101,5 +1279,28 @@ mod tests {
         let document = dir.path().join("notes.txt");
         std::fs::write(&document, b"text").unwrap();
         assert!(media_document(&document).is_err());
+        let mislabeled = dir.path().join("mislabeled.png");
+        std::fs::write(&mislabeled, b"not an image").unwrap();
+        assert!(media_document(&mislabeled).is_err());
+    }
+
+    #[test]
+    fn image_preview_decode_is_checked_before_the_full_image_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.png");
+        write_png(&image);
+        assert!(image_preview_decodes(&image, "image/png"));
+        std::fs::write(&image, b"not an image").unwrap();
+        assert!(!image_preview_decodes(&image, "image/png"));
+        assert!(!image_preview_decodes(&image, "image/heic"));
+        let svg = dir.path().join("image.svg");
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+        )
+        .unwrap();
+        assert!(image_preview_decodes(&svg, "image/svg+xml"));
+        std::fs::write(&svg, "<svg").unwrap();
+        assert!(!image_preview_decodes(&svg, "image/svg+xml"));
     }
 }
