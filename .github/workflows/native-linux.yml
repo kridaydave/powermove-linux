@@ -313,6 +313,18 @@ jobs:
           # own media with the distro FFmpeg that *System libraries and software
           # Vulkan* installs, so it needs neither a GPU nor a desktop session.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test probe
+      - name: pm-media ProRes in Matroska tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The engine's only ProRes path on Linux is FFmpeg's software
+          # decoder: Matroska stores ProRes frames without the 8-byte `icpf`
+          # header a decoder needs, and the index reads the blocks itself, so
+          # the packet reader restores it. This test generates its own Matroska
+          # file with the distro FFmpeg installed above, asks for
+          # Backend::Ffmpeg by name, and needs no GPU and no corpus.
+          cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test prores_matroska
       - name: pm-export lib tests
         if: ${{ !cancelled() }}
         shell: bash
