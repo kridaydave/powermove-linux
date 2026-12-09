@@ -7,6 +7,8 @@ mod notes_panel;
 #[cfg(target_os = "linux")]
 mod perf_panel;
 #[cfg(target_os = "linux")]
+mod shader_panel;
+#[cfg(target_os = "linux")]
 mod takes_panel;
 #[cfg(all(test, target_os = "linux"))]
 mod takes_notes_tests;

@@ -320,6 +320,17 @@ impl Integration for Bridge {
             if crate::takes_panel::dispatch(&command.name, || editor.save_take(cx)) {
                 return true;
             }
+            if command.name == "shader.compile" || command.name.starts_with("shader.preset:") {
+                use crate::shader_panel::ShaderPanelController;
+                return editor.shader_command(&command.name, cx);
+            }
+            if command.name == "panelLibrary" {
+                if let Some(host) = &editor.panels.host {
+                    host.borrow()
+                        .send_command("panel:activate:panel-library", vec![]);
+                }
+                return true;
+            }
             if command.name == "mixerToggleMute" {
                 if let Some(id) = editor.selected_layer() {
                     editor.mixer_toggle_mute(&id, cx);
@@ -454,6 +465,7 @@ impl Integration for Bridge {
             "perf" => editor.perf_panel(id, cx),
             "takes" => editor.takes_panel(id, bounds, cx),
             "mixer" => editor.mixer_panel(id, bounds, cx),
+            "shader" => editor.shader_panel(id, bounds, window, cx),
             "timeline" => editor
                 .timeline_surface
                 .clone()
@@ -682,6 +694,48 @@ mod tests {
         let _window = cx.add_window(move |_, _| root);
         cx.run_until_parked();
         assert!(mounted.get(), "the workspace panel factory mounted Mixer");
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_shader_panel_mounts_through_the_workspace_integration(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let mounted = Rc::new(std::cell::Cell::new(false));
+        let root = NativePanelRoot {
+            editor: bridge.0.clone(),
+            welcome: bridge.1.clone(),
+            mounted: mounted.clone(),
+            id: "shader",
+        };
+        let _window = cx.add_window(move |_, _| root);
+        cx.run_until_parked();
+        assert!(
+            mounted.get(),
+            "the workspace panel factory mounted Shader Lab"
+        );
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn shader_commands_dispatch_through_the_workspace_bridge(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let window = cx.add_window(|_, _| EmptyView);
+        for command in ["shader.compile", "shader.preset:0"] {
+            let accepted = window
+                .update(cx, |_, window, cx| {
+                    bridge.command(
+                        &pm_shell::Command {
+                            name: command.into(),
+                            args: vec![],
+                            token: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert!(accepted, "{command} is routed");
+        }
         actor.shutdown();
     }
 

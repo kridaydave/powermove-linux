@@ -4,6 +4,7 @@ use crate::{
     mixer_panel::{ChannelTap, MixerLevels, MixerPanelController},
     notes_panel::NotesPanelController,
     perf_panel::{PerfFacts, PerfPanelController},
+    shader_panel::ShaderPanelController,
     takes_panel::TakesPanelController,
 };
 use gpui::{AnyElement, Context, Window};
@@ -211,6 +212,91 @@ impl MixerPanelController for Editor {
     }
 }
 
+impl ShaderPanelController for Editor {
+    fn shader_kernel(&self) -> KernelHandle {
+        self.kernel.clone()
+    }
+
+    fn shader_project(&self) -> Option<String> {
+        self.session.as_ref().map(|session| session.project.clone())
+    }
+
+    fn shader_published(&self) -> Option<Arc<Published>> {
+        self.published.clone()
+    }
+
+    fn shader_time(&self) -> f64 {
+        self.time
+    }
+
+    fn shader_tokens(&self) -> pm_design::Tokens {
+        pm_shell::scale().clone()
+    }
+
+    fn shader_state(&mut self) -> &mut crate::shader_panel::State {
+        &mut self.shader
+    }
+
+    fn shader_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message(message, cx);
+    }
+
+    fn shader_context_menu(
+        &self,
+        entries: &[pm_shell::MenuEntry],
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = &self.panels.host {
+            host.borrow().context_menu(entries, x, y);
+        }
+        cx.notify();
+    }
+
+    fn shader_transact(
+        &mut self,
+        label: &str,
+        commands: Vec<pm_kernel::Command>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.session else { return };
+        let revision = self
+            .published
+            .as_ref()
+            .map(|published| published.revision());
+        let call = pm_kernel::Call::Transact {
+            label: Some(label.into()),
+            expected_revision: revision,
+            body: pm_kernel::WriteBody::Commands(commands),
+        };
+        let pending = self.kernel.call(
+            &session.project,
+            pm_kernel::Request::new(pm_kernel::Caller::native(), call),
+        );
+        let failure_label = format!("Couldn’t {}", label.to_lowercase());
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |editor, cx| {
+                match result {
+                    Some(Ok(ack)) if !matches!(ack.reply, pm_kernel::Reply::Throw(_)) => {
+                        then(editor, cx);
+                    }
+                    Some(Ok(ack)) => {
+                        if let pm_kernel::Reply::Throw(error) = ack.reply {
+                            editor.failure("Shader Lab", error.to_string(), cx);
+                        }
+                    }
+                    _ => editor.failure("Shader Lab", failure_label, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 impl Editor {
     pub(super) fn notes_panel(
         &mut self,
@@ -242,6 +328,16 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         crate::mixer_panel::panel(self, id, bounds, cx)
+    }
+
+    pub(super) fn shader_panel(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        crate::shader_panel::panel(self, id, bounds, window, cx)
     }
 
     pub(super) fn mixer_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
