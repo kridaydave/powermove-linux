@@ -67,6 +67,12 @@ mod interaction_work;
 mod media_thumbs;
 #[cfg(target_os = "linux")]
 mod play_range;
+#[cfg(target_os = "linux")]
+mod region_attach;
+#[cfg(target_os = "linux")]
+mod agent_coedit;
+#[cfg(target_os = "linux")]
+mod agent_speech;
 mod project_library_shared;
 #[cfg(target_os = "linux")]
 mod error_log;

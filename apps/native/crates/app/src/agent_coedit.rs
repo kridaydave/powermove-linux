@@ -1,10 +1,13 @@
 //! Explicit turn undo, with the user's changes retained after confirmation.
+#[cfg(target_os = "macos")]
 use crate::{
     alert::{Alert, Button},
     session::Controller,
 };
+#[cfg(target_os = "macos")]
 use gpui::Context;
 use pm_kernel::{Caller, HistoryCall, KernelError, KernelHandle, Reply, Request, Writer};
+#[cfg(target_os = "macos")]
 use pm_shell::AgentStatus;
 
 #[derive(Debug, PartialEq)]
@@ -59,6 +62,7 @@ fn undo_result(reply: Option<Reply>) -> UndoResult {
     }
 }
 
+#[cfg(target_os = "macos")]
 async fn undo_turn(
     kernel: &KernelHandle,
     project: &str,
@@ -73,6 +77,7 @@ async fn undo_turn(
     undo_result(ack.and_then(Result::ok).map(|ack| ack.reply))
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     pub(crate) fn undo_agent_turn(&mut self, cx: &mut Context<Self>) {
         let project = self.session.as_ref().map(|s| s.project.clone());
@@ -227,13 +232,18 @@ impl Controller {
     }
 }
 
+#[cfg(target_os = "macos")]
 use gpui::{WindowKind, prelude::*, *};
+#[cfg(target_os = "macos")]
 use pm_shell::text::{TextEvent, TextField, TextKind};
 
+#[cfg(target_os = "macos")]
 const STEER_WIDTH: f32 = 360.;
+#[cfg(target_os = "macos")]
 const STEER_PAD_X: f32 = 10.;
 const STEER_PAD_Y: f32 = 8.;
 const STEER_MIN_HEIGHT: f32 = 48.;
+#[cfg(target_os = "macos")]
 const STEER_MAX_HEIGHT: f32 = 240.;
 /// A press on the toolbar's `"Agent working"` pill closes the popover first
 /// (outside click); the same press arriving within this window must not reopen it.
@@ -263,6 +273,7 @@ fn steer_window_height(field_height: f32, max_height: f32) -> f32 {
         .clamp(STEER_MIN_HEIGHT, ceiling)
 }
 
+#[cfg(target_os = "macos")]
 struct Steer {
     field: Entity<TextField>,
     focus: FocusHandle,
@@ -277,6 +288,7 @@ struct Steer {
     tokens: pm_design::Tokens,
 }
 
+#[cfg(target_os = "macos")]
 impl Render for Steer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field_height = self.field.read(cx).composer_height(window);
@@ -311,6 +323,7 @@ impl Render for Steer {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     fn steer_open(&self, cx: &App) -> bool {
         self.builtins.steer_opening
@@ -527,15 +540,22 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::{Caller, KernelError, Reply, Request, UndoResult, Writer, undo_request, undo_result};
+    #[cfg(target_os = "macos")]
+    use super::{Caller, Request, Writer, undo_request};
+    use super::{KernelError, Reply, UndoResult, undo_result};
+    #[cfg(target_os = "macos")]
     use crate::{
         mcp::{Host, Tools},
         parity_tests::{Desk, project},
     };
+    #[cfg(target_os = "macos")]
     use pm_mcp::transport::ToolConnection;
+    #[cfg(target_os = "macos")]
     use serde_json::json;
+    #[cfg(target_os = "macos")]
     use std::sync::Arc;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn recorded_turns_undo_agent_and_mcp_writers_independently() {
         let profile = tempfile::tempdir().unwrap();
@@ -639,6 +659,7 @@ mod tests {
         assert_eq!(layers, ["external", "base"]);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn undoing_multiple_writers_checks_conflicts_before_changing_anything() {
         use pm_kernel::{Call, Command, Origin, WriteBody, commands::comps::CompPatch};

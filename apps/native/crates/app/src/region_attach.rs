@@ -5,13 +5,17 @@
 //! picture: the engine draws it below the window's controls); elsewhere it is
 //! the window as drawn. A click without a drag takes the whole frame (on the
 //! picture) or the whole window.
+#[cfg(target_os = "macos")]
 use crate::session::Controller;
 use gpui::*;
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
 const MAX_CAPTURE_EDGE: u32 = 2048;
+#[cfg(target_os = "macos")]
 type CapturePixels = (String, u32, u32, Vec<u8>);
 
+#[cfg(target_os = "macos")]
 fn viewer_readback_width([w, h]: [f64; 2]) -> u32 {
     (w * (f64::from(MAX_CAPTURE_EDGE) / w.max(h)).min(1.))
         .floor()
@@ -50,6 +54,7 @@ pub(crate) fn composition_region(
 }
 
 /// `rgba`'s pixels (`width` wide) inside `x, y, w, h`, clamped to the image.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn crop(
     rgba: &[u8],
     width: u32,
@@ -71,6 +76,7 @@ pub(crate) fn crop(
     (w, h, out)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -82,6 +88,7 @@ pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
@@ -96,6 +103,7 @@ pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 /// Build the single durable attachment record directly from the capture.
+#[cfg(target_os = "macos")]
 fn region_record(
     (name, width, height, pixels): CapturePixels,
     target_context: Value,
@@ -139,6 +147,36 @@ fn region_record(
     }))
 }
 
+/// A geometry-only region attachment. Linux does not read back or capture a
+/// frame here (that is the capture seam's later work); the payload says so in
+/// the attachment itself instead of masquerading as a picture. Its
+/// `targetContext` is the same spatial anchor macOS produces for a screen pick.
+pub(crate) fn geometry_region_record(
+    name: String,
+    target_context: Value,
+    caption: &str,
+) -> Result<Value, String> {
+    let content = json!({
+        "kind": "powermove.region-geometry",
+        "capture": "unavailable",
+        "caption": caption,
+        "targetContext": target_context,
+    })
+    .to_string();
+    Ok(json!({
+        "id": pm_kernel::new_id("attachment"),
+        "name": name,
+        "size": content.len(),
+        "type": "application/json",
+        "content": content,
+        "targetContext": target_context,
+        "screenPick": true,
+        "caption": caption,
+        "promptNote": format!("Screen selection geometry: {caption}. Image capture is unavailable in this Linux build; use the target geometry, not pixels."),
+    }))
+}
+
+#[cfg(target_os = "macos")]
 fn run_capture(
     executor: &BackgroundExecutor,
     work: impl FnOnce() -> Result<(), String> + Send + 'static,
@@ -146,11 +184,12 @@ fn run_capture(
     executor.spawn(async move { work() })
 }
 
-fn clock(seconds: f64) -> String {
+pub(crate) fn clock(seconds: f64) -> String {
     let s = seconds.max(0.);
     format!("{}:{:05.2}", (s / 60.).floor() as u64, s % 60.)
 }
 
+#[cfg(target_os = "macos")]
 fn region_panels(
     shell: Option<&pm_shell::view::Editor>,
     bounds: (f64, f64, f64, f64),
@@ -184,6 +223,7 @@ fn region_panels(
 
 /// Capture from the editor after GPUI returns the Controller to the app.
 /// Both layout metadata and a window redraw call back into the Controller.
+#[cfg(target_os = "macos")]
 fn with_region_panels(
     shell: Option<WeakEntity<pm_shell::view::Editor>>,
     rect: (f64, f64, f64, f64),
@@ -211,6 +251,7 @@ fn with_region_panels(
 
 /// Read the viewer's settled picture on the capture worker. Fetching its status
 /// can wait for the engine mutex, even when a completed frame is available.
+#[cfg(target_os = "macos")]
 fn shown_picture(
     viewer: &pm_engine_service::Viewer,
     doc: u64,
@@ -228,6 +269,7 @@ fn shown_picture(
         .then_some(picture)
 }
 
+#[cfg(target_os = "macos")]
 impl Controller {
     /// Where the composition is drawn in the window, at what scale (the
     /// viewer's frame; `None` while it shows nothing).
@@ -421,13 +463,16 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::{composition_region, crop, decode_png, encode_png, region_layers};
+    use super::{
+        composition_region, crop, decode_png, encode_png, geometry_region_record, region_layers,
+    };
 
     use gpui::{AnyElement, App, AppContext, Context, Entity, TestAppContext, Window};
     use pm_shell::{integration::Integration, view::Editor};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::{cell::RefCell, rc::Rc};
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn viewer_capture_at_289_percent_schedules_work_before_the_watchdog(cx: &mut TestAppContext) {
         use base64::Engine;
@@ -561,8 +606,10 @@ mod tests {
 
     // The native Controller requires an AppKit window. Reproduce its lease
     // with a headless entity and the real editor's panel lookup.
+    #[cfg(target_os = "macos")]
     struct PanelBridge(Entity<Vec<(String, String)>>);
 
+    #[cfg(target_os = "macos")]
     impl Integration for PanelBridge {
         fn observe(&self, _: &mut Context<Editor>) {}
 
@@ -595,6 +642,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn region_attach_panels(cx: &mut TestAppContext, whole_window: bool) {
         let owner = cx.new(|_| vec![("capture.panel".into(), "Capture Panel".into())]);
         let bridge = Rc::new(PanelBridge(owner.clone()));
@@ -666,11 +714,13 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn region_attach_viewer_keeps_panel_metadata(cx: &mut TestAppContext) {
         region_attach_panels(cx, false);
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn region_attach_whole_window_keeps_panel_metadata(cx: &mut TestAppContext) {
         region_attach_panels(cx, true);
@@ -721,6 +771,29 @@ mod tests {
         );
     }
     #[test]
+    fn geometry_region_records_carry_the_spatial_anchor_without_claiming_pixels() {
+        let record = geometry_region_record(
+            "Frame 0:01.00 selection geometry.json".into(),
+            json!({"area":[10,20,30,40],"compositionId":"c"}),
+            "Viewer · 0:01.00",
+        )
+        .unwrap();
+        assert_eq!(record["type"], "application/json");
+        assert_eq!(record["targetContext"]["area"], json!([10, 20, 30, 40]));
+        assert!(record.get("dataUrl").is_none());
+        assert!(record.get("thumbnail").is_none());
+        assert!(
+            record["promptNote"]
+                .as_str()
+                .unwrap()
+                .contains("not pixels")
+        );
+        let content: Value = serde_json::from_str(record["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["capture"], "unavailable");
+        assert_eq!(content["targetContext"]["compositionId"], "c");
+    }
+
+    #[test]
     fn a_crop_keeps_its_pixels_and_stays_inside_the_image() {
         // 4×2: pixel value = its index.
         let rgba: Vec<u8> = (0..8u8).flat_map(|i| [i, i, i, 255]).collect();
@@ -741,7 +814,7 @@ mod tests {
     }
 }
 
-fn region_layers(
+pub(crate) fn region_layers(
     p: &pm_kernel::Published,
     region: Option<(u32, u32, u32, u32)>,
     time: f64,
