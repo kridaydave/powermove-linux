@@ -403,7 +403,9 @@ impl Render for PopoutView {
                             ];
                             size_changed.set(surface.requested_size() != Some(requested));
                             surface.set_requested_size(requested);
-                            let (texture, _) = surface.latest_texture::<wgpu::Texture>()?;
+                            let (texture, presented) = surface.latest_texture::<wgpu::Texture>()?;
+                            (view.viewer.validated_frame.as_ref() == Some(&presented))
+                                .then_some(())?;
                             Some((frame, texture, view.preview_gpu.clone()))
                         });
                         if !was_visible || size_changed.get() {

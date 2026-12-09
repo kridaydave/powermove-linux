@@ -333,6 +333,7 @@ pub(super) struct Viewer {
     pub surface: LinuxViewerSurface,
     pub surface_fanout: Arc<ViewerSurfaceFanout>,
     pub visibility: ViewerVisibility,
+    pub validated_frame: Option<PresentedFrame>,
     pub popout: Option<super::popout::Popout>,
 }
 
@@ -359,6 +360,7 @@ impl Default for Viewer {
             surface: surface.clone(),
             surface_fanout: Arc::new(ViewerSurfaceFanout::new(surface)),
             visibility: ViewerVisibility::default(),
+            validated_frame: None,
             popout: None,
         }
     }
@@ -572,9 +574,8 @@ impl Render for Canvas {
                             .model
                             .as_ref()
                             .and_then(|model| view.viewer.presentation_size_in(model, bounds));
-                        let geometry_changed = presentation_size.is_some_and(|size| {
-                            view.viewer.requested_presentation.get() != Some(size)
-                        });
+                        let geometry_changed = presentation_size
+                            .is_some_and(|size| view.viewer.surface.requested_size() != Some(size));
                         let picture = view.viewer.model.as_ref().and_then(|model| {
                             let frame = view.viewer.frame(model, bounds)?;
                             Some((frame, view.picture.clone(), view.preview_gpu.clone()))
@@ -587,7 +588,11 @@ impl Render for Canvas {
                                         editor.viewer.stage = bounds;
                                         editor.publish_panels();
                                     }
-                                    if scale_changed || needs_stage || geometry_changed {
+                                    if !was_visible
+                                        || scale_changed
+                                        || needs_stage
+                                        || geometry_changed
+                                    {
                                         editor.request_preview(cx);
                                     }
                                 })

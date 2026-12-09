@@ -1190,6 +1190,9 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
         persist_windows(cx);
         return;
     }
+    if key.is_none() {
+        return;
+    }
     if issued_close {
         if empty {
             cx.quit();

@@ -2077,7 +2077,8 @@ impl Editor {
         self.viewer.surface_fanout.set_popout(None);
         popout.surface.close_surface();
         if remove {
-            popout.shell.request_close(cx);
+            let shell = popout.shell.clone();
+            cx.defer(move |cx| shell.request_close(cx));
         }
         self.sync_viewer_visibility(cx);
         self.request_preview(cx);
@@ -2118,7 +2119,13 @@ impl Editor {
             .popout
             .as_ref()
             .map(|popout| popout.shell.stored_geometry())
-            .or(self.last_popout_geometry);
+            .or(self.last_popout_geometry)
+            .or_else(|| {
+                session_store::load(&self.profile)
+                    .into_iter()
+                    .find(|record| record.project == project)
+                    .and_then(|record| record.popout_geometry)
+            });
         Some(session_store::StoredWindow {
             project,
             geometry,
@@ -3607,8 +3614,19 @@ impl Editor {
                                 && editor.scrubbing == scrubbing;
                             let display_current = state_current
                                 && (playing || editor.preview_time() == time || scrubbing);
-                            if display_current && editor.viewer.visibility.main_visible() {
-                                match editor.viewer.surface.presented_texture::<wgpu::Texture>(
+                            let presentation_surface = if editor.viewer.visibility.main_visible() {
+                                Some(editor.viewer.surface.clone())
+                            } else if editor.viewer.visibility.popout_visible(true) {
+                                editor
+                                    .viewer
+                                    .popout
+                                    .as_ref()
+                                    .map(|popout| popout.surface.clone())
+                            } else {
+                                None
+                            };
+                            if display_current && let Some(surface) = presentation_surface {
+                                match surface.presented_texture::<wgpu::Texture>(
                                     draw.frame.time,
                                     draw.frame.size,
                                 ) {
@@ -3624,6 +3642,7 @@ impl Editor {
                                         }
                                         editor.picture = Some(texture);
                                         editor.preview_error = presented.failure.clone();
+                                        editor.viewer.validated_frame = Some(presented.clone());
                                         if editor.viewer.presented_scale != presented.quality_scale
                                         {
                                             editor.viewer.presented_scale =
@@ -8090,6 +8109,7 @@ mod tests {
                 });
             })
             .unwrap();
+        cx.run_until_parked();
 
         // Project close uses the same explicit retire-before-window-drop path.
         window
