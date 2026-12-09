@@ -46,6 +46,7 @@ pub(crate) trait HomeOwner {
     fn sheet_enable(&self, sheet: SheetId, id: &str, enabled: bool, cx: &mut App);
     fn sheet_close(&self, sheet: SheetId, cx: &mut App);
     fn sheets_notify(&self, cx: &mut App);
+    fn refresh_other_homes(&self, cx: &mut App);
     fn alert_bool(
         &self,
         alert: crate::seams::alert::Alert<bool>,
@@ -180,6 +181,10 @@ impl HomeOwner for EditorHomeOwner {
         let _ = self.update(cx, |editor, sheet_cx| editor.sheet_host.notify(sheet_cx));
     }
 
+    fn refresh_other_homes(&self, cx: &mut App) {
+        routing::refresh_homes(self.window_key, cx);
+    }
+
     fn alert_bool(
         &self,
         alert: crate::seams::alert::Alert<bool>,
@@ -262,6 +267,7 @@ pub(crate) struct LinuxHome {
     kernel: Option<KernelHandle>,
     library_started: bool,
     library_waiting: bool,
+    home_visible: bool,
 }
 
 impl LinuxHome {
@@ -339,6 +345,7 @@ impl LinuxHome {
             kernel,
             library_started: false,
             library_waiting: false,
+            home_visible: false,
         }
     }
 
@@ -396,8 +403,7 @@ impl LinuxHome {
             cx.spawn(async move |this, cx| {
                 while wake_rx.recv().await.is_ok() {
                     let _ = this.update(cx, |home, cx| {
-                        home.controller.poll();
-                        home.pump(cx);
+                        home.poll_and_pump(cx);
                     });
                 }
             })
@@ -515,6 +521,44 @@ impl LinuxHome {
             });
         })
         .detach();
+    }
+
+    fn poll_and_pump(&mut self, cx: &mut Context<Self>) {
+        let was_busy = self.controller.busy();
+        self.controller.poll();
+        if was_busy && !self.controller.busy() {
+            self.owner.refresh_other_homes(cx);
+        }
+        self.pump(cx);
+        self.sync_new_project_buttons(cx);
+    }
+
+    fn sync_new_project_buttons(&mut self, cx: &mut Context<Self>) {
+        let (Some(sheet), Some(form)) = (self.new_project_sheet, self.controller.form.as_ref())
+        else {
+            return;
+        };
+        self.owner
+            .sheet_enable(sheet, "create", form.can_create(), cx);
+        self.owner
+            .sheet_enable(sheet, "cancel", !form.submitting, cx);
+        self.owner.sheets_notify(cx);
+    }
+
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let reappeared = visible && !self.home_visible;
+        self.home_visible = visible;
+        if reappeared && self.library_started {
+            let _ = self.controller.refresh();
+            self.pump(cx);
+        }
+    }
+
+    pub(super) fn refresh_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.home_visible && self.library_started {
+            let _ = self.controller.refresh();
+            self.pump(cx);
+        }
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
@@ -700,7 +744,7 @@ impl LinuxHome {
             form.name = self.owner.sheet_text(sheet, "name", cx);
             form.fps = self.owner.sheet_text(sheet, "fps", cx);
             form.duration = self.owner.sheet_text(sheet, "duration", cx);
-            if let Some(colour) = self.owner.sheet_changed_colour(sheet, "background", cx) {
+            if let Some(colour) = self.owner.sheet_swatch(sheet, "background", cx) {
                 form.background = colour;
             }
             let width = self.owner.sheet_text(sheet, "width", cx);
@@ -755,6 +799,14 @@ impl LinuxHome {
         if matches!(event, SheetEvent::Cancelled)
             || matches!(event, SheetEvent::Action(action) if action == "cancel")
         {
+            if self
+                .controller
+                .form
+                .as_ref()
+                .is_some_and(|form| form.submitting)
+            {
+                return false;
+            }
             self.controller.escape();
             self.owner.sheet_close(sheet, cx);
             self.new_project_sheet = None;
@@ -763,6 +815,10 @@ impl LinuxHome {
         } else if matches!(event, SheetEvent::Action(action) if action == "create") {
             if self.controller.create().is_err() {
                 self.notice = Some("The project couldn’t be created.".into());
+            } else {
+                self.owner.sheet_enable(sheet, "create", false, cx);
+                self.owner.sheet_enable(sheet, "cancel", false, cx);
+                self.owner.sheets_notify(cx);
             }
             self.pump(cx);
             false
@@ -1190,18 +1246,14 @@ impl LinuxHome {
 
     fn empty_state(&self, content: Content, tokens: &pm_design::Tokens) -> AnyElement {
         let c = &tokens.colors;
-        let section = self.controller.query.section;
-        let (title, line) = match content {
-            Content::Loading => ("Loading Projects", "Reading your project library…"),
-            Content::Unavailable { message, .. } => ("Projects Unavailable", message),
-            Content::Empty(_) if section == Section::Deleted => (
-                "No Recently Deleted Projects",
-                "Projects you move to trash appear here.",
+        let (title, line): (String, String) = match content {
+            Content::Loading => (
+                "Loading Projects".into(),
+                "Reading your project library…".into(),
             ),
-            _ => (
-                "No Projects Yet",
-                "Create a project, open one, or drop a .pmv file here.",
-            ),
+            Content::Unavailable { message, .. } => ("Projects Unavailable".into(), message.into()),
+            Content::Empty(state) => (state.title.into(), state.detail),
+            Content::Projects => ("Projects".into(), String::new()),
         };
         div()
             .w_full()
@@ -1312,11 +1364,17 @@ impl LinuxHome {
     }
 }
 
+impl Drop for LinuxHome {
+    fn drop(&mut self) {
+        let port = std::mem::replace(&mut self.controller.port, KernelLibraryPort::inactive());
+        port.abandon();
+    }
+}
+
 impl Render for LinuxHome {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.activate_library(cx);
-        self.controller.poll();
-        self.pump(cx);
+        self.poll_and_pump(cx);
         let tokens = pm_shell::scale().clone();
         let c = &tokens.colors;
         let now = std::time::SystemTime::now()
@@ -1343,6 +1401,12 @@ pub(crate) fn poster_capability() -> crate::project_library_shared::PosterCapabi
 }
 
 impl Editor {
+    pub(super) fn refresh_home_library(&mut self, cx: &mut Context<Self>) {
+        if let Some(home) = self.home.as_ref().and_then(|home| home.upgrade()) {
+            home.update(cx, |home, cx| home.refresh_if_visible(cx));
+        }
+    }
+
     /// Answer a prepared open's recovery question through Linux AlertHost. A
     /// dismissal forgets the prepared open; it never chooses recovery silently.
     pub(super) fn answer_prepared_recovery(&mut self, open: PreparedOpen, cx: &mut Context<Self>) {
@@ -1350,7 +1414,7 @@ impl Editor {
             &open.reply,
             &open.name,
             false,
-            open.file.as_ref().is_some_and(|path| path.is_file()),
+            open.file.as_ref().map_or(true, |path| path.is_file()),
         ) else {
             self.message("The project could not be opened", cx);
             return;
@@ -1439,6 +1503,16 @@ mod tests {
                     suppressed: None,
                 }))
                 .unwrap();
+        }
+
+        fn set_swatch(&self, sheet: SheetId, id: &str, value: &str) {
+            self.sheets
+                .borrow_mut()
+                .get_mut(&sheet)
+                .unwrap()
+                .swatches
+                .entry(id.into())
+                .and_modify(|(_, current)| *current = value.into());
         }
     }
 
@@ -1566,6 +1640,8 @@ mod tests {
 
         fn sheets_notify(&self, _cx: &mut App) {}
 
+        fn refresh_other_homes(&self, _cx: &mut App) {}
+
         fn alert_bool(
             &self,
             alert: crate::seams::alert::Alert<bool>,
@@ -1679,6 +1755,10 @@ mod tests {
         run_gpui(trash_confirmation_is_required_before_the_command_is_sent_case);
         run_gpui(reveal_and_open_dispatch_through_the_linux_host_case);
         run_gpui(new_project_reads_the_sheet_fields_and_create_dispatches_case);
+        run_gpui(cancelled_colour_restoration_is_the_created_colour_case);
+        run_gpui(cancel_during_new_project_submission_keeps_the_sheet_case);
+        run_gpui(empty_search_uses_the_controller_empty_state_case);
+        run_gpui(home_refreshes_when_it_reappears_case);
         run_gpui(owner_adapter_delegates_sheets_window_key_and_alerts_case);
         run_gpui(production_home_starts_its_library_only_when_drawn_case);
         run_gpui(home_lays_out_sidebar_header_search_and_cards_headlessly_case);
@@ -1785,6 +1865,86 @@ mod tests {
             requests.try_recv().unwrap().command,
             Command::Create(project)
                 if project.format.width == 1280 && project.format.height == 720
+        ));
+    }
+
+    fn cancelled_colour_restoration_is_the_created_colour_case(cx: &mut TestAppContext) {
+        let (home, owner, requests, _temporary) = fixture(cx);
+        update(cx, &home, |home, cx| home.begin_new_project(cx));
+        let sheet = update(cx, &home, |home, _| home.new_project_sheet.unwrap());
+        let original = owner.sheets.borrow()[&sheet].swatches["background"]
+            .0
+            .clone();
+        owner.set_swatch(sheet, "background", "#ff0000");
+        update(cx, &home, |home, cx| {
+            home.new_project_event(
+                sheet,
+                &SheetEvent::Changed {
+                    id: "background".into(),
+                    value: "#ff0000".into(),
+                },
+                cx,
+            )
+        });
+        owner.set_swatch(sheet, "background", &original);
+        update(cx, &home, |home, cx| {
+            home.new_project_event(sheet, &SheetEvent::Action("create".into()), cx)
+        });
+        assert!(matches!(
+            requests.try_recv().unwrap().command,
+            Command::Create(project) if project.format.background == original
+        ));
+    }
+
+    fn cancel_during_new_project_submission_keeps_the_sheet_case(cx: &mut TestAppContext) {
+        let (home, owner, requests, _temporary) = fixture(cx);
+        update(cx, &home, |home, cx| home.begin_new_project(cx));
+        let sheet = update(cx, &home, |home, _| home.new_project_sheet.unwrap());
+        update(cx, &home, |home, cx| {
+            home.new_project_event(sheet, &SheetEvent::Action("create".into()), cx)
+        });
+        assert!(matches!(
+            requests.try_recv().unwrap().command,
+            Command::Create(_)
+        ));
+        assert!(owner.events().contains(&"enable:cancel:false".into()));
+        assert!(!update(cx, &home, |home, cx| {
+            home.new_project_event(sheet, &SheetEvent::Action("cancel".into()), cx)
+        }));
+        assert_eq!(
+            update(cx, &home, |home, _| home.new_project_sheet),
+            Some(sheet)
+        );
+        update(cx, &home, |home, cx| {
+            home.controller.form.as_mut().unwrap().submitting = false;
+            home.poll_and_pump(cx);
+        });
+        assert!(owner.events().contains(&"enable:cancel:true".into()));
+    }
+
+    fn empty_search_uses_the_controller_empty_state_case(cx: &mut TestAppContext) {
+        let (home, _owner, _requests, _temporary) = fixture(cx);
+        update(cx, &home, |home, cx| home.set_search("missing".into(), cx));
+        let state = update(cx, &home, |home, _| {
+            crate::surfaces::library::model::empty_state(&home.controller.query)
+        });
+        assert_eq!(state.title, "No matching projects");
+        assert_eq!(state.detail, "Try a different name.");
+    }
+
+    fn home_refreshes_when_it_reappears_case(cx: &mut TestAppContext) {
+        let (home, _owner, requests, _temporary) = fixture(cx);
+        update(cx, &home, |home, _| home.library_started = true);
+        update(cx, &home, |home, cx| home.set_visible(true, cx));
+        assert!(matches!(
+            requests.try_recv().unwrap().command,
+            Command::Load(_)
+        ));
+        update(cx, &home, |home, cx| home.set_visible(false, cx));
+        update(cx, &home, |home, cx| home.set_visible(true, cx));
+        assert!(matches!(
+            requests.try_recv().unwrap().command,
+            Command::Load(_)
         ));
     }
 

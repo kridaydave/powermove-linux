@@ -346,6 +346,7 @@ struct Editor {
     opening_project: Option<project::ProjectIdentity>,
     queued_open: Option<SessionSource>,
     close_after_save: Option<(CloseIntent, gpui::AnyWindowHandle)>,
+    home: Option<gpui::WeakEntity<home::LinuxHome>>,
     timeline: TimelineModel,
     timeline_surface: Option<Entity<crate::timeline_surface::TimelineSurface>>,
     timeline_menu: Option<crate::timeline_surface::Choose>,
@@ -834,6 +835,7 @@ impl Editor {
             opening_project: None,
             queued_open: None,
             close_after_save: None,
+            home: None,
             timeline: TimelineModel::default(),
             timeline_surface: None,
             timeline_menu: None,
@@ -1062,8 +1064,16 @@ impl Editor {
         if self.panels.host.is_some() {
             let events = kernel.subscribe();
             let (send, pending) = async_channel::bounded(1);
+            let library_change = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_library_change = library_change.clone();
             std::thread::spawn(move || {
-                while events.recv().is_ok() {
+                while let Ok(event) = events.recv() {
+                    if matches!(
+                        event,
+                        pm_kernel::KernelEvent::Opened { .. } | pm_kernel::KernelEvent::Closed { .. }
+                    ) {
+                        thread_library_change.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if send.try_send(()).is_err_and(|error| error.is_closed()) {
                         break;
                     }
@@ -1071,7 +1081,17 @@ impl Editor {
             });
             cx.spawn(async move |this, cx| {
                 while pending.recv().await.is_ok() {
-                    if this.update(cx, |editor, cx| editor.refresh(cx)).is_err() {
+                    let library_change =
+                        library_change.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    if this
+                        .update(cx, |editor, cx| {
+                            editor.refresh(cx);
+                            if library_change {
+                                editor.refresh_home_library(cx);
+                            }
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }

@@ -42,6 +42,7 @@ pub fn production_telemetry() -> TelemetrySink {
 pub struct KernelLibraryPort {
     tx: mpsc::SyncSender<Request>,
     rx: mpsc::Receiver<Completion>,
+    kernel: Option<KernelHandle>,
 }
 impl KernelLibraryPort {
     /// A port with no worker behind it. `activate` replaces it in place when
@@ -50,7 +51,11 @@ impl KernelLibraryPort {
     pub fn inactive() -> Self {
         let (tx, _requests) = mpsc::sync_channel::<Request>(1);
         let (_responses, rx) = mpsc::channel();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            kernel: None,
+        }
     }
 
     /// Start the worker behind an inactive port. The controller already holds
@@ -85,10 +90,11 @@ impl KernelLibraryPort {
     ) -> std::io::Result<Self> {
         let (tx, requests) = mpsc::sync_channel::<Request>(16);
         let (responses, rx) = mpsc::channel();
+        let worker_kernel = kernel.clone();
         thread::Builder::new()
             .name("pm-library".into())
             .spawn(move || {
-                let mut service = KernelLibrary::new(kernel, profile, telemetry);
+                let mut service = KernelLibrary::new(worker_kernel, profile, telemetry);
                 while let Ok(request) = requests.recv() {
                     let completion = Completion {
                         serial: request.serial,
@@ -100,7 +106,90 @@ impl KernelLibraryPort {
                     wake();
                 }
             })?;
-        Ok(Self { tx, rx })
+        Ok(Self {
+            tx,
+            rx,
+            kernel: Some(kernel),
+        })
+    }
+}
+
+/// The kernel call that abandons a prepared open nobody will ever present.
+fn abandoned_open_call(reply: &ShellReply) -> Option<ShellCall> {
+    match reply {
+        ShellReply::Opened { session, .. } => Some(ShellCall::DeferClose(session.clone())),
+        ShellReply::RecoveryRequired { ticket, .. } => Some(ShellCall::ForgetRecovery {
+            ticket: ticket.clone(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl KernelLibraryPort {
+    /// Home can close while its worker has an open in flight. Keep draining the
+    /// replies nobody will present so their sessions and recovery tickets do
+    /// not remain windowless; ordinary loads and failed opens need no cleanup.
+    pub(crate) fn abandon(mut self) {
+        let Some(kernel) = self.kernel.take() else {
+            return;
+        };
+        let (_responses, replacement) = mpsc::channel();
+        let rx = std::mem::replace(&mut self.rx, replacement);
+        std::thread::spawn(move || {
+            while let Ok(completion) = rx.recv() {
+                let call = completion
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|outcome| match outcome {
+                        Outcome::Opened(reply) => abandoned_open_call(reply),
+                        _ => None,
+                    });
+                if let Some(call) = call {
+                    let _ = kernel.shell(call).wait();
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_abandoned_prepared_open_is_closed_or_forgotten() {
+        let session = pm_kernel::session::SessionHandle {
+            project: "project".into(),
+            generation: "generation".into(),
+        };
+        assert!(matches!(
+            abandoned_open_call(&ShellReply::Opened {
+                session: session.clone(),
+                info: pm_kernel::OpenInfo {
+                    project: session.project.clone(),
+                    revision: 0,
+                    base_hash: String::new(),
+                    journal: None,
+                    history_entries: 0,
+                    history_rejected: false,
+                    history_error: None,
+                    extension_bundle: Default::default(),
+                },
+                decision: pm_kernel::locks::OpenDecision::Writable,
+                recovery: pm_kernel::session::RecoveryResult::None,
+            }),
+            Some(ShellCall::DeferClose(abandoned)) if abandoned == session
+        ));
+        assert!(matches!(
+            abandoned_open_call(&ShellReply::RecoveryRequired {
+                ticket: "ticket".into(),
+                recovery: pm_kernel::session::RecoveryResult::None,
+            }),
+            Some(ShellCall::ForgetRecovery { ticket }) if ticket == "ticket"
+        ));
+        assert!(abandoned_open_call(&ShellReply::Changed(true)).is_none());
     }
 }
 #[cfg(test)]
@@ -110,7 +199,14 @@ impl KernelLibraryPort {
     pub(crate) fn queued() -> (Self, mpsc::Receiver<Request>) {
         let (tx, requests) = mpsc::sync_channel::<Request>(16);
         let (_responses, rx) = mpsc::channel();
-        (Self { tx, rx }, requests)
+        (
+            Self {
+                tx,
+                rx,
+                kernel: None,
+            },
+            requests,
+        )
     }
 }
 

@@ -58,6 +58,7 @@ pub(super) trait ProjectWindow {
     fn clear_closing(&self, cx: &mut App);
     fn set_recent(&self, recent: Vec<(String, String)>, cx: &mut App);
     fn stored_project(&self, cx: &App) -> Option<session_store::StoredWindow>;
+    fn refresh_home(&self, cx: &mut App);
 }
 
 impl Clone for Box<dyn ProjectWindow> {
@@ -239,6 +240,10 @@ impl ProjectWindow for EditorProjectWindow {
 
     fn stored_project(&self, cx: &App) -> Option<session_store::StoredWindow> {
         self.read(cx, |editor| editor.stored_project()).flatten()
+    }
+
+    fn refresh_home(&self, cx: &mut App) {
+        let _ = self.update(cx, |editor, cx| editor.refresh_home_library(cx));
     }
 }
 
@@ -1050,16 +1055,44 @@ pub fn open_mcp_session(session: SessionHandle, cx: &mut App) {
     activate_handle(&handle, None, cx);
 }
 
+/// Refresh every other window's visible Home after a library mutation. The
+/// originating controller already refreshes itself through its worker reply.
+pub fn refresh_homes(origin_window_id: u64, cx: &mut App) {
+    let entries = cx
+        .try_global::<Router>()
+        .map(|router| router.windows.clone())
+        .unwrap_or_default();
+    for entry in entries {
+        if entry.handle.window_id().as_u64() != origin_window_id {
+            entry.project.refresh_home(cx);
+        }
+    }
+}
+
 /// Adopt an already-open kernel session through the same one-project-per-window
 /// routing as an ordinary open. Prefer the originating Home window while it is
 /// not itself opening or closing; otherwise reuse an idle window before opening
 /// a fresh project window.
 pub fn adopt_opened_session(
-    window_key: u64,
+    window_id: u64,
     session: SessionHandle,
     new_window: bool,
     cx: &mut App,
 ) {
+    if quitting(cx) {
+        let Some(kernel) = cx
+            .try_global::<Router>()
+            .map(|router| router.kernel.clone())
+        else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let _ = kernel
+                .shell(pm_kernel::session::ShellCall::DeferClose(session))
+                .wait();
+        });
+        return;
+    }
     if !new_window
         && let Some((entry, project)) = cx
             .try_global::<Router>()
@@ -1067,7 +1100,7 @@ pub fn adopt_opened_session(
                 router
                     .windows
                     .iter()
-                    .find(|entry| entry.key == window_key)
+                    .find(|entry| entry.handle.window_id().as_u64() == window_id)
                     .cloned()
             })
             .map(|entry| (entry.clone(), entry.project.clone()))
@@ -2234,6 +2267,109 @@ mod tests {
             });
         });
         window
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_prepared_open_adopts_into_the_idle_window_that_started_it() {
+        use gpui::AppContext as _;
+
+        let cx = &mut gpui::TestAppContext::single();
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let kernel = actor.handle();
+        project::attachment(&kernel, &profile).wait().unwrap();
+        let (session, _published, _) = pollster::block_on(project::open(
+            &kernel,
+            &profile,
+            SessionSource::New(project::new_project()),
+        ))
+        .unwrap();
+        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
+        let audio = audio::Audio::new().unwrap();
+        cx.set_global(Router::new(
+            kernel.clone(),
+            profile.clone(),
+            fonts.clone(),
+            audio.clone(),
+            crate::mcp::Host::new(kernel.clone(), profile.clone()),
+        ));
+        let first = cx.new(|cx| {
+            Editor::new(
+                kernel.clone(),
+                profile.clone(),
+                fonts.clone(),
+                audio.clone(),
+                cx,
+            )
+        });
+        let second = cx.new(|cx| {
+            Editor::new(
+                kernel.clone(),
+                profile.clone(),
+                fonts.clone(),
+                audio.clone(),
+                cx,
+            )
+        });
+        cx.update(|cx| {
+            for editor in [&first, &second] {
+                editor.update(cx, |editor, _| {
+                    editor.ready = true;
+                    editor.attachment = super::super::EditorAttachment::Ready;
+                });
+            }
+        });
+        let _first_window = add_router_window(cx, 101, &first);
+        let second_window = add_router_window(cx, 102, &second);
+
+        cx.update(|cx| {
+            adopt_opened_session(
+                second_window.window_id().as_u64(),
+                session.clone(),
+                false,
+                cx,
+            )
+        });
+
+        cx.read(|cx| {
+            assert!(first.read(cx).session.is_none());
+            assert_eq!(second.read(cx).session.as_ref(), Some(&session));
+        });
+        actor.shutdown();
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_prepared_open_is_rejected_while_quit_is_collecting_decisions() {
+        let cx = &mut gpui::TestAppContext::single();
+        let (editor, actor, _temporary) = bare_editor_fixture(cx);
+        cx.update(|cx| {
+            editor.update(cx, |editor, _| {
+                editor.ready = true;
+                editor.attachment = super::super::EditorAttachment::Ready;
+            });
+        });
+        let window = add_router_window(cx, 1, &editor);
+        cx.update_global::<Router, _>(|router, _| {
+            router.quit = Some(QuitState {
+                tracker: QuitDecisionTracker::start([1]),
+                stage: QuitStage::Collecting,
+                saves: VecDeque::new(),
+                active_save: None,
+                closing: HashSet::new(),
+                token: 0,
+            });
+        });
+        let session = SessionHandle {
+            project: "project".into(),
+            generation: "generation".into(),
+        };
+
+        cx.update(|cx| adopt_opened_session(window.window_id().as_u64(), session, false, cx));
+
+        cx.read(|cx| assert!(editor.read(cx).session.is_none()));
+        actor.shutdown();
     }
 
     #[::core::prelude::v1::test]

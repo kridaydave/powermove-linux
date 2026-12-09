@@ -35,6 +35,9 @@ pub(super) fn open(
             let owner: Rc<dyn super::home::HomeOwner> =
                 Rc::new(super::home::EditorHomeOwner::new(editor.downgrade(), key));
             let home = cx.new(|cx| super::home::LinuxHome::new(kernel, profile, owner, cx));
+            editor.update(cx, |editor, _| {
+                editor.home = Some(home.downgrade());
+            });
             Rc::new(Bridge(editor, home))
         },
         cx,
@@ -391,7 +394,9 @@ impl Integration for Bridge {
     }
 
     fn home(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        if self.published(cx).is_some() {
+        let visible = self.published(cx).is_none();
+        self.1.update(cx, |home, cx| home.set_visible(visible, cx));
+        if !visible {
             return None;
         }
         Some(self.1.clone().into_any_element())
