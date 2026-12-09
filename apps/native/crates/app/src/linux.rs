@@ -658,14 +658,38 @@ enum StructuredClipboardKind {
     Keys,
 }
 
+fn potential_clipboard_envelope<'a>(payload: &'a str, kind: &str) -> Option<&'a str> {
+    if payload.len() > crate::layer_commands::STRUCTURED_CLIPBOARD_LIMIT {
+        return None;
+    }
+    // Full JSON validation is deliberately left to the background decoder:
+    // even a bounded 8 MiB payload is too expensive to parse while rendering
+    // a menu. These exact keys only decide whether a paste read is worth
+    // decoding; a forged prefix still fails the real decoder before use.
+    let mut header_end = payload.len().min(1024);
+    while !payload.is_char_boundary(header_end) {
+        header_end -= 1;
+    }
+    let header = &payload[..header_end];
+    if header.contains("\"format\":\"powermove-linux-clipboard\"")
+        && header.contains("\"version\":1")
+        && header.contains(format!("\"kind\":\"{kind}\"").as_str())
+        && header.contains("\"payload\":")
+    {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
 fn structured_clipboard_payload(metadata: &str) -> Option<(StructuredClipboardKind, &str)> {
     if let Some(payload) = layers_clipboard_payload(metadata)
-        && crate::layer_commands::valid_clipboard_envelope(payload, "layers")
+        && potential_clipboard_envelope(payload, "layers").is_some()
     {
         return Some((StructuredClipboardKind::Layers, payload));
     }
     if let Some(payload) = keys_clipboard_payload(metadata)
-        && crate::layer_commands::valid_clipboard_envelope(payload, "keyframes")
+        && potential_clipboard_envelope(payload, "keyframes").is_some()
     {
         return Some((StructuredClipboardKind::Keys, payload));
     }
