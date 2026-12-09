@@ -9,6 +9,8 @@
 #[cfg(target_os = "macos")]
 use crate::session::Controller;
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
+use pm_design::Text;
 use pm_shell::kit::{self, Kit, Recipes};
 use pm_shell::symbol::Weight;
 use pm_shell::workspace;
@@ -149,9 +151,7 @@ pub fn cards_for(
         if facts.extra_builtins.contains(&card.id) && card.origin != Origin::BuiltIn {
             card.origin = Origin::BuiltIn;
         }
-        if card.origin != Origin::BuiltIn
-            && let Some(reason) = facts.unavailable.get(&card.id)
-        {
+        if let Some(reason) = facts.unavailable.get(&card.id) {
             card.unavailable = Some(reason.clone());
         }
     }
@@ -1356,6 +1356,17 @@ pub mod linux_library {
         }
 
         fn library_activate(&mut self, id: &str, cx: &mut Context<Self>) {
+            // The shell answers mutations through the integration, which
+            // reads the app editor entity this click is already updating;
+            // the interaction must run after this update cycle completes.
+            let id = id.to_owned();
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| this.library_activate_deferred(&id, cx));
+            })
+            .detach();
+        }
+
+        fn library_activate_deferred(&mut self, id: &str, cx: &mut Context<Self>) {
             let was_open = self
                 .library_shell()
                 .and_then(|s| s.upgrade())
@@ -1423,6 +1434,7 @@ pub mod linux_library {
             state_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             self.library_state().preview_cancel = Default::default();
             let cancel = self.library_state().preview_cancel.clone();
+            let generation = self.library_state().preview_stamp.clone();
             cx.spawn(async move |this, cx| {
                 let images = cx
                     .background_executor()
@@ -1441,6 +1453,12 @@ pub mod linux_library {
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
+                    // A newer capture starts with a new stamp; this one's
+                    // covers are of an older theme/project and must not
+                    // overwrite it, cancellation notice or not.
+                    if v.library_state().preview_stamp != generation {
+                        return;
+                    }
                     let mut changed = false;
                     for (id, png) in images {
                         let sum = {
@@ -1521,11 +1539,10 @@ pub mod linux_library {
 
         // Facts: workspace store + the window's live layout for what's open.
         let facts = v.library_facts();
-        let shown_layout = v
-            .library_shell()
-            .and_then(|s| s.upgrade())
-            .map(|shell| shell.read(cx).layout.clone());
-        let (panels, workspaces) = super::cards_for(&facts, shown_layout.as_ref());
+        // Never read the shell entity here: it is mid-render when it mounts
+        // this panel. The workspace store is the shell's own persisted truth,
+        // written through the integration on every layout mutation.
+        let (panels, workspaces) = super::cards_for(&facts, None);
 
         // The search field, once per panel.
         if v.library_state().search.is_none() {
@@ -2427,6 +2444,7 @@ mod scrolling_tests {
                 title: format!("Panel {i}"),
                 origin: Origin::BuiltIn,
                 open: false,
+                unavailable: None,
             })
             .collect();
         let workspaces = (0..46)
@@ -2625,6 +2643,27 @@ mod linux_library_tests {
         }
         let extension = unavailable_reason("extension:acme.meter").expect("extension has a reason");
         assert_eq!(extension, crate::seams::extensions::LINUX_UNAVAILABLE);
+    }
+
+    #[test]
+    fn builtins_without_a_linux_mount_carry_their_reason_too() {
+        // Gradient is a catalog built-in the Linux shell cannot dock yet; the
+        // reducer must not discard the reason because of the built-in origin.
+        let facts = facts(
+            vec![],
+            &[("scopes", "This panel isn’t available in the Linux build yet.")],
+        );
+        let (panels, _) = cards_for(&facts, None);
+        let card = panels
+            .iter()
+            .find(|card| card.id == "scopes")
+            .expect("scopes is a catalog built-in");
+        assert_eq!(card.origin, Origin::BuiltIn);
+        assert_eq!(
+            card.unavailable.as_deref(),
+            Some("This panel isn’t available in the Linux build yet."),
+            "a built-in without a Linux mount is unavailable, not Add-able"
+        );
     }
 }
 

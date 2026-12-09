@@ -260,10 +260,13 @@ fn capture_covers(
                 encode_png(&pixels, nw, nh).ok()
             });
             if let Some(png) = png {
-                if publication.is_none() && std::fs::write(&path, &png).is_ok() {
+                let stale = cancel.load(std::sync::atomic::Ordering::Relaxed);
+                if !stale && publication.is_none() && std::fs::write(&path, &png).is_ok() {
                     let _ = std::fs::write(&stamp_path, &version);
                 }
-                on_image(card.id, png);
+                if !stale {
+                    on_image(card.id, png);
+                }
             }
         }
         runtime.close();

@@ -432,6 +432,7 @@ impl Integration for Bridge {
                         | "restorePanel"
                         | "panels"
                         | "workspaces"
+                        | "panelLibrary"
                 ) && !(matches!(name.as_str(), "settings" | "agent")
                     && editor.panels.application.is_some())
                     && !editor.command_available(name, cx)
@@ -788,6 +789,32 @@ mod tests {
             .unwrap();
         assert!(accepted, "panelLibrary is routed");
         actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_panel_library_menu_item_is_enabled_for_an_open_project(cx: &mut TestAppContext) {
+        let fixture = super::super::tests::opened_editor(cx);
+        let owner: Rc<dyn super::super::home::HomeOwner> = Rc::new(
+            super::super::home::EditorHomeOwner::new(fixture.editor.downgrade(), 0),
+        );
+        let (port, _library_requests) =
+            crate::surfaces::library::kernel::KernelLibraryPort::queued();
+        let profile = fixture.profile.clone();
+        let welcome =
+            cx.new(|cx| super::super::home::LinuxHome::new_with_port(port, profile, owner, cx));
+        let bridge = Bridge(fixture.editor.clone(), welcome);
+        assert!(
+            pm_shell::menu::menus()
+                .iter()
+                .any(|(_, entries)| { entries.iter().any(|item| item.command == "panelLibrary") }),
+            "the menu catalog carries Panel Library"
+        );
+        let disabled = cx.update(|cx| bridge.disabled(cx));
+        assert!(
+            !disabled.contains("panelLibrary"),
+            "Panel Library stays enabled for an open project"
+        );
+        fixture.actor.shutdown();
     }
 
     #[gpui::test]

@@ -248,6 +248,16 @@ impl PanelLibraryController for Editor {
                 contributed.push((id.clone(), title));
             }
         }
+        // A remembered extension panel is evidence the project once had it;
+        // it stays listed (as unavailable) even when no saved layout holds it.
+        for (id, title) in &remembered {
+            if known(id) || generated.contains(id) {
+                continue;
+            }
+            if !contributed.iter().any(|(c, _)| c == id) {
+                contributed.push((id.clone(), title.clone()));
+            }
+        }
         let mut unavailable = BTreeMap::new();
         let candidates: Vec<String> = pm_shell::layout::PANELS
             .iter()
