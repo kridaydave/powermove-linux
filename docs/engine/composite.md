@@ -299,7 +299,7 @@ Recapture the corpus cases with
 
 - `pm-eval`: `Evaluator::active_forced_on` and `Scope::active_forced_on`.
 - `pm-render`: `plan.rs` (composite nodes in `draw_layer`, matte passes,
-  `build_with_effects`), `exec.rs` (pass split, `resolve_draws`, `draw_pass`,
+  `build_with_effects`), `exec.rs` (pass split, `draw_pass`,
   linear decode of solids, backgrounds, and 3D output), `renderer.rs` (project color,
   precision floor, effect host, encoded flip), `pipelines.rs` and
   `shaders/composite.wgsl` (shared E functions, gradient decode, 3D decode flag),
