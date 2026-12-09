@@ -718,7 +718,7 @@ mod macos_impl {
             let data: &[u8] = if self.annexb {
                 converted = annexb_to_length_prefixed(&p.data);
                 &converted
-            } else if self.prores_header {
+            } else if self.prores_header && p.data.get(4..8) != Some(&b"icpf"[..]) {
                 let mut framed = p.data.clone();
                 crate::ff::restore_prores_frame_header(&mut framed);
                 converted = framed;
