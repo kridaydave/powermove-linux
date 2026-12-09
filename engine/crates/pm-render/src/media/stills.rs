@@ -665,10 +665,13 @@ impl StillPrefetch {
 mod tests {
     use super::*;
 
+    // On Linux the pool is the only pixel storage, so the binding below is
+    // irrefutable there; macOS also has CoreVideo frames.
+    #[cfg_attr(target_os = "linux", allow(clippy::irrefutable_let_patterns))]
     fn plane_bytes(still: &StillImage) -> Vec<Vec<u8>> {
-        // PNG stills decode into pool memory: the only pixels an engine
-        // still has.
-        let pm_media::frame::Pixels::Pool(frame) = &still.frame.pixels;
+        let pm_media::frame::Pixels::Pool(frame) = &still.frame.pixels else {
+            panic!("PNG stills decode into pool memory");
+        };
         frame
             .planes
             .iter()
