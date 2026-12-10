@@ -60,6 +60,7 @@ use std::sync::Arc;
 use pm_model::{Document, JsString, Node};
 
 use crate::address::{self, DefinitionLabels, NoDefinitions, PropEntry};
+use crate::channel_memo::KeptPathVertices;
 use crate::comp::{Comp, LayerIndex, group_ancestors};
 use crate::easing::SpringTables;
 use crate::expr::{CompiledExpression, ExprContext, ExpressionEngine, messages};
@@ -878,7 +879,7 @@ impl Evaluator {
         cx: &Comp<'_>,
         layer: &Node,
         path: &Node,
-    ) -> Option<Arc<Vec<Vec<(JsString, f64)>>>> {
+    ) -> Option<KeptPathVertices> {
         if self.hooks.overrides_channels() || self.has_vertex_errors(cx, layer) {
             return None;
         }
@@ -891,7 +892,7 @@ impl Evaluator {
         cx: &Comp<'_>,
         layer: &Node,
         path: &Node,
-        vertices: Arc<Vec<Vec<(JsString, f64)>>>,
+        vertices: KeptPathVertices,
     ) {
         if !self.hooks.overrides_channels() && !self.has_vertex_errors(cx, layer) {
             self.channel_memo

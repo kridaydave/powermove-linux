@@ -249,10 +249,12 @@ jobs:
             pm-captions
             pm-cli
             pm-edit
+            pm-eval
             pm-expr
             pm-fx-defs
             pm-geom3d
             pm-glsl
+            pm-gpu
             pm-media
             pm-memory
             pm-model

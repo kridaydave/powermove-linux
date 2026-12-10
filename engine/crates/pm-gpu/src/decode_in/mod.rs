@@ -327,7 +327,7 @@ impl DecodeImporter {
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: crate::pipeline_cache::for_device(&device).as_ref(),
+                cache: crate::pipeline_cache::for_device(device).as_ref(),
             });
             (pipeline, layout)
         };

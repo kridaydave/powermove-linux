@@ -268,7 +268,7 @@ fn planar_rgb_dpx() {
     let dpx = dir.join("frame.dpx");
     let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
         .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
-        .unwrap_or_else(|| pm_paths::ffmpeg_binary());
+        .unwrap_or_else(pm_paths::ffmpeg_binary);
     let ok = std::process::Command::new(ffmpeg)
         .args([
             "-v",
