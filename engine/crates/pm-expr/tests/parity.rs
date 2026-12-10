@@ -145,7 +145,9 @@ fn external_run_matches_v8() {
 /// property of the `js-pow` wasm driver, which computes `pow` in V8 itself
 /// (`parity/wasm.mjs --js-pow`); here a `pow` result may sit one unit in the
 /// last place from V8's and the count is reported, so a wrongly rounded `pow`,
-/// an underflowed one, or an `NaN` still fails.
+/// a flushed, underflowed or `NaN` one still fails: a result of zero or a
+/// subnormal must match V8 exactly, and only normal results may sit one unit
+/// away.
 #[test]
 #[ignore = "external evidence: parity/run.ts runs it with PM_EXPR_PARITY_DIR"]
 fn external_math_sweep_matches_v8() {
@@ -174,7 +176,11 @@ fn external_math_sweep_matches_v8() {
             if same {
                 continue;
             }
-            if fun == "pow" && got.to_bits().abs_diff(expected.to_bits()) <= 1 {
+            // A subnormal or zero result has to be exact: one unit in the last
+            // place there is the whole distance between a flushed answer and
+            // the right one.
+            let subnormal = expected == 0.0 || expected.abs() < f64::MIN_POSITIVE;
+            if fun == "pow" && !subnormal && got.to_bits().abs_diff(expected.to_bits()) <= 1 {
                 one_ulp += 1;
                 continue;
             }
@@ -192,7 +198,7 @@ fn external_math_sweep_matches_v8() {
                 "math: pow: {one_ulp} of {count} samples one unit in the last place from V8 (correctly rounded here, platform pow in V8)"
             );
             assert!(
-                one_ulp * 100 <= count,
+                one_ulp * 200 <= count,
                 "pow: {one_ulp} of {count} samples differ from V8 by one unit in the last place"
             );
         }

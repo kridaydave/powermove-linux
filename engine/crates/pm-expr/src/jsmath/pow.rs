@@ -10,9 +10,10 @@
 //! Electron's differ). Either choice makes a reply depend on the build's
 //! platform or on the host that loads the wasm module, and `pm-wasm`'s native
 //! and wasm32 builds then disagree in the last bit (718 of 2.6 million
-//! numbers, the `engine-wasm-identity` job). Both targets compute the
-//! correctly rounded result instead: it agrees with macOS's `pow` on 99.91%
-//! of measured inputs and with the correctly rounded result on every input.
+//! numbers, the `engine-wasm-identity` job). Both targets compute a result defined
+//! by this crate instead: it agrees with macOS's `pow` on 99.91% of measured
+//! inputs, and on every input compared against a 120-digit reference (several
+//! million, in review) it is the correctly rounded value.
 //! The `js-pow` feature keeps the host import for the parity driver that
 //! measures how far wasm32 gets from V8 by computing it in V8. See
 //! `docs/engine/expressions.md`.
@@ -73,10 +74,10 @@ mod rounded {
     /// positive-base case from `pxfm::f_pow`, which is correctly rounded for
     /// normal results. pxfm 0.1.30 itself mishandles `pow(NaN, 0)`, negative
     /// zero and infinite bases with non-integer exponents, and rounds results
-    /// below 2^-1022 wrongly (`pow(2, -1075)` gives 5e-324, not 0); the first
-    /// three are fixed here and the subnormal range is [`subnormal_pow`],
-    /// which rounds once from a scaled computation instead of trusting pxfm's
-    /// `exp` to reach 2^-1074.
+    /// below `f64::MIN_POSITIVE` wrongly (`pow(2, -1075)` gives 5e-324, not
+    /// 0); the first three are fixed here and everything under
+    /// `f64::MIN_POSITIVE` is [`subnormal_pow`], which rounds once from a
+    /// scaled computation instead of trusting pxfm's `exp` to reach 2^-1074.
     ///
     /// `y == -0.5` and integer `y` in `[-102, -1]` also belong here: pxfm
     /// picks a different algorithm for them on `target_feature = "fma"`
@@ -144,6 +145,11 @@ mod rounded {
             return integer_pow(x, y as i64);
         }
         let r = pxfm::f_pow(x, y);
+        // pxfm's wrong underflow answers stay below `f64::MIN_POSITIVE`, and it
+        // never underflows a normal result: over 4,000,000 sampled inputs
+        // around the boundary, the largest answer it gave for a subnormal
+        // result was 0.995 * `f64::MIN_POSITIVE`, and it gave no answer below
+        // `f64::MIN_POSITIVE` where the correctly rounded result is normal.
         if r >= f64::MIN_POSITIVE || r.is_infinite() {
             return r;
         }
@@ -326,10 +332,15 @@ mod rounded {
         f64::from_bits(round_to_integer(hi, lo, exponent + 1074))
     }
 
-    /// `hi + lo` rounded to the nearest `f64`, ties to even. `|lo|` is at most
-    /// half of `hi`'s last bit, so only the neighbour in `lo`'s direction can
-    /// win.
+    /// `hi + lo` rounded to the nearest `f64`, ties to even. `exact_add` first
+    /// carries whatever `lo` holds past `hi`'s last bit, so the neighbour in
+    /// `lo`'s direction is the only one that can win: `dd::div` is not
+    /// normalised and its `lo` can reach one and a half of `hi`'s last bit,
+    /// which without this step leaves the choice between the two neighbours
+    /// undecided.
     fn round_to_double(hi: f64, lo: f64) -> f64 {
+        let carried = dd::exact_add(hi, lo);
+        let (hi, lo) = (carried.hi, carried.lo);
         if lo == 0.0 {
             return hi;
         }
@@ -482,7 +493,8 @@ mod rounded {
             // Below 2^-1075, and 1e-300^1.5 = 1e-450: zero, not a stray bit.
             assert_eq!(bits(1e-300, 1.5), 0x0000_0000_0000_0000);
             assert_eq!(bits(3.0, -700.0), 0x0000_0000_0000_0000);
-            // The last subnormal case the old comment called out.
+            // The case the old comment named last: a normal result a hair
+            // above the boundary, 1.021085152833282e-304.
             assert_eq!(bits(1.0001, -7e6), 0x00d1_ecfe_9288_1a5e);
         }
 
@@ -499,6 +511,19 @@ mod rounded {
             // Just below a power of two: 1/sqrt(1 + 2^-52) rounds down to
             // 1 - 2^-53, not up to 1.
             assert_eq!(bits(1.0000000000000002, -0.5), 0x3fef_ffff_ffff_ffff);
+        }
+
+        /// The edges of both windows this module takes over, where the
+        /// dispatch flips back to pxfm: `-103` is one step outside `[-102, -1]`
+        /// and `-0.6` one step from `y == -0.5`.
+        #[test]
+        fn the_window_edges_do_not_change_the_value() {
+            assert_eq!(bits(1.5, -102.0), 0x3c34_2a65_3829_c6b3);
+            assert_eq!(bits(1.5, -103.0), 0x3c2a_e331_a037_b399);
+            assert_eq!(bits(2.0, -103.0), 0x3980_0000_0000_0000);
+            assert_eq!(bits(2.0, -0.5), 0x3fe6_a09e_667f_3bcd);
+            assert_eq!(bits(2.0, -0.6), 0x3fe5_1cb4_53b9_536c);
+            assert_eq!(bits(3.0, -0.6), 0x3fe0_8d92_aed9_b1b0);
         }
 
         /// Integer exponents in pxfm's `f_powi` window, where the reciprocal

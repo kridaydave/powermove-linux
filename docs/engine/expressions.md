@@ -148,10 +148,13 @@ differs only through arithmetic that is exact on every target: `f64::mul_add`
 is fused (software on wasm32) and `f64::sqrt` is correctly rounded.
 
 `pow` still agrees with macOS's `pow` on 399,652 of 400,000 sampled inputs;
-the other 348 are inputs where macOS's `pow` (and glibc's) are themselves one
-unit in the last place from the correctly rounded result, which is why the
-native half of the parity sweep holds `pow` to one unit in the last place and
-the `js-pow` wasm driver keeps the exact comparison against V8.
+the other 348 are inputs where macOS's `pow` is itself one unit in the last
+place from the correctly rounded result, which is why the native half of the
+parity sweep holds `pow` to one unit in the last place and the `js-pow` wasm
+driver keeps the exact comparison against V8. glibc was not measured for this
+note; where the in-tree `pow` and glibc differ on this machine, the in-tree
+value was checked against a 120-digit reference and is the correctly rounded
+one.
 
 `pm-wasm` must not enable `js-pow`: a reply has to be a property of the engine,
 and the host import makes `Math.pow`'s last bit a property of whichever
@@ -257,7 +260,6 @@ bit).
 | Math sweep, native | 13 functions × 400,000 inputs, all bit-identical |
 | Math sweep, wasm32 with `js-pow` | all bit-identical |
 | Math sweep, wasm32 fallback | all bit-identical except `pow`: 399,652 of 400,000 |
-| Math sweep, native | bit-identical except `pow`, where the rest are one unit in the last place from V8 (the correctly rounded result) |
 | Dependency soundness | 37,313 perturbations of unread inputs, 0 changed results |
 | Parsing 2,000-deep inputs | bounded stack (256 KiB thread) |
 | Evaluation (release, JSON host, `examples/expr_bench.rs`) | about 20 to 180 ns for expressions on context values; 0.5 to 0.9 µs with document reads; compile 0.3 to 2.7 µs |
@@ -266,7 +268,10 @@ Measured on 2026-10-12, when native `Math.pow` was still the platform's. Native
 `pow` is now the in-tree implementation, so it agrees with Electron on the
 399,652 of 400,000 sweep inputs the fallback row records and differs by one
 unit in the last place on the rest, where Electron's `pow` is the inaccurate
-one. Every other row above is unchanged.
+one. The native sweep row is the one above that still reads "all bit-identical"
+for the functions whose results are exact on both sides; `pow` is held there to
+one unit in the last place, and to bit equality whenever the result is zero or
+subnormal. Every other row above is unchanged.
 
 ## P6: compiled frame expressions (2026-10-19)
 

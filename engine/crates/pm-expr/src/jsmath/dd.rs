@@ -11,6 +11,11 @@
 //! Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+// The `pow` primitives below are unused where the parity driver asks for the
+// host's `Math.pow` (`js-pow`), since nothing else in the crate does
+// double-double arithmetic past `atan` and `exp`.
+#![cfg_attr(all(target_family = "wasm", feature = "js-pow"), allow(dead_code))]
+
 /// `NumberPair<double>`: an unevaluated sum `hi + lo`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DoubleDouble {
@@ -123,8 +128,8 @@ pub(crate) fn div_d(a: DoubleDouble, b: f64) -> DoubleDouble {
 }
 
 /// `e^x` to about 106 bits for `|x| <= 0.35`, by Horner's rule on the series
-/// (`1 + x/1 (1 + x/2 (1 + ...))`) with 26 terms, which truncates below
-/// `0.35^26 / 26! < 2^-140`.
+/// (`1 + x/1 (1 + x/2 (1 + ...))`) with 26 terms, whose truncation is
+/// `0.3466^26 / 26! < 2^-126`.
 pub(crate) fn exp_reduced(x: DoubleDouble) -> DoubleDouble {
     let mut sum = DoubleDouble { hi: 1.0, lo: 0.0 };
     for n in (1..=26).rev() {
