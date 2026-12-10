@@ -32,7 +32,9 @@ use crate::pool::FramePool;
 use crate::vt::DecodePurpose;
 #[cfg(target_os = "macos")]
 use crate::vt::{VtConfig, VtDecoder};
-use arbiter::{HardwareArbiter, HwCodec, HwPermit};
+use arbiter::HardwareArbiter;
+#[cfg(target_os = "macos")]
+use arbiter::{HwCodec, HwPermit};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -404,6 +406,10 @@ pub(crate) fn open_lazily<'i>(
     threads: i32,
     prefer: Option<Backend>,
 ) -> Result<(Decoder, Vec<String>)> {
+    // The arbiter is the VideoToolbox backend's: the FFmpeg and dav1d
+    // backends below it do not ask for hardware.
+    #[cfg(not(target_os = "macos"))]
+    let _ = arbiter;
     let mut order = backends(spec.info, spec.index);
     #[cfg(target_os = "linux")]
     let mut prefer = prefer;

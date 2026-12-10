@@ -100,7 +100,7 @@ fn vp9_display_has_no_threading_delay_and_matches_export() {
         for n in 0..src.pts.len() {
             let frame = live.frame(n).unwrap();
             assert_eq!(
-                live.stats().samples_fed as usize,
+                live.stats().samples_fed,
                 src.index.frames[n].sample + 1,
                 "{} frame {n}: display must not feed later pictures",
                 path.display()
@@ -505,7 +505,7 @@ fn warm_decoder_borrows_only_unused_frame_capacity() {
         drop(session);
         let u = svc.usage();
         assert!(u.frame_cache + u.decoders <= total, "{u:?}");
-        assert!(u.frame_cache <= total - 1, "{u:?}");
+        assert!(u.frame_cache < total, "{u:?}");
     }
     drop(pinned);
     let u = svc.apply_lease(MediaLease {

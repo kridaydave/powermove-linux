@@ -537,7 +537,7 @@ fn openexr_tiled_dwaa() {
         .map(|i| ((i * 37) % 1000) as f32 / 250.0 - 0.5)
         .collect();
     let dwaa = tmp(&dir, "tiled-dwaa.exr");
-    write_tiled_exr(&dwaa, w as i32, h as i32, true, EXR_COMPRESSION_DWAA, &px);
+    write_tiled_exr(&dwaa, w, h, true, EXR_COMPRESSION_DWAA, &px);
     let d = image::read(&dwaa, &pool).unwrap();
     assert_eq!(d.frame.format.planes[0].format, PlaneFormat::Rgba16Float);
 }
@@ -741,7 +741,7 @@ fn hdr_heic_stills_are_read_with_their_transfer() {
                 "{name} at {x}: {got:?}, {code} expected"
             );
         }
-        assert_eq!(s.color.gain_map, false, "{name}");
+        assert!(!s.color.gain_map, "{name}");
     }
 }
 

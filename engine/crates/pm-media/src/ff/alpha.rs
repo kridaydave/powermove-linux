@@ -107,6 +107,9 @@ impl AlphaPairDecoder {
     }
 
     /// Emits every frame whose color and alpha pictures have both arrived.
+    // On Linux the pool is the only pixel storage, so the two bindings below
+    // are irrefutable there; macOS also has CoreVideo frames.
+    #[cfg_attr(target_os = "linux", allow(irrefutable_let_patterns))]
     fn pair(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
         let ready: Vec<i64> = self
             .colors
@@ -117,7 +120,7 @@ impl AlphaPairDecoder {
         for pts in ready {
             let c = self.colors.remove(&pts).unwrap();
             let Pixels::Pool(cp) = &c.pixels else {
-                unreachable!("FFmpeg frames live in the pool")
+                return Err(MediaError::decode("FFmpeg frame outside the pool"));
             };
             let mut format = (*c.format).clone();
             let alpha_plane = if self.opaque.remove(&pts) {
@@ -148,7 +151,7 @@ impl AlphaPairDecoder {
             } else {
                 let a = self.masks.remove(&pts).unwrap();
                 let Pixels::Pool(ap) = &a.pixels else {
-                    unreachable!("FFmpeg frames live in the pool")
+                    return Err(MediaError::decode("FFmpeg alpha frame outside the pool"));
                 };
                 if a.format.width != format.width
                     || a.format.height != format.height

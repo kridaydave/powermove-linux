@@ -126,7 +126,7 @@ fn image_resources(cursor: &mut Cursor) -> Result<Option<Vec<u8>>> {
         let id = c.u16()?;
         let name_len = c.take(1)?[0] as usize;
         c.skip(name_len)?;
-        if (name_len + 1) % 2 != 0 {
+        if !(name_len + 1).is_multiple_of(2) {
             c.skip(1)?;
         }
         let data_len = c.u32()? as usize;
@@ -134,7 +134,7 @@ fn image_resources(cursor: &mut Cursor) -> Result<Option<Vec<u8>>> {
         if id == 1039 {
             profile = Some(copied(data)?);
         }
-        if data_len % 2 != 0 {
+        if !data_len.is_multiple_of(2) {
             c.skip(1)?;
         }
     }
@@ -206,6 +206,10 @@ fn merged_transparency(cursor: &mut Cursor, version: u16) -> Result<bool> {
     Ok(merged)
 }
 
+// The plane loops below read the same (x, y) out of several channel planes
+// and into an RGBA buffer in one pass; iterating one plane's row would only
+// move the other planes' indexing into the body.
+#[allow(clippy::needless_range_loop)]
 fn decode(bytes: &[u8]) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     let mut cursor = Cursor { bytes, at: 0 };
     if cursor.take(4)? != b"8BPS" {
@@ -387,6 +391,8 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
 mod tests {
     use super::*;
 
+    // One field per PSD header field the fixtures vary.
+    #[allow(clippy::too_many_arguments)]
     fn document(
         version: u16,
         channels: u16,

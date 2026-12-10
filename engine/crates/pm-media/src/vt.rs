@@ -17,11 +17,13 @@
 #[cfg(target_os = "macos")]
 use crate::apple::cf::*;
 use crate::error::{MediaError, Result};
+#[cfg(target_os = "macos")]
 use crate::ff::CodecInfo;
 #[cfg(target_os = "macos")]
 use crate::ff::Packet;
 #[cfg(target_os = "macos")]
 use crate::frame::{CvBuffer, DecodedFrame, Pixels, corevideo_format, fourcc::*};
+#[cfg(target_os = "macos")]
 use crate::index::FrameIndex;
 #[cfg(target_os = "macos")]
 use pm_time::Rational;
@@ -510,6 +512,9 @@ pub fn annexb_nals(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+// The VideoToolbox path builds the AVCC record; Linux builds hvcC from the
+// same samples. Kept compiled everywhere so it cannot rot untested.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn annexb_to_avcc(extradata: &[u8]) -> Result<Vec<u8>> {
     let nals = annexb_nals(extradata);
     let sps: Vec<&[u8]> = nals.iter().copied().filter(|n| n[0] & 0x1F == 7).collect();
