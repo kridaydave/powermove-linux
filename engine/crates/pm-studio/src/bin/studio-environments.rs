@@ -33,23 +33,23 @@ fn main() {
         serde_json::to_string(&scene).unwrap(),
     )
     .unwrap();
-    if args.iter().any(|s| s == "--bake-sky") {
-        if let Some(sky) = scene.world.sky {
-            let map = sky.bake(256, 128);
-            let data: Vec<f32> = map.pixels.iter().flat_map(|p| p.to_array()).collect();
-            let image = image::Rgb32FImage::from_raw(map.width, map.height, data).unwrap();
-            image
-                .save_with_format(
-                    out.join(format!("{name}-sky.exr")),
-                    image::ImageFormat::OpenExr,
-                )
-                .unwrap();
-            std::fs::write(
-                out.join(format!("{name}-sun.json")),
-                serde_json::to_string(&sky.sun()).unwrap(),
+    if args.iter().any(|s| s == "--bake-sky")
+        && let Some(sky) = scene.world.sky
+    {
+        let map = sky.bake(256, 128);
+        let data: Vec<f32> = map.pixels.iter().flat_map(|p| p.to_array()).collect();
+        let image = image::Rgb32FImage::from_raw(map.width, map.height, data).unwrap();
+        image
+            .save_with_format(
+                out.join(format!("{name}-sky.exr")),
+                image::ImageFormat::OpenExr,
             )
             .unwrap();
-        }
+        std::fs::write(
+            out.join(format!("{name}-sun.json")),
+            serde_json::to_string(&sky.sun()).unwrap(),
+        )
+        .unwrap();
     }
     if args.iter().any(|s| s == "--json-only") {
         if scene.materials.iter().any(|m| m.screen) {

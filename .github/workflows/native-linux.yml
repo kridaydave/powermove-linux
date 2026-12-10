@@ -261,6 +261,7 @@ jobs:
             pm-reference
             pm-render
             pm-stretch
+            pm-studio
             pm-time
             pm-wasm
             pm-wasm-module

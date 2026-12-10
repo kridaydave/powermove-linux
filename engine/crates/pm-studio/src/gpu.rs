@@ -283,6 +283,13 @@ fn uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// A denoiser called once for both noisy layers at once: color and shade,
+/// sharing the albedo and normal guides.
+type SharedGuideDenoise<'a> =
+    &'a dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>;
+/// A denoiser called once per noisy layer: color, albedo, normal.
+type PerLayerDenoise<'a> = &'a dyn Fn(&mut [f32], &[f32], &[f32]) -> Result<(), String>;
+
 impl Renderer {
     #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
     pub fn allocated_gpu_bytes(&self) -> Option<u64> {
@@ -366,7 +373,7 @@ impl Renderer {
         crate::validation::target_bytes(
             width,
             height,
-            u64::from(device.limits().max_storage_buffer_binding_size),
+            device.limits().max_storage_buffer_binding_size,
         )?;
         if device.limits().max_storage_buffers_per_shader_stage < 10 {
             return Err("Studio needs 10 storage buffers per shader stage".into());
@@ -709,7 +716,7 @@ impl Renderer {
         crate::validation::target_bytes(
             width,
             height,
-            u64::from(self.device.limits().max_storage_buffer_binding_size),
+            self.device.limits().max_storage_buffer_binding_size,
         )?;
         if (width, height) == (self.width, self.height) {
             return Ok(false);
@@ -1284,6 +1291,9 @@ impl Renderer {
     /// The tracing deadline is checked between submissions. The sample minimum
     /// controls error stopping; the deadline can preempt it.
     /// No extra image buffers or GPU allocations are needed for adaptive work.
+    // One argument per tracing limit the caller may set; it forwards this
+    // list to trace_impl unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub fn trace_budgeted_interruptible(
         &mut self,
         spp: u32,
@@ -1337,6 +1347,9 @@ impl Renderer {
         }
         Ok(self.trace_impl(1, bounces, true, clamp, 0, 0, &|| false, false, None))
     }
+    // Every knob one trace reads, in one place instead of a request struct
+    // that would be copied into the same list here.
+    #[allow(clippy::too_many_arguments)]
     fn trace_impl(
         &mut self,
         spp: u32,
@@ -1512,7 +1525,10 @@ impl Renderer {
             // Pixels keep their actual counts when the shared shader stops
             // them. A bounded occasional read avoids dispatching the entire
             // remaining ceiling after every pixel has converged.
-            if self.adaptive_enabled && self.samples >= min_samples && self.samples % 32 == 0 {
+            if self.adaptive_enabled
+                && self.samples >= min_samples
+                && self.samples.is_multiple_of(32)
+            {
                 let probe = Instant::now();
                 let maximum = self.max_sample_count();
                 self.timings.convergence_check_ms += probe.elapsed().as_secs_f64() * 1000.;
@@ -1651,7 +1667,7 @@ impl Renderer {
     pub fn prepare_frame(
         &mut self,
         passes: u32,
-        denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
+        denoise: Option<SharedGuideDenoise<'_>>,
     ) -> Result<f64, String> {
         let failure = std::cell::RefCell::new(None);
         let filter = |color: &mut [f32], shade: &mut [f32], albedo: &[f32], normal: &[f32]| {
@@ -1806,10 +1822,7 @@ impl Renderer {
     /// albedo and normals, goes through `denoise` (color, albedo, normal; RGBA
     /// f32, RGB read) before it is composed. The backdrop's shadow-catcher
     /// shading is denoised the same way. Returns (pixels, ms).
-    pub fn finish_with(
-        &mut self,
-        denoise: &dyn Fn(&mut [f32], &[f32], &[f32]) -> Result<(), String>,
-    ) -> (Vec<u8>, f64) {
+    pub fn finish_with(&mut self, denoise: PerLayerDenoise<'_>) -> (Vec<u8>, f64) {
         self.finish_with_layers(&|color, shade, albedo, normal| {
             denoise(color, albedo, normal)?;
             denoise(shade, albedo, normal)
@@ -1817,10 +1830,7 @@ impl Renderer {
     }
 
     /// Denoise both noisy layers together so auxiliary prefiltering is shared.
-    pub fn finish_with_layers(
-        &mut self,
-        denoise: &dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>,
-    ) -> (Vec<u8>, f64) {
+    pub fn finish_with_layers(&mut self, denoise: SharedGuideDenoise<'_>) -> (Vec<u8>, f64) {
         self.post(0, true, Some(denoise), None)
     }
 
@@ -1995,12 +2005,11 @@ impl Renderer {
         self.shutter_guides = true;
     }
 
-    #[allow(clippy::type_complexity)]
     fn post(
         &mut self,
         passes: u32,
         readback: bool,
-        denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
+        denoise: Option<SharedGuideDenoise<'_>>,
         present: Option<PresentTarget<'_>>,
     ) -> (Vec<u8>, f64) {
         let start = Instant::now();
@@ -2304,11 +2313,14 @@ impl Renderer {
         self.base.opts[3] = u32::from(orthographic);
     }
     pub fn set_clip_planes(&mut self, near: Option<f32>, far: Option<f32>) {
-        if let (Some(near), Some(far)) = (near, far) {
-            if near.is_finite() && far.is_finite() && near >= 0. && far > near {
-                self.base.opts[3] |= 0x80000000 | (near.to_bits() & 0x7ffffffe);
-                self.base.backdrop[3] = far * if self.base.backdrop[3] > 0. { 1. } else { -1. };
-            }
+        if let (Some(near), Some(far)) = (near, far)
+            && near.is_finite()
+            && far.is_finite()
+            && near >= 0.
+            && far > near
+        {
+            self.base.opts[3] |= 0x80000000 | (near.to_bits() & 0x7ffffffe);
+            self.base.backdrop[3] = far * if self.base.backdrop[3] > 0. { 1. } else { -1. };
         }
     }
     pub fn set_time_seed(&mut self, salt: u32) {
