@@ -279,6 +279,12 @@ pub struct CoreTextRegistry {
     generation: u64,
 }
 
+impl Default for CoreTextRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CoreTextRegistry {
     pub fn new() -> Self {
         Self::try_new().expect("fontconfig registry")
@@ -730,10 +736,9 @@ impl CoreTextRegistry {
             if let Query::Fallback { primary: id, .. }
             | Query::EmAdvance { face: id, .. }
             | Query::SbixMetric { face: id, .. } = q
+                && *id as usize >= self.faces.len()
             {
-                if *id as usize >= self.faces.len() {
-                    return Err(RegistryError::UnknownFace(*id));
-                }
+                return Err(RegistryError::UnknownFace(*id));
             }
         }
         Ok(crate::answers::answer_batch(self, queries))

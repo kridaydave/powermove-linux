@@ -569,7 +569,7 @@ fn tone_map(l: [f64; 3], s: &Settings) -> [f64; 3] {
         APPLE_LOG_LOOK => {
             from_709(crate::apple_log::look(in_709(l)).map(crate::transfer::display_decode))
         }
-        1 | 2 | 3 if s.source_peak <= target => l,
+        1..=3 if s.source_peak <= target => l,
         1 => rel(per_channel(nits)),
         2 => rel(blend(
             scaled(nits, KR * nits[0] + KG * nits[1] + KB * nits[2]),
@@ -844,10 +844,10 @@ mod tests {
             conversion(3, 4)
         );
         // Every conversion round-trips and a gamut to itself is the identity.
-        for g in 0..GAMUTS.len() {
+        for (g, gamut) in GAMUTS.iter().enumerate() {
             let there_and_back = mul(&conversion(2, g), &conversion(g, 2));
             let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-            assert!(close(&there_and_back, &identity, 1e-12), "{}", GAMUTS[g]);
+            assert!(close(&there_and_back, &identity, 1e-12), "{gamut}");
         }
         // The LUT effect's Rec. 709 to RED Wide Gamut and to Blackmagic WG.
         let lut = include_str!("../../pm-fx-defs/src/apply-color-lut.glsl");
@@ -873,15 +873,14 @@ mod tests {
     /// published anchors (BT.2408: 203 cd/m² is PQ 0.58, HLG 0.75).
     #[test]
     fn transfers_round_trip_and_hold_their_anchors() {
-        for t in 0..TRANSFERS.len() {
+        for (t, transfer) in TRANSFERS.iter().enumerate() {
             for v in [0.0, 0.01, 0.18, 0.5, 1.0, 2.5] {
                 let back = decode(t, encode(t, [v; 3]));
                 // Published camera curves meet at their breakpoints to about
                 // 1e-7 (V-Log's segments, for one), not exactly.
                 assert!(
                     (back[0] - v).abs() < 1e-6 * v.max(1.),
-                    "{} at {v}: {}",
-                    TRANSFERS[t],
+                    "{transfer} at {v}: {}",
                     back[0]
                 );
             }

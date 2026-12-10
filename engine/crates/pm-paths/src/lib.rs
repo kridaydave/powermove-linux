@@ -97,9 +97,9 @@ pub fn ffmpeg_binary() -> PathBuf {
     #[cfg(target_os = "linux")]
     {
         let cached = cache_dir("powermove").map(|path| path.join("ffmpeg/out/bin/ffmpeg"));
-        return cached
+        cached
             .filter(|path| path.is_file())
-            .unwrap_or_else(|| system_binary("ffmpeg"));
+            .unwrap_or_else(|| system_binary("ffmpeg"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -120,9 +120,9 @@ pub fn ffprobe_binary() -> PathBuf {
     #[cfg(target_os = "linux")]
     {
         let cached = cache_dir("powermove").map(|path| path.join("ffmpeg/out/bin/ffprobe"));
-        return cached
+        cached
             .filter(|path| path.is_file())
-            .unwrap_or_else(|| system_binary("ffprobe"));
+            .unwrap_or_else(|| system_binary("ffprobe"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

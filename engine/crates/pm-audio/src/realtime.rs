@@ -571,6 +571,9 @@ impl MetricCounters {
     }
 }
 
+// The three macOS variants are constructed by the macOS schedule path; the
+// enum is shared so a session reports one label list on every platform.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduleMethod {
     DeviceWorkgroup,
