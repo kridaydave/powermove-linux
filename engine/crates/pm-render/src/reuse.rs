@@ -237,6 +237,8 @@ pub(crate) struct PlaneDraw {
 }
 
 impl PlaneDraw {
+    // The plane's own fields plus the frame's camera and grid: one call site.
+    #[allow(clippy::too_many_arguments)]
     fn project(
         &self,
         draw: &Draw,
@@ -772,6 +774,8 @@ fn media_of(scope: &Scope<'_, '_>, b: &Build<'_>, layer: &Node) -> Option<(Strin
 
 /// The retained payload is local to the leaf. The caller reached the
 /// ordinary draw path already, after activity, opacity and DOF evaluation.
+// The draw's inputs, forwarded from the plan path unchanged.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn local_quad<'d>(
     scope: &mut Scope<'_, 'd>,
     b: &mut Build<'_>,
@@ -809,8 +813,8 @@ pub(crate) fn local_quad<'d>(
             return plan(scope, b);
         };
         if crate::footage::is_sequence(record)
-            || !node::string(record.get("format"))
-                .is_some_and(|f| !f.to_string_lossy().eq_ignore_ascii_case("svg"))
+            || node::string(record.get("format"))
+                .is_none_or(|f| f.to_string_lossy().eq_ignore_ascii_case("svg"))
             || b.assets
                 .original(&asset)
                 .is_some_and(|original| original != path)

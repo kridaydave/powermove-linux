@@ -216,7 +216,7 @@ impl UploadSlots {
         let limits = device.limits();
         let limit = limits
             .max_buffer_size
-            .min(u64::from(limits.max_storage_buffer_binding_size));
+            .min(limits.max_storage_buffer_binding_size);
         if bytes > limit {
             return Err(format!(
                 "paint data needs {bytes} bytes, buffer limit {limit}"
@@ -688,7 +688,7 @@ impl Paint {
                     })],
                 }),
                 multiview_mask: None,
-                cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
+                cache: pm_gpu::pipeline_cache::for_device(device).as_ref(),
             })
         };
         Self {

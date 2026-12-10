@@ -746,12 +746,16 @@ struct LocalTextPlacement {
 
 enum TextDrawSlot {
     Ready(Vec<Draw>),
-    Pending {
-        layer: String,
-        alpha: f64,
-        local: Option<LocalTextPlacement>,
-        clip: Option<kurbo::Rect>,
-    },
+    /// Boxed: a slot is stored per draw, and the raster placement is far
+    /// larger than the ready list.
+    Pending(Box<PendingText>),
+}
+
+struct PendingText {
+    layer: String,
+    alpha: f64,
+    local: Option<LocalTextPlacement>,
+    clip: Option<kurbo::Rect>,
 }
 
 impl TextDrawRun {
@@ -768,12 +772,13 @@ impl TextDrawRun {
                 .and_then(|(_, p)| p);
             match draw {
                 TextDrawSlot::Ready(draws) => out.extend(draws),
-                TextDrawSlot::Pending {
-                    layer,
-                    alpha,
-                    local,
-                    clip,
-                } => {
+                TextDrawSlot::Pending(pending) => {
+                    let PendingText {
+                        layer,
+                        alpha,
+                        local,
+                        clip,
+                    } = *pending;
                     let Some(plan) = painted else {
                         continue;
                     };
@@ -1118,7 +1123,7 @@ pub(crate) fn comp_pass<'d>(
     let mut text_run = TextDrawRun::default();
     // Repeated paused frames keep finalized text draws. The first pass at
     // a time still batches any cold glyph work as a wave.
-    let batch_text = !(b.can_reuse_draws() && b.reuse.as_ref().is_some_and(|r| r.active()))
+    let batch_text = (!b.can_reuse_draws() || b.reuse.as_ref().is_none_or(|r| !r.active()))
         && !b.compat_probe_only
         && pm_text::render::scene::CanvasRows::available()
         && b.text.as_deref().is_some_and(|text| text.has_fonts())
@@ -1813,8 +1818,8 @@ fn draw_layer<'d>(
         && !source_owner
         && let Some(ref layer_effects) = effects
         && pm_eval::text_anim::has_effect_channels(layer)
-        && !node::array(node::member(node::member(Some(layer), "d"), "paths"))
-            .is_some_and(|p| !p.is_empty())
+        && node::array(node::member(node::member(Some(layer), "d"), "paths"))
+            .is_none_or(|p| p.is_empty())
         && b.text.as_deref().is_some_and(|t| t.has_fonts())
     {
         let world = b.world(scope, layer, time, scale)?;
@@ -2027,12 +2032,12 @@ fn draw_layer<'d>(
                 ),
                 _ => None,
             };
-            run.pending = Some(TextDrawSlot::Pending {
+            run.pending = Some(TextDrawSlot::Pending(Box::new(PendingText {
                 layer: id.clone(),
                 alpha,
                 local,
                 clip,
-            });
+            })));
         }
         result
     } else {
@@ -4205,7 +4210,6 @@ fn device_quad(q: crate::vector::VectorQuad) -> Quad {
 /// `continuousRasterScale(scaledWorld(L, T, W, H))` asks for. `measured`:
 /// what the layer's preview crop measured of it this frame, if anything
 /// (used only while it still holds, see `TextContext::level1_raster`).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn text_quad<'d>(
     scope: &mut Scope<'_, 'd>,

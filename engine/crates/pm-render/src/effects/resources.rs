@@ -291,6 +291,19 @@ pub(crate) fn from_uv(owner: &super::plan::Owner) -> [f32; 9] {
     .map(|v| (v / det) as f32)
 }
 
+impl Asset {
+    pub(crate) fn request(&self) -> pm_fx_defs::inputs::Request {
+        pm_fx_defs::inputs::Request::new(
+            format!("@brush:{:?}", self.key),
+            pm_fx_defs::inputs::Stage::Source,
+            pm_fx_defs::inputs::Space::Composition,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+}
+
 #[cfg(test)]
 mod owner_inverse_tests {
     #[test]
@@ -320,18 +333,5 @@ mod owner_inverse_tests {
                     .all(|(a, b)| (a - b).abs() < 0.0001)
             );
         }
-    }
-}
-
-impl Asset {
-    pub(crate) fn request(&self) -> pm_fx_defs::inputs::Request {
-        pm_fx_defs::inputs::Request::new(
-            format!("@brush:{:?}", self.key),
-            pm_fx_defs::inputs::Stage::Source,
-            pm_fx_defs::inputs::Space::Composition,
-            None,
-            None,
-        )
-        .unwrap()
     }
 }

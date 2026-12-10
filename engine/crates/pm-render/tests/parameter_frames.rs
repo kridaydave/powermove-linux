@@ -124,10 +124,10 @@ fn parameter_edits_update_preview_and_final_pixels_in_root_and_precomp() {
                         actual, expected,
                         "canonical={canonical}, nested={nested}, amount={amount}, {kind:?}"
                     );
-                    if kind == OutputKind::Preview {
-                        if let Some(old) = previous.replace(actual.clone()) {
-                            assert_ne!(actual, old, "parameter edit must change frame");
-                        }
+                    if kind == OutputKind::Preview
+                        && let Some(old) = previous.replace(actual.clone())
+                    {
+                        assert_ne!(actual, old, "parameter edit must change frame");
                     }
                 }
             }

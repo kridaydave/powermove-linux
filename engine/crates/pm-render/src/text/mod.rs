@@ -831,6 +831,13 @@ pub(crate) fn plain_level1(layer: &Node) -> bool {
         .is_none()
 }
 
+/// A text layer's drawable units when effect control is per-unit: animator
+/// state, and one or more quads with the values that modulate them.
+type TextLayerEffectBuckets = Option<(
+    Vec<pm_eval::text_anim::AnimatorState>,
+    Vec<(Vec<f64>, TextQuad)>,
+)>;
+
 impl TextContext {
     /// Filled glyph contours in anchored layer pixels, from the same full-face
     /// layout, style ranges and character animators used by the flat renderer.
@@ -1518,12 +1525,7 @@ impl TextContext {
         time: f64,
         scale: f64,
         active_fx: &dyn Fn(&str) -> bool,
-    ) -> JsResult<
-        Option<(
-            Vec<pm_eval::text_anim::AnimatorState>,
-            Vec<(Vec<f64>, TextQuad)>,
-        )>,
-    > {
+    ) -> JsResult<TextLayerEffectBuckets> {
         use std::collections::{HashMap, HashSet};
         let filter_animators = |animators: &[pm_eval::text_anim::AnimatorState]| {
             animators

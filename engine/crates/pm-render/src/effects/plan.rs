@@ -1451,7 +1451,7 @@ mod stop_transport_tests {
 
     #[test]
     fn text_animator_overrides_modulate_number_color_toggle_and_padding() {
-        let mut step = EffectStep {
+        let step = EffectStep {
             fps: 30.0,
             raster_space: false,
             raster_texel: false,

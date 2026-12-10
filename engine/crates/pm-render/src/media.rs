@@ -497,10 +497,13 @@ pub(crate) fn decode_failed(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+/// The hook a test installs to run while a sequence's file is read.
+type ReadHook = std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>>;
+
+#[cfg(test)]
 thread_local! {
     /// Runs while a sequence's file is read (a test's concurrent writer).
-    pub(crate) static DURING_READ: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
-        const { std::cell::RefCell::new(None) };
+    pub(crate) static DURING_READ: ReadHook = const { std::cell::RefCell::new(None) };
     /// Fails the next still decodes (a decode failing after good facts).
     pub(crate) static FAIL_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1066,8 +1069,8 @@ const fn extended_light(transfer: Transfer) -> bool {
 
 /// Choose an exact box footprint while keeping at least the draw's density.
 fn video_preview_size(mut size: (u32, u32), needed: (u32, u32)) -> (u32, u32) {
-    while size.0 % 2 == 0
-        && size.1 % 2 == 0
+    while size.0.is_multiple_of(2)
+        && size.1.is_multiple_of(2)
         && size.0 / 2 >= needed.0.max(1)
         && size.1 / 2 >= needed.1.max(1)
     {

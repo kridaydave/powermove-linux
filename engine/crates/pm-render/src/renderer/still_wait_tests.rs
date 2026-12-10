@@ -1,8 +1,9 @@
 //! A frame that meets a still the prefetch worker is reading never waits
 //! for it unboundedly on the render thread (`media/stills.rs`).
 
-#[path = "../../tests/support/doc.rs"]
-mod doc;
+// The fixture builders, declared once for this test module tree
+// (`renderer.rs`); this file only compiles its own tests against them.
+use super::vector_trim_doc as doc;
 
 use super::*;
 use crate::assets::MapResolver;

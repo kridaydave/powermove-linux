@@ -366,7 +366,7 @@ impl Orient {
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
+                cache: pm_gpu::pipeline_cache::for_device(device).as_ref(),
             })
         };
         Orient {
@@ -376,6 +376,8 @@ impl Orient {
 
     /// The oriented copy of `input` in `format` storage (one of the
     /// working formats).
+    // The pass's inputs, called once per frame; a struct would restate them.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         device: &wgpu::Device,

@@ -440,7 +440,7 @@ impl Marker {
             module: &module,
             entry_point: Some("mark"),
             compilation_options: Default::default(),
-            cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
+            cache: pm_gpu::pipeline_cache::for_device(device).as_ref(),
         });
         let sink = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pm effect watchdog sink"),
